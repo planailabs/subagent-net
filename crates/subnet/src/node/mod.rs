@@ -77,14 +77,18 @@ impl AgentRt {
         agent: AgentId,
         msgs: &[Message],
         tools: &[subnet_core::chat::ToolDef],
-    ) -> Result<futures::stream::BoxStream<'static, Result<Delta, String>>, String> {
+    ) -> Result<futures::stream::BoxStream<'static, Result<Delta, (String, bool)>>, String> {
         match &self.brain {
+            // Before the stream the client has retried already; a cut-off stream is the agent's to retry.
             Brain::Llm(c) => {
                 let s = c.stream(msgs, tools).await.map_err(|e| e.to_string())?;
-                Ok(Box::pin(s.map(|r| r.map_err(|e| e.to_string()))))
+                Ok(Box::pin(s.map(|r| r.map_err(|e| (e.to_string(), e.is_network())))))
             }
             // The external process gets the system prompt separately.
-            Brain::External(x) => x.think(agent, &self.system, &msgs[1..], tools).await,
+            Brain::External(x) => {
+                let s = x.think(agent, &self.system, &msgs[1..], tools).await?;
+                Ok(Box::pin(s.map(|r| r.map_err(|e| (e, false)))))
+            }
         }
     }
 }
@@ -559,6 +563,9 @@ fn merge(buf: &mut Delta, d: Delta) {
     }
 }
 
+/// Wait after a cut-off stream before the agent's retry.
+const NETWORK_PAUSE: Duration = Duration::from_secs(1);
+
 fn take_delta(buf: &mut Delta) -> Option<Event> {
     (*buf != Delta::default()).then(|| Event::LlmDelta { delta: std::mem::take(buf) })
 }
@@ -590,7 +597,7 @@ async fn llm_call(
     };
     let mut s = match stream {
         Ok(s) => s,
-        Err(error) => return p.propose(vec![Event::LlmFailed { error }]),
+        Err(error) => return p.propose(vec![Event::LlmFailed { error, network: false }]),
     };
     let mut buf = Delta::default();
     let mut flush = tokio::time::interval(FLUSH_EVERY);
@@ -605,9 +612,18 @@ async fn llm_call(
             }
             d = s.next() => match d {
                 Some(Ok(d)) => merge(&mut buf, d),
-                Some(Err(error)) => {
+                Some(Err((error, network))) => {
                     let mut evs: Vec<_> = take_delta(&mut buf).into_iter().collect();
-                    evs.push(Event::LlmFailed { error });
+                    if network {
+                        // A pause before the agent retries (if it still may).
+                        tracing::warn!(%error, "llm stream cut off");
+                        p.propose(std::mem::take(&mut evs));
+                        tokio::select! {
+                            _ = tokio::time::sleep(NETWORK_PAUSE) => {}
+                            _ = abort.cancelled() => return p.propose(vec![Event::LlmAborted]),
+                        }
+                    }
+                    evs.push(Event::LlmFailed { error, network });
                     return p.propose(evs);
                 }
                 None => {

@@ -733,7 +733,7 @@ fn llm_failure_then_resume_continues_partial() {
     let mut h = H::new(spec());
     h.user("x");
     h.text("par");
-    let fx = h.ev(Event::LlmFailed { error: "boom".into() });
+    let fx = h.ev(Event::LlmFailed { error: "boom".into(), network: false });
     assert_eq!(fx, vec![report(vec![Addr::root()], Status::Failed, "boom")]);
     assert!(matches!(h.a.phase, Phase::Failed { .. }));
     assert!(h.user("still there?").is_empty());
@@ -742,6 +742,26 @@ fn llm_failure_then_resume_continues_partial() {
     let Effect::Report { content, to, .. } = &h.done()[0] else { panic!() };
     assert_eq!(content, "partial");
     assert_eq!(to, &vec![Addr::root()], "the answer still reaches whoever asked");
+}
+
+#[test]
+fn network_failures_retry_three_times_in_a_row_then_fail() {
+    let net = || Event::LlmFailed { error: "stream: cut".into(), network: true };
+    let mut h = H::new(spec());
+    h.user("x");
+    h.text("par");
+    assert_eq!(h.ev(net()), vec![Effect::CallLlm], "retried at once");
+    h.text("tial");
+    let Effect::Report { content, .. } = &h.done()[0] else { panic!() };
+    assert_eq!(content, "partial", "the retry continues the partial");
+    assert_eq!(h.a.llm_retries, 0, "a finished call starts the count again");
+    h.user("y");
+    for _ in 0..crate::agent::LLM_RETRIES {
+        assert_eq!(h.ev(net()), vec![Effect::CallLlm]);
+    }
+    let fx = h.ev(net());
+    assert_eq!(fx, vec![report(vec![Addr::root()], Status::Failed, "stream: cut")]);
+    assert!(matches!(h.a.phase, Phase::Failed { .. }));
 }
 
 #[test]

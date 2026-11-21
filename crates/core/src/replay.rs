@@ -187,7 +187,7 @@ impl Folder {
             Event::LlmAborted => {
                 (StepKind::StreamAborted, "aborted".into(), "aborted".into(), head("aborted"), digest(&["aborted"]))
             }
-            Event::LlmFailed { error } => (
+            Event::LlmFailed { error, .. } => (
                 StepKind::StreamFailed,
                 "llm_failed".into(),
                 format!("model failed: {}", head_n(error, 80)),

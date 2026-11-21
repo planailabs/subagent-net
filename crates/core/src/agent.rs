@@ -247,6 +247,10 @@ pub enum Event {
     LlmAborted,
     LlmFailed {
         error: String,
+        /// A network error (the connection dropped mid-stream): retried, up
+        /// to [`LLM_RETRIES`] times in a row, continuing the partial answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        network: bool,
     },
     ToolResult {
         call_id: String,
@@ -560,7 +564,13 @@ pub struct Agent {
     /// is in the log (`ApprovalRequested`, `ClientToolCall`): not asked again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub announced: BTreeSet<String>,
+    /// Model calls retried in a row after network errors.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub llm_retries: u32,
 }
+
+/// Network errors in a row a model call is retried after before the agent fails.
+pub const LLM_RETRIES: u32 = 3;
 
 fn is_zero64(n: &u64) -> bool {
     *n == 0
@@ -598,6 +608,7 @@ impl Agent {
             continues: 0,
             compact_notes: vec![],
             model_hooked: false,
+            llm_retries: 0,
             announced: BTreeSet::new(),
         }
     }
@@ -1394,6 +1405,7 @@ impl Agent {
             Event::LlmDelta { delta } => self.acc.push(delta),
             Event::LlmDone => {
                 self.model_hooked = false;
+                self.llm_retries = 0;
                 if let Some(u) = self.acc.usage.take() {
                     self.usage.prompt_tokens += u.prompt_tokens;
                     self.usage.completion_tokens += u.completion_tokens;
@@ -1431,9 +1443,17 @@ impl Agent {
                 }
                 self.acc.tool_calls.clear();
             }
-            Event::LlmFailed { error } => {
+            Event::LlmFailed { error, network } => {
                 self.acc.tool_calls.clear();
-                self.fail(error.clone(), &mut fx);
+                if *network && self.llm_retries < LLM_RETRIES {
+                    // As a resume does: the call again, continuing the partial.
+                    self.llm_retries += 1;
+                    self.phase = Phase::Thinking { running: false };
+                    self.advance(&mut fx);
+                } else {
+                    self.llm_retries = 0;
+                    self.fail(error.clone(), &mut fx);
+                }
             }
             // A client tool's answer is its result too.
             Event::ToolResult { call_id, content, .. } => {

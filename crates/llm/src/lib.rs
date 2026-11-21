@@ -41,7 +41,17 @@ impl Error {
     fn retryable(&self) -> bool {
         match self {
             Error::Status { status, .. } => *status == 429 || *status >= 500,
-            Error::Http(e) => e.is_connect() || e.is_timeout(),
+            Error::Http(_) => self.is_network(),
+            _ => false,
+        }
+    }
+
+    /// The connection failed (connecting, sending, timing out, or the stream
+    /// cut off): worth trying again, unlike a refusal or a bad answer.
+    pub fn is_network(&self) -> bool {
+        match self {
+            Error::Http(e) => e.is_connect() || e.is_timeout() || e.is_request() || e.is_body(),
+            Error::Stream(_) => true,
             _ => false,
         }
     }
@@ -133,7 +143,8 @@ impl Client {
 
     /// Starts a streamed completion. Connection failures, 429 and 5xx are retried
     /// with backoff before the stream starts; mid-stream errors are not (the
-    /// caller keeps the partial and decides).
+    /// caller keeps the partial and decides: [`Error::is_network`] says whether
+    /// another try may do).
     pub async fn stream(&self, messages: &[Message], tools: &[ToolDef]) -> Result<DeltaStream, Error> {
         let body = self.body(messages, tools);
         // The model answers with wire names; map them back.

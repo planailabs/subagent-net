@@ -205,7 +205,7 @@ impl Agent {
 
 enum Event {
     Inbox { from: Addr, content, reply },
-    LlmDelta { delta }, LlmDone, LlmAborted, LlmFailed { error },
+    LlmDelta { delta }, LlmDone, LlmAborted, LlmFailed { error, network },
     ToolResult { call_id, content, is_error }, ToolAborted { call_id },
     Approval { call_id, approved, reason },
     ApprovalRequested { call_id, name, input, reason, hook },   // logged by the hub: a call waits for a person
@@ -286,7 +286,7 @@ A request has a mode and a scope (`tree` = the agent and all descendants). It is
 | `quick` | the in-flight LLM stream or tool calls; nothing new starts | next step boundary |
 | `hard`  | nothing. The stream is dropped; MCP calls get `notifications/cancelled` | immediately |
 
-**Failing and resuming.** An agent fails when a model call fails for good (after the client's retries, or at once for an error that won't pass, like a provider's "insufficient balance"), or when its budget is used up. Agent summaries say why (`error`; the web UI and TUI show it). `resume` goes on from where it failed, the partial answer and the queued messages included: once the cause is gone (the provider has credit again), nothing is lost. A resident whose agent failed stays failed until someone resumes it; upgrading it carries the failed state over (resume the new agent).
+**Failing and resuming.** An agent fails when a model call fails for good (after the client's retries, or at once for an error that won't pass, like a provider's "insufficient balance"), or when its budget is used up. The client retries a call that doesn't start (connecting, sending or timing out, 429, 5xx) three times with backoff; a stream that's cut off mid-answer (`LlmFailed { network: true }`) is retried by the agent, after a second's pause, up to three times in a row (`llm_retries`, reset by an answer that arrives), each continuing the partial as a resume would. Agent summaries say why (`error`; the web UI and TUI show it). `resume` goes on from where it failed, the partial answer and the queued messages included: once the cause is gone (the provider has credit again), nothing is lost. A resident whose agent failed stays failed until someone resumes it; upgrading it carries the failed state over (resume the new agent).
 
 **Half-responses are kept.** Streamed deltas are logged in batches, so after a hard pause or crash the partial message is whatever was committed. On resume the partial is continued: natively with `prefill = true` (vLLM `continue_final_message`), otherwise it is marked `[interrupted]` and the model is asked to go on. Half-streamed tool calls are never executed. An aborted tool call becomes `ToolAborted`; after a crash it is re-run only if it is idempotent.
 
