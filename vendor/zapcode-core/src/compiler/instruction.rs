@@ -148,6 +148,10 @@ pub enum Instruction {
 
     // Misc
     Nop,
+
+    /// (subnet patch) `{ a, ...rest }`: pops an object, pushes a copy of its
+    /// own properties without these keys.
+    ObjectRest(Vec<String>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

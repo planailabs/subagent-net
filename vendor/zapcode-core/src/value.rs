@@ -41,6 +41,8 @@ pub enum Value {
         object_name: Arc<str>,
         method_name: Arc<str>,
     },
+    /// (subnet patch) A reference to a `Set` or a `Map`, shared like `Array`.
+    Map(MapRef),
     /// A generator object — calling function* creates one of these.
     /// Generators are stateful and cannot be serialized mid-yield.
     ///
@@ -190,6 +192,164 @@ impl Contents for CellData {
     }
 }
 
+/// (subnet patch) What a `Set` or `Map` holds: its entries in insertion
+/// order, found by their key's SameValueZero identity (`MapKey`). A set's
+/// entries have `undefined` for their value.
+#[derive(Debug, Clone, Default)]
+pub struct MapData {
+    pub is_set: bool,
+    entries: IndexMap<MapKey, (Value, Value)>,
+}
+
+/// (subnet patch) A key as SameValueZero compares it: numbers by value
+/// (`1` and `1.0` alike, `NaN` equal to itself, `-0` as `0`), strings by
+/// content, containers by identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MapKey {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Num(u64),
+    Str(Arc<str>),
+    Ref(usize),
+    Function(usize, Vec<usize>),
+    Builtin(Arc<str>, Arc<str>),
+    Other(u64),
+}
+
+impl MapKey {
+    pub fn of(v: &Value) -> MapKey {
+        match v {
+            Value::Undefined => MapKey::Undefined,
+            Value::Null => MapKey::Null,
+            Value::Bool(b) => MapKey::Bool(*b),
+            Value::Int(n) => MapKey::Int(*n),
+            Value::Float(f) => {
+                if f.is_nan() {
+                    MapKey::Num(f64::NAN.to_bits())
+                } else if f.fract() == 0.0 && f.abs() < 9.0e15 {
+                    MapKey::Int(*f as i64)
+                } else {
+                    MapKey::Num(f.to_bits())
+                }
+            }
+            Value::String(s) => MapKey::Str(s.clone()),
+            Value::Array(a) => MapKey::Ref(a.addr()),
+            Value::Object(o) => MapKey::Ref(o.addr()),
+            Value::Map(m) => MapKey::Ref(m.addr()),
+            // Functions are values here: the same function made in the same
+            // place (sharing its captured variables) is the same key.
+            Value::Function(c) => MapKey::Function(c.func_id.0, c.captured.iter().map(Shared::addr).collect()),
+            Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
+            Value::Generator(g) => MapKey::Other(g.id),
+            Value::Spread(_) => MapKey::Other(u64::MAX),
+        }
+    }
+}
+
+impl MapData {
+    pub fn new(is_set: bool) -> Self {
+        MapData { is_set, entries: IndexMap::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn get(&self, key: &Value) -> Option<Value> {
+        self.entries.get(&MapKey::of(key)).map(|(_, v)| v.clone())
+    }
+    pub fn has(&self, key: &Value) -> bool {
+        self.entries.contains_key(&MapKey::of(key))
+    }
+    /// Set `key` to `value`, keeping its place if it is there already.
+    /// Returns what it replaced, to be dropped by the caller.
+    pub fn insert(&mut self, key: Value, value: Value) -> Option<(Value, Value)> {
+        // `-0` is stored as `0`, as JavaScript does.
+        let key = match key {
+            Value::Float(0.0) => Value::Int(0),
+            k => k,
+        };
+        let k = MapKey::of(&key);
+        match self.entries.get_mut(&k) {
+            Some(slot) => Some((std::mem::replace(&mut slot.0, key), std::mem::replace(&mut slot.1, value))),
+            None => {
+                self.entries.insert(k, (key, value));
+                None
+            }
+        }
+    }
+    /// Remove `key`, keeping the others' order. Returns the entry removed.
+    pub fn remove(&mut self, key: &Value) -> Option<(Value, Value)> {
+        self.entries.shift_remove(&MapKey::of(key))
+    }
+    pub fn clear(&mut self) -> Vec<(Value, Value)> {
+        self.entries.drain(..).map(|(_, e)| e).collect()
+    }
+    /// The entries, in order: (key, value), a set's value being `undefined`.
+    pub fn entries(&self) -> impl Iterator<Item = &(Value, Value)> {
+        self.entries.values()
+    }
+    /// What `for … of` gives: a set's values, a map's `[key, value]` pairs.
+    pub fn items(&self) -> Vec<Value> {
+        if self.is_set {
+            self.entries.values().map(|(k, _)| k.clone()).collect()
+        } else {
+            self.entries.values().map(|(k, v)| Value::array(vec![k.clone(), v.clone()])).collect()
+        }
+    }
+    fn child(&self, i: usize) -> Option<Value> {
+        if self.is_set {
+            self.entries.get_index(i).map(|(_, (k, _))| k.clone())
+        } else {
+            self.entries.get_index(i / 2).map(|(_, (k, v))| if i.is_multiple_of(2) { k.clone() } else { v.clone() })
+        }
+    }
+}
+
+impl Serialize for MapData {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let entries: Vec<&(Value, Value)> = self.entries.values().collect();
+        (self.is_set, entries).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for MapData {
+    /// The keys are made again from the entries: a container key is known by
+    /// its identity, which is new in a new process.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let (is_set, entries): (bool, Vec<(Value, Value)>) = Deserialize::deserialize(d)?;
+        let mut m = MapData::new(is_set);
+        for (k, v) in entries {
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+}
+
+impl Contents for MapData {
+    fn drain_values(&mut self, out: &mut Vec<Value>) {
+        for (k, v) in self.clear() {
+            out.push(k);
+            out.push(v);
+        }
+    }
+    fn wrap(shared: Shared<Self>) -> Container {
+        Container::Map(shared)
+    }
+    fn unwrap(container: &Container) -> Option<Shared<Self>> {
+        match container {
+            Container::Map(m) => Some(m.clone()),
+            _ => None,
+        }
+    }
+    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
+        WeakContainer::Map(weak)
+    }
+}
+
 #[doc(hidden)]
 pub struct Slot<T: Contents> {
     data: RwLock<T>,
@@ -222,6 +382,14 @@ fn drop_values(mut pending: Vec<Value>) {
             }
             Value::Object(o) => {
                 if let Ok(mut slot) = Arc::try_unwrap(o.0) {
+                    slot.data
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .drain_values(&mut pending);
+                }
+            }
+            Value::Map(m) => {
+                if let Ok(mut slot) = Arc::try_unwrap(m.0) {
                     slot.data
                         .get_mut()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -267,6 +435,8 @@ pub type ObjectRef = Shared<ObjectMap>;
 /// (subnet patch) A captured variable: a reference to its value, shared by
 /// the frame that declared it and the closures that use it.
 pub type CellRef = Shared<CellData>;
+/// (subnet patch) A reference to a `Set` or `Map`.
+pub type MapRef = Shared<MapData>;
 
 impl<T: Contents> Clone for Shared<T> {
     fn clone(&self) -> Self {
@@ -419,6 +589,7 @@ pub enum Container {
     Array(ArrayRef),
     Object(ObjectRef),
     Cell(CellRef),
+    Map(MapRef),
 }
 
 impl Container {
@@ -427,6 +598,7 @@ impl Container {
             Container::Array(a) => a.addr(),
             Container::Object(o) => o.addr(),
             Container::Cell(c) => c.addr(),
+            Container::Map(m) => m.addr(),
         }
     }
     fn clear(&self) {
@@ -436,6 +608,10 @@ impl Container {
             Container::Array(a) => drop(a.take()),
             Container::Object(o) => drop(o.take()),
             Container::Cell(c) => drop(c.take()),
+            Container::Map(m) => {
+                let old = m.borrow_mut().clear();
+                drop(old);
+            }
         }
     }
 }
@@ -487,6 +663,20 @@ impl fmt::Debug for ArrayRef {
 impl fmt::Debug for ObjectRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug_container(self.addr(), f, |f| f.debug_map().entries(self.borrow().iter()).finish())
+    }
+}
+
+impl fmt::Debug for MapRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_container(self.addr(), f, |f| {
+            let m = self.borrow();
+            f.write_str(if m.is_set { "Set" } else { "Map" })?;
+            if m.is_set {
+                f.debug_set().entries(m.entries().map(|(k, _)| k)).finish()
+            } else {
+                f.debug_map().entries(m.entries().map(|(k, v)| (k, v))).finish()
+            }
+        })
     }
 }
 
@@ -602,7 +792,7 @@ impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
 
 #[derive(Serialize, Deserialize)]
 struct GraphBytes {
-    /// 0 = array, 1 = object, 2 = cell, per container id.
+    /// 0 = array, 1 = object, 2 = cell, 3 = set or map, per container id.
     kinds: Vec<u8>,
     /// Each container's contents, by id.
     entries: Vec<Vec<u8>>,
@@ -637,6 +827,10 @@ pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8
                 kinds.push(2);
                 postcard::to_allocvec(&*c.borrow())
             }
+            Container::Map(m) => {
+                kinds.push(3);
+                postcard::to_allocvec(&*m.borrow())
+            }
         }
         .map_err(|e| e.to_string())?;
         entries.push(bytes);
@@ -657,6 +851,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
             0 => Container::Array(Shared::default()),
             1 => Container::Object(Shared::default()),
             2 => Container::Cell(Shared::default()),
+            3 => Container::Map(Shared::default()),
             _ => return Err(format!("unknown container kind {k}")),
         });
     }
@@ -676,6 +871,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
                     Container::Cell(c) => {
                         let v: CellData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
                         c.replace(v);
+                    }
+                    Container::Map(m) => {
+                        let v: MapData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                        m.replace(v);
                     }
                 }
             }
@@ -704,6 +903,7 @@ pub enum WeakContainer {
     Array(Weak<Slot<Vec<Value>>>),
     Object(Weak<Slot<ObjectMap>>),
     Cell(Weak<Slot<CellData>>),
+    Map(Weak<Slot<MapData>>),
 }
 
 impl WeakContainer {
@@ -712,6 +912,7 @@ impl WeakContainer {
             WeakContainer::Array(w) => w.upgrade().map(|s| Container::Array(Shared(s))),
             WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
             WeakContainer::Cell(w) => w.upgrade().map(|s| Container::Cell(Shared(s))),
+            WeakContainer::Map(w) => w.upgrade().map(|s| Container::Map(Shared(s))),
         }
     }
     fn alive(&self) -> bool {
@@ -719,6 +920,7 @@ impl WeakContainer {
             WeakContainer::Array(w) => w.strong_count() > 0,
             WeakContainer::Object(w) => w.strong_count() > 0,
             WeakContainer::Cell(w) => w.strong_count() > 0,
+            WeakContainer::Map(w) => w.strong_count() > 0,
         }
     }
 }
@@ -806,6 +1008,14 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
                     stack.extend(o.borrow().values().cloned());
                 }
             }
+            Value::Map(m) => {
+                if seen.insert(m.addr()) {
+                    for (k, v) in m.borrow().entries() {
+                        stack.push(k.clone());
+                        stack.push(v.clone());
+                    }
+                }
+            }
             _ => {
                 inline_children(&v, &mut |c| stack.push(c.clone()));
                 for cell in cells_of(&v) {
@@ -876,6 +1086,8 @@ enum Node {
     Object(ObjectRef),
     /// (subnet patch) A captured variable, walked only by `measure(.., cells: true)`.
     Cell(CellRef),
+    /// (subnet patch) A set's keys, or a map's keys and values.
+    Map(MapRef),
     Inline(Vec<Item>),
 }
 
@@ -900,6 +1112,7 @@ impl Frame {
             Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
             Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| Item::V(v.clone())),
             Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
+            Node::Map(m) => m.borrow().child(i).map(Item::V),
             Node::Inline(v) => v.get(i).map(|item| match item {
                 Item::V(v) => Item::V(v.clone()),
                 Item::C(c) => Item::C(c.clone()),
@@ -994,6 +1207,26 @@ impl Walker<'_> {
                     return Ok(Some((0, 1)));
                 }
                 (Node::Object(o.clone()), Some(addr))
+            }
+            Value::Map(m) => {
+                let addr = m.addr();
+                if let Some(memo) = self.memo.get(&addr) {
+                    return Ok(Some(*memo));
+                }
+                if self.active.contains(&addr) {
+                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
+                }
+                let data = m.borrow();
+                // Each entry: its key and value, and the key it is found by.
+                let entry = 2 * vsize + std::mem::size_of::<MapKey>();
+                self.size = self.size.saturating_add(data.len().saturating_mul(entry));
+                let empty = data.is_empty();
+                drop(data);
+                if empty {
+                    self.memo.insert(addr, (0, 1));
+                    return Ok(Some((0, 1)));
+                }
+                (Node::Map(m.clone()), Some(addr))
             }
             Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
                 if let Value::Function(c) = v {
@@ -1128,6 +1361,33 @@ impl Value {
         Value::Array(Shared::new(items))
     }
 
+    /// (subnet patch) A new, empty `Set` (or `Map`).
+    pub fn new_map(is_set: bool) -> Value {
+        Value::Map(Shared::new(MapData::new(is_set)))
+    }
+
+    /// (subnet patch) What iterating the value gives (`for … of`, spread,
+    /// `Array.from`, the `Set`/`Map` constructors), if it is iterable: a copy,
+    /// taken when the iteration starts.
+    pub fn iterable_items(&self) -> Option<Vec<Value>> {
+        match self {
+            Value::Array(a) => Some(a.to_vec()),
+            Value::String(s) => Some(s.chars().map(|c| Value::String(Arc::from(c.to_string().as_str()))).collect()),
+            Value::Map(m) => Some(m.borrow().items()),
+            _ => None,
+        }
+    }
+
+    /// (subnet patch) How many items `iterable_items` would give, cheaply.
+    pub fn iterable_len(&self) -> Option<usize> {
+        match self {
+            Value::Array(a) => Some(a.len()),
+            Value::String(s) => Some(s.chars().count()),
+            Value::Map(m) => Some(m.borrow().len()),
+            _ => None,
+        }
+    }
+
     /// (subnet patch) A new object holding `map`.
     pub fn object(map: ObjectMap) -> Value {
         Value::Object(Shared::new(map))
@@ -1141,7 +1401,7 @@ impl Value {
             Value::Int(_) | Value::Float(_) => "number",
             Value::String(_) => "string",
             Value::Array(_) => "object",
-            Value::Object(_) => "object",
+            Value::Object(_) | Value::Map(_) => "object",
             Value::Function(_) | Value::BuiltinMethod { .. } => "function",
             Value::Generator(_) => "object",
             Value::Spread(_) => "object",
@@ -1157,6 +1417,7 @@ impl Value {
             Value::String(s) => !s.is_empty(),
             Value::Array(_)
             | Value::Object(_)
+            | Value::Map(_)
             | Value::Function(_)
             | Value::BuiltinMethod { .. }
             | Value::Generator(_)
@@ -1231,6 +1492,7 @@ impl Value {
                 active.pop();
             }
             Value::Object(_) => out.push_str("[object Object]"),
+            Value::Map(m) => out.push_str(if m.borrow().is_set { "[object Set]" } else { "[object Map]" }),
             Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
             Value::Generator(_) => out.push_str("[object Generator]"),
             Value::Spread(_) => out.push_str("[object Spread]"),
@@ -1263,6 +1525,7 @@ impl Value {
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => a.ptr_eq(b),
             (Value::Object(a), Value::Object(b)) => a.ptr_eq(b),
+            (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
             _ => false,
         }
     }

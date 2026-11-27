@@ -57,6 +57,11 @@ struct Compiler {
     /// (subnet patch) The variables this function captures, and their names.
     captures: Vec<Capture>,
     capture_names: HashMap<String, usize>,
+    /// (subnet patch) The blocks open around the code being compiled,
+    /// innermost last: the `let`/`const`/class names each declares, and
+    /// their slots. A function's (or the program's) own top level is
+    /// `local_indices`.
+    scopes: Vec<HashMap<String, usize>>,
     loop_stack: Vec<LoopInfo>,
     try_depth: usize,
     external_functions: HashSet<String>,
@@ -95,6 +100,7 @@ impl Compiler {
             parent: None,
             captures: Vec::new(),
             capture_names: HashMap::new(),
+            scopes: Vec::new(),
             loop_stack: Vec::new(),
             try_depth: 0,
             external_functions,
@@ -127,8 +133,11 @@ impl Compiler {
         }
     }
 
+    /// The slot `name` is stored to by a declaration of it: the binding in
+    /// scope (a block's, declared when the block opened), or a new one of
+    /// the function.
     fn declare_local(&mut self, name: &str) -> usize {
-        if let Some(&idx) = self.local_indices.get(name) {
+        if let Some(idx) = self.resolve_local(name) {
             return idx;
         }
         let idx = self.locals.len();
@@ -138,7 +147,67 @@ impl Compiler {
     }
 
     fn resolve_local(&self, name: &str) -> Option<usize> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&idx) = scope.get(name) {
+                return Some(idx);
+            }
+        }
         self.local_indices.get(name).copied()
+    }
+
+    /// (subnet patch) Open a block's scope: its `let`/`const`/class names
+    /// get slots of their own (shadowing any outer binding of the name),
+    /// new bindings each time the block is entered, so closures made in
+    /// one pass keep theirs. Returns the slots.
+    fn open_scope(&mut self, names: Vec<String>) -> Vec<usize> {
+        let mut scope = HashMap::new();
+        let mut slots = Vec::new();
+        for n in names {
+            if scope.contains_key(&n) {
+                continue;
+            }
+            let idx = self.locals.len();
+            self.locals.push(n.clone());
+            scope.insert(n, idx);
+            slots.push(idx);
+        }
+        self.scopes.push(scope);
+        self.emit_fresh(&slots);
+        slots
+    }
+
+    fn close_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// (subnet patch) Open a block for `stmts`: its scope, and its function
+    /// declarations made (hoisted to the top of the block; their names are
+    /// the function's, as in sloppy-mode JavaScript).
+    fn open_block(&mut self, stmts: &[&Statement]) -> Result<()> {
+        let mut names = Vec::new();
+        for s in stmts {
+            lexical_names(s, &mut names);
+        }
+        self.open_scope(names);
+        for s in stmts {
+            if let Statement::FunctionDecl { func_index, .. } = s {
+                self.compile_function_decl(*func_index)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) A block: its own scope, its statements.
+    fn compile_block(&mut self, stmts: &[Statement]) -> Result<()> {
+        let refs: Vec<&Statement> = stmts.iter().collect();
+        self.open_block(&refs)?;
+        for s in stmts {
+            if !matches!(s, Statement::FunctionDecl { .. }) {
+                self.compile_statement(s)?;
+            }
+        }
+        self.close_scope();
+        Ok(())
     }
 
     /// (subnet patch) A variable of a function around this one: the index
@@ -192,24 +261,11 @@ impl Compiler {
     fn predeclare(&mut self, stmts: &[Statement]) {
         let mut names = Vec::new();
         for s in stmts {
-            declared_names(s, &self.defs, false, &mut names);
+            function_scope_names(s, &self.defs, true, &mut names);
         }
         for n in names {
             self.declare_local(&n);
         }
-    }
-
-    /// (subnet patch) The slots of the `let`/`const`/class/function names a
-    /// loop body declares: each iteration gets new bindings of them.
-    fn lexical_slots(&mut self, body: &[Statement]) -> Vec<usize> {
-        let mut names = Vec::new();
-        for s in body {
-            declared_names(s, &self.defs, true, &mut names);
-        }
-        let mut slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
-        slots.sort_unstable();
-        slots.dedup();
-        slots
     }
 
     fn emit_fresh(&mut self, slots: &[usize]) {
@@ -317,13 +373,27 @@ impl Compiler {
         self.emit(Instruction::Call(1));
     }
 
-    /// `{ a, b: c, d = 1 }` of the value on top, consuming it.
+    /// `{ a, b: c, d = 1, e: { f }, ...g }` of the value on top, consuming it.
     fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
+        let mut taken = Vec::new();
         for field in fields {
             self.emit(Instruction::Dup);
+            if field.rest {
+                // (subnet patch) The properties the others did not take.
+                self.emit(Instruction::ObjectRest(taken.clone()));
+                let idx = self.declare_local(&field.key);
+                self.emit(Instruction::StoreLocal(idx));
+                continue;
+            }
+            taken.push(field.key.clone());
             self.emit(Instruction::GetProperty(field.key.clone()));
             if let Some(default) = &field.default {
                 self.emit_default(default)?;
+            }
+            // (subnet patch) Or destructured further.
+            if let Some(pattern) = &field.pattern {
+                self.compile_pattern_store(pattern)?;
+                continue;
             }
             let name = field.alias.as_ref().unwrap_or(&field.key);
             let idx = self.declare_local(name);
@@ -341,6 +411,7 @@ impl Compiler {
                 self.emit(Instruction::StoreLocal(idx));
             }
             AssignTarget::ObjectDestructure(fields) => self.compile_fields_store(fields)?,
+            AssignTarget::Pattern(p) => self.compile_pattern_store(p)?,
             AssignTarget::ArrayDestructure(elems) => {
                 for (i, elem) in elems.iter().enumerate() {
                     if let Some(AssignTarget::Rest(name)) = elem {
@@ -523,18 +594,14 @@ impl Compiler {
                 self.compile_expr(test)?;
                 let jump_else = self.emit(Instruction::JumpIfFalse(0));
 
-                for s in consequent {
-                    self.compile_statement(s)?;
-                }
+                self.compile_block(consequent)?;
 
                 if let Some(alt) = alternate {
                     let jump_end = self.emit(Instruction::Jump(0));
                     let else_target = self.current_offset();
                     self.patch_jump(jump_else, else_target);
 
-                    for s in alt {
-                        self.compile_statement(s)?;
-                    }
+                    self.compile_block(alt)?;
                     let end_target = self.current_offset();
                     self.patch_jump(jump_end, end_target);
                 } else {
@@ -554,11 +621,7 @@ impl Compiler {
                 self.compile_expr(test)?;
                 let exit_jump = self.emit(Instruction::JumpIfFalse(0));
 
-                let fresh = self.lexical_slots(body);
-                self.emit_fresh(&fresh);
-                for s in body {
-                    self.compile_statement(s)?;
-                }
+                self.compile_block(body)?;
 
                 self.emit(Instruction::Jump(loop_start));
                 let loop_end = self.current_offset();
@@ -581,11 +644,7 @@ impl Compiler {
                     try_depth: self.try_depth,
                 });
 
-                let fresh = self.lexical_slots(body);
-                self.emit_fresh(&fresh);
-                for s in body {
-                    self.compile_statement(s)?;
-                }
+                self.compile_block(body)?;
 
                 let continue_target = self.current_offset();
                 self.compile_expr(test)?;
@@ -607,15 +666,17 @@ impl Compiler {
                 body,
                 ..
             } => {
+                // (subnet patch) `for (let i …)`: the loop's own `i`, and
+                // each iteration has its own, its value carried over before
+                // the update runs.
+                let mut names = Vec::new();
+                if let Some(init) = init {
+                    lexical_names(init, &mut names);
+                }
+                let header = self.open_scope(names);
                 if let Some(init) = init {
                     self.compile_statement(init)?;
                 }
-                // (subnet patch) `for (let i …)`: each iteration has its own
-                // `i`, its value carried over before the update runs.
-                let header = match init.as_deref() {
-                    Some(init @ Statement::VariableDecl { .. }) => self.lexical_slots(std::slice::from_ref(init)),
-                    _ => Vec::new(),
-                };
 
                 let loop_start = self.current_offset();
                 self.loop_stack.push(LoopInfo {
@@ -632,11 +693,7 @@ impl Compiler {
                     None
                 };
 
-                let fresh = self.lexical_slots(body);
-                self.emit_fresh(&fresh);
-                for s in body {
-                    self.compile_statement(s)?;
-                }
+                self.compile_block(body)?;
 
                 let continue_target = self.current_offset();
                 self.emit_fresh(&header);
@@ -659,11 +716,13 @@ impl Compiler {
                 for patch in loop_info.continue_patches {
                     self.patch_jump(patch, continue_target);
                 }
+                self.close_scope();
             }
             Statement::ForOf {
                 binding,
                 iterable,
                 body,
+                is_var,
                 ..
             } => {
                 self.compile_expr(iterable)?;
@@ -688,17 +747,16 @@ impl Compiler {
                     ForBinding::Ident(name) => ParamPattern::Ident(name.clone()),
                     ForBinding::Destructure(p) => p.clone(),
                 };
+                // (subnet patch) The binding is the loop's own scope.
                 let mut names = Vec::new();
-                param_pattern_names(&pattern, &mut names);
-                let slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
-                self.emit_fresh(&slots);
-                self.compile_pattern_store(&pattern)?;
-                let fresh = self.lexical_slots(body);
-                self.emit_fresh(&fresh);
-
-                for s in body {
-                    self.compile_statement(s)?;
+                if !is_var {
+                    param_pattern_names(&pattern, &mut names);
                 }
+                self.open_scope(names);
+                self.compile_pattern_store(&pattern)?;
+
+                self.compile_block(body)?;
+                self.close_scope();
 
                 self.emit(Instruction::Jump(loop_start));
                 let loop_end = self.current_offset();
@@ -713,11 +771,7 @@ impl Compiler {
                     self.patch_jump(patch, loop_start);
                 }
             }
-            Statement::Block { body, .. } => {
-                for s in body {
-                    self.compile_statement(s)?;
-                }
-            }
+            Statement::Block { body, .. } => self.compile_block(body)?,
             Statement::Throw { value, .. } => {
                 self.compile_expr(value)?;
                 self.emit(Instruction::Throw);
@@ -732,9 +786,7 @@ impl Compiler {
                 let setup = self.emit(Instruction::SetupTry(0, None));
 
                 self.try_depth += 1;
-                for s in try_body {
-                    self.compile_statement(s)?;
-                }
+                self.compile_block(try_body)?;
                 self.try_depth -= 1;
                 self.emit(Instruction::EndTry);
                 let jump_past_catch = self.emit(Instruction::Jump(0));
@@ -743,24 +795,22 @@ impl Compiler {
                 let catch_start = self.current_offset();
                 self.patch_jump(setup, catch_start);
 
+                // (subnet patch) The parameter is the catch block's.
+                self.open_scope(catch_param.iter().cloned().collect());
                 if let Some(param) = catch_param {
                     let idx = self.declare_local(param);
                     self.emit(Instruction::StoreLocal(idx));
                 } else {
                     self.emit(Instruction::Pop); // discard error
                 }
-
-                for s in catch_body {
-                    self.compile_statement(s)?;
-                }
+                self.compile_block(catch_body)?;
+                self.close_scope();
 
                 let after_catch = self.current_offset();
                 self.patch_jump(jump_past_catch, after_catch);
 
                 if let Some(finally) = finally_body {
-                    for s in finally {
-                        self.compile_statement(s)?;
-                    }
+                    self.compile_block(finally)?;
                 }
             }
             Statement::Break { .. } => {
@@ -821,6 +871,9 @@ impl Compiler {
                 ..
             } => {
                 self.compile_expr(discriminant)?;
+                // (subnet patch) The cases share one block.
+                let all: Vec<&Statement> = cases.iter().flat_map(|c| c.consequent.iter()).collect();
+                self.open_block(&all)?;
                 let mut case_jumps = Vec::new();
                 let mut default_jump = None;
 
@@ -854,9 +907,12 @@ impl Compiler {
                 for case in cases {
                     body_starts.push(self.current_offset());
                     for s in &case.consequent {
-                        self.compile_statement(s)?;
+                        if !matches!(s, Statement::FunctionDecl { .. }) {
+                            self.compile_statement(s)?;
+                        }
                     }
                 }
+                self.close_scope();
 
                 let end = self.current_offset();
                 self.emit(Instruction::Pop); // pop discriminant
@@ -1090,8 +1146,9 @@ impl Compiler {
                     self.patch_jump(skip, end);
                 }
                 LogicalOp::NullishCoalescing => {
+                    // JumpIfNullish peeks: the left value stays for the end,
+                    // or is popped for the right one. (subnet patch: no Dup.)
                     self.compile_expr(left)?;
-                    self.emit(Instruction::Dup);
                     let skip = self.emit(Instruction::JumpIfNullish(0));
                     let jump_end = self.emit(Instruction::Jump(0));
                     let nullish_target = self.current_offset();
@@ -1435,17 +1492,19 @@ impl Compiler {
     }
 }
 
-/// (subnet patch) The names `stmt` declares, not looking inside the
-/// functions it makes; with `lexical`, only block-scoped ones (not `var`).
-fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &mut Vec<String>) {
-    let all = |stmts: &[Statement], out: &mut Vec<String>| {
+/// (subnet patch) The names `stmt` puts in the scope of the function (or
+/// program) it is in, not looking inside the functions it makes: at the top
+/// (`top`) every declaration; in blocks, `var`s and function declarations
+/// (`let`, `const` and classes there are the block's).
+fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out: &mut Vec<String>) {
+    let nested = |stmts: &[Statement], out: &mut Vec<String>| {
         for s in stmts {
-            declared_names(s, defs, lexical, out);
+            function_scope_names(s, defs, false, out);
         }
     };
     match stmt {
         Statement::VariableDecl { kind, declarations, .. } => {
-            if !lexical || !matches!(kind, VarKind::Var) {
+            if top || matches!(kind, VarKind::Var) {
                 for d in declarations {
                     assign_target_names(&d.pattern, out);
                 }
@@ -1456,40 +1515,45 @@ fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &m
                 out.push(name);
             }
         }
-        Statement::ClassDecl { name, .. } => out.push(name.clone()),
-        Statement::If { consequent, alternate, .. } => {
-            all(consequent, out);
-            if let Some(alt) = alternate {
-                all(alt, out);
+        Statement::ClassDecl { name, .. } => {
+            if top {
+                out.push(name.clone())
             }
         }
-        Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => all(body, out),
+        Statement::If { consequent, alternate, .. } => {
+            nested(consequent, out);
+            if let Some(alt) = alternate {
+                nested(alt, out);
+            }
+        }
+        Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => {
+            nested(body, out)
+        }
         Statement::For { init, body, .. } => {
             if let Some(init) = init {
-                declared_names(init, defs, lexical, out);
+                function_scope_names(init, defs, false, out);
             }
-            all(body, out);
+            nested(body, out);
         }
-        Statement::ForOf { binding, body, .. } => {
-            match binding {
-                ForBinding::Ident(name) => out.push(name.clone()),
-                ForBinding::Destructure(p) => param_pattern_names(p, out),
+        Statement::ForOf { binding, body, is_var, .. } => {
+            if *is_var {
+                match binding {
+                    ForBinding::Ident(name) => out.push(name.clone()),
+                    ForBinding::Destructure(p) => param_pattern_names(p, out),
+                }
             }
-            all(body, out);
+            nested(body, out)
         }
-        Statement::TryCatch { try_body, catch_param, catch_body, finally_body, .. } => {
-            all(try_body, out);
-            if let Some(p) = catch_param {
-                out.push(p.clone());
-            }
-            all(catch_body, out);
+        Statement::TryCatch { try_body, catch_body, finally_body, .. } => {
+            nested(try_body, out);
+            nested(catch_body, out);
             if let Some(f) = finally_body {
-                all(f, out);
+                nested(f, out);
             }
         }
         Statement::Switch { cases, .. } => {
             for c in cases {
-                all(&c.consequent, out);
+                nested(&c.consequent, out);
             }
         }
         Statement::Expression { .. }
@@ -1500,12 +1564,25 @@ fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &m
     }
 }
 
+/// (subnet patch) The block-scoped names a statement directly in a block
+/// declares: `let`, `const`, classes.
+fn lexical_names(stmt: &Statement, out: &mut Vec<String>) {
+    match stmt {
+        Statement::VariableDecl { kind, declarations, .. } if !matches!(kind, VarKind::Var) => {
+            for d in declarations {
+                assign_target_names(&d.pattern, out);
+            }
+        }
+        Statement::ClassDecl { name, .. } => out.push(name.clone()),
+        _ => {}
+    }
+}
+
 fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
     match t {
         AssignTarget::Ident(name) | AssignTarget::Rest(name) => out.push(name.clone()),
-        AssignTarget::ObjectDestructure(fields) => {
-            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
-        }
+        AssignTarget::ObjectDestructure(fields) => field_names(fields, out),
+        AssignTarget::Pattern(p) => param_pattern_names(p, out),
         AssignTarget::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| assign_target_names(e, out)),
     }
 }
@@ -1513,11 +1590,18 @@ fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
 fn param_pattern_names(p: &ParamPattern, out: &mut Vec<String>) {
     match p {
         ParamPattern::Ident(name) | ParamPattern::Rest(name) => out.push(name.clone()),
-        ParamPattern::ObjectDestructure(fields) => {
-            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
-        }
+        ParamPattern::ObjectDestructure(fields) => field_names(fields, out),
         ParamPattern::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| param_pattern_names(e, out)),
         ParamPattern::DefaultValue { pattern, .. } => param_pattern_names(pattern, out),
+    }
+}
+
+fn field_names(fields: &[DestructureField], out: &mut Vec<String>) {
+    for f in fields {
+        match &f.pattern {
+            Some(p) => param_pattern_names(p, out),
+            None => out.push(f.alias.clone().unwrap_or_else(|| f.key.clone())),
+        }
     }
 }
 

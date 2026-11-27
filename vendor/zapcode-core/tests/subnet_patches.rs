@@ -581,3 +581,194 @@ fn null_and_undefined_elements_are_empty_strings() {
     // A template of one expression is a string too.
     assert_eq!(text("const n = 12; `${n}`"), "12");
 }
+
+// ── 0010: block scoping, Set and Map, spread arguments, nested patterns ──
+
+#[test]
+fn let_and_const_are_scoped_to_their_block() {
+    assert_eq!(int("const x = 1; { const x = 2; } x"), 1);
+    assert_eq!(int("let a = 1; if (true) { let a = 2; a += 1; } a"), 1);
+    assert_eq!(text("let s = ''; const v = 'o'; { const v = 'a'; { const v = 'b'; s += v; } s += v; } s + v"), "bao");
+    assert_eq!(int("let n = 10; for (let i = 0; i < 3; i++) { let n = i; } n"), 10);
+    assert_eq!(int("let n = 1; let i = 0; while (i < 2) { const n = 5; i++; } n"), 1);
+    assert_eq!(int("const k = 3; let r = 0; switch (k) { case 3: { const k = 30; r = k; } } r + k"), 33);
+    assert_eq!(int("const k = 3; let r = 0; switch (k) { case 3: const k2 = k * 2; r = k2; break; default: r = -1; } r"), 6);
+    assert_eq!(int("const e = 1; let r = 0; try { const e = 2; throw 3; } catch (e) { const z = e; r = z; } r * 10 + e"), 31);
+    assert_eq!(int("let e = 7; try { let e = 8; } finally { let e = 9; } e"), 7);
+    assert_eq!(int("class A { v() { return 1; } } { class A { v() { return 2; } } } new A().v()"), 1);
+    // Inside functions too, and a closure in a block sees that block's binding.
+    assert_eq!(int("function f() { let x = 1; let g; { let x = 2; g = () => x; } return x * 10 + g(); } f()"), 12);
+    // A name declared only in a block is not seen after it.
+    assert_eq!(text("{ const hidden = 1; } typeof hidden"), "undefined");
+    // `var` is the function's.
+    assert_eq!(int("function f() { { var v = 4; } return v; } f()"), 4);
+    assert_eq!(int("function f() { for (var x of [1, 2]) {} for (const y of [3]) {} return x + (typeof y === 'undefined' ? 10 : 0); } f()"), 12);
+}
+
+#[test]
+fn function_declarations_in_blocks_are_the_functions() {
+    // Hoisted to the top of their block, named in the function's scope.
+    assert_eq!(int("let r; { r = g(); function g() { return 5; } } r + g()"), 10);
+    // And they see the block's bindings.
+    assert_eq!(int("let h; { const k = 6; function f() { return k; } h = f; } h()"), 6);
+}
+
+#[test]
+fn closures_in_loops_keep_their_block_bindings() {
+    let v = eval_ts("const fs = []; for (let i = 0; i < 3; i++) { const j = i * 2; { const k = j + 1; fs.push(() => i * 100 + j * 10 + k); } } fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [1, 123, 245]);
+    let v = eval_ts("const fs = []; let i = 0; while (i < 3) { let j = i; fs.push(() => j); i++; } fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [0, 1, 2]);
+    let v = eval_ts("const fs = []; for (const x of [1, 2]) { if (x) { const y = x * 3; fs.push(() => y); } } fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [3, 6]);
+}
+
+#[test]
+fn a_block_binding_survives_a_suspension() {
+    let (v, calls) = run_ext(
+        "const x = 1; let f; { const x = 2; const y = ext(x); f = () => x + y; } \
+         for (let i = 0; i < 2; i++) { const x = 100 + i; ext(0); f = ((g) => () => g() + x)(f); } [x, f()]",
+    );
+    assert_eq!((ints(&v), calls), (vec![1, 22 + 100 + 101], 3));
+}
+
+#[test]
+fn sets_and_maps() {
+    assert_eq!(int("const s = new Set(); s.add(1).add(2).add(1); s.size"), 2);
+    assert_eq!(ints(&eval_ts("[...new Set([3, 1, 3, 2, 1])]").unwrap()), [3, 1, 2]);
+    assert_eq!(text("const s = new Set(['a', 'b']); [s.has('a'), s.has('z'), s.delete('a'), s.delete('a'), s.size].join()"), "true,false,true,false,1");
+    assert_eq!(int("const s = new Set([1, 2]); s.clear(); s.size"), 0);
+    let v = eval_ts("const m = new Map([['a', 1], ['b', 2]]); m.set('c', 3).set('a', 10); [m.get('a'), m.get('b'), m.get('c'), m.size, m.has('b') ? 1 : 0]").unwrap();
+    assert_eq!(ints(&v), [10, 2, 3, 3, 1]);
+    assert_eq!(text("const m = new Map(); m.set('k', 1); [m.get('nope'), m.delete('k'), m.size].join()"), ",true,0");
+    // Insertion order, kept by a re-set; a deleted and re-added key goes last.
+    assert_eq!(text("const m = new Map([['x', 1], ['y', 2], ['z', 3]]); m.set('x', 9); m.delete('y'); m.set('y', 4); [...m.keys()].join() + '|' + [...m.values()].join()"), "x,z,y|9,3,4");
+    assert_eq!(text("let s = ''; for (const [k, v] of new Map([['a', 1], ['b', 2]])) { s += k + v; } s"), "a1b2");
+    assert_eq!(text("let s = ''; for (const v of new Set(['p', 'q'])) { s += v; } s"), "pq");
+    assert_eq!(text("let s = ''; new Map([['a', 1]]).forEach((v, k, m) => { s += k + v + m.size; }); new Set([7]).forEach((v, k) => { s += v + k; }); s"), "a1114");
+    assert_eq!(text("JSON.stringify([...new Map([['a', 1]]).entries(), ...new Set([2]).entries()])"), "[[\"a\",1],[2,2]]");
+    assert_eq!(ints(&eval_ts("Array.from(new Set([5, 6]))").unwrap()), [5, 6]);
+    assert_eq!(text("JSON.stringify(Array.from(new Map([[1, 'x']])))"), "[[1,\"x\"]]");
+    assert_eq!(text("JSON.stringify(new Set([1])) + JSON.stringify({ m: new Map([['a', 1]]) })"), "{}{\"m\":{}}");
+    assert_eq!(text("const s = new Set(); const m = new Map(); [s instanceof Set, s instanceof Map, m instanceof Map, [] instanceof Array, ({}) instanceof Set].join()"), "true,false,true,true,false");
+    assert_eq!(text("String(new Set()) + typeof new Map()"), "[object Set]object");
+    // A Set from a string, a Map from a Map.
+    assert_eq!(int("new Set('hello').size"), 4);
+    assert_eq!(int("const a = new Map([['k', 1]]); const b = new Map(a); b.set('k', 2); a.get('k') * 10 + b.get('k')"), 12);
+}
+
+#[test]
+fn set_and_map_keys_are_same_value_zero() {
+    assert_eq!(int("const s = new Set([1, 1.0, NaN, NaN, 0, -0, '1']); s.size"), 4);
+    assert_eq!(text("const m = new Map(); m.set(NaN, 'n'); m.set(-0, 'z'); [m.get(NaN), m.get(0), m.has(+0)].join()"), "n,z,true");
+    // Arrays and objects by identity.
+    assert_eq!(text("const a = [1]; const o = {}; const s = new Set([a, [1], o, {}]); [s.size, s.has(a), s.has([1]), s.has(o)].join()"), "4,true,false,true");
+    assert_eq!(int("const k = { id: 1 }; const m = new Map([[k, 5]]); k.id = 2; m.get(k)"), 5);
+    assert_eq!(text("const s = new Set([null, undefined, null, true, false, true]); s.size + ':' + s.has(undefined)"), "4:true");
+}
+
+#[test]
+fn sets_and_maps_are_references() {
+    assert_eq!(int("const s = new Set(); const t = s; t.add(1); function f(x) { x.add(2); } f(s); s.size"), 2);
+    assert_eq!(text("const m = new Map(); const o = { m }; o.m.set('a', 1); [m.get('a'), o.m === m, new Map() === new Map()].join()"), "1,true,false");
+}
+
+#[test]
+fn a_set_and_a_map_survive_a_suspension_with_their_sharing() {
+    let (v, calls) = run_ext(
+        "const arr = [1]; const s = new Set([arr, 'x']); const m = new Map([[arr, s], ['self', null]]); m.set('self', m); \
+         const o = { s, m }; const k = ext(2); s.add(k); \
+         [s.size, m.get(arr) === s ? 1 : 0, o.s === s ? 1 : 0, s.has(arr) ? 1 : 0, m.has(arr) ? 1 : 0, m.get('self') === m ? 1 : 0, s.has(20) ? 1 : 0, s instanceof Set ? 1 : 0]",
+    );
+    assert_eq!((ints(&v), calls), (vec![3, 1, 1, 1, 1, 1, 1, 1], 1));
+    // Iteration order and NaN keys come back too.
+    let (v, _) = run_ext("const m = new Map([['b', 1], [NaN, 2], ['a', 3]]); ext(1); [...m.values(), m.get(NaN)]");
+    assert_eq!(ints(&v), [1, 2, 3, 2]);
+}
+
+#[test]
+fn a_set_containing_itself_does_not_hang() {
+    assert_eq!(text("const s = new Set(); s.add(s); s.add(1); String(s) + s.size + s.has(s)"), "[object Set]2true");
+    let (_, out) = zapcode_core::vm::eval_ts_with_output("const s = new Set(); s.add(s); const m = new Map(); m.set(m, m); console.log(s, m, [s]); 0").unwrap();
+    assert_eq!(out, "[object Set] [object Map] [object Set]\n");
+    assert_eq!(text("const s = new Set(); s.add(s); JSON.stringify([s])"), "[{}]");
+    // Accounting and depth walks see it once.
+    let limits = ResourceLimits { memory_limit_bytes: 4 * 1024 * 1024, ..ResourceLimits::default() };
+    let v = run_small("const s = new Set(); s.add(s); const m = new Map(); m.set(m, s); s.add(m); for (let i = 0; i < 2000; i++) { const t = new Set([s, m]); t.add(t); } s.size", limits).unwrap();
+    assert_eq!(v, Value::Int(2));
+    // Handed to the host: an error, not a hang.
+    let e = eval_ts("const s = new Set(); s.add(s); s").unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::NestingLimitExceeded(_)), "{e}");
+    // Rust's Debug stops at it too.
+    let v = eval_ts("const s = new Set(); s.add(1); [s]").unwrap();
+    assert!(format!("{v:?}").contains("Set{Int(1)}"), "{v:?}");
+}
+
+#[test]
+fn a_set_counts_towards_the_memory_limit() {
+    let limits = ResourceLimits { memory_limit_bytes: 2 * 1024 * 1024, ..ResourceLimits::default() };
+    let e = run_small("const s = new Set(); for (let i = 0; i < 20; i++) { s.add('x'.repeat(500000) + i); } s.size", limits).unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_)), "{e}");
+    // A big set is built in linear time (adding does not re-measure it).
+    let limits = ResourceLimits { memory_limit_bytes: 256 * 1024 * 1024, ..roomy() };
+    assert_eq!(run_small("const s = new Set(); for (let i = 0; i < 100000; i++) { s.add(i); } s.size", limits).unwrap(), Value::Int(100000));
+}
+
+#[test]
+fn spread_in_call_arguments() {
+    assert_eq!(int("function f(a, b, c) { return a * 100 + b * 10 + c; } const xs = [1, 2, 3]; f(...xs)"), 123);
+    assert_eq!(text("const xs = [4, 9, 2]; `${Math.max(...xs)},${Math.min(...xs)},${Math.max(1, ...xs, 20)}`"), "9,2,20");
+    assert_eq!(ints(&eval_ts("const xs = [1]; const ys = [2, 3]; xs.push(...ys); xs.push(...[]); xs").unwrap()), [1, 2, 3]);
+    assert_eq!(text("function f(a, b, c, d) { return [a, b, c, d].join(''); } const xs = [2, 3]; f(1, ...xs, 4)"), "1234");
+    assert_eq!(int("class P { constructor(x, y) { this.s = x + y; } } const args = [3, 4]; new P(...args).s"), 7);
+    assert_eq!(int("function f(...r) { return r.length; } f(...new Set([1, 2, 2]), ...'ab')"), 4);
+    assert_eq!(int("class A { constructor(a, b) { this.v = a * b; } } class B extends A { constructor(...xs) { super(...xs); } } new B(6, 7).v"), 42);
+    assert_eq!(text("const o = { f(a, b) { return a + b; } }; o.f(...['x', 'y'])"), "xy");
+    let e = eval_ts("function f() {} f(...5)").unwrap_err().to_string();
+    assert!(e.contains("not iterable"), "{e}");
+    // Into an external call, and across its suspension.
+    let (v, calls) = run_ext("const xs = [4]; const r = ext(...xs); [r, Math.max(...xs, ext(...[1])) | 0]");
+    assert_eq!((ints(&v), calls), (vec![40, 10], 2));
+}
+
+#[test]
+fn nested_object_patterns_and_object_rest() {
+    assert_eq!(int("const o = { a: { b: 2 }, c: [3] }; const { a: { b }, c: [d] } = o; b * 10 + d"), 23);
+    assert_eq!(text("const { a, ...rest } = { a: 1, b: 2, c: 3 }; a + JSON.stringify(rest)"), "1{\"b\":2,\"c\":3}");
+    assert_eq!(text("const { x: { y = 5, ...more } = {}, z = 'z' } = { x: { w: 1 } }; y + JSON.stringify(more) + z"), "5{\"w\":1}z");
+    // Parameters, for-of heads, defaults.
+    assert_eq!(int("function f({ p: { q }, r: [s = 4] = [] }) { return q * 10 + s; } f({ p: { q: 3 } })"), 34);
+    assert_eq!(text("const f = ({ id, ...others }) => id + Object.keys(others).join(''); f({ id: 'i', j: 1, k: 2 })"), "ijk");
+    assert_eq!(text("let s = ''; for (const { n, m: { v } } of [{ n: 'a', m: { v: 1 } }, { n: 'b', m: { v: 2 } }]) { s += n + v; } s"), "a1b2");
+    assert_eq!(text("let s = ''; for (const [k, { x, ...r }] of Object.entries({ p: { x: 1, y: 2 } })) { s += k + x + JSON.stringify(r); } s"), "p1{\"y\":2}");
+    assert_eq!(int("const [a = 1, [b = 2] = []] = []; a * 10 + b"), 12);
+    // A rest of an instance leaves the VM's own keys out.
+    assert_eq!(text("class K { constructor() { this.a = 1; this.b = 2; } } const { a, ...r } = new K(); JSON.stringify(r)"), "{\"b\":2}");
+}
+
+#[test]
+fn object_from_entries() {
+    assert_eq!(text("JSON.stringify(Object.fromEntries([['a', 1], ['b', [2]]]))"), "{\"a\":1,\"b\":[2]}");
+    assert_eq!(text("JSON.stringify(Object.fromEntries(new Map([['x', 1], [2, 'y']])))"), "{\"x\":1,\"2\":\"y\"}");
+    assert_eq!(text("const o = { a: 1, b: 2 }; JSON.stringify(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v * 10])))"), "{\"a\":10,\"b\":20}");
+}
+
+#[test]
+fn array_from_maps() {
+    assert_eq!(ints(&eval_ts("Array.from([1, 2, 3], (x, i) => x * 10 + i)").unwrap()), [10, 21, 32]);
+    assert_eq!(ints(&eval_ts("Array.from(new Set([1, 2]), x => x * 2)").unwrap()), [2, 4]);
+    assert_eq!(text("Array.from('ab', c => c + c).join()"), "aa,bb");
+    assert_eq!(ints(&eval_ts("Array.from({ length: 3 }, (_, i) => i * 2)").unwrap()), [0, 2, 4]);
+    let e = eval_ts("Array.from({ length: 1e12 })").unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_) | zapcode_core::ZapcodeError::AllocationLimitExceeded), "{e}");
+}
+
+// ── 0011: ?? leaves one value ────────────────────────────────────────────
+
+#[test]
+fn nullish_coalescing_inside_expressions() {
+    let v = eval_ts("let b; let c = 2; [5, b ?? 9, c ?? 9, 1 + (b ?? 9), null ?? undefined ?? 3]").unwrap();
+    assert_eq!(format!("{v:?}"), "Array([Int(5), Int(9), Int(2), Int(10), Int(3)])");
+    let v = eval_ts("function f(a, b) { return a + (b ?? 10); } [f(1), f(1, 2)]").unwrap();
+    assert_eq!(format!("{v:?}"), "Array([Int(11), Int(3)])");
+}

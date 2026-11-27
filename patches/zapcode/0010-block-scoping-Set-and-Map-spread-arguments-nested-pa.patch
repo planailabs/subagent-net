@@ -1,0 +1,1911 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 20:14:32 +0100
+Subject: [PATCH 10/11] block scoping, Set and Map, spread arguments, nested
+ patterns
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+let, const and class declarations belonged to the whole function: a block's
+`const x` overwrote the outer `x`, and a name declared in a block was seen
+after it. Each block (if/else branches, loop bodies, bare blocks, try,
+catch and finally, a switch's cases together) now has its own scope: its
+let/const/class names get slots of their own, shadowing outer bindings,
+and new bindings each time the block is entered, so a closure made in a
+block keeps that pass's binding. A for loop's `let` and a for-of binding
+are the loop's own (a `for (var x of …)` binding stays the function's).
+The slots are ordinary locals, so a block binding is kept by a snapshot
+like any other. Function declarations in a block are made at the top of
+the block and named in the function's scope, as in sloppy mode; `var` is
+the function's. There is no temporal dead zone: a block binding read
+before its declaration is `undefined`.
+
+Set and Map exist: `new Set(iterable)`, `new Map(entries)`, add/set, get,
+has, delete, clear, size, forEach, keys/values/entries (as arrays), for-of
+(a Map gives [key, value]), spread and Array.from, in insertion order.
+Keys compare as SameValueZero (numbers by value, NaN equal to itself, -0
+as 0, strings by content, arrays, objects, sets and maps by identity).
+They are references and containers like arrays and objects: snapshots
+write each once, by id (keys are found again by identity after a load),
+and dropping, cycle collection, memory accounting, depth checks, printing
+and Debug all cope with sharing and a set that contains itself. Adding
+does not re-measure the set. `instanceof Set`/`Map` (and `Array`,
+`Object`) hold; JSON.stringify writes them as `{}`; String() as
+`[object Set]`.
+
+Spread works in a call's arguments: `f(...xs)`, `Math.max(...xs)`,
+`xs.push(...ys)`, `new C(...args)`, `super(...args)`, external calls,
+mixed with other arguments; anything iterable spreads.
+
+Object patterns nest (`const { a: { b }, c: [d] } = o`) and take a rest
+(`const { a, ...rest } = o`, which leaves the VM's own keys out), with
+defaults, in declarations, parameters and for-of heads; array patterns in
+declarations take defaults too. Computed keys in patterns are refused
+rather than read as the key "<computed>".
+
+Also: Object.fromEntries (from pairs or a Map), and Array.from maps with
+its second argument and makes arrays of array-likes ({ length: n }).
+---
+ .../zapcode-core/src/compiler/instruction.rs  |   4 +
+ crates/zapcode-core/src/compiler/mod.rs       | 279 ++++++++++------
+ crates/zapcode-core/src/parser/ir.rs          |  13 +
+ crates/zapcode-core/src/parser/mod.rs         | 110 +++----
+ crates/zapcode-core/src/value.rs              | 267 ++++++++++++++-
+ crates/zapcode-core/src/vm/builtins.rs        |  39 ++-
+ crates/zapcode-core/src/vm/mod.rs             | 308 +++++++++++++++---
+ crates/zapcode-core/tests/subnet_patches.rs   | 181 ++++++++++
+ 8 files changed, 991 insertions(+), 210 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index 14f5d08..d996f50 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -148,6 +148,10 @@ pub enum Instruction {
+ 
+     // Misc
+     Nop,
++
++    /// (subnet patch) `{ a, ...rest }`: pops an object, pushes a copy of its
++    /// own properties without these keys.
++    ObjectRest(Vec<String>),
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index f2737c5..eec069e 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -57,6 +57,11 @@ struct Compiler {
+     /// (subnet patch) The variables this function captures, and their names.
+     captures: Vec<Capture>,
+     capture_names: HashMap<String, usize>,
++    /// (subnet patch) The blocks open around the code being compiled,
++    /// innermost last: the `let`/`const`/class names each declares, and
++    /// their slots. A function's (or the program's) own top level is
++    /// `local_indices`.
++    scopes: Vec<HashMap<String, usize>>,
+     loop_stack: Vec<LoopInfo>,
+     try_depth: usize,
+     external_functions: HashSet<String>,
+@@ -95,6 +100,7 @@ impl Compiler {
+             parent: None,
+             captures: Vec::new(),
+             capture_names: HashMap::new(),
++            scopes: Vec::new(),
+             loop_stack: Vec::new(),
+             try_depth: 0,
+             external_functions,
+@@ -127,8 +133,11 @@ impl Compiler {
+         }
+     }
+ 
++    /// The slot `name` is stored to by a declaration of it: the binding in
++    /// scope (a block's, declared when the block opened), or a new one of
++    /// the function.
+     fn declare_local(&mut self, name: &str) -> usize {
+-        if let Some(&idx) = self.local_indices.get(name) {
++        if let Some(idx) = self.resolve_local(name) {
+             return idx;
+         }
+         let idx = self.locals.len();
+@@ -138,9 +147,69 @@ impl Compiler {
+     }
+ 
+     fn resolve_local(&self, name: &str) -> Option<usize> {
++        for scope in self.scopes.iter().rev() {
++            if let Some(&idx) = scope.get(name) {
++                return Some(idx);
++            }
++        }
+         self.local_indices.get(name).copied()
+     }
+ 
++    /// (subnet patch) Open a block's scope: its `let`/`const`/class names
++    /// get slots of their own (shadowing any outer binding of the name),
++    /// new bindings each time the block is entered, so closures made in
++    /// one pass keep theirs. Returns the slots.
++    fn open_scope(&mut self, names: Vec<String>) -> Vec<usize> {
++        let mut scope = HashMap::new();
++        let mut slots = Vec::new();
++        for n in names {
++            if scope.contains_key(&n) {
++                continue;
++            }
++            let idx = self.locals.len();
++            self.locals.push(n.clone());
++            scope.insert(n, idx);
++            slots.push(idx);
++        }
++        self.scopes.push(scope);
++        self.emit_fresh(&slots);
++        slots
++    }
++
++    fn close_scope(&mut self) {
++        self.scopes.pop();
++    }
++
++    /// (subnet patch) Open a block for `stmts`: its scope, and its function
++    /// declarations made (hoisted to the top of the block; their names are
++    /// the function's, as in sloppy-mode JavaScript).
++    fn open_block(&mut self, stmts: &[&Statement]) -> Result<()> {
++        let mut names = Vec::new();
++        for s in stmts {
++            lexical_names(s, &mut names);
++        }
++        self.open_scope(names);
++        for s in stmts {
++            if let Statement::FunctionDecl { func_index, .. } = s {
++                self.compile_function_decl(*func_index)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) A block: its own scope, its statements.
++    fn compile_block(&mut self, stmts: &[Statement]) -> Result<()> {
++        let refs: Vec<&Statement> = stmts.iter().collect();
++        self.open_block(&refs)?;
++        for s in stmts {
++            if !matches!(s, Statement::FunctionDecl { .. }) {
++                self.compile_statement(s)?;
++            }
++        }
++        self.close_scope();
++        Ok(())
++    }
++
+     /// (subnet patch) A variable of a function around this one: the index
+     /// of this function's capture of it (made on first use, in every
+     /// function in between too).
+@@ -192,26 +261,13 @@ impl Compiler {
+     fn predeclare(&mut self, stmts: &[Statement]) {
+         let mut names = Vec::new();
+         for s in stmts {
+-            declared_names(s, &self.defs, false, &mut names);
++            function_scope_names(s, &self.defs, true, &mut names);
+         }
+         for n in names {
+             self.declare_local(&n);
+         }
+     }
+ 
+-    /// (subnet patch) The slots of the `let`/`const`/class/function names a
+-    /// loop body declares: each iteration gets new bindings of them.
+-    fn lexical_slots(&mut self, body: &[Statement]) -> Vec<usize> {
+-        let mut names = Vec::new();
+-        for s in body {
+-            declared_names(s, &self.defs, true, &mut names);
+-        }
+-        let mut slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
+-        slots.sort_unstable();
+-        slots.dedup();
+-        slots
+-    }
+-
+     fn emit_fresh(&mut self, slots: &[usize]) {
+         for &slot in slots {
+             self.emit(Instruction::FreshLocal(slot));
+@@ -317,14 +373,28 @@ impl Compiler {
+         self.emit(Instruction::Call(1));
+     }
+ 
+-    /// `{ a, b: c, d = 1 }` of the value on top, consuming it.
++    /// `{ a, b: c, d = 1, e: { f }, ...g }` of the value on top, consuming it.
+     fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
++        let mut taken = Vec::new();
+         for field in fields {
+             self.emit(Instruction::Dup);
++            if field.rest {
++                // (subnet patch) The properties the others did not take.
++                self.emit(Instruction::ObjectRest(taken.clone()));
++                let idx = self.declare_local(&field.key);
++                self.emit(Instruction::StoreLocal(idx));
++                continue;
++            }
++            taken.push(field.key.clone());
+             self.emit(Instruction::GetProperty(field.key.clone()));
+             if let Some(default) = &field.default {
+                 self.emit_default(default)?;
+             }
++            // (subnet patch) Or destructured further.
++            if let Some(pattern) = &field.pattern {
++                self.compile_pattern_store(pattern)?;
++                continue;
++            }
+             let name = field.alias.as_ref().unwrap_or(&field.key);
+             let idx = self.declare_local(name);
+             self.emit(Instruction::StoreLocal(idx));
+@@ -341,6 +411,7 @@ impl Compiler {
+                 self.emit(Instruction::StoreLocal(idx));
+             }
+             AssignTarget::ObjectDestructure(fields) => self.compile_fields_store(fields)?,
++            AssignTarget::Pattern(p) => self.compile_pattern_store(p)?,
+             AssignTarget::ArrayDestructure(elems) => {
+                 for (i, elem) in elems.iter().enumerate() {
+                     if let Some(AssignTarget::Rest(name)) = elem {
+@@ -523,18 +594,14 @@ impl Compiler {
+                 self.compile_expr(test)?;
+                 let jump_else = self.emit(Instruction::JumpIfFalse(0));
+ 
+-                for s in consequent {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(consequent)?;
+ 
+                 if let Some(alt) = alternate {
+                     let jump_end = self.emit(Instruction::Jump(0));
+                     let else_target = self.current_offset();
+                     self.patch_jump(jump_else, else_target);
+ 
+-                    for s in alt {
+-                        self.compile_statement(s)?;
+-                    }
++                    self.compile_block(alt)?;
+                     let end_target = self.current_offset();
+                     self.patch_jump(jump_end, end_target);
+                 } else {
+@@ -554,11 +621,7 @@ impl Compiler {
+                 self.compile_expr(test)?;
+                 let exit_jump = self.emit(Instruction::JumpIfFalse(0));
+ 
+-                let fresh = self.lexical_slots(body);
+-                self.emit_fresh(&fresh);
+-                for s in body {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(body)?;
+ 
+                 self.emit(Instruction::Jump(loop_start));
+                 let loop_end = self.current_offset();
+@@ -581,11 +644,7 @@ impl Compiler {
+                     try_depth: self.try_depth,
+                 });
+ 
+-                let fresh = self.lexical_slots(body);
+-                self.emit_fresh(&fresh);
+-                for s in body {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(body)?;
+ 
+                 let continue_target = self.current_offset();
+                 self.compile_expr(test)?;
+@@ -607,15 +666,17 @@ impl Compiler {
+                 body,
+                 ..
+             } => {
++                // (subnet patch) `for (let i …)`: the loop's own `i`, and
++                // each iteration has its own, its value carried over before
++                // the update runs.
++                let mut names = Vec::new();
++                if let Some(init) = init {
++                    lexical_names(init, &mut names);
++                }
++                let header = self.open_scope(names);
+                 if let Some(init) = init {
+                     self.compile_statement(init)?;
+                 }
+-                // (subnet patch) `for (let i …)`: each iteration has its own
+-                // `i`, its value carried over before the update runs.
+-                let header = match init.as_deref() {
+-                    Some(init @ Statement::VariableDecl { .. }) => self.lexical_slots(std::slice::from_ref(init)),
+-                    _ => Vec::new(),
+-                };
+ 
+                 let loop_start = self.current_offset();
+                 self.loop_stack.push(LoopInfo {
+@@ -632,11 +693,7 @@ impl Compiler {
+                     None
+                 };
+ 
+-                let fresh = self.lexical_slots(body);
+-                self.emit_fresh(&fresh);
+-                for s in body {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(body)?;
+ 
+                 let continue_target = self.current_offset();
+                 self.emit_fresh(&header);
+@@ -659,11 +716,13 @@ impl Compiler {
+                 for patch in loop_info.continue_patches {
+                     self.patch_jump(patch, continue_target);
+                 }
++                self.close_scope();
+             }
+             Statement::ForOf {
+                 binding,
+                 iterable,
+                 body,
++                is_var,
+                 ..
+             } => {
+                 self.compile_expr(iterable)?;
+@@ -688,17 +747,16 @@ impl Compiler {
+                     ForBinding::Ident(name) => ParamPattern::Ident(name.clone()),
+                     ForBinding::Destructure(p) => p.clone(),
+                 };
++                // (subnet patch) The binding is the loop's own scope.
+                 let mut names = Vec::new();
+-                param_pattern_names(&pattern, &mut names);
+-                let slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
+-                self.emit_fresh(&slots);
++                if !is_var {
++                    param_pattern_names(&pattern, &mut names);
++                }
++                self.open_scope(names);
+                 self.compile_pattern_store(&pattern)?;
+-                let fresh = self.lexical_slots(body);
+-                self.emit_fresh(&fresh);
+ 
+-                for s in body {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(body)?;
++                self.close_scope();
+ 
+                 self.emit(Instruction::Jump(loop_start));
+                 let loop_end = self.current_offset();
+@@ -713,11 +771,7 @@ impl Compiler {
+                     self.patch_jump(patch, loop_start);
+                 }
+             }
+-            Statement::Block { body, .. } => {
+-                for s in body {
+-                    self.compile_statement(s)?;
+-                }
+-            }
++            Statement::Block { body, .. } => self.compile_block(body)?,
+             Statement::Throw { value, .. } => {
+                 self.compile_expr(value)?;
+                 self.emit(Instruction::Throw);
+@@ -732,9 +786,7 @@ impl Compiler {
+                 let setup = self.emit(Instruction::SetupTry(0, None));
+ 
+                 self.try_depth += 1;
+-                for s in try_body {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(try_body)?;
+                 self.try_depth -= 1;
+                 self.emit(Instruction::EndTry);
+                 let jump_past_catch = self.emit(Instruction::Jump(0));
+@@ -743,24 +795,22 @@ impl Compiler {
+                 let catch_start = self.current_offset();
+                 self.patch_jump(setup, catch_start);
+ 
++                // (subnet patch) The parameter is the catch block's.
++                self.open_scope(catch_param.iter().cloned().collect());
+                 if let Some(param) = catch_param {
+                     let idx = self.declare_local(param);
+                     self.emit(Instruction::StoreLocal(idx));
+                 } else {
+                     self.emit(Instruction::Pop); // discard error
+                 }
+-
+-                for s in catch_body {
+-                    self.compile_statement(s)?;
+-                }
++                self.compile_block(catch_body)?;
++                self.close_scope();
+ 
+                 let after_catch = self.current_offset();
+                 self.patch_jump(jump_past_catch, after_catch);
+ 
+                 if let Some(finally) = finally_body {
+-                    for s in finally {
+-                        self.compile_statement(s)?;
+-                    }
++                    self.compile_block(finally)?;
+                 }
+             }
+             Statement::Break { .. } => {
+@@ -821,6 +871,9 @@ impl Compiler {
+                 ..
+             } => {
+                 self.compile_expr(discriminant)?;
++                // (subnet patch) The cases share one block.
++                let all: Vec<&Statement> = cases.iter().flat_map(|c| c.consequent.iter()).collect();
++                self.open_block(&all)?;
+                 let mut case_jumps = Vec::new();
+                 let mut default_jump = None;
+ 
+@@ -854,9 +907,12 @@ impl Compiler {
+                 for case in cases {
+                     body_starts.push(self.current_offset());
+                     for s in &case.consequent {
+-                        self.compile_statement(s)?;
++                        if !matches!(s, Statement::FunctionDecl { .. }) {
++                            self.compile_statement(s)?;
++                        }
+                     }
+                 }
++                self.close_scope();
+ 
+                 let end = self.current_offset();
+                 self.emit(Instruction::Pop); // pop discriminant
+@@ -1435,17 +1491,19 @@ impl Compiler {
+     }
+ }
+ 
+-/// (subnet patch) The names `stmt` declares, not looking inside the
+-/// functions it makes; with `lexical`, only block-scoped ones (not `var`).
+-fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &mut Vec<String>) {
+-    let all = |stmts: &[Statement], out: &mut Vec<String>| {
++/// (subnet patch) The names `stmt` puts in the scope of the function (or
++/// program) it is in, not looking inside the functions it makes: at the top
++/// (`top`) every declaration; in blocks, `var`s and function declarations
++/// (`let`, `const` and classes there are the block's).
++fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out: &mut Vec<String>) {
++    let nested = |stmts: &[Statement], out: &mut Vec<String>| {
+         for s in stmts {
+-            declared_names(s, defs, lexical, out);
++            function_scope_names(s, defs, false, out);
+         }
+     };
+     match stmt {
+         Statement::VariableDecl { kind, declarations, .. } => {
+-            if !lexical || !matches!(kind, VarKind::Var) {
++            if top || matches!(kind, VarKind::Var) {
+                 for d in declarations {
+                     assign_target_names(&d.pattern, out);
+                 }
+@@ -1456,40 +1514,45 @@ fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &m
+                 out.push(name);
+             }
+         }
+-        Statement::ClassDecl { name, .. } => out.push(name.clone()),
++        Statement::ClassDecl { name, .. } => {
++            if top {
++                out.push(name.clone())
++            }
++        }
+         Statement::If { consequent, alternate, .. } => {
+-            all(consequent, out);
++            nested(consequent, out);
+             if let Some(alt) = alternate {
+-                all(alt, out);
++                nested(alt, out);
+             }
+         }
+-        Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => all(body, out),
++        Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => {
++            nested(body, out)
++        }
+         Statement::For { init, body, .. } => {
+             if let Some(init) = init {
+-                declared_names(init, defs, lexical, out);
++                function_scope_names(init, defs, false, out);
+             }
+-            all(body, out);
++            nested(body, out);
+         }
+-        Statement::ForOf { binding, body, .. } => {
+-            match binding {
+-                ForBinding::Ident(name) => out.push(name.clone()),
+-                ForBinding::Destructure(p) => param_pattern_names(p, out),
++        Statement::ForOf { binding, body, is_var, .. } => {
++            if *is_var {
++                match binding {
++                    ForBinding::Ident(name) => out.push(name.clone()),
++                    ForBinding::Destructure(p) => param_pattern_names(p, out),
++                }
+             }
+-            all(body, out);
++            nested(body, out)
+         }
+-        Statement::TryCatch { try_body, catch_param, catch_body, finally_body, .. } => {
+-            all(try_body, out);
+-            if let Some(p) = catch_param {
+-                out.push(p.clone());
+-            }
+-            all(catch_body, out);
++        Statement::TryCatch { try_body, catch_body, finally_body, .. } => {
++            nested(try_body, out);
++            nested(catch_body, out);
+             if let Some(f) = finally_body {
+-                all(f, out);
++                nested(f, out);
+             }
+         }
+         Statement::Switch { cases, .. } => {
+             for c in cases {
+-                all(&c.consequent, out);
++                nested(&c.consequent, out);
+             }
+         }
+         Statement::Expression { .. }
+@@ -1500,12 +1563,25 @@ fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &m
+     }
+ }
+ 
++/// (subnet patch) The block-scoped names a statement directly in a block
++/// declares: `let`, `const`, classes.
++fn lexical_names(stmt: &Statement, out: &mut Vec<String>) {
++    match stmt {
++        Statement::VariableDecl { kind, declarations, .. } if !matches!(kind, VarKind::Var) => {
++            for d in declarations {
++                assign_target_names(&d.pattern, out);
++            }
++        }
++        Statement::ClassDecl { name, .. } => out.push(name.clone()),
++        _ => {}
++    }
++}
++
+ fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
+     match t {
+         AssignTarget::Ident(name) | AssignTarget::Rest(name) => out.push(name.clone()),
+-        AssignTarget::ObjectDestructure(fields) => {
+-            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
+-        }
++        AssignTarget::ObjectDestructure(fields) => field_names(fields, out),
++        AssignTarget::Pattern(p) => param_pattern_names(p, out),
+         AssignTarget::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| assign_target_names(e, out)),
+     }
+ }
+@@ -1513,14 +1589,21 @@ fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
+ fn param_pattern_names(p: &ParamPattern, out: &mut Vec<String>) {
+     match p {
+         ParamPattern::Ident(name) | ParamPattern::Rest(name) => out.push(name.clone()),
+-        ParamPattern::ObjectDestructure(fields) => {
+-            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
+-        }
++        ParamPattern::ObjectDestructure(fields) => field_names(fields, out),
+         ParamPattern::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| param_pattern_names(e, out)),
+         ParamPattern::DefaultValue { pattern, .. } => param_pattern_names(pattern, out),
+     }
+ }
+ 
++fn field_names(fields: &[DestructureField], out: &mut Vec<String>) {
++    for f in fields {
++        match &f.pattern {
++            Some(p) => param_pattern_names(p, out),
++            None => out.push(f.alias.clone().unwrap_or_else(|| f.key.clone())),
++        }
++    }
++}
++
+ pub fn compile(program: &Program) -> Result<CompiledProgram> {
+     compile_with_externals(program, HashSet::new())
+ }
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index fa504a7..a623891 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -62,6 +62,13 @@ pub struct DestructureField {
+     pub key: String,
+     pub alias: Option<String>,
+     pub default: Option<Expr>,
++    /// (subnet patch) A pattern the property is destructured into, in place
++    /// of a name: `{ a: { b }, c: [d] }`.
++    #[serde(default)]
++    pub pattern: Option<Box<ParamPattern>>,
++    /// (subnet patch) `...rest` (named by `key`): the properties not taken.
++    #[serde(default)]
++    pub rest: bool,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -95,6 +102,10 @@ pub enum Statement {
+         iterable: Expr,
+         body: Vec<Statement>,
+         span: Span,
++        /// (subnet patch) `for (var x of …)`: the binding is the function's,
++        /// not the loop's.
++        #[serde(default)]
++        is_var: bool,
+     },
+     For {
+         init: Option<Box<Statement>>,
+@@ -186,6 +197,8 @@ pub enum AssignTarget {
+     ArrayDestructure(Vec<Option<AssignTarget>>),
+     /// (subnet patch) `...rest`, last in an array pattern.
+     Rest(String),
++    /// (subnet patch) Any other pattern: nested, with defaults and rests.
++    Pattern(ParamPattern),
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index 65e7c70..f9c9f47 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -749,48 +749,50 @@ impl<'a> AstLowerer<'a> {
+             ast::BindingPattern::BindingIdentifier(id) => {
+                 Ok(AssignTarget::Ident(id.name.to_string()))
+             }
+-            ast::BindingPattern::ObjectPattern(obj) => {
+-                let mut fields = Vec::new();
+-                for prop in &obj.properties {
+-                    let key = property_key_to_string(&prop.key);
+-                    let alias = binding_alias(&prop.value, &key);
+-                    let default = match &prop.value {
+-                        ast::BindingPattern::AssignmentPattern(assign) => {
+-                            Some(self.lower_expr(&assign.right)?)
+-                        }
+-                        _ => None,
+-                    };
+-                    fields.push(DestructureField {
+-                        key,
+-                        alias,
+-                        default,
+-                    });
+-                }
+-                Ok(AssignTarget::ObjectDestructure(fields))
+-            }
+-            ast::BindingPattern::ArrayPattern(arr) => {
+-                let mut elements = Vec::new();
+-                for elem in &arr.elements {
+-                    match elem {
+-                        Some(pat) => elements.push(Some(self.lower_binding_pattern(pat)?)),
+-                        None => elements.push(None),
+-                    }
+-                }
+-                // (subnet patch) `[a, ...rest]`.
+-                if let Some(rest) = &arr.rest {
+-                    match &rest.argument {
+-                        ast::BindingPattern::BindingIdentifier(id) => {
+-                            elements.push(Some(AssignTarget::Rest(id.name.to_string())))
+-                        }
+-                        _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
+-                    }
+-                }
+-                Ok(AssignTarget::ArrayDestructure(elements))
+-            }
++            // (subnet patch) Patterns nest, take defaults and rests, as
++            // parameters' do.
+             ast::BindingPattern::AssignmentPattern(assign) => {
+                 self.lower_binding_pattern(&assign.left)
+             }
++            other => Ok(AssignTarget::Pattern(self.lower_binding_pattern_to_param(other)?)),
++        }
++    }
++
++    /// (subnet patch) An object pattern's properties: each binds a name or
++    /// is destructured further, with its default; `...rest` last.
++    fn lower_object_fields(&mut self, obj: &ast::ObjectPattern<'_>) -> Result<Vec<DestructureField>> {
++        let mut fields = Vec::new();
++        for prop in &obj.properties {
++            if prop.computed {
++                return Err(self.unsupported(prop.span, "computed keys in destructuring patterns are not supported"));
++            }
++            let key = property_key_to_string(&prop.key);
++            let (target, default) = match &prop.value {
++                ast::BindingPattern::AssignmentPattern(assign) => (&assign.left, Some(self.lower_expr(&assign.right)?)),
++                other => (other, None),
++            };
++            let (alias, pattern) = match target {
++                ast::BindingPattern::BindingIdentifier(id) => {
++                    let name = id.name.to_string();
++                    ((name != key).then_some(name), None)
++                }
++                other => (None, Some(Box::new(self.lower_binding_pattern_to_param(other)?))),
++            };
++            fields.push(DestructureField { key, alias, default, pattern, rest: false });
++        }
++        if let Some(rest) = &obj.rest {
++            match &rest.argument {
++                ast::BindingPattern::BindingIdentifier(id) => fields.push(DestructureField {
++                    key: id.name.to_string(),
++                    alias: None,
++                    default: None,
++                    pattern: None,
++                    rest: true,
++                }),
++                _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
++            }
+         }
++        Ok(fields)
+     }
+ 
+     fn lower_binding_pattern_to_param(
+@@ -801,20 +803,7 @@ impl<'a> AstLowerer<'a> {
+             ast::BindingPattern::BindingIdentifier(id) => {
+                 Ok(ParamPattern::Ident(id.name.to_string()))
+             }
+-            ast::BindingPattern::ObjectPattern(obj) => {
+-                let mut fields = Vec::new();
+-                for prop in &obj.properties {
+-                    let key = property_key_to_string(&prop.key);
+-                    let alias = binding_alias(&prop.value, &key);
+-                    // (subnet patch) `{ b = 9 }`: its default.
+-                    let default = match &prop.value {
+-                        ast::BindingPattern::AssignmentPattern(assign) => Some(self.lower_expr(&assign.right)?),
+-                        _ => None,
+-                    };
+-                    fields.push(DestructureField { key, alias, default });
+-                }
+-                Ok(ParamPattern::ObjectDestructure(fields))
+-            }
++            ast::BindingPattern::ObjectPattern(obj) => Ok(ParamPattern::ObjectDestructure(self.lower_object_fields(obj)?)),
+             ast::BindingPattern::ArrayPattern(arr) => {
+                 let mut elems = Vec::new();
+                 for elem in &arr.elements {
+@@ -899,6 +888,7 @@ impl<'a> AstLowerer<'a> {
+ 
+     fn lower_for_of(&mut self, for_of: &ast::ForOfStatement<'_>) -> Result<Statement> {
+         let span = self.span(for_of.span);
++        let is_var = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Var);
+         let binding = match &for_of.left {
+             ast::ForStatementLeft::VariableDeclaration(decl) => {
+                 if let Some(declarator) = decl.declarations.first() {
+@@ -924,6 +914,7 @@ impl<'a> AstLowerer<'a> {
+             iterable,
+             body,
+             span,
++            is_var,
+         })
+     }
+ 
+@@ -1681,18 +1672,3 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
+         ast::AssignmentOperator::LogicalOr => AssignOp::OrAssign,
+     }
+ }
+-
+-/// (subnet patch) The name a destructured property binds, when it isn't the
+-/// key: `{ k: v }` and `{ k: v = 1 }` bind `v`.
+-fn binding_alias(value: &ast::BindingPattern<'_>, key: &str) -> Option<String> {
+-    let id = match value {
+-        ast::BindingPattern::BindingIdentifier(id) => id,
+-        ast::BindingPattern::AssignmentPattern(assign) => match &assign.left {
+-            ast::BindingPattern::BindingIdentifier(id) => id,
+-            _ => return None,
+-        },
+-        _ => return None,
+-    };
+-    let name = id.name.to_string();
+-    (name != key).then_some(name)
+-}
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index fff4e11..8e4e4b2 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -41,6 +41,8 @@ pub enum Value {
+         object_name: Arc<str>,
+         method_name: Arc<str>,
+     },
++    /// (subnet patch) A reference to a `Set` or a `Map`, shared like `Array`.
++    Map(MapRef),
+     /// A generator object — calling function* creates one of these.
+     /// Generators are stateful and cannot be serialized mid-yield.
+     ///
+@@ -190,6 +192,164 @@ impl Contents for CellData {
+     }
+ }
+ 
++/// (subnet patch) What a `Set` or `Map` holds: its entries in insertion
++/// order, found by their key's SameValueZero identity (`MapKey`). A set's
++/// entries have `undefined` for their value.
++#[derive(Debug, Clone, Default)]
++pub struct MapData {
++    pub is_set: bool,
++    entries: IndexMap<MapKey, (Value, Value)>,
++}
++
++/// (subnet patch) A key as SameValueZero compares it: numbers by value
++/// (`1` and `1.0` alike, `NaN` equal to itself, `-0` as `0`), strings by
++/// content, containers by identity.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub enum MapKey {
++    Undefined,
++    Null,
++    Bool(bool),
++    Int(i64),
++    Num(u64),
++    Str(Arc<str>),
++    Ref(usize),
++    Function(usize, Vec<usize>),
++    Builtin(Arc<str>, Arc<str>),
++    Other(u64),
++}
++
++impl MapKey {
++    pub fn of(v: &Value) -> MapKey {
++        match v {
++            Value::Undefined => MapKey::Undefined,
++            Value::Null => MapKey::Null,
++            Value::Bool(b) => MapKey::Bool(*b),
++            Value::Int(n) => MapKey::Int(*n),
++            Value::Float(f) => {
++                if f.is_nan() {
++                    MapKey::Num(f64::NAN.to_bits())
++                } else if f.fract() == 0.0 && f.abs() < 9.0e15 {
++                    MapKey::Int(*f as i64)
++                } else {
++                    MapKey::Num(f.to_bits())
++                }
++            }
++            Value::String(s) => MapKey::Str(s.clone()),
++            Value::Array(a) => MapKey::Ref(a.addr()),
++            Value::Object(o) => MapKey::Ref(o.addr()),
++            Value::Map(m) => MapKey::Ref(m.addr()),
++            // Functions are values here: the same function made in the same
++            // place (sharing its captured variables) is the same key.
++            Value::Function(c) => MapKey::Function(c.func_id.0, c.captured.iter().map(Shared::addr).collect()),
++            Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
++            Value::Generator(g) => MapKey::Other(g.id),
++            Value::Spread(_) => MapKey::Other(u64::MAX),
++        }
++    }
++}
++
++impl MapData {
++    pub fn new(is_set: bool) -> Self {
++        MapData { is_set, entries: IndexMap::new() }
++    }
++    pub fn len(&self) -> usize {
++        self.entries.len()
++    }
++    pub fn is_empty(&self) -> bool {
++        self.entries.is_empty()
++    }
++    pub fn get(&self, key: &Value) -> Option<Value> {
++        self.entries.get(&MapKey::of(key)).map(|(_, v)| v.clone())
++    }
++    pub fn has(&self, key: &Value) -> bool {
++        self.entries.contains_key(&MapKey::of(key))
++    }
++    /// Set `key` to `value`, keeping its place if it is there already.
++    /// Returns what it replaced, to be dropped by the caller.
++    pub fn insert(&mut self, key: Value, value: Value) -> Option<(Value, Value)> {
++        // `-0` is stored as `0`, as JavaScript does.
++        let key = match key {
++            Value::Float(0.0) => Value::Int(0),
++            k => k,
++        };
++        let k = MapKey::of(&key);
++        match self.entries.get_mut(&k) {
++            Some(slot) => Some((std::mem::replace(&mut slot.0, key), std::mem::replace(&mut slot.1, value))),
++            None => {
++                self.entries.insert(k, (key, value));
++                None
++            }
++        }
++    }
++    /// Remove `key`, keeping the others' order. Returns the entry removed.
++    pub fn remove(&mut self, key: &Value) -> Option<(Value, Value)> {
++        self.entries.shift_remove(&MapKey::of(key))
++    }
++    pub fn clear(&mut self) -> Vec<(Value, Value)> {
++        self.entries.drain(..).map(|(_, e)| e).collect()
++    }
++    /// The entries, in order: (key, value), a set's value being `undefined`.
++    pub fn entries(&self) -> impl Iterator<Item = &(Value, Value)> {
++        self.entries.values()
++    }
++    /// What `for … of` gives: a set's values, a map's `[key, value]` pairs.
++    pub fn items(&self) -> Vec<Value> {
++        if self.is_set {
++            self.entries.values().map(|(k, _)| k.clone()).collect()
++        } else {
++            self.entries.values().map(|(k, v)| Value::array(vec![k.clone(), v.clone()])).collect()
++        }
++    }
++    fn child(&self, i: usize) -> Option<Value> {
++        if self.is_set {
++            self.entries.get_index(i).map(|(_, (k, _))| k.clone())
++        } else {
++            self.entries.get_index(i / 2).map(|(_, (k, v))| if i.is_multiple_of(2) { k.clone() } else { v.clone() })
++        }
++    }
++}
++
++impl Serialize for MapData {
++    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
++        let entries: Vec<&(Value, Value)> = self.entries.values().collect();
++        (self.is_set, entries).serialize(s)
++    }
++}
++
++impl<'de> Deserialize<'de> for MapData {
++    /// The keys are made again from the entries: a container key is known by
++    /// its identity, which is new in a new process.
++    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
++        let (is_set, entries): (bool, Vec<(Value, Value)>) = Deserialize::deserialize(d)?;
++        let mut m = MapData::new(is_set);
++        for (k, v) in entries {
++            m.insert(k, v);
++        }
++        Ok(m)
++    }
++}
++
++impl Contents for MapData {
++    fn drain_values(&mut self, out: &mut Vec<Value>) {
++        for (k, v) in self.clear() {
++            out.push(k);
++            out.push(v);
++        }
++    }
++    fn wrap(shared: Shared<Self>) -> Container {
++        Container::Map(shared)
++    }
++    fn unwrap(container: &Container) -> Option<Shared<Self>> {
++        match container {
++            Container::Map(m) => Some(m.clone()),
++            _ => None,
++        }
++    }
++    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
++        WeakContainer::Map(weak)
++    }
++}
++
+ #[doc(hidden)]
+ pub struct Slot<T: Contents> {
+     data: RwLock<T>,
+@@ -228,6 +388,14 @@ fn drop_values(mut pending: Vec<Value>) {
+                         .drain_values(&mut pending);
+                 }
+             }
++            Value::Map(m) => {
++                if let Ok(mut slot) = Arc::try_unwrap(m.0) {
++                    slot.data
++                        .get_mut()
++                        .unwrap_or_else(PoisonError::into_inner)
++                        .drain_values(&mut pending);
++                }
++            }
+             Value::Spread(inner) => pending.push(*inner),
+             Value::Function(c) => {
+                 c.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
+@@ -267,6 +435,8 @@ pub type ObjectRef = Shared<ObjectMap>;
+ /// (subnet patch) A captured variable: a reference to its value, shared by
+ /// the frame that declared it and the closures that use it.
+ pub type CellRef = Shared<CellData>;
++/// (subnet patch) A reference to a `Set` or `Map`.
++pub type MapRef = Shared<MapData>;
+ 
+ impl<T: Contents> Clone for Shared<T> {
+     fn clone(&self) -> Self {
+@@ -419,6 +589,7 @@ pub enum Container {
+     Array(ArrayRef),
+     Object(ObjectRef),
+     Cell(CellRef),
++    Map(MapRef),
+ }
+ 
+ impl Container {
+@@ -427,6 +598,7 @@ impl Container {
+             Container::Array(a) => a.addr(),
+             Container::Object(o) => o.addr(),
+             Container::Cell(c) => c.addr(),
++            Container::Map(m) => m.addr(),
+         }
+     }
+     fn clear(&self) {
+@@ -436,6 +608,10 @@ impl Container {
+             Container::Array(a) => drop(a.take()),
+             Container::Object(o) => drop(o.take()),
+             Container::Cell(c) => drop(c.take()),
++            Container::Map(m) => {
++                let old = m.borrow_mut().clear();
++                drop(old);
++            }
+         }
+     }
+ }
+@@ -490,6 +666,20 @@ impl fmt::Debug for ObjectRef {
+     }
+ }
+ 
++impl fmt::Debug for MapRef {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        debug_container(self.addr(), f, |f| {
++            let m = self.borrow();
++            f.write_str(if m.is_set { "Set" } else { "Map" })?;
++            if m.is_set {
++                f.debug_set().entries(m.entries().map(|(k, _)| k)).finish()
++            } else {
++                f.debug_map().entries(m.entries().map(|(k, v)| (k, v))).finish()
++            }
++        })
++    }
++}
++
+ impl fmt::Debug for CellRef {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         debug_container(self.addr(), f, |f| f.debug_tuple("Cell").field(&self.borrow().0).finish())
+@@ -602,7 +792,7 @@ impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
+ 
+ #[derive(Serialize, Deserialize)]
+ struct GraphBytes {
+-    /// 0 = array, 1 = object, 2 = cell, per container id.
++    /// 0 = array, 1 = object, 2 = cell, 3 = set or map, per container id.
+     kinds: Vec<u8>,
+     /// Each container's contents, by id.
+     entries: Vec<Vec<u8>>,
+@@ -637,6 +827,10 @@ pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8
+                 kinds.push(2);
+                 postcard::to_allocvec(&*c.borrow())
+             }
++            Container::Map(m) => {
++                kinds.push(3);
++                postcard::to_allocvec(&*m.borrow())
++            }
+         }
+         .map_err(|e| e.to_string())?;
+         entries.push(bytes);
+@@ -657,6 +851,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+             0 => Container::Array(Shared::default()),
+             1 => Container::Object(Shared::default()),
+             2 => Container::Cell(Shared::default()),
++            3 => Container::Map(Shared::default()),
+             _ => return Err(format!("unknown container kind {k}")),
+         });
+     }
+@@ -677,6 +872,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+                         let v: CellData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                         c.replace(v);
+                     }
++                    Container::Map(m) => {
++                        let v: MapData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++                        m.replace(v);
++                    }
+                 }
+             }
+             postcard::from_bytes::<B>(&g.body).map_err(|e| e.to_string())
+@@ -704,6 +903,7 @@ pub enum WeakContainer {
+     Array(Weak<Slot<Vec<Value>>>),
+     Object(Weak<Slot<ObjectMap>>),
+     Cell(Weak<Slot<CellData>>),
++    Map(Weak<Slot<MapData>>),
+ }
+ 
+ impl WeakContainer {
+@@ -712,6 +912,7 @@ impl WeakContainer {
+             WeakContainer::Array(w) => w.upgrade().map(|s| Container::Array(Shared(s))),
+             WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
+             WeakContainer::Cell(w) => w.upgrade().map(|s| Container::Cell(Shared(s))),
++            WeakContainer::Map(w) => w.upgrade().map(|s| Container::Map(Shared(s))),
+         }
+     }
+     fn alive(&self) -> bool {
+@@ -719,6 +920,7 @@ impl WeakContainer {
+             WeakContainer::Array(w) => w.strong_count() > 0,
+             WeakContainer::Object(w) => w.strong_count() > 0,
+             WeakContainer::Cell(w) => w.strong_count() > 0,
++            WeakContainer::Map(w) => w.strong_count() > 0,
+         }
+     }
+ }
+@@ -806,6 +1008,14 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
+                     stack.extend(o.borrow().values().cloned());
+                 }
+             }
++            Value::Map(m) => {
++                if seen.insert(m.addr()) {
++                    for (k, v) in m.borrow().entries() {
++                        stack.push(k.clone());
++                        stack.push(v.clone());
++                    }
++                }
++            }
+             _ => {
+                 inline_children(&v, &mut |c| stack.push(c.clone()));
+                 for cell in cells_of(&v) {
+@@ -876,6 +1086,8 @@ enum Node {
+     Object(ObjectRef),
+     /// (subnet patch) A captured variable, walked only by `measure(.., cells: true)`.
+     Cell(CellRef),
++    /// (subnet patch) A set's keys, or a map's keys and values.
++    Map(MapRef),
+     Inline(Vec<Item>),
+ }
+ 
+@@ -900,6 +1112,7 @@ impl Frame {
+             Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
+             Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| Item::V(v.clone())),
+             Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
++            Node::Map(m) => m.borrow().child(i).map(Item::V),
+             Node::Inline(v) => v.get(i).map(|item| match item {
+                 Item::V(v) => Item::V(v.clone()),
+                 Item::C(c) => Item::C(c.clone()),
+@@ -995,6 +1208,26 @@ impl Walker<'_> {
+                 }
+                 (Node::Object(o.clone()), Some(addr))
+             }
++            Value::Map(m) => {
++                let addr = m.addr();
++                if let Some(memo) = self.memo.get(&addr) {
++                    return Ok(Some(*memo));
++                }
++                if self.active.contains(&addr) {
++                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
++                }
++                let data = m.borrow();
++                // Each entry: its key and value, and the key it is found by.
++                let entry = 2 * vsize + std::mem::size_of::<MapKey>();
++                self.size = self.size.saturating_add(data.len().saturating_mul(entry));
++                let empty = data.is_empty();
++                drop(data);
++                if empty {
++                    self.memo.insert(addr, (0, 1));
++                    return Ok(Some((0, 1)));
++                }
++                (Node::Map(m.clone()), Some(addr))
++            }
+             Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
+                 if let Value::Function(c) = v {
+                     for k in c.properties.keys() {
+@@ -1128,6 +1361,33 @@ impl Value {
+         Value::Array(Shared::new(items))
+     }
+ 
++    /// (subnet patch) A new, empty `Set` (or `Map`).
++    pub fn new_map(is_set: bool) -> Value {
++        Value::Map(Shared::new(MapData::new(is_set)))
++    }
++
++    /// (subnet patch) What iterating the value gives (`for … of`, spread,
++    /// `Array.from`, the `Set`/`Map` constructors), if it is iterable: a copy,
++    /// taken when the iteration starts.
++    pub fn iterable_items(&self) -> Option<Vec<Value>> {
++        match self {
++            Value::Array(a) => Some(a.to_vec()),
++            Value::String(s) => Some(s.chars().map(|c| Value::String(Arc::from(c.to_string().as_str()))).collect()),
++            Value::Map(m) => Some(m.borrow().items()),
++            _ => None,
++        }
++    }
++
++    /// (subnet patch) How many items `iterable_items` would give, cheaply.
++    pub fn iterable_len(&self) -> Option<usize> {
++        match self {
++            Value::Array(a) => Some(a.len()),
++            Value::String(s) => Some(s.chars().count()),
++            Value::Map(m) => Some(m.borrow().len()),
++            _ => None,
++        }
++    }
++
+     /// (subnet patch) A new object holding `map`.
+     pub fn object(map: ObjectMap) -> Value {
+         Value::Object(Shared::new(map))
+@@ -1141,7 +1401,7 @@ impl Value {
+             Value::Int(_) | Value::Float(_) => "number",
+             Value::String(_) => "string",
+             Value::Array(_) => "object",
+-            Value::Object(_) => "object",
++            Value::Object(_) | Value::Map(_) => "object",
+             Value::Function(_) | Value::BuiltinMethod { .. } => "function",
+             Value::Generator(_) => "object",
+             Value::Spread(_) => "object",
+@@ -1157,6 +1417,7 @@ impl Value {
+             Value::String(s) => !s.is_empty(),
+             Value::Array(_)
+             | Value::Object(_)
++            | Value::Map(_)
+             | Value::Function(_)
+             | Value::BuiltinMethod { .. }
+             | Value::Generator(_)
+@@ -1231,6 +1492,7 @@ impl Value {
+                 active.pop();
+             }
+             Value::Object(_) => out.push_str("[object Object]"),
++            Value::Map(m) => out.push_str(if m.borrow().is_set { "[object Set]" } else { "[object Map]" }),
+             Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
+             Value::Generator(_) => out.push_str("[object Generator]"),
+             Value::Spread(_) => out.push_str("[object Spread]"),
+@@ -1263,6 +1525,7 @@ impl Value {
+             (Value::String(a), Value::String(b)) => a == b,
+             (Value::Array(a), Value::Array(b)) => a.ptr_eq(b),
+             (Value::Object(a), Value::Object(b)) => a.ptr_eq(b),
++            (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
+             _ => false,
+         }
+     }
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index ece220d..12e7325 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -18,7 +18,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+         m.insert(Arc::from(BUILTIN_KEY), Value::String(Arc::from(name)));
+         m
+     };
+-    for name in ["console", "JSON", "Object", "Array", "Promise"] {
++    for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
+         globals.insert(name.to_string(), Value::object(builtin(name)));
+     }
+ 
+@@ -323,6 +323,8 @@ fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -
+             }
+         }
+         Value::String(s) => out.push_str(&json_quote(s)),
++        // (subnet patch) A Set or Map has no own enumerable properties.
++        Value::Map(_) => out.push_str("{}"),
+         Value::Array(arr) => {
+             enter_json(arr.addr(), active)?;
+             out.push('[');
+@@ -1181,6 +1183,31 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             }
+             Ok(Some(Value::Object(target)))
+         }
++        // (subnet patch) From an iterable of `[key, value]` pairs (an array
++        // of them, or a Map).
++        "fromEntries" => {
++            let items = args.first().and_then(Value::iterable_items).ok_or_else(|| {
++                ZapcodeError::TypeError("Object.fromEntries needs an iterable of [key, value] pairs".to_string())
++            })?;
++            let mut map = IndexMap::new();
++            for item in items {
++                let (k, v) = match &item {
++                    Value::Array(pair) => (pair.get(0).unwrap_or(Value::Undefined), pair.get(1).unwrap_or(Value::Undefined)),
++                    other => {
++                        return Err(ZapcodeError::TypeError(format!(
++                            "Iterator value {} is not an entry object",
++                            other.to_js_string()
++                        )))
++                    }
++                };
++                let key: Arc<str> = match k {
++                    Value::String(s) => s,
++                    other => Arc::from(other.to_js_string().as_str()),
++                };
++                map.insert(key, v);
++            }
++            Ok(Some(Value::object(map)))
++        }
+         "freeze" | "seal" => {
+             // No-op in sandbox — return object as-is
+             Ok(args.first().cloned())
+@@ -1204,6 +1231,16 @@ fn call_array_static_method(
+             let val = args.first().unwrap_or(&Value::Undefined);
+             match val {
+                 Value::Array(arr) => Ok(Some(Value::array(arr.to_vec()))),
++                // (subnet patch) A Set's values, a Map's [key, value] pairs.
++                Value::Map(m) => Ok(Some(Value::array(m.borrow().items()))),
++                // (subnet patch) An array-like: `Array.from({ length: n }, f)`.
++                Value::Object(o) if matches!(o.get("length"), Some(Value::Int(_) | Value::Float(_))) => {
++                    let n = o.get("length").map(|v| v.to_number()).unwrap_or(0.0);
++                    let n = if n.is_finite() && n > 0.0 { n as usize } else { 0 };
++                    tracker.check_alloc_request(n.saturating_mul(std::mem::size_of::<Value>()), limits)?;
++                    let items = (0..n).map(|i| o.get(i.to_string().as_str()).unwrap_or(Value::Undefined)).collect();
++                    Ok(Some(Value::array(items)))
++                }
+                 Value::String(s) => {
+                     // As `split`: size the element Vec before building it.
+                     let chars = s.chars().count();
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 6b1d39d..da149fc 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -11,7 +11,7 @@ use crate::sandbox::{
+ };
+ use crate::snapshot::ZapcodeSnapshot;
+ use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
+-use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
++use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, MapRef, ObjectRef, SuspendedFrame, Value};
+ 
+ mod builtins;
+ 
+@@ -247,7 +247,7 @@ impl Vm {
+ 
+     /// Names of all builtin globals registered by `register_globals`.
+     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
+-        &["console", "JSON", "Object", "Array", "Math", "Promise"];
++        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map"];
+ 
+     /// Restore a VM from snapshot state and continue execution.
+     /// Builtins are re-registered after restoring user globals.
+@@ -1871,11 +1871,7 @@ impl Vm {
+                 let flattened_len = popped
+                     .iter()
+                     .map(|v| match v {
+-                        Value::Spread(inner) => match inner.as_ref() {
+-                            Value::Array(items) => items.len(),
+-                            Value::String(s) => s.chars().count(),
+-                            _ => 1,
+-                        },
++                        Value::Spread(inner) => inner.iterable_len().unwrap_or(1),
+                         _ => 1,
+                     })
+                     .fold(0usize, usize::saturating_add);
+@@ -1891,16 +1887,16 @@ impl Vm {
+                         Value::Spread(inner) => match *inner {
+                             // A copy: the new array shares the elements, not the source.
+                             Value::Array(items) => arr.extend(items.to_vec()),
+-                            Value::String(s) => arr.extend(
+-                                s.chars()
+-                                    .map(|c| Value::String(Arc::from(c.to_string().as_str()))),
+-                            ),
+-                            other => {
+-                                return Err(ZapcodeError::TypeError(format!(
+-                                    "{} is not iterable (cannot spread into array)",
+-                                    other.type_name()
+-                                )));
+-                            }
++                            // (subnet patch) Strings, Sets and Maps.
++                            other => match other.iterable_items() {
++                                Some(items) => arr.extend(items),
++                                None => {
++                                    return Err(ZapcodeError::TypeError(format!(
++                                        "{} is not iterable (cannot spread into array)",
++                                        other.type_name()
++                                    )));
++                                }
++                            },
+                         },
+                         other => arr.push(other),
+                     }
+@@ -2158,6 +2154,11 @@ impl Vm {
+                             false
+                         }
+                     }
++                    // (subnet patch) `instanceof Set`, `Map`, `Array`, `Object`.
++                    (_, Value::Object(_)) => match builtins::builtin_name(&right) {
++                        Some(name) => builtin_instanceof(&left, &name),
++                        None => false,
++                    },
+                     _ => false,
+                 };
+                 self.push(Value::Bool(result))?;
+@@ -2204,11 +2205,7 @@ impl Vm {
+                 self.push_new(Value::Function(closure))?;
+             }
+             Instruction::Call(arg_count) => {
+-                let mut args = Vec::with_capacity(arg_count);
+-                for _ in 0..arg_count {
+-                    args.push(self.pop()?);
+-                }
+-                args.reverse();
++                let args = self.pop_args(arg_count)?;
+ 
+                 let callee = self.pop()?;
+                 match callee {
+@@ -2370,6 +2367,25 @@ impl Vm {
+                                     None
+                                 }
+                             }
++                            // (subnet patch) Set and Map methods.
++                            "__collection__" => match receiver {
++                                Some(Value::Map(m)) => match self.call_collection_method(m, &method_name, args)? {
++                                    Collected::Existing(v) => {
++                                        self.push(v)?;
++                                        return Ok(None);
++                                    }
++                                    Collected::New(v) => Some(v),
++                                    Collected::Unknown => None,
++                                },
++                                _ => None,
++                            },
++                            // (subnet patch) `Array.from(xs, f)` maps.
++                            "Array" if method_name.as_ref() == "from" && matches!(args.get(1), Some(Value::Function(_))) => {
++                                match self.array_from_mapped(args)? {
++                                    Some(v) => Some(v),
++                                    None => return Ok(None),
++                                }
++                            }
+                             "__promise__" => {
+                                 if let Some(promise) = receiver {
+                                     self.execute_promise_method(promise, &method_name, args)?
+@@ -2453,11 +2469,7 @@ impl Vm {
+                 if !self.external_functions.contains(&name) {
+                     return Err(ZapcodeError::UnknownExternalFunction(name));
+                 }
+-                let mut args = Vec::with_capacity(arg_count);
+-                for _ in 0..arg_count {
+-                    args.push(self.pop()?);
+-                }
+-                args.reverse();
++                let args = self.pop_args(arg_count)?;
+                 // Suspend execution
+                 let snapshot = ZapcodeSnapshot::capture(self)?;
+                 return Ok(Some(VmState::Suspended {
+@@ -2467,11 +2479,7 @@ impl Vm {
+                 }));
+             }
+             Instruction::CallBuiltin(name, arg_count) => {
+-                let mut args = Vec::with_capacity(arg_count);
+-                for _ in 0..arg_count {
+-                    args.push(self.pop()?);
+-                }
+-                args.reverse();
++                let args = self.pop_args(arg_count)?;
+                 match builtins::call_global_function(&name, &args) {
+                     Some(val) => self.push_new(val)?,
+                     None => {
+@@ -2531,6 +2539,13 @@ impl Vm {
+                         let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
+                         self.push_new(iter_obj)?;
+                     }
++                    // (subnet patch) A Set's values, a Map's [key, value]
++                    // pairs, as they are when the loop starts.
++                    Value::Map(m) => {
++                        let items = m.borrow().items();
++                        let iter_obj = Value::array(vec![Value::array(items), Value::Int(0)]);
++                        self.push_new(iter_obj)?;
++                    }
+                     Value::Generator(gen_obj) => {
+                         let iter_obj = Value::array(vec![
+                             Value::String(Arc::from("__gen__")),
+@@ -2794,6 +2809,11 @@ impl Vm {
+             }
+ 
+             Instruction::Nop => {}
++            Instruction::ObjectRest(keys) => {
++                let obj = self.pop()?;
++                let rest = object_rest(&obj, &keys);
++                self.push_new(rest)?;
++            }
+ 
+             // Generators
+             Instruction::CreateGenerator(_func_idx) => {
+@@ -2914,11 +2934,7 @@ impl Vm {
+             }
+ 
+             Instruction::Construct(arg_count) => {
+-                let mut args = Vec::with_capacity(arg_count);
+-                for _ in 0..arg_count {
+-                    args.push(self.pop()?);
+-                }
+-                args.reverse();
++                let args = self.pop_args(arg_count)?;
+ 
+                 let callee = self.pop()?;
+ 
+@@ -2981,6 +2997,12 @@ impl Vm {
+                             self.push_new(instance_val)?;
+                         }
+                     }
++                    // (subnet patch) `new Set(…)`, `new Map(…)`.
++                    Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
++                        let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
++                        let made = construct_collection(is_set, args.first())?;
++                        self.push_new(made)?;
++                    }
+                     Value::Function(closure) => {
+                         // `new` on a plain function: create `this`, copy the
+                         // function's prototype methods onto it (mirrors class
+@@ -3033,11 +3055,7 @@ impl Vm {
+                 }
+             }
+             Instruction::CallSuper(arg_count) => {
+-                let mut args = Vec::with_capacity(arg_count);
+-                for _ in 0..arg_count {
+-                    args.push(self.pop()?);
+-                }
+-                args.reverse();
++                let args = self.pop_args(arg_count)?;
+ 
+                 // Get current `this` value (the instance being constructed)
+                 let this_val = self
+@@ -3076,6 +3094,118 @@ impl Vm {
+         Ok(None)
+     }
+ 
++    /// (subnet patch) Pop a call's `n` arguments, spreading `...xs` among
++    /// them into their items.
++    #[inline(never)]
++    fn pop_args(&mut self, n: usize) -> Result<Vec<Value>> {
++        if n > self.stack.len() {
++            return Err(ZapcodeError::RuntimeError("stack underflow".to_string()));
++        }
++        let args = self.stack.split_off(self.stack.len() - n);
++        if !args.iter().any(|a| matches!(a, Value::Spread(_))) {
++            return Ok(args);
++        }
++        let len = args
++            .iter()
++            .map(|a| match a {
++                Value::Spread(inner) => inner.iterable_len().unwrap_or(1),
++                _ => 1,
++            })
++            .fold(0usize, usize::saturating_add);
++        self.tracker
++            .check_alloc_request(len.saturating_mul(std::mem::size_of::<Value>()), &self.limits)?;
++        let mut out = Vec::with_capacity(len);
++        for a in args {
++            match a {
++                Value::Spread(inner) => match inner.iterable_items() {
++                    Some(items) => out.extend(items),
++                    None => {
++                        return Err(ZapcodeError::TypeError(format!(
++                            "{} is not iterable (cannot spread into arguments)",
++                            inner.to_js_string()
++                        )))
++                    }
++                },
++                a => out.push(a),
++            }
++        }
++        Ok(out)
++    }
++
++    /// (subnet patch) A method of a Set or Map, on the container itself.
++    #[inline(never)]
++    fn call_collection_method(&mut self, m: MapRef, method: &str, args: Vec<Value>) -> Result<Collected> {
++        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
++        let is_set = m.borrow().is_set;
++        Ok(match method {
++            "add" | "set" => {
++                let (k, v) = if is_set { (arg(0), Value::Undefined) } else { (arg(0), arg(1)) };
++                self.admit_inserted(&[k.clone(), v.clone()], "set", 0)?;
++                let old = m.borrow_mut().insert(k, v);
++                drop(old);
++                Collected::Existing(Value::Map(m))
++            }
++            "get" => Collected::Existing(m.borrow().get(&arg(0)).unwrap_or(Value::Undefined)),
++            "has" => Collected::Existing(Value::Bool(m.borrow().has(&arg(0)))),
++            "delete" => {
++                let old = m.borrow_mut().remove(&arg(0));
++                Collected::Existing(Value::Bool(old.is_some()))
++            }
++            "clear" => {
++                let old = m.borrow_mut().clear();
++                drop(old);
++                Collected::Existing(Value::Undefined)
++            }
++            "forEach" => {
++                let callback = arg(0);
++                if self.is_async_callback(&callback) {
++                    return Err(ZapcodeError::RuntimeError(
++                        ".forEach() on a Set or Map does not support async callbacks — use a for-of loop instead"
++                            .to_string(),
++                    ));
++                }
++                let entries: Vec<(Value, Value)> = m.borrow().entries().cloned().collect();
++                for (k, v) in entries {
++                    let v = if is_set { k.clone() } else { v };
++                    self.call_function_internal(&callback, vec![v, k, Value::Map(m.clone())])?;
++                }
++                Collected::Existing(Value::Undefined)
++            }
++            "keys" => Collected::New(Value::array(m.borrow().entries().map(|(k, _)| k.clone()).collect())),
++            "values" => {
++                let items = m.borrow().entries().map(|(k, v)| if is_set { k.clone() } else { v.clone() }).collect();
++                Collected::New(Value::array(items))
++            }
++            "entries" => {
++                let items = m
++                    .borrow()
++                    .entries()
++                    .map(|(k, v)| Value::array(vec![k.clone(), if is_set { k.clone() } else { v.clone() }]))
++                    .collect();
++                Collected::New(Value::array(items))
++            }
++            _ => Collected::Unknown,
++        })
++    }
++
++    /// (subnet patch) `Array.from(xs, f)`: the items, mapped by `f(item, i)`.
++    /// `None`: an async `f` runs as a continuation.
++    #[inline(never)]
++    fn array_from_mapped(&mut self, args: Vec<Value>) -> Result<Option<Value>> {
++        let items = match builtins::call_global_method(
++            "Array",
++            "from",
++            &args[..1],
++            &mut self.stdout,
++            &self.tracker,
++            &self.limits,
++        )? {
++            Some(Value::Array(a)) => a.take(),
++            _ => Vec::new(),
++        };
++        self.execute_array_callback_method(items, "map", vec![args[1].clone()])
++    }
++
+     fn get_property(&self, obj: &Value, name: &str) -> Result<Value> {
+         // Property access on null/undefined throws TypeError (like JS)
+         if matches!(obj, Value::Null | Value::Undefined) {
+@@ -3133,6 +3263,15 @@ impl Vm {
+                 }),
+                 _ => Ok(Value::Undefined),
+             },
++            // (subnet patch) Set and Map.
++            Value::Map(m) => match name {
++                "size" => Ok(Value::Int(m.borrow().len() as i64)),
++                _ if is_collection_method(name, m.borrow().is_set) => Ok(Value::BuiltinMethod {
++                    object_name: Arc::from("__collection__"),
++                    method_name: Arc::from(name),
++                }),
++                _ => Ok(Value::Undefined),
++            },
+             Value::Generator(_) => match name {
+                 "next" | "return" | "throw" => Ok(Value::BuiltinMethod {
+                     object_name: Arc::from("__generator__"),
+@@ -3242,6 +3381,91 @@ fn is_promise_method(name: &str) -> bool {
+     matches!(name, "then" | "catch" | "finally")
+ }
+ 
++/// (subnet patch) What a Set or Map method call gives: a value that exists
++/// already (the container itself, an element), pushed as it is, or a new
++/// one, which is admitted.
++enum Collected {
++    Existing(Value),
++    New(Value),
++    Unknown,
++}
++
++fn is_collection_method(name: &str, is_set: bool) -> bool {
++    match name {
++        "has" | "delete" | "clear" | "forEach" | "keys" | "values" | "entries" => true,
++        "add" => is_set,
++        "get" | "set" => !is_set,
++        _ => false,
++    }
++}
++
++/// (subnet patch) `new Set(iterable)`, `new Map(entries)`.
++fn construct_collection(is_set: bool, source: Option<&Value>) -> Result<Value> {
++    let items = match source {
++        None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
++        Some(v) => v
++            .iterable_items()
++            .ok_or_else(|| ZapcodeError::TypeError(format!("{} is not iterable", v.to_js_string())))?,
++    };
++    let made = Value::new_map(is_set);
++    if let Value::Map(m) = &made {
++        let mut data = m.borrow_mut();
++        for item in items {
++            if is_set {
++                data.insert(item, Value::Undefined);
++                continue;
++            }
++            match &item {
++                Value::Array(pair) => {
++                    data.insert(pair.get(0).unwrap_or(Value::Undefined), pair.get(1).unwrap_or(Value::Undefined));
++                }
++                other => {
++                    return Err(ZapcodeError::TypeError(format!(
++                        "Iterator value {} is not an entry object",
++                        other.to_js_string()
++                    )))
++                }
++            }
++        }
++    }
++    Ok(made)
++}
++
++/// (subnet patch) `x instanceof Set` (`Map`, `Array`, `Object`).
++fn builtin_instanceof(v: &Value, name: &str) -> bool {
++    match (name, v) {
++        ("Set", Value::Map(m)) => m.borrow().is_set,
++        ("Map", Value::Map(m)) => !m.borrow().is_set,
++        ("Array", Value::Array(_)) => true,
++        ("Object", Value::Array(_) | Value::Object(_) | Value::Map(_) | Value::Function(_)) => true,
++        _ => false,
++    }
++}
++
++/// (subnet patch) `{ a, ...rest } = v`: v's own properties but `keys`.
++fn object_rest(v: &Value, keys: &[String]) -> Value {
++    let mut out = IndexMap::new();
++    match v {
++        Value::Object(o) => {
++            for (k, val) in o.borrow().iter() {
++                if !builtins::is_internal_key(k) && !keys.iter().any(|x| x.as_str() == k.as_ref()) {
++                    out.insert(k.clone(), val.clone());
++                }
++            }
++        }
++        Value::Array(a) => {
++            for (i, val) in a.borrow().iter().enumerate() {
++                let k = i.to_string();
++                if !keys.contains(&k) {
++                    out.insert(Arc::from(k.as_str()), val.clone());
++                }
++            }
++        }
++        _ => {}
++    }
++    Value::object(out)
++}
++
+ /// Main entry point: compile and run TypeScript code.
+ pub struct ZapcodeRun {
+     source: String,
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 6c0ca68..a625f42 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -581,3 +581,184 @@ fn null_and_undefined_elements_are_empty_strings() {
+     // A template of one expression is a string too.
+     assert_eq!(text("const n = 12; `${n}`"), "12");
+ }
++
++// ── 0010: block scoping, Set and Map, spread arguments, nested patterns ──
++
++#[test]
++fn let_and_const_are_scoped_to_their_block() {
++    assert_eq!(int("const x = 1; { const x = 2; } x"), 1);
++    assert_eq!(int("let a = 1; if (true) { let a = 2; a += 1; } a"), 1);
++    assert_eq!(text("let s = ''; const v = 'o'; { const v = 'a'; { const v = 'b'; s += v; } s += v; } s + v"), "bao");
++    assert_eq!(int("let n = 10; for (let i = 0; i < 3; i++) { let n = i; } n"), 10);
++    assert_eq!(int("let n = 1; let i = 0; while (i < 2) { const n = 5; i++; } n"), 1);
++    assert_eq!(int("const k = 3; let r = 0; switch (k) { case 3: { const k = 30; r = k; } } r + k"), 33);
++    assert_eq!(int("const k = 3; let r = 0; switch (k) { case 3: const k2 = k * 2; r = k2; break; default: r = -1; } r"), 6);
++    assert_eq!(int("const e = 1; let r = 0; try { const e = 2; throw 3; } catch (e) { const z = e; r = z; } r * 10 + e"), 31);
++    assert_eq!(int("let e = 7; try { let e = 8; } finally { let e = 9; } e"), 7);
++    assert_eq!(int("class A { v() { return 1; } } { class A { v() { return 2; } } } new A().v()"), 1);
++    // Inside functions too, and a closure in a block sees that block's binding.
++    assert_eq!(int("function f() { let x = 1; let g; { let x = 2; g = () => x; } return x * 10 + g(); } f()"), 12);
++    // A name declared only in a block is not seen after it.
++    assert_eq!(text("{ const hidden = 1; } typeof hidden"), "undefined");
++    // `var` is the function's.
++    assert_eq!(int("function f() { { var v = 4; } return v; } f()"), 4);
++    assert_eq!(int("function f() { for (var x of [1, 2]) {} for (const y of [3]) {} return x + (typeof y === 'undefined' ? 10 : 0); } f()"), 12);
++}
++
++#[test]
++fn function_declarations_in_blocks_are_the_functions() {
++    // Hoisted to the top of their block, named in the function's scope.
++    assert_eq!(int("let r; { r = g(); function g() { return 5; } } r + g()"), 10);
++    // And they see the block's bindings.
++    assert_eq!(int("let h; { const k = 6; function f() { return k; } h = f; } h()"), 6);
++}
++
++#[test]
++fn closures_in_loops_keep_their_block_bindings() {
++    let v = eval_ts("const fs = []; for (let i = 0; i < 3; i++) { const j = i * 2; { const k = j + 1; fs.push(() => i * 100 + j * 10 + k); } } fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [1, 123, 245]);
++    let v = eval_ts("const fs = []; let i = 0; while (i < 3) { let j = i; fs.push(() => j); i++; } fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [0, 1, 2]);
++    let v = eval_ts("const fs = []; for (const x of [1, 2]) { if (x) { const y = x * 3; fs.push(() => y); } } fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [3, 6]);
++}
++
++#[test]
++fn a_block_binding_survives_a_suspension() {
++    let (v, calls) = run_ext(
++        "const x = 1; let f; { const x = 2; const y = ext(x); f = () => x + y; } \
++         for (let i = 0; i < 2; i++) { const x = 100 + i; ext(0); f = ((g) => () => g() + x)(f); } [x, f()]",
++    );
++    assert_eq!((ints(&v), calls), (vec![1, 22 + 100 + 101], 3));
++}
++
++#[test]
++fn sets_and_maps() {
++    assert_eq!(int("const s = new Set(); s.add(1).add(2).add(1); s.size"), 2);
++    assert_eq!(ints(&eval_ts("[...new Set([3, 1, 3, 2, 1])]").unwrap()), [3, 1, 2]);
++    assert_eq!(text("const s = new Set(['a', 'b']); [s.has('a'), s.has('z'), s.delete('a'), s.delete('a'), s.size].join()"), "true,false,true,false,1");
++    assert_eq!(int("const s = new Set([1, 2]); s.clear(); s.size"), 0);
++    let v = eval_ts("const m = new Map([['a', 1], ['b', 2]]); m.set('c', 3).set('a', 10); [m.get('a'), m.get('b'), m.get('c'), m.size, m.has('b') ? 1 : 0]").unwrap();
++    assert_eq!(ints(&v), [10, 2, 3, 3, 1]);
++    assert_eq!(text("const m = new Map(); m.set('k', 1); [m.get('nope'), m.delete('k'), m.size].join()"), ",true,0");
++    // Insertion order, kept by a re-set; a deleted and re-added key goes last.
++    assert_eq!(text("const m = new Map([['x', 1], ['y', 2], ['z', 3]]); m.set('x', 9); m.delete('y'); m.set('y', 4); [...m.keys()].join() + '|' + [...m.values()].join()"), "x,z,y|9,3,4");
++    assert_eq!(text("let s = ''; for (const [k, v] of new Map([['a', 1], ['b', 2]])) { s += k + v; } s"), "a1b2");
++    assert_eq!(text("let s = ''; for (const v of new Set(['p', 'q'])) { s += v; } s"), "pq");
++    assert_eq!(text("let s = ''; new Map([['a', 1]]).forEach((v, k, m) => { s += k + v + m.size; }); new Set([7]).forEach((v, k) => { s += v + k; }); s"), "a1114");
++    assert_eq!(text("JSON.stringify([...new Map([['a', 1]]).entries(), ...new Set([2]).entries()])"), "[[\"a\",1],[2,2]]");
++    assert_eq!(ints(&eval_ts("Array.from(new Set([5, 6]))").unwrap()), [5, 6]);
++    assert_eq!(text("JSON.stringify(Array.from(new Map([[1, 'x']])))"), "[[1,\"x\"]]");
++    assert_eq!(text("JSON.stringify(new Set([1])) + JSON.stringify({ m: new Map([['a', 1]]) })"), "{}{\"m\":{}}");
++    assert_eq!(text("const s = new Set(); const m = new Map(); [s instanceof Set, s instanceof Map, m instanceof Map, [] instanceof Array, ({}) instanceof Set].join()"), "true,false,true,true,false");
++    assert_eq!(text("String(new Set()) + typeof new Map()"), "[object Set]object");
++    // A Set from a string, a Map from a Map.
++    assert_eq!(int("new Set('hello').size"), 4);
++    assert_eq!(int("const a = new Map([['k', 1]]); const b = new Map(a); b.set('k', 2); a.get('k') * 10 + b.get('k')"), 12);
++}
++
++#[test]
++fn set_and_map_keys_are_same_value_zero() {
++    assert_eq!(int("const s = new Set([1, 1.0, NaN, NaN, 0, -0, '1']); s.size"), 4);
++    assert_eq!(text("const m = new Map(); m.set(NaN, 'n'); m.set(-0, 'z'); [m.get(NaN), m.get(0), m.has(+0)].join()"), "n,z,true");
++    // Arrays and objects by identity.
++    assert_eq!(text("const a = [1]; const o = {}; const s = new Set([a, [1], o, {}]); [s.size, s.has(a), s.has([1]), s.has(o)].join()"), "4,true,false,true");
++    assert_eq!(int("const k = { id: 1 }; const m = new Map([[k, 5]]); k.id = 2; m.get(k)"), 5);
++    assert_eq!(text("const s = new Set([null, undefined, null, true, false, true]); s.size + ':' + s.has(undefined)"), "4:true");
++}
++
++#[test]
++fn sets_and_maps_are_references() {
++    assert_eq!(int("const s = new Set(); const t = s; t.add(1); function f(x) { x.add(2); } f(s); s.size"), 2);
++    assert_eq!(text("const m = new Map(); const o = { m }; o.m.set('a', 1); [m.get('a'), o.m === m, new Map() === new Map()].join()"), "1,true,false");
++}
++
++#[test]
++fn a_set_and_a_map_survive_a_suspension_with_their_sharing() {
++    let (v, calls) = run_ext(
++        "const arr = [1]; const s = new Set([arr, 'x']); const m = new Map([[arr, s], ['self', null]]); m.set('self', m); \
++         const o = { s, m }; const k = ext(2); s.add(k); \
++         [s.size, m.get(arr) === s ? 1 : 0, o.s === s ? 1 : 0, s.has(arr) ? 1 : 0, m.has(arr) ? 1 : 0, m.get('self') === m ? 1 : 0, s.has(20) ? 1 : 0, s instanceof Set ? 1 : 0]",
++    );
++    assert_eq!((ints(&v), calls), (vec![3, 1, 1, 1, 1, 1, 1, 1], 1));
++    // Iteration order and NaN keys come back too.
++    let (v, _) = run_ext("const m = new Map([['b', 1], [NaN, 2], ['a', 3]]); ext(1); [...m.values(), m.get(NaN)]");
++    assert_eq!(ints(&v), [1, 2, 3, 2]);
++}
++
++#[test]
++fn a_set_containing_itself_does_not_hang() {
++    assert_eq!(text("const s = new Set(); s.add(s); s.add(1); String(s) + s.size + s.has(s)"), "[object Set]2true");
++    let (_, out) = zapcode_core::vm::eval_ts_with_output("const s = new Set(); s.add(s); const m = new Map(); m.set(m, m); console.log(s, m, [s]); 0").unwrap();
++    assert_eq!(out, "[object Set] [object Map] [object Set]\n");
++    assert_eq!(text("const s = new Set(); s.add(s); JSON.stringify([s])"), "[{}]");
++    // Accounting and depth walks see it once.
++    let limits = ResourceLimits { memory_limit_bytes: 4 * 1024 * 1024, ..ResourceLimits::default() };
++    let v = run_small("const s = new Set(); s.add(s); const m = new Map(); m.set(m, s); s.add(m); for (let i = 0; i < 2000; i++) { const t = new Set([s, m]); t.add(t); } s.size", limits).unwrap();
++    assert_eq!(v, Value::Int(2));
++    // Handed to the host: an error, not a hang.
++    let e = eval_ts("const s = new Set(); s.add(s); s").unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::NestingLimitExceeded(_)), "{e}");
++    // Rust's Debug stops at it too.
++    let v = eval_ts("const s = new Set(); s.add(1); [s]").unwrap();
++    assert!(format!("{v:?}").contains("Set{Int(1)}"), "{v:?}");
++}
++
++#[test]
++fn a_set_counts_towards_the_memory_limit() {
++    let limits = ResourceLimits { memory_limit_bytes: 2 * 1024 * 1024, ..ResourceLimits::default() };
++    let e = run_small("const s = new Set(); for (let i = 0; i < 20; i++) { s.add('x'.repeat(500000) + i); } s.size", limits).unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_)), "{e}");
++    // A big set is built in linear time (adding does not re-measure it).
++    let limits = ResourceLimits { memory_limit_bytes: 256 * 1024 * 1024, ..roomy() };
++    assert_eq!(run_small("const s = new Set(); for (let i = 0; i < 100000; i++) { s.add(i); } s.size", limits).unwrap(), Value::Int(100000));
++}
++
++#[test]
++fn spread_in_call_arguments() {
++    assert_eq!(int("function f(a, b, c) { return a * 100 + b * 10 + c; } const xs = [1, 2, 3]; f(...xs)"), 123);
++    assert_eq!(text("const xs = [4, 9, 2]; `${Math.max(...xs)},${Math.min(...xs)},${Math.max(1, ...xs, 20)}`"), "9,2,20");
++    assert_eq!(ints(&eval_ts("const xs = [1]; const ys = [2, 3]; xs.push(...ys); xs.push(...[]); xs").unwrap()), [1, 2, 3]);
++    assert_eq!(text("function f(a, b, c, d) { return [a, b, c, d].join(''); } const xs = [2, 3]; f(1, ...xs, 4)"), "1234");
++    assert_eq!(int("class P { constructor(x, y) { this.s = x + y; } } const args = [3, 4]; new P(...args).s"), 7);
++    assert_eq!(int("function f(...r) { return r.length; } f(...new Set([1, 2, 2]), ...'ab')"), 4);
++    assert_eq!(int("class A { constructor(a, b) { this.v = a * b; } } class B extends A { constructor(...xs) { super(...xs); } } new B(6, 7).v"), 42);
++    assert_eq!(text("const o = { f(a, b) { return a + b; } }; o.f(...['x', 'y'])"), "xy");
++    let e = eval_ts("function f() {} f(...5)").unwrap_err().to_string();
++    assert!(e.contains("not iterable"), "{e}");
++    // Into an external call, and across its suspension.
++    let (v, calls) = run_ext("const xs = [4]; const r = ext(...xs); [r, Math.max(...xs, ext(...[1])) | 0]");
++    assert_eq!((ints(&v), calls), (vec![40, 10], 2));
++}
++
++#[test]
++fn nested_object_patterns_and_object_rest() {
++    assert_eq!(int("const o = { a: { b: 2 }, c: [3] }; const { a: { b }, c: [d] } = o; b * 10 + d"), 23);
++    assert_eq!(text("const { a, ...rest } = { a: 1, b: 2, c: 3 }; a + JSON.stringify(rest)"), "1{\"b\":2,\"c\":3}");
++    assert_eq!(text("const { x: { y = 5, ...more } = {}, z = 'z' } = { x: { w: 1 } }; y + JSON.stringify(more) + z"), "5{\"w\":1}z");
++    // Parameters, for-of heads, defaults.
++    assert_eq!(int("function f({ p: { q }, r: [s = 4] = [] }) { return q * 10 + s; } f({ p: { q: 3 } })"), 34);
++    assert_eq!(text("const f = ({ id, ...others }) => id + Object.keys(others).join(''); f({ id: 'i', j: 1, k: 2 })"), "ijk");
++    assert_eq!(text("let s = ''; for (const { n, m: { v } } of [{ n: 'a', m: { v: 1 } }, { n: 'b', m: { v: 2 } }]) { s += n + v; } s"), "a1b2");
++    assert_eq!(text("let s = ''; for (const [k, { x, ...r }] of Object.entries({ p: { x: 1, y: 2 } })) { s += k + x + JSON.stringify(r); } s"), "p1{\"y\":2}");
++    assert_eq!(int("const [a = 1, [b = 2] = []] = []; a * 10 + b"), 12);
++    // A rest of an instance leaves the VM's own keys out.
++    assert_eq!(text("class K { constructor() { this.a = 1; this.b = 2; } } const { a, ...r } = new K(); JSON.stringify(r)"), "{\"b\":2}");
++}
++
++#[test]
++fn object_from_entries() {
++    assert_eq!(text("JSON.stringify(Object.fromEntries([['a', 1], ['b', [2]]]))"), "{\"a\":1,\"b\":[2]}");
++    assert_eq!(text("JSON.stringify(Object.fromEntries(new Map([['x', 1], [2, 'y']])))"), "{\"x\":1,\"2\":\"y\"}");
++    assert_eq!(text("const o = { a: 1, b: 2 }; JSON.stringify(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v * 10])))"), "{\"a\":10,\"b\":20}");
++}
++
++#[test]
++fn array_from_maps() {
++    assert_eq!(ints(&eval_ts("Array.from([1, 2, 3], (x, i) => x * 10 + i)").unwrap()), [10, 21, 32]);
++    assert_eq!(ints(&eval_ts("Array.from(new Set([1, 2]), x => x * 2)").unwrap()), [2, 4]);
++    assert_eq!(text("Array.from('ab', c => c + c).join()"), "aa,bb");
++    assert_eq!(ints(&eval_ts("Array.from({ length: 3 }, (_, i) => i * 2)").unwrap()), [0, 2, 4]);
++    let e = eval_ts("Array.from({ length: 1e12 })").unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_) | zapcode_core::ZapcodeError::AllocationLimitExceeded), "{e}");
++}

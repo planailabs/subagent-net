@@ -749,48 +749,50 @@ impl<'a> AstLowerer<'a> {
             ast::BindingPattern::BindingIdentifier(id) => {
                 Ok(AssignTarget::Ident(id.name.to_string()))
             }
-            ast::BindingPattern::ObjectPattern(obj) => {
-                let mut fields = Vec::new();
-                for prop in &obj.properties {
-                    let key = property_key_to_string(&prop.key);
-                    let alias = binding_alias(&prop.value, &key);
-                    let default = match &prop.value {
-                        ast::BindingPattern::AssignmentPattern(assign) => {
-                            Some(self.lower_expr(&assign.right)?)
-                        }
-                        _ => None,
-                    };
-                    fields.push(DestructureField {
-                        key,
-                        alias,
-                        default,
-                    });
-                }
-                Ok(AssignTarget::ObjectDestructure(fields))
-            }
-            ast::BindingPattern::ArrayPattern(arr) => {
-                let mut elements = Vec::new();
-                for elem in &arr.elements {
-                    match elem {
-                        Some(pat) => elements.push(Some(self.lower_binding_pattern(pat)?)),
-                        None => elements.push(None),
-                    }
-                }
-                // (subnet patch) `[a, ...rest]`.
-                if let Some(rest) = &arr.rest {
-                    match &rest.argument {
-                        ast::BindingPattern::BindingIdentifier(id) => {
-                            elements.push(Some(AssignTarget::Rest(id.name.to_string())))
-                        }
-                        _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
-                    }
-                }
-                Ok(AssignTarget::ArrayDestructure(elements))
-            }
+            // (subnet patch) Patterns nest, take defaults and rests, as
+            // parameters' do.
             ast::BindingPattern::AssignmentPattern(assign) => {
                 self.lower_binding_pattern(&assign.left)
             }
+            other => Ok(AssignTarget::Pattern(self.lower_binding_pattern_to_param(other)?)),
         }
+    }
+
+    /// (subnet patch) An object pattern's properties: each binds a name or
+    /// is destructured further, with its default; `...rest` last.
+    fn lower_object_fields(&mut self, obj: &ast::ObjectPattern<'_>) -> Result<Vec<DestructureField>> {
+        let mut fields = Vec::new();
+        for prop in &obj.properties {
+            if prop.computed {
+                return Err(self.unsupported(prop.span, "computed keys in destructuring patterns are not supported"));
+            }
+            let key = property_key_to_string(&prop.key);
+            let (target, default) = match &prop.value {
+                ast::BindingPattern::AssignmentPattern(assign) => (&assign.left, Some(self.lower_expr(&assign.right)?)),
+                other => (other, None),
+            };
+            let (alias, pattern) = match target {
+                ast::BindingPattern::BindingIdentifier(id) => {
+                    let name = id.name.to_string();
+                    ((name != key).then_some(name), None)
+                }
+                other => (None, Some(Box::new(self.lower_binding_pattern_to_param(other)?))),
+            };
+            fields.push(DestructureField { key, alias, default, pattern, rest: false });
+        }
+        if let Some(rest) = &obj.rest {
+            match &rest.argument {
+                ast::BindingPattern::BindingIdentifier(id) => fields.push(DestructureField {
+                    key: id.name.to_string(),
+                    alias: None,
+                    default: None,
+                    pattern: None,
+                    rest: true,
+                }),
+                _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
+            }
+        }
+        Ok(fields)
     }
 
     fn lower_binding_pattern_to_param(
@@ -801,20 +803,7 @@ impl<'a> AstLowerer<'a> {
             ast::BindingPattern::BindingIdentifier(id) => {
                 Ok(ParamPattern::Ident(id.name.to_string()))
             }
-            ast::BindingPattern::ObjectPattern(obj) => {
-                let mut fields = Vec::new();
-                for prop in &obj.properties {
-                    let key = property_key_to_string(&prop.key);
-                    let alias = binding_alias(&prop.value, &key);
-                    // (subnet patch) `{ b = 9 }`: its default.
-                    let default = match &prop.value {
-                        ast::BindingPattern::AssignmentPattern(assign) => Some(self.lower_expr(&assign.right)?),
-                        _ => None,
-                    };
-                    fields.push(DestructureField { key, alias, default });
-                }
-                Ok(ParamPattern::ObjectDestructure(fields))
-            }
+            ast::BindingPattern::ObjectPattern(obj) => Ok(ParamPattern::ObjectDestructure(self.lower_object_fields(obj)?)),
             ast::BindingPattern::ArrayPattern(arr) => {
                 let mut elems = Vec::new();
                 for elem in &arr.elements {
@@ -899,6 +888,7 @@ impl<'a> AstLowerer<'a> {
 
     fn lower_for_of(&mut self, for_of: &ast::ForOfStatement<'_>) -> Result<Statement> {
         let span = self.span(for_of.span);
+        let is_var = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Var);
         let binding = match &for_of.left {
             ast::ForStatementLeft::VariableDeclaration(decl) => {
                 if let Some(declarator) = decl.declarations.first() {
@@ -924,6 +914,7 @@ impl<'a> AstLowerer<'a> {
             iterable,
             body,
             span,
+            is_var,
         })
     }
 
@@ -1680,19 +1671,4 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
         ast::AssignmentOperator::LogicalAnd => AssignOp::AndAssign,
         ast::AssignmentOperator::LogicalOr => AssignOp::OrAssign,
     }
-}
-
-/// (subnet patch) The name a destructured property binds, when it isn't the
-/// key: `{ k: v }` and `{ k: v = 1 }` bind `v`.
-fn binding_alias(value: &ast::BindingPattern<'_>, key: &str) -> Option<String> {
-    let id = match value {
-        ast::BindingPattern::BindingIdentifier(id) => id,
-        ast::BindingPattern::AssignmentPattern(assign) => match &assign.left {
-            ast::BindingPattern::BindingIdentifier(id) => id,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let name = id.name.to_string();
-    (name != key).then_some(name)
 }

@@ -62,6 +62,13 @@ pub struct DestructureField {
     pub key: String,
     pub alias: Option<String>,
     pub default: Option<Expr>,
+    /// (subnet patch) A pattern the property is destructured into, in place
+    /// of a name: `{ a: { b }, c: [d] }`.
+    #[serde(default)]
+    pub pattern: Option<Box<ParamPattern>>,
+    /// (subnet patch) `...rest` (named by `key`): the properties not taken.
+    #[serde(default)]
+    pub rest: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +102,10 @@ pub enum Statement {
         iterable: Expr,
         body: Vec<Statement>,
         span: Span,
+        /// (subnet patch) `for (var x of …)`: the binding is the function's,
+        /// not the loop's.
+        #[serde(default)]
+        is_var: bool,
     },
     For {
         init: Option<Box<Statement>>,
@@ -186,6 +197,8 @@ pub enum AssignTarget {
     ArrayDestructure(Vec<Option<AssignTarget>>),
     /// (subnet patch) `...rest`, last in an array pattern.
     Rest(String),
+    /// (subnet patch) Any other pattern: nested, with defaults and rests.
+    Pattern(ParamPattern),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

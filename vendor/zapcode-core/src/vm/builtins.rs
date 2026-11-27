@@ -18,7 +18,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         m.insert(Arc::from(BUILTIN_KEY), Value::String(Arc::from(name)));
         m
     };
-    for name in ["console", "JSON", "Object", "Array", "Promise"] {
+    for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
         globals.insert(name.to_string(), Value::object(builtin(name)));
     }
 
@@ -323,6 +323,8 @@ fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -
             }
         }
         Value::String(s) => out.push_str(&json_quote(s)),
+        // (subnet patch) A Set or Map has no own enumerable properties.
+        Value::Map(_) => out.push_str("{}"),
         Value::Array(arr) => {
             enter_json(arr.addr(), active)?;
             out.push('[');
@@ -1181,6 +1183,31 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Ok(Some(Value::Object(target)))
         }
+        // (subnet patch) From an iterable of `[key, value]` pairs (an array
+        // of them, or a Map).
+        "fromEntries" => {
+            let items = args.first().and_then(Value::iterable_items).ok_or_else(|| {
+                ZapcodeError::TypeError("Object.fromEntries needs an iterable of [key, value] pairs".to_string())
+            })?;
+            let mut map = IndexMap::new();
+            for item in items {
+                let (k, v) = match &item {
+                    Value::Array(pair) => (pair.get(0).unwrap_or(Value::Undefined), pair.get(1).unwrap_or(Value::Undefined)),
+                    other => {
+                        return Err(ZapcodeError::TypeError(format!(
+                            "Iterator value {} is not an entry object",
+                            other.to_js_string()
+                        )))
+                    }
+                };
+                let key: Arc<str> = match k {
+                    Value::String(s) => s,
+                    other => Arc::from(other.to_js_string().as_str()),
+                };
+                map.insert(key, v);
+            }
+            Ok(Some(Value::object(map)))
+        }
         "freeze" | "seal" => {
             // No-op in sandbox — return object as-is
             Ok(args.first().cloned())
@@ -1204,6 +1231,16 @@ fn call_array_static_method(
             let val = args.first().unwrap_or(&Value::Undefined);
             match val {
                 Value::Array(arr) => Ok(Some(Value::array(arr.to_vec()))),
+                // (subnet patch) A Set's values, a Map's [key, value] pairs.
+                Value::Map(m) => Ok(Some(Value::array(m.borrow().items()))),
+                // (subnet patch) An array-like: `Array.from({ length: n }, f)`.
+                Value::Object(o) if matches!(o.get("length"), Some(Value::Int(_) | Value::Float(_))) => {
+                    let n = o.get("length").map(|v| v.to_number()).unwrap_or(0.0);
+                    let n = if n.is_finite() && n > 0.0 { n as usize } else { 0 };
+                    tracker.check_alloc_request(n.saturating_mul(std::mem::size_of::<Value>()), limits)?;
+                    let items = (0..n).map(|i| o.get(i.to_string().as_str()).unwrap_or(Value::Undefined)).collect();
+                    Ok(Some(Value::array(items)))
+                }
                 Value::String(s) => {
                     // As `split`: size the element Vec before building it.
                     let chars = s.chars().count();

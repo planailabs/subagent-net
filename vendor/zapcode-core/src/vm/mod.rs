@@ -11,7 +11,7 @@ use crate::sandbox::{
 };
 use crate::snapshot::ZapcodeSnapshot;
 use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
-use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
+use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, MapRef, ObjectRef, SuspendedFrame, Value};
 
 mod builtins;
 
@@ -247,7 +247,7 @@ impl Vm {
 
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
-        &["console", "JSON", "Object", "Array", "Math", "Promise"];
+        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map"];
 
     /// Restore a VM from snapshot state and continue execution.
     /// Builtins are re-registered after restoring user globals.
@@ -1871,11 +1871,7 @@ impl Vm {
                 let flattened_len = popped
                     .iter()
                     .map(|v| match v {
-                        Value::Spread(inner) => match inner.as_ref() {
-                            Value::Array(items) => items.len(),
-                            Value::String(s) => s.chars().count(),
-                            _ => 1,
-                        },
+                        Value::Spread(inner) => inner.iterable_len().unwrap_or(1),
                         _ => 1,
                     })
                     .fold(0usize, usize::saturating_add);
@@ -1891,16 +1887,16 @@ impl Vm {
                         Value::Spread(inner) => match *inner {
                             // A copy: the new array shares the elements, not the source.
                             Value::Array(items) => arr.extend(items.to_vec()),
-                            Value::String(s) => arr.extend(
-                                s.chars()
-                                    .map(|c| Value::String(Arc::from(c.to_string().as_str()))),
-                            ),
-                            other => {
-                                return Err(ZapcodeError::TypeError(format!(
-                                    "{} is not iterable (cannot spread into array)",
-                                    other.type_name()
-                                )));
-                            }
+                            // (subnet patch) Strings, Sets and Maps.
+                            other => match other.iterable_items() {
+                                Some(items) => arr.extend(items),
+                                None => {
+                                    return Err(ZapcodeError::TypeError(format!(
+                                        "{} is not iterable (cannot spread into array)",
+                                        other.type_name()
+                                    )));
+                                }
+                            },
                         },
                         other => arr.push(other),
                     }
@@ -2158,6 +2154,11 @@ impl Vm {
                             false
                         }
                     }
+                    // (subnet patch) `instanceof Set`, `Map`, `Array`, `Object`.
+                    (_, Value::Object(_)) => match builtins::builtin_name(&right) {
+                        Some(name) => builtin_instanceof(&left, &name),
+                        None => false,
+                    },
                     _ => false,
                 };
                 self.push(Value::Bool(result))?;
@@ -2204,11 +2205,7 @@ impl Vm {
                 self.push_new(Value::Function(closure))?;
             }
             Instruction::Call(arg_count) => {
-                let mut args = Vec::with_capacity(arg_count);
-                for _ in 0..arg_count {
-                    args.push(self.pop()?);
-                }
-                args.reverse();
+                let args = self.pop_args(arg_count)?;
 
                 let callee = self.pop()?;
                 match callee {
@@ -2370,6 +2367,25 @@ impl Vm {
                                     None
                                 }
                             }
+                            // (subnet patch) Set and Map methods.
+                            "__collection__" => match receiver {
+                                Some(Value::Map(m)) => match self.call_collection_method(m, &method_name, args)? {
+                                    Collected::Existing(v) => {
+                                        self.push(v)?;
+                                        return Ok(None);
+                                    }
+                                    Collected::New(v) => Some(v),
+                                    Collected::Unknown => None,
+                                },
+                                _ => None,
+                            },
+                            // (subnet patch) `Array.from(xs, f)` maps.
+                            "Array" if method_name.as_ref() == "from" && matches!(args.get(1), Some(Value::Function(_))) => {
+                                match self.array_from_mapped(args)? {
+                                    Some(v) => Some(v),
+                                    None => return Ok(None),
+                                }
+                            }
                             "__promise__" => {
                                 if let Some(promise) = receiver {
                                     self.execute_promise_method(promise, &method_name, args)?
@@ -2453,11 +2469,7 @@ impl Vm {
                 if !self.external_functions.contains(&name) {
                     return Err(ZapcodeError::UnknownExternalFunction(name));
                 }
-                let mut args = Vec::with_capacity(arg_count);
-                for _ in 0..arg_count {
-                    args.push(self.pop()?);
-                }
-                args.reverse();
+                let args = self.pop_args(arg_count)?;
                 // Suspend execution
                 let snapshot = ZapcodeSnapshot::capture(self)?;
                 return Ok(Some(VmState::Suspended {
@@ -2467,11 +2479,7 @@ impl Vm {
                 }));
             }
             Instruction::CallBuiltin(name, arg_count) => {
-                let mut args = Vec::with_capacity(arg_count);
-                for _ in 0..arg_count {
-                    args.push(self.pop()?);
-                }
-                args.reverse();
+                let args = self.pop_args(arg_count)?;
                 match builtins::call_global_function(&name, &args) {
                     Some(val) => self.push_new(val)?,
                     None => {
@@ -2529,6 +2537,13 @@ impl Vm {
                             .map(|c| Value::String(Arc::from(c.to_string().as_str())))
                             .collect();
                         let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
+                        self.push_new(iter_obj)?;
+                    }
+                    // (subnet patch) A Set's values, a Map's [key, value]
+                    // pairs, as they are when the loop starts.
+                    Value::Map(m) => {
+                        let items = m.borrow().items();
+                        let iter_obj = Value::array(vec![Value::array(items), Value::Int(0)]);
                         self.push_new(iter_obj)?;
                     }
                     Value::Generator(gen_obj) => {
@@ -2794,6 +2809,11 @@ impl Vm {
             }
 
             Instruction::Nop => {}
+            Instruction::ObjectRest(keys) => {
+                let obj = self.pop()?;
+                let rest = object_rest(&obj, &keys);
+                self.push_new(rest)?;
+            }
 
             // Generators
             Instruction::CreateGenerator(_func_idx) => {
@@ -2914,11 +2934,7 @@ impl Vm {
             }
 
             Instruction::Construct(arg_count) => {
-                let mut args = Vec::with_capacity(arg_count);
-                for _ in 0..arg_count {
-                    args.push(self.pop()?);
-                }
-                args.reverse();
+                let args = self.pop_args(arg_count)?;
 
                 let callee = self.pop()?;
 
@@ -2981,6 +2997,12 @@ impl Vm {
                             self.push_new(instance_val)?;
                         }
                     }
+                    // (subnet patch) `new Set(…)`, `new Map(…)`.
+                    Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
+                        let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
+                        let made = construct_collection(is_set, args.first())?;
+                        self.push_new(made)?;
+                    }
                     Value::Function(closure) => {
                         // `new` on a plain function: create `this`, copy the
                         // function's prototype methods onto it (mirrors class
@@ -3033,11 +3055,7 @@ impl Vm {
                 }
             }
             Instruction::CallSuper(arg_count) => {
-                let mut args = Vec::with_capacity(arg_count);
-                for _ in 0..arg_count {
-                    args.push(self.pop()?);
-                }
-                args.reverse();
+                let args = self.pop_args(arg_count)?;
 
                 // Get current `this` value (the instance being constructed)
                 let this_val = self
@@ -3074,6 +3092,118 @@ impl Vm {
         }
 
         Ok(None)
+    }
+
+    /// (subnet patch) Pop a call's `n` arguments, spreading `...xs` among
+    /// them into their items.
+    #[inline(never)]
+    fn pop_args(&mut self, n: usize) -> Result<Vec<Value>> {
+        if n > self.stack.len() {
+            return Err(ZapcodeError::RuntimeError("stack underflow".to_string()));
+        }
+        let args = self.stack.split_off(self.stack.len() - n);
+        if !args.iter().any(|a| matches!(a, Value::Spread(_))) {
+            return Ok(args);
+        }
+        let len = args
+            .iter()
+            .map(|a| match a {
+                Value::Spread(inner) => inner.iterable_len().unwrap_or(1),
+                _ => 1,
+            })
+            .fold(0usize, usize::saturating_add);
+        self.tracker
+            .check_alloc_request(len.saturating_mul(std::mem::size_of::<Value>()), &self.limits)?;
+        let mut out = Vec::with_capacity(len);
+        for a in args {
+            match a {
+                Value::Spread(inner) => match inner.iterable_items() {
+                    Some(items) => out.extend(items),
+                    None => {
+                        return Err(ZapcodeError::TypeError(format!(
+                            "{} is not iterable (cannot spread into arguments)",
+                            inner.to_js_string()
+                        )))
+                    }
+                },
+                a => out.push(a),
+            }
+        }
+        Ok(out)
+    }
+
+    /// (subnet patch) A method of a Set or Map, on the container itself.
+    #[inline(never)]
+    fn call_collection_method(&mut self, m: MapRef, method: &str, args: Vec<Value>) -> Result<Collected> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let is_set = m.borrow().is_set;
+        Ok(match method {
+            "add" | "set" => {
+                let (k, v) = if is_set { (arg(0), Value::Undefined) } else { (arg(0), arg(1)) };
+                self.admit_inserted(&[k.clone(), v.clone()], "set", 0)?;
+                let old = m.borrow_mut().insert(k, v);
+                drop(old);
+                Collected::Existing(Value::Map(m))
+            }
+            "get" => Collected::Existing(m.borrow().get(&arg(0)).unwrap_or(Value::Undefined)),
+            "has" => Collected::Existing(Value::Bool(m.borrow().has(&arg(0)))),
+            "delete" => {
+                let old = m.borrow_mut().remove(&arg(0));
+                Collected::Existing(Value::Bool(old.is_some()))
+            }
+            "clear" => {
+                let old = m.borrow_mut().clear();
+                drop(old);
+                Collected::Existing(Value::Undefined)
+            }
+            "forEach" => {
+                let callback = arg(0);
+                if self.is_async_callback(&callback) {
+                    return Err(ZapcodeError::RuntimeError(
+                        ".forEach() on a Set or Map does not support async callbacks — use a for-of loop instead"
+                            .to_string(),
+                    ));
+                }
+                let entries: Vec<(Value, Value)> = m.borrow().entries().cloned().collect();
+                for (k, v) in entries {
+                    let v = if is_set { k.clone() } else { v };
+                    self.call_function_internal(&callback, vec![v, k, Value::Map(m.clone())])?;
+                }
+                Collected::Existing(Value::Undefined)
+            }
+            "keys" => Collected::New(Value::array(m.borrow().entries().map(|(k, _)| k.clone()).collect())),
+            "values" => {
+                let items = m.borrow().entries().map(|(k, v)| if is_set { k.clone() } else { v.clone() }).collect();
+                Collected::New(Value::array(items))
+            }
+            "entries" => {
+                let items = m
+                    .borrow()
+                    .entries()
+                    .map(|(k, v)| Value::array(vec![k.clone(), if is_set { k.clone() } else { v.clone() }]))
+                    .collect();
+                Collected::New(Value::array(items))
+            }
+            _ => Collected::Unknown,
+        })
+    }
+
+    /// (subnet patch) `Array.from(xs, f)`: the items, mapped by `f(item, i)`.
+    /// `None`: an async `f` runs as a continuation.
+    #[inline(never)]
+    fn array_from_mapped(&mut self, args: Vec<Value>) -> Result<Option<Value>> {
+        let items = match builtins::call_global_method(
+            "Array",
+            "from",
+            &args[..1],
+            &mut self.stdout,
+            &self.tracker,
+            &self.limits,
+        )? {
+            Some(Value::Array(a)) => a.take(),
+            _ => Vec::new(),
+        };
+        self.execute_array_callback_method(items, "map", vec![args[1].clone()])
     }
 
     fn get_property(&self, obj: &Value, name: &str) -> Result<Value> {
@@ -3129,6 +3259,15 @@ impl Vm {
                 "length" => Ok(Value::Int(s.chars().count() as i64)),
                 _ if is_string_method(name) => Ok(Value::BuiltinMethod {
                     object_name: Arc::from("__string__"),
+                    method_name: Arc::from(name),
+                }),
+                _ => Ok(Value::Undefined),
+            },
+            // (subnet patch) Set and Map.
+            Value::Map(m) => match name {
+                "size" => Ok(Value::Int(m.borrow().len() as i64)),
+                _ if is_collection_method(name, m.borrow().is_set) => Ok(Value::BuiltinMethod {
+                    object_name: Arc::from("__collection__"),
                     method_name: Arc::from(name),
                 }),
                 _ => Ok(Value::Undefined),
@@ -3240,6 +3379,91 @@ fn is_string_method(name: &str) -> bool {
 
 fn is_promise_method(name: &str) -> bool {
     matches!(name, "then" | "catch" | "finally")
+}
+
+/// (subnet patch) What a Set or Map method call gives: a value that exists
+/// already (the container itself, an element), pushed as it is, or a new
+/// one, which is admitted.
+enum Collected {
+    Existing(Value),
+    New(Value),
+    Unknown,
+}
+
+fn is_collection_method(name: &str, is_set: bool) -> bool {
+    match name {
+        "has" | "delete" | "clear" | "forEach" | "keys" | "values" | "entries" => true,
+        "add" => is_set,
+        "get" | "set" => !is_set,
+        _ => false,
+    }
+}
+
+/// (subnet patch) `new Set(iterable)`, `new Map(entries)`.
+fn construct_collection(is_set: bool, source: Option<&Value>) -> Result<Value> {
+    let items = match source {
+        None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+        Some(v) => v
+            .iterable_items()
+            .ok_or_else(|| ZapcodeError::TypeError(format!("{} is not iterable", v.to_js_string())))?,
+    };
+    let made = Value::new_map(is_set);
+    if let Value::Map(m) = &made {
+        let mut data = m.borrow_mut();
+        for item in items {
+            if is_set {
+                data.insert(item, Value::Undefined);
+                continue;
+            }
+            match &item {
+                Value::Array(pair) => {
+                    data.insert(pair.get(0).unwrap_or(Value::Undefined), pair.get(1).unwrap_or(Value::Undefined));
+                }
+                other => {
+                    return Err(ZapcodeError::TypeError(format!(
+                        "Iterator value {} is not an entry object",
+                        other.to_js_string()
+                    )))
+                }
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// (subnet patch) `x instanceof Set` (`Map`, `Array`, `Object`).
+fn builtin_instanceof(v: &Value, name: &str) -> bool {
+    match (name, v) {
+        ("Set", Value::Map(m)) => m.borrow().is_set,
+        ("Map", Value::Map(m)) => !m.borrow().is_set,
+        ("Array", Value::Array(_)) => true,
+        ("Object", Value::Array(_) | Value::Object(_) | Value::Map(_) | Value::Function(_)) => true,
+        _ => false,
+    }
+}
+
+/// (subnet patch) `{ a, ...rest } = v`: v's own properties but `keys`.
+fn object_rest(v: &Value, keys: &[String]) -> Value {
+    let mut out = IndexMap::new();
+    match v {
+        Value::Object(o) => {
+            for (k, val) in o.borrow().iter() {
+                if !builtins::is_internal_key(k) && !keys.iter().any(|x| x.as_str() == k.as_ref()) {
+                    out.insert(k.clone(), val.clone());
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (i, val) in a.borrow().iter().enumerate() {
+                let k = i.to_string();
+                if !keys.contains(&k) {
+                    out.insert(Arc::from(k.as_str()), val.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    Value::object(out)
 }
 
 /// Main entry point: compile and run TypeScript code.
