@@ -1758,8 +1758,22 @@ fn is_ancestor(st: &State, anc: AgentId, mut id: AgentId) -> bool {
 /// or removed): `upgrade` moves it onto the current one.
 fn outdated(c: &subnet_cluster::Cluster, spec: &Spec) -> bool {
     let name = spec.ty.split('@').next().unwrap_or_default();
-    let servers_changed = spec.mixture.as_ref().and_then(|m| c.mixtures.get(m)).is_some_and(|m| m.mcp.len() != spec.mcp.len() || m.mcp.iter().any(|s| !spec.mcp.contains_key(s)));
-    c.agent_id(name).is_some_and(|now| now != spec.ty) || servers_changed || spec.mcp.iter().any(|(m, id)| c.mcp_id(m).is_some_and(|now| &now != id))
+    let mixture = spec.mixture.as_ref().and_then(|m| c.mixtures.get(m));
+    // `scripting` is built in: not one of the spec's servers.
+    let servers = |m: &subnet_cluster::MixtureDef| m.mcp.iter().filter(|s| *s != subnet_core::scripting::MCP).cloned().collect::<Vec<_>>();
+    let servers_changed = mixture.is_some_and(|m| {
+        let s = servers(m);
+        s.len() != spec.mcp.len() || s.iter().any(|s| !spec.mcp.contains_key(s))
+    });
+    // Scripting listed or not, and its limits, as the mixture has them now.
+    let scripts = |m: &subnet_cluster::MixtureDef| m.mcp.iter().any(|s| s == subnet_core::scripting::MCP);
+    let scripting_changed = mixture.is_some_and(|m| {
+        let lists = scripts(m);
+        let has = spec.tools.iter().any(|t| t.name == subnet_core::scripting::RUN);
+        let limits = (lists || spec.script.is_some()).then(|| m.scripting.clone().unwrap_or_default());
+        lists != has || limits != spec.scripting
+    });
+    c.agent_id(name).is_some_and(|now| now != spec.ty) || servers_changed || scripting_changed || spec.mcp.iter().any(|(m, id)| c.mcp_id(m).is_some_and(|now| &now != id))
 }
 
 fn summary(st: &State, c: &subnet_cluster::Cluster, id: AgentId, r: &AgentRec) -> AgentSummary {

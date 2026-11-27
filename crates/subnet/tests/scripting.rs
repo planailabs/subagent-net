@@ -136,3 +136,15 @@ hook "guard" {
     n.spawn("worker", "list").await;
     assert_eq!(n.mail().await["content"], "[denied by hook guard: not for worker]");
 }
+
+#[tokio::test]
+async fn new_scripting_limits_make_a_mixtures_agents_outdated() {
+    let n = Net::new(&cluster("")).await;
+    n.node("s").await;
+    n.llm.say(CODER, &["hi"]);
+    let id = n.spawn("coder", "hi").await;
+    n.mail().await;
+    assert_eq!(n.t(id).await["outdated"], Value::Null, "listing scripting isn't a change");
+    n.apply(&cluster("").replace("  mcp = [\"scripting\"]\n", "  mcp = [\"scripting\"]\n  scripting {\n    max_calls = 7\n  }\n")).await;
+    assert_eq!(n.t(id).await["outdated"], true);
+}

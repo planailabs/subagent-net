@@ -75,10 +75,12 @@ impl Run {
 /// budgets 12 levels, a few MB in an unoptimised build).
 const SEGMENT_STACK: usize = 16 * 1024 * 1024;
 
-/// Runs one segment of a run (until its next call) on a thread of its own.
-fn segment(f: impl FnOnce() + Send + 'static) {
+/// Runs one segment of a run (until its next call) on a thread of its own;
+/// without one, the run's call fails (`propose` gets its error).
+fn segment(call_id: &str, propose: impl Fn(Vec<Event>) + Send + Clone + 'static, f: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name("script".into()).stack_size(SEGMENT_STACK).spawn(f) {
-        tracing::error!(error = %e, "no thread for a script run");
+        tracing::error!(%call_id, error = %e, "no thread for a script run");
+        propose(vec![Event::ToolResult { call_id: call_id.into(), content: format!("error: no thread to run the script on: {e}"), is_error: true, usage: None }]);
     }
 }
 
@@ -130,11 +132,12 @@ fn step_events(call_id: &str, n: usize, step: Step) -> Vec<Event> {
 impl Live {
     /// Starts a run (again, after a crash: nothing ran that a script could
     /// have changed before its first call). Its code goes to the blob store.
-    pub fn start(self: &Arc<Self>, run: Run, propose: impl FnOnce(Vec<Event>) + Send + 'static, blob: impl FnOnce(ToHub) + Send + 'static) {
+    pub fn start(self: &Arc<Self>, run: Run, propose: impl Fn(Vec<Event>) + Send + Clone + 'static, blob: impl FnOnce(ToHub) + Send + 'static) {
         let hash = crate::hub::blobs::hash(run.code.as_bytes());
         blob(ToHub::Blob { hash: hash.clone(), mime: "text/plain".into(), base64: crate::hub::blobs::encode_b64(run.code.as_bytes()) });
         let live = self.clone();
-        segment(move || {
+        let (id, fail) = (run.call_id.clone(), propose.clone());
+        segment(&id, fail, move || {
             let (step, waiting) = subnet_script::start(&run.source(), &run.limits);
             let mut events = vec![Event::ScriptStarted { call_id: run.call_id.clone(), code: format!("blob:{hash}"), engine: ENGINE.into() }];
             live.keep(&run.call_id, 0, waiting);
@@ -145,10 +148,11 @@ impl Live {
 
     /// Goes on with a run: its newest suspension is answered (or it has
     /// none yet, after a crash).
-    pub fn resume(self: &Arc<Self>, run: Run, propose: impl FnOnce(Vec<Event>) + Send + 'static) {
+    pub fn resume(self: &Arc<Self>, run: Run, propose: impl Fn(Vec<Event>) + Send + Clone + 'static) {
         let held = self.0.lock().unwrap().remove(&run.call_id);
         let live = self.clone();
-        segment(move || {
+        let (id, fail) = (run.call_id.clone(), propose.clone());
+        segment(&id, fail, move || {
             let (call_id, n) = (run.call_id.clone(), run.journal.len());
             let mut events = vec![];
             let (step, waiting) = match (held, run.journal.last()) {

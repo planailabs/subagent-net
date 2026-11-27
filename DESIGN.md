@@ -470,7 +470,7 @@ mixture "coder" {
 }
 ```
 
-Its tools are eager (never behind `load_tools`). `scripting` and its block are part of the mixture's identity.
+Its tools are eager (never behind `load_tools`). Listing `scripting` or not, and its limits, are part of what an agent was made with: changing them makes the mixture's agents outdated (`upgrade` moves them onto the new limits).
 
 | tool | answered by | does |
 |---|---|---|
