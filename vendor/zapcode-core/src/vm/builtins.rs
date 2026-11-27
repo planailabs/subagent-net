@@ -5,25 +5,24 @@ use indexmap::IndexMap;
 
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::{ResourceLimits, ResourceTracker, MAX_STRING_BYTES, MAX_VALUE_DEPTH};
-use crate::value::Value;
+use crate::value::{ObjectData, ObjectKind, ObjectRef, Value};
 
 /// Register built-in global objects and functions.
 pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // Register known globals as objects whose methods the VM intercepts.
-    // (subnet patch) Each carries its name under `BUILTIN_KEY`: that, not
-    // the name it was loaded by, is what makes `x.m` a built-in method, so
-    // a script's own `console` (or a `Math` passed around) is what it is.
-    let builtin = |name: &str| {
-        let mut m = IndexMap::new();
-        m.insert(Arc::from(BUILTIN_KEY), Value::String(Arc::from(name)));
-        m
+    // (subnet patch) Each is marked as the built-in it is (outside its
+    // properties): that, not the name it was loaded by, is what makes `x.m`
+    // a built-in method, so a script's own `console` (or a `Math` passed
+    // around) is what it is.
+    let builtin = |name: &str, props: IndexMap<Arc<str>, Value>| {
+        Value::Object(ObjectRef::new(ObjectData::with_kind(props, ObjectKind::Builtin(Arc::from(name)))))
     };
     for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
-        globals.insert(name.to_string(), Value::object(builtin(name)));
+        globals.insert(name.to_string(), builtin(name, IndexMap::new()));
     }
 
     // Math gets its constants as real properties
-    let mut math = builtin("Math");
+    let mut math = IndexMap::new();
     math.insert(Arc::from("PI"), Value::Float(std::f64::consts::PI));
     math.insert(Arc::from("E"), Value::Float(std::f64::consts::E));
     math.insert(Arc::from("LN2"), Value::Float(std::f64::consts::LN_2));
@@ -35,17 +34,14 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         Arc::from("SQRT1_2"),
         Value::Float(1.0 / std::f64::consts::SQRT_2),
     );
-    globals.insert("Math".to_string(), Value::object(math));
+    globals.insert("Math".to_string(), builtin("Math", math));
 }
-
-/// (subnet patch) The key a built-in global object keeps its name under.
-pub(crate) const BUILTIN_KEY: &str = "__builtin__";
 
 /// (subnet patch) The name of the built-in global `v` is, if it is one.
 pub(crate) fn builtin_name(v: &Value) -> Option<Arc<str>> {
     match v {
-        Value::Object(o) => match o.get(BUILTIN_KEY) {
-            Some(Value::String(n)) => Some(n),
+        Value::Object(o) => match o.borrow().kind() {
+            ObjectKind::Builtin(n) => Some(n.clone()),
             _ => None,
         },
         _ => None,
@@ -251,7 +247,9 @@ fn call_json_method(
     match method {
         "stringify" => {
             let val = args.first().unwrap_or(&Value::Undefined);
-            let json = value_to_json(val, tracker, limits)?;
+            let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
+            let json = stringify(val, cap, &mut |o| Ok(o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect()))?;
+            tracker.check_alloc_request(json.len(), limits)?;
             Ok(Some(Value::String(Arc::from(json.as_str()))))
         }
         "parse" => {
@@ -270,24 +268,9 @@ fn call_json_method(
     }
 }
 
-/// (subnet patch) Keys the VM keeps on objects for itself: never listed,
-/// never serialised.
-pub(crate) fn is_internal_key(k: &str) -> bool {
-    matches!(
-        k,
-        BUILTIN_KEY | PROTO_KEY | FN_KEY | "__class_name__" | "__constructor__" | "__prototype__" | "__super__"
-    )
-}
-
-/// (subnet patch) Where an object's prototype is kept: an instance's is its
-/// class's (or constructor function's) `prototype`, a class's prototype's is
-/// its parent's, a class's is its parent class. A property an object lacks
-/// is looked up along that chain.
-pub(crate) const PROTO_KEY: &str = "__proto__";
-
-/// (subnet patch) On an instance of a function that has no `prototype`
-/// object: the function's id, for `instanceof`.
-pub(crate) const FN_KEY: &str = "__fn__";
+/// (subnet patch) An object's own enumerable properties, in order, as
+/// `JSON.stringify` writes them (the VM's version runs getters).
+pub(crate) type Entries<'a> = dyn FnMut(&ObjectRef) -> Result<Vec<(Arc<str>, Value)>> + 'a;
 
 /// A JSON string literal, escaped as JSON requires (control characters too).
 fn json_quote(s: &str) -> String {
@@ -319,7 +302,7 @@ fn json_quote(s: &str) -> String {
 /// out. A circular structure is a TypeError, as in JavaScript; nesting past
 /// `MAX_VALUE_DEPTH` is refused; and output is capped as it is written (a
 /// shared DAG expands exponentially).
-fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -> Result<bool> {
+fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize, entries: &mut Entries<'_>) -> Result<bool> {
     if out.len() > cap {
         return Err(ZapcodeError::AllocationLimitExceeded);
     }
@@ -345,7 +328,7 @@ fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -
                 if i > 0 {
                     out.push(',');
                 }
-                if !json_of(v, out, active, cap)? {
+                if !json_of(v, out, active, cap, entries)? {
                     out.push_str("null");
                 }
             }
@@ -356,14 +339,14 @@ fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -
             enter_json(map.addr(), active)?;
             out.push('{');
             let mut first = true;
-            for (k, v) in map.to_map().iter().filter(|(k, _)| !is_internal_key(k)) {
+            for (k, v) in entries(map)? {
                 let mark = out.len();
                 if !first {
                     out.push(',');
                 }
-                out.push_str(&json_quote(k));
+                out.push_str(&json_quote(&k));
                 out.push(':');
-                if json_of(v, out, active, cap)? {
+                if json_of(&v, out, active, cap, entries)? {
                     first = false;
                 } else {
                     out.truncate(mark);
@@ -387,16 +370,15 @@ fn enter_json(addr: usize, active: &mut Vec<usize>) -> Result<()> {
     Ok(())
 }
 
-fn value_to_json(val: &Value, tracker: &ResourceTracker, limits: &ResourceLimits) -> Result<String> {
-    let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
+/// `JSON.stringify(val)`, at most `cap` bytes, objects listed by `entries`.
+pub(crate) fn stringify(val: &Value, cap: usize, entries: &mut Entries<'_>) -> Result<String> {
     let mut out = String::new();
-    if !json_of(val, &mut out, &mut Vec::new(), cap)? {
+    if !json_of(val, &mut out, &mut Vec::new(), cap, entries)? {
         return Ok("undefined".to_string());
     }
     if out.len() > cap {
         return Err(ZapcodeError::AllocationLimitExceeded);
     }
-    tracker.check_alloc_request(out.len(), limits)?;
     Ok(out)
 }
 
@@ -1150,54 +1132,14 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             let obj = args.first().unwrap_or(&Value::Undefined);
             match obj {
                 Value::Object(map) => {
-                    let keys: Vec<Value> = map.borrow().keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
+                    let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
                     Ok(Some(Value::array(keys)))
                 }
                 _ => Ok(Some(Value::array(Vec::new()))),
             }
         }
-        "values" => {
-            let obj = args.first().unwrap_or(&Value::Undefined);
-            match obj {
-                Value::Object(map) => {
-                    let values: Vec<Value> = map.borrow().iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
-                    Ok(Some(Value::array(values)))
-                }
-                _ => Ok(Some(Value::array(Vec::new()))),
-            }
-        }
-        "entries" => {
-            let obj = args.first().unwrap_or(&Value::Undefined);
-            match obj {
-                Value::Object(map) => {
-                    let entries: Vec<Value> = map
-                        .borrow()
-                        .iter()
-                        .filter(|(k, _)| !is_internal_key(k))
-                        .map(|(k, v)| Value::array(vec![Value::String(k.clone()), v.clone()]))
-                        .collect();
-                    Ok(Some(Value::array(entries)))
-                }
-                _ => Ok(Some(Value::array(Vec::new()))),
-            }
-        }
-        "assign" => {
-            // (subnet patch) Into the target itself, which is returned.
-            let target = match args.first() {
-                Some(Value::Object(map)) => map.clone(),
-                _ => IndexMap::new().into(),
-            };
-            for src in args.iter().skip(1) {
-                if let Value::Object(map) = src {
-                    for (k, v) in map.to_map() {
-                        if !is_internal_key(&k) {
-                            target.insert(k, v);
-                        }
-                    }
-                }
-            }
-            Ok(Some(Value::Object(target)))
-        }
+        // (subnet patch) `values`, `entries` and `assign` are the VM's: they
+        // run getters.
         // (subnet patch) From an iterable of `[key, value]` pairs (an array
         // of them, or a Map).
         "fromEntries" => {
@@ -1288,18 +1230,16 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
                 return Ok(Some(val));
             }
             let mut obj = IndexMap::new();
-            obj.insert(Arc::from("__promise__"), Value::Bool(true));
             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
             obj.insert(Arc::from("value"), val);
-            Ok(Some(Value::object(obj)))
+            Ok(Some(promise(obj)))
         }
         "reject" => {
             let reason = args.first().cloned().unwrap_or(Value::Undefined);
             let mut obj = IndexMap::new();
-            obj.insert(Arc::from("__promise__"), Value::Bool(true));
             obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
             obj.insert(Arc::from("reason"), reason);
-            Ok(Some(Value::object(obj)))
+            Ok(Some(promise(obj)))
         }
         "all" => {
             // Basic Promise.all: takes an array of resolved promises and returns
@@ -1325,21 +1265,29 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
                 }
             }
             let mut obj = IndexMap::new();
-            obj.insert(Arc::from("__promise__"), Value::Bool(true));
             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
             obj.insert(Arc::from("value"), Value::array(results));
-            Ok(Some(Value::object(obj)))
+            Ok(Some(promise(obj)))
         }
         _ => Ok(None),
     }
 }
 
-/// Check if a value is a promise object (has __promise__: true).
+/// (subnet patch) A promise the VM made: marked as one outside its
+/// properties (so no data can pass for one), which are not enumerable.
+fn promise(props: IndexMap<Arc<str>, Value>) -> Value {
+    let mut data = ObjectData::with_kind(props, ObjectKind::Promise);
+    for k in ["status", "value", "reason"] {
+        data.hide(Arc::from(k));
+    }
+    Value::Object(ObjectRef::new(data))
+}
+
+/// Check if a value is a promise object (subnet patch: one the VM made).
 pub fn is_promise(val: &Value) -> bool {
-    if let Value::Object(map) = val {
-        matches!(map.get("__promise__"), Some(Value::Bool(true)))
-    } else {
-        false
+    match val {
+        Value::Object(map) => matches!(map.borrow().kind(), ObjectKind::Promise),
+        _ => false,
     }
 }
 
@@ -1350,10 +1298,9 @@ pub fn make_resolved_promise(val: Value) -> Value {
         return val;
     }
     let mut obj = IndexMap::new();
-    obj.insert(Arc::from("__promise__"), Value::Bool(true));
     obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
     obj.insert(Arc::from("value"), val);
-    Value::object(obj)
+    promise(obj)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────

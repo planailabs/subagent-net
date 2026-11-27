@@ -1038,22 +1038,37 @@ impl Compiler {
                 self.emit(Instruction::CreateArray(count));
             }
             Expr::Object(props) => {
-                let mut count = 0;
+                let mut tags = Vec::with_capacity(props.len());
                 for prop in props {
                     match prop.kind {
                         PropKind::Spread => {
                             self.compile_expr(&prop.value)?;
                             self.emit(Instruction::Spread);
-                            count += 1;
+                            tags.push(PropTag::Spread);
                         }
-                        _ => {
-                            self.emit(Instruction::Push(Constant::String(prop.key.clone())));
+                        kind => {
+                            // (subnet patch) A computed key is evaluated.
+                            match &prop.key_expr {
+                                Some(k) => self.compile_expr(k)?,
+                                None => {
+                                    self.emit(Instruction::Push(Constant::String(prop.key.clone())));
+                                }
+                            }
                             self.compile_expr(&prop.value)?;
-                            count += 1;
+                            tags.push(match kind {
+                                PropKind::Get => PropTag::Get,
+                                PropKind::Set => PropTag::Set,
+                                _ => PropTag::Init,
+                            });
                         }
                     }
                 }
-                self.emit(Instruction::CreateObject(count));
+                // (subnet patch) With getters or setters, say which entries are.
+                if tags.iter().any(|t| matches!(t, PropTag::Get | PropTag::Set)) {
+                    self.emit(Instruction::CreateObjectWith(tags));
+                } else {
+                    self.emit(Instruction::CreateObject(tags.len()));
+                }
             }
             Expr::Spread(expr) => {
                 self.compile_expr(expr)?;
@@ -1249,6 +1264,14 @@ impl Compiler {
                     }
                 }
             }
+            // (subnet patch) `super.x`: from the home object's prototype.
+            Expr::Member { object, property, .. } if is_super(object) => {
+                self.emit(Instruction::GetSuper(Some(property.clone())));
+            }
+            Expr::ComputedMember { object, property, .. } if is_super(object) => {
+                self.compile_expr(property)?;
+                self.emit(Instruction::GetSuper(None));
+            }
             Expr::Member {
                 object,
                 property,
@@ -1256,7 +1279,8 @@ impl Compiler {
             } => {
                 self.compile_expr(object)?;
                 if *optional {
-                    self.emit(Instruction::Dup);
+                    // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
+                    // which left the object under the property's value.
                     let skip = self.emit(Instruction::JumpIfNullish(0));
                     self.emit(Instruction::GetProperty(property.clone()));
                     let end = self.emit(Instruction::Jump(0));
@@ -1277,7 +1301,8 @@ impl Compiler {
             } => {
                 self.compile_expr(object)?;
                 if *optional {
-                    self.emit(Instruction::Dup);
+                    // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
+                    // which left the object under the property's value.
                     let skip = self.emit(Instruction::JumpIfNullish(0));
                     self.compile_expr(property)?;
                     self.emit(Instruction::GetIndex);
@@ -1293,7 +1318,7 @@ impl Compiler {
                     self.emit(Instruction::GetIndex);
                 }
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, optional } => {
                 // Check if this is a super() call
                 if let Expr::Ident(name) = callee.as_ref() {
                     if name == "super" {
@@ -1327,10 +1352,30 @@ impl Compiler {
                         return Ok(());
                     }
                 }
-                self.compile_expr(callee)?;
                 // A method call: its receiver waits on a stack of its own while
                 // the arguments run (they may resolve methods themselves).
                 let method = matches!(callee.as_ref(), Expr::Member { .. } | Expr::ComputedMember { .. });
+                // (subnet patch) `o?.m()`, `o?.[k]()`: when `o` is nullish
+                // the call is skipped (and so are its arguments); `f?.()`
+                // likewise when `f` is.
+                let mut skips = Vec::new();
+                match callee.as_ref() {
+                    Expr::Member { object, property, optional: true } if !is_super(object) => {
+                        self.compile_expr(object)?;
+                        skips.push(self.emit(Instruction::JumpIfNullish(0)));
+                        self.emit(Instruction::GetProperty(property.clone()));
+                    }
+                    Expr::ComputedMember { object, property, optional: true } if !is_super(object) => {
+                        self.compile_expr(object)?;
+                        skips.push(self.emit(Instruction::JumpIfNullish(0)));
+                        self.compile_expr(property)?;
+                        self.emit(Instruction::GetIndex);
+                    }
+                    _ => self.compile_expr(callee)?,
+                }
+                if *optional {
+                    skips.push(self.emit(Instruction::JumpIfNullish(0)));
+                }
                 if method {
                     self.emit(Instruction::SaveReceiver);
                 }
@@ -1339,8 +1384,24 @@ impl Compiler {
                 }
                 if method {
                     self.emit(Instruction::RestoreReceiver);
+                } else {
+                    // (subnet patch) A plain call has no `this`, whatever
+                    // property was read last (`const f = o.m; f()`).
+                    self.emit(Instruction::ClearReceiver);
                 }
                 self.emit(Instruction::Call(args.len()));
+                if !skips.is_empty() {
+                    let end = self.emit(Instruction::Jump(0));
+                    let nullish = self.current_offset();
+                    for j in skips {
+                        self.patch_jump(j, nullish);
+                    }
+                    // The nullish value (`JumpIfNullish` peeks) becomes `undefined`.
+                    self.emit(Instruction::Pop);
+                    self.emit(Instruction::Push(Constant::Undefined));
+                    let after = self.current_offset();
+                    self.patch_jump(end, after);
+                }
             }
             Expr::New { callee, args } => {
                 self.compile_expr(callee)?;
@@ -1450,15 +1511,17 @@ impl Compiler {
             n_methods: methods.len(),
             n_statics: static_methods.len(),
             has_super: super_class.is_some(),
+            method_kinds: methods.iter().map(|m| m.kind).collect(),
+            static_kinds: static_methods.iter().map(|m| m.kind).collect(),
         });
 
         Ok(())
     }
 
     /// (subnet patch) Store a member assignment's object back where it came
-    /// from. Arrays and objects are references, so this only matters for
-    /// functions (value-typed); an object that came from anywhere else
-    /// (`f().x = 1`) has already been changed in place.
+    /// from. Arrays, objects and (0015) functions are references, so this
+    /// stores the same reference back; an object that came from anywhere
+    /// else (`f().x = 1`) has already been changed in place.
     fn compile_store_parent(&mut self, object: &Expr) -> Result<()> {
         match object {
             Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. } => self.compile_store(object),
@@ -1502,6 +1565,11 @@ impl Compiler {
         }
         Ok(())
     }
+}
+
+/// (subnet patch) `super`, as the object of a member expression.
+fn is_super(e: &Expr) -> bool {
+    matches!(e, Expr::Ident(n) if n == "super")
 }
 
 /// (subnet patch) The names `stmt` puts in the scope of the function (or

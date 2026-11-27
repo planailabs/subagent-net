@@ -163,6 +163,18 @@ pub enum Statement {
 pub struct ClassMethod {
     pub name: String,
     pub func: FunctionDef,
+    /// (subnet patch) A method, a getter or a setter.
+    #[serde(default)]
+    pub kind: MethodKind,
+}
+
+/// (subnet patch) What a class member (or an object literal's accessor) is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MethodKind {
+    #[default]
+    Method,
+    Get,
+    Set,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +329,9 @@ pub struct ObjProperty {
     pub key: String,
     pub value: Expr,
     pub computed: bool,
+    /// (subnet patch) A computed key's expression (`{ [k]: v }`).
+    #[serde(default)]
+    pub key_expr: Option<Box<Expr>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

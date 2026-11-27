@@ -1,0 +1,3198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subnet <subnet@localhost>
+Date: Fri, 27 Nov 2026 21:05:11 +0100
+Subject: [PATCH 15/15] the prototype off the key space; super calls, computed
+ receivers, function identity, accessors
+
+An object's prototype was a hidden `__proto__` key, and the VM kept its
+other links the same way (`__builtin__`, `__fn__`, a class's
+`__class_name__`, `__constructor__`, `__prototype__`, `__super__`, a
+promise's `__promise__`). So data could pass for them: a tool's result
+parsed with `JSON.parse('{"__proto__": {...}}')` became the object's
+prototype and the key vanished from `Object.keys`, and an awaited object
+with `"__promise__": true` was unwrapped as a promise. An object now holds
+its properties and, outside them, its prototype, its non-enumerable keys,
+its accessors and what it is (plain, a built-in, a class with its
+constructor, prototype and parent, a promise). Every string key,
+`__proto__` included, is an ordinary own property, however it is written:
+parsed, in a literal (quoted or not), computed or assigned. Prototypes are
+made only by classes and `new`. Snapshots write the prototype as a
+reference, so it stays shared; the walks of values step into it (and the
+other links) only to measure live memory, and the collector and the drop
+see it like any other value.
+
+`super.method(...)` and `super.x` in a class's methods and constructor
+read from the parent's prototype with the current `this`; in a static,
+from the parent class. Each method knows the object it was defined on
+(an arrow takes the one of where it was made), as JavaScript's home
+object.
+
+`x[k]()`, `x["m"](1)`, `o[k].m()` and `arr[0].f()` call the method on its
+object, as `x.m()` does; `x?.m()` and `x?.[k]()` too, and a nullish base
+skips the call and its arguments. A plain call has no `this`: `const f =
+o.m; f()` got `o` from the last property read. An optional member read
+(`o?.a`) left `o` on the stack under its value.
+
+Functions are references, like arrays and objects: `===` is identity
+(`a.m === a.m` through the shared prototype, two closures of the same code
+differ), `Set`/`Map` keys and `includes`/`indexOf` compare them by
+identity, their properties are seen through every alias, and a function's
+`prototype` is made once and kept. Snapshots number them as they number
+other containers, so sharing and identity survive a resume.
+
+Getters and setters in classes (static too) and object literals: a read
+runs the getter with the object as `this` (a read of a property runs it
+as a call, so it may suspend), an assignment runs the setter, a getter
+alone makes the property read-only, and they are inherited along the
+prototype chain. A class's accessors and methods are not enumerable, nor
+are its statics, so `Object.keys`, `JSON.stringify`, spread and
+`Object.assign` list an instance's fields and a class's assigned fields
+only; an object literal's accessors are its own enumerable properties,
+listed and written out with their getters run. Computed keys in object
+literals are evaluated; they were the text `<computed>`.
+---
+ .../zapcode-core/src/compiler/instruction.rs  |   37 +-
+ crates/zapcode-core/src/compiler/mod.rs       |   94 +-
+ crates/zapcode-core/src/parser/ir.rs          |   15 +
+ crates/zapcode-core/src/parser/mod.rs         |   59 +-
+ crates/zapcode-core/src/value.rs              |  392 ++++-
+ crates/zapcode-core/src/vm/builtins.rs        |  147 +-
+ crates/zapcode-core/src/vm/mod.rs             | 1283 ++++++++++-------
+ crates/zapcode-core/tests/async_await.rs      |    3 +-
+ crates/zapcode-core/tests/subnet_patches.rs   |  182 ++-
+ 9 files changed, 1514 insertions(+), 698 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index d996f50..a2eead0 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -1,5 +1,7 @@
+ use serde::{Deserialize, Serialize};
+ 
++pub use crate::parser::ir::MethodKind;
++
+ /// Bytecode instructions for the Zapcode VM.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub enum Instruction {
+@@ -118,12 +120,17 @@ pub enum Instruction {
+     // Classes
+     /// Create a class: pops constructor closure (or undefined), then n_methods method closures
+     /// with method names, then n_static static closures with names, then optional super class.
+-    /// Pushes the class object (an Object with __constructor__, __prototype__, __class_name__).
++    /// Pushes the class object (subnet patch: an object whose constructor,
++    /// prototype and parent are kept outside its properties).
++    /// (subnet patch) `method_kinds`/`static_kinds`: what each method (in
++    /// source order) is: a method, a getter or a setter.
+     CreateClass {
+         name: String,
+         n_methods: usize,
+         n_statics: usize,
+         has_super: bool,
++        method_kinds: Vec<MethodKind>,
++        static_kinds: Vec<MethodKind>,
+     },
+     /// Construct: pops class object + args, creates instance, calls constructor, pushes instance.
+     Construct(usize),
+@@ -131,8 +138,8 @@ pub enum Instruction {
+     LoadThis,
+     /// Store a value as the current `this` (used for this.prop = val).
+     StoreThis,
+-    /// Call super constructor with n args. Pops args, looks up __super__.__constructor__,
+-    /// calls it with current `this`.
++    /// Call super constructor with n args. Pops args, finds the running
++    /// constructor's class's parent's constructor, calls it with current `this`.
+     CallSuper(usize),
+ 
+     // Generators
+@@ -152,6 +159,30 @@ pub enum Instruction {
+     /// (subnet patch) `{ a, ...rest }`: pops an object, pushes a copy of its
+     /// own properties without these keys.
+     ObjectRest(Vec<String>),
++
++    /// (subnet patch) `super.name` (`None`: `super[key]`, the key popped):
++    /// the property of the running method's home object's prototype, read
++    /// with the current `this` (which a method found there is called on).
++    GetSuper(Option<String>),
++    /// (subnet patch) Forget the last receiver: a call that is not a method
++    /// call has no `this`.
++    ClearReceiver,
++    /// (subnet patch) As `CreateObject`, with what each entry is (in source
++    /// order): an object literal with getters or setters.
++    CreateObjectWith(Vec<PropTag>),
++}
++
++/// (subnet patch) An entry of `CreateObjectWith`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub enum PropTag {
++    /// A key and a value.
++    Init,
++    /// A key and a getter.
++    Get,
++    /// A key and a setter.
++    Set,
++    /// A `Value::Spread` of a source.
++    Spread,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index ecdb9ef..23c576e 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -1038,22 +1038,37 @@ impl Compiler {
+                 self.emit(Instruction::CreateArray(count));
+             }
+             Expr::Object(props) => {
+-                let mut count = 0;
++                let mut tags = Vec::with_capacity(props.len());
+                 for prop in props {
+                     match prop.kind {
+                         PropKind::Spread => {
+                             self.compile_expr(&prop.value)?;
+                             self.emit(Instruction::Spread);
+-                            count += 1;
++                            tags.push(PropTag::Spread);
+                         }
+-                        _ => {
+-                            self.emit(Instruction::Push(Constant::String(prop.key.clone())));
++                        kind => {
++                            // (subnet patch) A computed key is evaluated.
++                            match &prop.key_expr {
++                                Some(k) => self.compile_expr(k)?,
++                                None => {
++                                    self.emit(Instruction::Push(Constant::String(prop.key.clone())));
++                                }
++                            }
+                             self.compile_expr(&prop.value)?;
+-                            count += 1;
++                            tags.push(match kind {
++                                PropKind::Get => PropTag::Get,
++                                PropKind::Set => PropTag::Set,
++                                _ => PropTag::Init,
++                            });
+                         }
+                     }
+                 }
+-                self.emit(Instruction::CreateObject(count));
++                // (subnet patch) With getters or setters, say which entries are.
++                if tags.iter().any(|t| matches!(t, PropTag::Get | PropTag::Set)) {
++                    self.emit(Instruction::CreateObjectWith(tags));
++                } else {
++                    self.emit(Instruction::CreateObject(tags.len()));
++                }
+             }
+             Expr::Spread(expr) => {
+                 self.compile_expr(expr)?;
+@@ -1249,6 +1264,14 @@ impl Compiler {
+                     }
+                 }
+             }
++            // (subnet patch) `super.x`: from the home object's prototype.
++            Expr::Member { object, property, .. } if is_super(object) => {
++                self.emit(Instruction::GetSuper(Some(property.clone())));
++            }
++            Expr::ComputedMember { object, property, .. } if is_super(object) => {
++                self.compile_expr(property)?;
++                self.emit(Instruction::GetSuper(None));
++            }
+             Expr::Member {
+                 object,
+                 property,
+@@ -1256,7 +1279,8 @@ impl Compiler {
+             } => {
+                 self.compile_expr(object)?;
+                 if *optional {
+-                    self.emit(Instruction::Dup);
++                    // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
++                    // which left the object under the property's value.
+                     let skip = self.emit(Instruction::JumpIfNullish(0));
+                     self.emit(Instruction::GetProperty(property.clone()));
+                     let end = self.emit(Instruction::Jump(0));
+@@ -1277,7 +1301,8 @@ impl Compiler {
+             } => {
+                 self.compile_expr(object)?;
+                 if *optional {
+-                    self.emit(Instruction::Dup);
++                    // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
++                    // which left the object under the property's value.
+                     let skip = self.emit(Instruction::JumpIfNullish(0));
+                     self.compile_expr(property)?;
+                     self.emit(Instruction::GetIndex);
+@@ -1293,7 +1318,7 @@ impl Compiler {
+                     self.emit(Instruction::GetIndex);
+                 }
+             }
+-            Expr::Call { callee, args, .. } => {
++            Expr::Call { callee, args, optional } => {
+                 // Check if this is a super() call
+                 if let Expr::Ident(name) = callee.as_ref() {
+                     if name == "super" {
+@@ -1327,10 +1352,30 @@ impl Compiler {
+                         return Ok(());
+                     }
+                 }
+-                self.compile_expr(callee)?;
+                 // A method call: its receiver waits on a stack of its own while
+                 // the arguments run (they may resolve methods themselves).
+                 let method = matches!(callee.as_ref(), Expr::Member { .. } | Expr::ComputedMember { .. });
++                // (subnet patch) `o?.m()`, `o?.[k]()`: when `o` is nullish
++                // the call is skipped (and so are its arguments); `f?.()`
++                // likewise when `f` is.
++                let mut skips = Vec::new();
++                match callee.as_ref() {
++                    Expr::Member { object, property, optional: true } if !is_super(object) => {
++                        self.compile_expr(object)?;
++                        skips.push(self.emit(Instruction::JumpIfNullish(0)));
++                        self.emit(Instruction::GetProperty(property.clone()));
++                    }
++                    Expr::ComputedMember { object, property, optional: true } if !is_super(object) => {
++                        self.compile_expr(object)?;
++                        skips.push(self.emit(Instruction::JumpIfNullish(0)));
++                        self.compile_expr(property)?;
++                        self.emit(Instruction::GetIndex);
++                    }
++                    _ => self.compile_expr(callee)?,
++                }
++                if *optional {
++                    skips.push(self.emit(Instruction::JumpIfNullish(0)));
++                }
+                 if method {
+                     self.emit(Instruction::SaveReceiver);
+                 }
+@@ -1339,8 +1384,24 @@ impl Compiler {
+                 }
+                 if method {
+                     self.emit(Instruction::RestoreReceiver);
++                } else {
++                    // (subnet patch) A plain call has no `this`, whatever
++                    // property was read last (`const f = o.m; f()`).
++                    self.emit(Instruction::ClearReceiver);
+                 }
+                 self.emit(Instruction::Call(args.len()));
++                if !skips.is_empty() {
++                    let end = self.emit(Instruction::Jump(0));
++                    let nullish = self.current_offset();
++                    for j in skips {
++                        self.patch_jump(j, nullish);
++                    }
++                    // The nullish value (`JumpIfNullish` peeks) becomes `undefined`.
++                    self.emit(Instruction::Pop);
++                    self.emit(Instruction::Push(Constant::Undefined));
++                    let after = self.current_offset();
++                    self.patch_jump(end, after);
++                }
+             }
+             Expr::New { callee, args } => {
+                 self.compile_expr(callee)?;
+@@ -1450,15 +1511,17 @@ impl Compiler {
+             n_methods: methods.len(),
+             n_statics: static_methods.len(),
+             has_super: super_class.is_some(),
++            method_kinds: methods.iter().map(|m| m.kind).collect(),
++            static_kinds: static_methods.iter().map(|m| m.kind).collect(),
+         });
+ 
+         Ok(())
+     }
+ 
+     /// (subnet patch) Store a member assignment's object back where it came
+-    /// from. Arrays and objects are references, so this only matters for
+-    /// functions (value-typed); an object that came from anywhere else
+-    /// (`f().x = 1`) has already been changed in place.
++    /// from. Arrays, objects and (0015) functions are references, so this
++    /// stores the same reference back; an object that came from anywhere
++    /// else (`f().x = 1`) has already been changed in place.
+     fn compile_store_parent(&mut self, object: &Expr) -> Result<()> {
+         match object {
+             Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. } => self.compile_store(object),
+@@ -1504,6 +1567,11 @@ impl Compiler {
+     }
+ }
+ 
++/// (subnet patch) `super`, as the object of a member expression.
++fn is_super(e: &Expr) -> bool {
++    matches!(e, Expr::Ident(n) if n == "super")
++}
++
+ /// (subnet patch) The names `stmt` puts in the scope of the function (or
+ /// program) it is in, not looking inside the functions it makes: at the top
+ /// (`top`) every declaration; in blocks, `var`s and function declarations
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index a623891..ffe460c 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -163,6 +163,18 @@ pub enum Statement {
+ pub struct ClassMethod {
+     pub name: String,
+     pub func: FunctionDef,
++    /// (subnet patch) A method, a getter or a setter.
++    #[serde(default)]
++    pub kind: MethodKind,
++}
++
++/// (subnet patch) What a class member (or an object literal's accessor) is.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub enum MethodKind {
++    #[default]
++    Method,
++    Get,
++    Set,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -317,6 +329,9 @@ pub struct ObjProperty {
+     pub key: String,
+     pub value: Expr,
+     pub computed: bool,
++    /// (subnet patch) A computed key's expression (`{ [k]: v }`).
++    #[serde(default)]
++    pub key_expr: Option<Box<Expr>>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index f9c9f47..bb50dfd 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -1097,31 +1097,24 @@ impl<'a> AstLowerer<'a> {
+                         ast::MethodDefinitionKind::Constructor => {
+                             constructor = Some(Box::new(func_def));
+                         }
+-                        ast::MethodDefinitionKind::Method => {
++                        // (subnet patch) Getters and setters are accessors.
++                        kind @ (ast::MethodDefinitionKind::Method
++                        | ast::MethodDefinitionKind::Get
++                        | ast::MethodDefinitionKind::Set) => {
++                            let kind = match kind {
++                                ast::MethodDefinitionKind::Get => MethodKind::Get,
++                                ast::MethodDefinitionKind::Set => MethodKind::Set,
++                                _ => MethodKind::Method,
++                            };
++                            let m = ClassMethod {
++                                name: method_name,
++                                func: func_def,
++                                kind,
++                            };
+                             if method.r#static {
+-                                static_methods.push(ClassMethod {
+-                                    name: method_name,
+-                                    func: func_def,
+-                                });
+-                            } else {
+-                                methods.push(ClassMethod {
+-                                    name: method_name,
+-                                    func: func_def,
+-                                });
+-                            }
+-                        }
+-                        ast::MethodDefinitionKind::Get | ast::MethodDefinitionKind::Set => {
+-                            // Getters/setters: treat as regular methods for now
+-                            if method.r#static {
+-                                static_methods.push(ClassMethod {
+-                                    name: method_name,
+-                                    func: func_def,
+-                                });
++                                static_methods.push(m);
+                             } else {
+-                                methods.push(ClassMethod {
+-                                    name: method_name,
+-                                    func: func_def,
+-                                });
++                                methods.push(m);
+                             }
+                         }
+                     }
+@@ -1251,6 +1244,14 @@ impl<'a> AstLowerer<'a> {
+                         ast::ObjectPropertyKind::ObjectProperty(p) => {
+                             let key = self.lower_property_key(&p.key)?;
+                             let computed = p.computed;
++                            // (subnet patch) A computed key is evaluated.
++                            let key_expr = match (&p.key, computed) {
++                                (k, true) => match k.as_expression() {
++                                    Some(e) => Some(Box::new(self.lower_expr(e)?)),
++                                    None => return Err(self.unsupported(p.span, "this computed key is not supported")),
++                                },
++                                _ => None,
++                            };
+ 
+                             if p.shorthand {
+                                 props.push(ObjProperty {
+@@ -1258,6 +1259,7 @@ impl<'a> AstLowerer<'a> {
+                                     key: key.clone(),
+                                     value: Expr::Ident(key),
+                                     computed: false,
++                                    key_expr: None,
+                                 });
+                             } else if p.method {
+                                 let value = self.lower_expr(&p.value)?;
+@@ -1266,14 +1268,22 @@ impl<'a> AstLowerer<'a> {
+                                     key,
+                                     value,
+                                     computed,
++                                    key_expr,
+                                 });
+                             } else {
++                                // (subnet patch) `get a() {}`, `set a(v) {}`.
++                                let kind = match p.kind {
++                                    ast::PropertyKind::Get => PropKind::Get,
++                                    ast::PropertyKind::Set => PropKind::Set,
++                                    ast::PropertyKind::Init => PropKind::Init,
++                                };
+                                 let value = self.lower_expr(&p.value)?;
+                                 props.push(ObjProperty {
+-                                    kind: PropKind::Init,
++                                    kind,
+                                     key,
+                                     value,
+                                     computed,
++                                    key_expr,
+                                 });
+                             }
+                         }
+@@ -1284,6 +1294,7 @@ impl<'a> AstLowerer<'a> {
+                                 key: String::new(),
+                                 value: expr,
+                                 computed: false,
++                                key_expr: None,
+                             });
+                         }
+                     }
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 8e4e4b2..3d79045 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -11,8 +11,9 @@ use crate::sandbox::{MAX_STRING_BYTES, MAX_VALUE_DEPTH};
+ /// An object's own properties, in insertion order.
+ pub type ObjectMap = IndexMap<Arc<str>, Value>;
+ 
+-#[derive(Debug, Clone, Serialize, Deserialize)]
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+ pub enum Value {
++    #[default]
+     Undefined,
+     Null,
+     Bool(bool),
+@@ -29,7 +30,9 @@ pub enum Value {
+     /// Serializable because it can be live on the operand stack across a
+     /// suspension (e.g. `[...a, await f()]`).
+     Spread(Box<Value>),
+-    Function(Closure),
++    /// (subnet patch) A reference to a function, shared like `Array`: `===`
++    /// is identity, and its own properties are seen through every alias.
++    Function(FunctionRef),
+     /// Internal: a bound method on a built-in object (e.g., console.log, Math.floor).
+     /// Not visible to user code — used to dispatch builtin calls.
+     ///
+@@ -55,11 +58,11 @@ pub enum Value {
+ }
+ 
+ /// Identifies a function in the compiled program.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub struct FunctionId(pub usize);
+ 
+ /// A closure captures the enclosing scopes' variables.
+-#[derive(Debug, Clone, Serialize, Deserialize)]
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+ pub struct Closure {
+     pub func_id: FunctionId,
+     /// (subnet patch) The variables it uses from the functions around it,
+@@ -69,10 +72,22 @@ pub struct Closure {
+     /// Globals are not captured: a closure reads them live.
+     pub captured: Vec<CellRef>,
+     /// Own properties assigned to the function object (e.g. `F.prototype`,
+-    /// `f.meta = …`). Value-typed (unlike arrays and objects); written back on
+-    /// mutation.
++    /// `f.meta = …`). (subnet patch) The function is a reference, so they
++    /// are changed in place.
+     #[serde(default)]
+     pub properties: IndexMap<Arc<str>, Value>,
++    /// (subnet patch) The object a method was defined on (a class's
++    /// prototype, or the class itself for a static), where `super.x` starts
++    /// looking one step up. An arrow has the one of where it was made.
++    #[serde(default)]
++    pub home: Option<Value>,
++}
++
++impl Closure {
++    /// A closure of `func_id` over `captured`, with no properties.
++    pub fn new(func_id: FunctionId, captured: Vec<CellRef>) -> Self {
++        Closure { func_id, captured, properties: IndexMap::new(), home: None }
++    }
+ }
+ 
+ /// The state of a generator object.
+@@ -146,9 +161,193 @@ impl Contents for Vec<Value> {
+     }
+ }
+ 
+-impl Contents for ObjectMap {
++/// (subnet patch) What an object holds: its own properties, and — outside
++/// them, so no key a script or a tool's data uses can reach them — its
++/// prototype and the VM's own links. Every string key, `__proto__`
++/// included, is an ordinary property.
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++pub struct ObjectData {
++    props: ObjectMap,
++    /// The object a property this one lacks is looked up on next.
++    pub proto: Option<Value>,
++    /// Non-enumerable keys, accessors, and what kind of object it is:
++    /// boxed, as most objects have none of them.
++    extra: Option<Box<Extra>>,
++}
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++struct Extra {
++    /// Own keys that `Object.keys`, `JSON.stringify`, spread and the like
++    /// skip: methods on a class's prototype, statics on the class.
++    hidden: Vec<Arc<str>>,
++    /// Own accessor properties, by key. The key is in `props` too (holding
++    /// `undefined`), keeping its place among the others.
++    accessors: IndexMap<Arc<str>, Accessor>,
++    kind: ObjectKind,
++}
++
++/// (subnet patch) An accessor property's functions (either may be missing).
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++pub struct Accessor {
++    pub get: Option<Value>,
++    pub set: Option<Value>,
++}
++
++/// (subnet patch) What the VM made an object as.
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++pub enum ObjectKind {
++    #[default]
++    Plain,
++    /// One of the built-in globals (`Math`, `JSON`, …), by name.
++    Builtin(Arc<str>),
++    /// A class.
++    Class(Box<ClassData>),
++    /// A promise the VM made (`status`, `value`, `reason` are its keys).
++    Promise,
++}
++
++/// (subnet patch) A class's own links.
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++pub struct ClassData {
++    pub name: Arc<str>,
++    /// Its constructor function, or `undefined`.
++    pub constructor: Value,
++    /// The object its instances inherit from.
++    pub prototype: Value,
++    /// The class (or function) it extends.
++    pub parent: Option<Value>,
++}
++
++impl std::ops::Deref for ObjectData {
++    type Target = ObjectMap;
++    /// The own properties (enumerable or not, accessors as `undefined`).
++    fn deref(&self) -> &ObjectMap {
++        &self.props
++    }
++}
++
++impl From<ObjectMap> for ObjectData {
++    fn from(props: ObjectMap) -> Self {
++        ObjectData { props, proto: None, extra: None }
++    }
++}
++
++impl ObjectData {
++    pub fn new(props: ObjectMap, proto: Option<Value>) -> Self {
++        ObjectData { props, proto, extra: None }
++    }
++
++    pub fn with_kind(props: ObjectMap, kind: ObjectKind) -> Self {
++        let mut o = ObjectData::from(props);
++        o.extra_mut().kind = kind;
++        o
++    }
++
++    fn extra_mut(&mut self) -> &mut Extra {
++        self.extra.get_or_insert_with(Default::default)
++    }
++
++    pub fn kind(&self) -> &ObjectKind {
++        static PLAIN: ObjectKind = ObjectKind::Plain;
++        self.extra.as_ref().map_or(&PLAIN, |e| &e.kind)
++    }
++
++    pub fn class(&self) -> Option<&ClassData> {
++        match self.kind() {
++            ObjectKind::Class(c) => Some(c),
++            _ => None,
++        }
++    }
++
++    /// Set (or add) a data property. A data property replaces an accessor
++    /// of that key (as `Object.defineProperty` would).
++    pub fn insert(&mut self, key: Arc<str>, v: Value) -> Option<Value> {
++        if let Some(e) = self.extra.as_mut() {
++            e.accessors.shift_remove(&key);
++        }
++        self.props.insert(key, v)
++    }
++
++    /// Define the getter (or the setter) of an accessor property, keeping
++    /// its other half if it has one.
++    pub fn define_accessor(&mut self, key: Arc<str>, f: Value, is_setter: bool) {
++        if !self.props.contains_key(&key) {
++            self.props.insert(key.clone(), Value::Undefined);
++        }
++        let e = self.extra_mut();
++        let acc = e.accessors.entry(key).or_default();
++        if is_setter {
++            acc.set = Some(f);
++        } else {
++            acc.get = Some(f);
++        }
++    }
++
++    /// The own accessor of `key`, if it is one.
++    pub fn accessor(&self, key: &str) -> Option<&Accessor> {
++        self.extra.as_ref().and_then(|e| e.accessors.get(key))
++    }
++
++    /// Whether the object has any accessor of its own.
++    pub fn has_accessors(&self) -> bool {
++        self.extra.as_ref().is_some_and(|e| !e.accessors.is_empty())
++    }
++
++    /// Make `key` non-enumerable.
++    pub fn hide(&mut self, key: Arc<str>) {
++        let e = self.extra_mut();
++        if !e.hidden.contains(&key) {
++            e.hidden.push(key);
++        }
++    }
++
++    pub fn is_enumerable(&self, key: &str) -> bool {
++        self.extra.as_ref().is_none_or(|e| !e.hidden.iter().any(|k| k.as_ref() == key))
++    }
++
++    /// The own enumerable properties, in order (accessors as `undefined`).
++    pub fn enumerable(&self) -> impl Iterator<Item = (&Arc<str>, &Value)> {
++        let hidden: &[Arc<str>] = self.extra.as_ref().map_or(&[], |e| &e.hidden);
++        self.props.iter().filter(move |(k, _)| !hidden.contains(k))
++    }
++
++    /// The values held outside the properties: the prototype, accessors'
++    /// functions, a class's links.
++    fn links(&self) -> Vec<Value> {
++        let mut out: Vec<Value> = self.proto.iter().cloned().collect();
++        if let Some(e) = &self.extra {
++            for a in e.accessors.values() {
++                out.extend(a.get.iter().cloned());
++                out.extend(a.set.iter().cloned());
++            }
++            if let ObjectKind::Class(c) = &e.kind {
++                out.push(c.constructor.clone());
++                out.push(c.prototype.clone());
++                out.extend(c.parent.iter().cloned());
++            }
++        }
++        out
++    }
++
++    /// The `i`th value a walk steps into: the properties' values, then
++    /// (`links`) the values outside them.
++    fn child(&self, i: usize, links: bool) -> Option<Value> {
++        if let Some((_, v)) = self.props.get_index(i) {
++            return Some(v.clone());
++        }
++        if !links {
++            return None;
++        }
++        self.links().into_iter().nth(i - self.props.len())
++    }
++}
++
++impl Contents for ObjectData {
+     fn drain_values(&mut self, out: &mut Vec<Value>) {
+-        out.extend(self.drain(..).map(|(_, v)| v));
++        out.extend(self.links());
++        out.extend(self.props.drain(..).map(|(_, v)| v));
++        self.proto = None;
++        self.extra = None;
+     }
+     fn wrap(shared: Shared<Self>) -> Container {
+         Container::Object(shared)
+@@ -164,6 +363,26 @@ impl Contents for ObjectMap {
+     }
+ }
+ 
++impl Contents for Closure {
++    fn drain_values(&mut self, out: &mut Vec<Value>) {
++        std::mem::take(&mut self.captured).into_iter().for_each(|cell| unwrap_cell(cell, out));
++        out.extend(self.properties.drain(..).map(|(_, v)| v));
++        out.extend(self.home.take());
++    }
++    fn wrap(shared: Shared<Self>) -> Container {
++        Container::Function(shared)
++    }
++    fn unwrap(container: &Container) -> Option<Shared<Self>> {
++        match container {
++            Container::Function(f) => Some(f.clone()),
++            _ => None,
++        }
++    }
++    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
++        WeakContainer::Function(weak)
++    }
++}
++
+ /// (subnet patch) What a cell holds: one variable's value.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct CellData(pub Value);
+@@ -213,7 +432,6 @@ pub enum MapKey {
+     Num(u64),
+     Str(Arc<str>),
+     Ref(usize),
+-    Function(usize, Vec<usize>),
+     Builtin(Arc<str>, Arc<str>),
+     Other(u64),
+ }
+@@ -238,9 +456,7 @@ impl MapKey {
+             Value::Array(a) => MapKey::Ref(a.addr()),
+             Value::Object(o) => MapKey::Ref(o.addr()),
+             Value::Map(m) => MapKey::Ref(m.addr()),
+-            // Functions are values here: the same function made in the same
+-            // place (sharing its captured variables) is the same key.
+-            Value::Function(c) => MapKey::Function(c.func_id.0, c.captured.iter().map(Shared::addr).collect()),
++            Value::Function(f) => MapKey::Ref(f.addr()),
+             Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
+             Value::Generator(g) => MapKey::Other(g.id),
+             Value::Spread(_) => MapKey::Other(u64::MAX),
+@@ -397,9 +613,13 @@ fn drop_values(mut pending: Vec<Value>) {
+                 }
+             }
+             Value::Spread(inner) => pending.push(*inner),
+-            Value::Function(c) => {
+-                c.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
+-                pending.extend(c.properties.into_iter().map(|(_, v)| v));
++            Value::Function(f) => {
++                if let Ok(mut slot) = Arc::try_unwrap(f.0) {
++                    slot.data
++                        .get_mut()
++                        .unwrap_or_else(PoisonError::into_inner)
++                        .drain_values(&mut pending);
++                }
+             }
+             Value::Generator(g) => {
+                 g.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
+@@ -431,7 +651,9 @@ pub struct Shared<T: Contents>(Arc<Slot<T>>);
+ /// A reference to an array.
+ pub type ArrayRef = Shared<Vec<Value>>;
+ /// A reference to an object.
+-pub type ObjectRef = Shared<ObjectMap>;
++pub type ObjectRef = Shared<ObjectData>;
++/// (subnet patch) A reference to a function.
++pub type FunctionRef = Shared<Closure>;
+ /// (subnet patch) A captured variable: a reference to its value, shared by
+ /// the frame that declared it and the closures that use it.
+ pub type CellRef = Shared<CellData>;
+@@ -540,9 +762,26 @@ impl ObjectRef {
+     pub fn insert(&self, key: Arc<str>, v: Value) -> Option<Value> {
+         self.borrow_mut().insert(key, v)
+     }
+-    /// A shallow copy of the properties.
++    /// A shallow copy of the own properties (enumerable or not).
+     pub fn to_map(&self) -> ObjectMap {
+-        self.borrow().clone()
++        self.borrow().props.clone()
++    }
++    /// (subnet patch) Its prototype.
++    pub fn proto(&self) -> Option<Value> {
++        self.borrow().proto.clone()
++    }
++}
++
++impl FunctionRef {
++    pub fn func_id(&self) -> FunctionId {
++        self.borrow().func_id
++    }
++    /// An own property of the function.
++    pub fn get(&self, key: &str) -> Option<Value> {
++        self.borrow().properties.get(key).cloned()
++    }
++    pub fn insert(&self, key: Arc<str>, v: Value) -> Option<Value> {
++        self.borrow_mut().properties.insert(key, v)
+     }
+ }
+ 
+@@ -573,13 +812,13 @@ impl FromIterator<Value> for ArrayRef {
+ 
+ impl FromIterator<(Arc<str>, Value)> for ObjectRef {
+     fn from_iter<I: IntoIterator<Item = (Arc<str>, Value)>>(iter: I) -> Self {
+-        Shared::new(iter.into_iter().collect())
++        Shared::new(ObjectData::from(iter.into_iter().collect::<ObjectMap>()))
+     }
+ }
+ 
+ impl From<ObjectMap> for ObjectRef {
+     fn from(m: ObjectMap) -> Self {
+-        Shared::new(m)
++        Shared::new(ObjectData::from(m))
+     }
+ }
+ 
+@@ -590,6 +829,7 @@ pub enum Container {
+     Object(ObjectRef),
+     Cell(CellRef),
+     Map(MapRef),
++    Function(FunctionRef),
+ }
+ 
+ impl Container {
+@@ -599,6 +839,7 @@ impl Container {
+             Container::Object(o) => o.addr(),
+             Container::Cell(c) => c.addr(),
+             Container::Map(m) => m.addr(),
++            Container::Function(f) => f.addr(),
+         }
+     }
+     fn clear(&self) {
+@@ -612,6 +853,7 @@ impl Container {
+                 let old = m.borrow_mut().clear();
+                 drop(old);
+             }
++            Container::Function(f) => drop(f.take()),
+         }
+     }
+ }
+@@ -666,6 +908,19 @@ impl fmt::Debug for ObjectRef {
+     }
+ }
+ 
++impl fmt::Debug for FunctionRef {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        debug_container(self.addr(), f, |f| {
++            let c = self.borrow();
++            f.debug_struct("Closure")
++                .field("func_id", &c.func_id)
++                .field("captured", &c.captured)
++                .field("properties", &c.properties)
++                .finish()
++        })
++    }
++}
++
+ impl fmt::Debug for MapRef {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         debug_container(self.addr(), f, |f| {
+@@ -792,7 +1047,8 @@ impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
+ 
+ #[derive(Serialize, Deserialize)]
+ struct GraphBytes {
+-    /// 0 = array, 1 = object, 2 = cell, 3 = set or map, per container id.
++    /// 0 = array, 1 = object, 2 = cell, 3 = set or map, 4 = function, per
++    /// container id.
+     kinds: Vec<u8>,
+     /// Each container's contents, by id.
+     entries: Vec<Vec<u8>>,
+@@ -831,6 +1087,10 @@ pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8
+                 kinds.push(3);
+                 postcard::to_allocvec(&*m.borrow())
+             }
++            Container::Function(f) => {
++                kinds.push(4);
++                postcard::to_allocvec(&*f.borrow())
++            }
+         }
+         .map_err(|e| e.to_string())?;
+         entries.push(bytes);
+@@ -852,6 +1112,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+             1 => Container::Object(Shared::default()),
+             2 => Container::Cell(Shared::default()),
+             3 => Container::Map(Shared::default()),
++            4 => Container::Function(Shared::default()),
+             _ => return Err(format!("unknown container kind {k}")),
+         });
+     }
+@@ -865,7 +1126,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+                         a.replace(v);
+                     }
+                     Container::Object(o) => {
+-                        let m: ObjectMap = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++                        let m: ObjectData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                         o.replace(m);
+                     }
+                     Container::Cell(c) => {
+@@ -876,6 +1137,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+                         let v: MapData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                         m.replace(v);
+                     }
++                    Container::Function(f) => {
++                        let v: Closure = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++                        f.replace(v);
++                    }
+                 }
+             }
+             postcard::from_bytes::<B>(&g.body).map_err(|e| e.to_string())
+@@ -901,9 +1166,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+ #[doc(hidden)]
+ pub enum WeakContainer {
+     Array(Weak<Slot<Vec<Value>>>),
+-    Object(Weak<Slot<ObjectMap>>),
++    Object(Weak<Slot<ObjectData>>),
+     Cell(Weak<Slot<CellData>>),
+     Map(Weak<Slot<MapData>>),
++    Function(Weak<Slot<Closure>>),
+ }
+ 
+ impl WeakContainer {
+@@ -913,6 +1179,7 @@ impl WeakContainer {
+             WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
+             WeakContainer::Cell(w) => w.upgrade().map(|s| Container::Cell(Shared(s))),
+             WeakContainer::Map(w) => w.upgrade().map(|s| Container::Map(Shared(s))),
++            WeakContainer::Function(w) => w.upgrade().map(|s| Container::Function(Shared(s))),
+         }
+     }
+     fn alive(&self) -> bool {
+@@ -921,6 +1188,7 @@ impl WeakContainer {
+             WeakContainer::Object(w) => w.strong_count() > 0,
+             WeakContainer::Cell(w) => w.strong_count() > 0,
+             WeakContainer::Map(w) => w.strong_count() > 0,
++            WeakContainer::Function(w) => w.strong_count() > 0,
+         }
+     }
+ }
+@@ -1005,7 +1273,21 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
+             }
+             Value::Object(o) => {
+                 if seen.insert(o.addr()) {
+-                    stack.extend(o.borrow().values().cloned());
++                    let data = o.borrow();
++                    stack.extend(data.values().cloned());
++                    stack.extend(data.links());
++                }
++            }
++            Value::Function(f) => {
++                if seen.insert(f.addr()) {
++                    let c = f.borrow();
++                    stack.extend(c.properties.values().cloned());
++                    stack.extend(c.home.iter().cloned());
++                    for cell in &c.captured {
++                        if seen.insert(cell.addr()) {
++                            stack.push(cell.get());
++                        }
++                    }
+                 }
+             }
+             Value::Map(m) => {
+@@ -1029,10 +1311,9 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
+     seen
+ }
+ 
+-/// (subnet patch) The cells a closure or generator holds.
++/// (subnet patch) The cells a generator holds.
+ fn cells_of(v: &Value) -> Vec<CellRef> {
+     match v {
+-        Value::Function(c) => c.captured.clone(),
+         Value::Generator(g) => {
+             let mut cells = g.captured.clone();
+             if let Some(frame) = &g.suspended {
+@@ -1049,9 +1330,6 @@ fn cells_of(v: &Value) -> Vec<CellRef> {
+ fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
+     match v {
+         Value::Spread(inner) => f(inner),
+-        Value::Function(c) => {
+-            c.properties.values().for_each(|v| f(v));
+-        }
+         Value::Generator(g) => {
+             g.args.iter().for_each(|v| f(v));
+             if let Some(frame) = &g.suspended {
+@@ -1083,7 +1361,8 @@ pub(crate) enum WalkError {
+ 
+ enum Node {
+     Array(ArrayRef),
+-    Object(ObjectRef),
++    /// (subnet patch) With its prototype and links, or not.
++    Object(ObjectRef, bool),
+     /// (subnet patch) A captured variable, walked only by `measure(.., cells: true)`.
+     Cell(CellRef),
+     /// (subnet patch) A set's keys, or a map's keys and values.
+@@ -1110,7 +1389,7 @@ impl Frame {
+     fn child(&self, i: usize) -> Option<Item> {
+         match &self.node {
+             Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
+-            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| Item::V(v.clone())),
++            Node::Object(o, links) => o.borrow().child(i, *links).map(Item::V),
+             Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
+             Node::Map(m) => m.borrow().child(i).map(Item::V),
+             Node::Inline(v) => v.get(i).map(|item| match item {
+@@ -1130,7 +1409,8 @@ struct Walker<'f> {
+     stack: Vec<Frame>,
+     max_depth: usize,
+     reject_cycles: bool,
+-    /// (subnet patch) Whether to walk into closures' captured variables.
++    /// (subnet patch) Whether to walk into closures' captured variables (and
++    /// a method's home), and into objects' prototypes and links.
+     cells: bool,
+     should_continue: &'f dyn Fn() -> bool,
+ }
+@@ -1200,13 +1480,38 @@ impl Walker<'_> {
+                         self.size = self.size.saturating_add(k.len());
+                     }
+                 }
+-                let empty = map.is_empty();
++                let empty = map.is_empty() && !(self.cells && (map.proto.is_some() || map.extra.is_some()));
+                 drop(map);
+                 if empty {
+                     self.memo.insert(addr, (0, 1));
+                     return Ok(Some((0, 1)));
+                 }
+-                (Node::Object(o.clone()), Some(addr))
++                (Node::Object(o.clone(), self.cells), Some(addr))
++            }
++            Value::Function(f) => {
++                let addr = f.addr();
++                if let Some(m) = self.memo.get(&addr) {
++                    return Ok(Some(*m));
++                }
++                if self.active.contains(&addr) {
++                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
++                }
++                let c = f.borrow();
++                for k in c.properties.keys() {
++                    self.size = self.size.saturating_add(k.len());
++                }
++                self.size = self.size.saturating_add(c.captured.len().saturating_mul(std::mem::size_of::<CellRef>()));
++                let mut children: Vec<Item> = c.properties.values().cloned().map(Item::V).collect();
++                if self.cells {
++                    children.extend(c.captured.iter().cloned().map(Item::C));
++                    children.extend(c.home.iter().cloned().map(Item::V));
++                }
++                drop(c);
++                if children.is_empty() {
++                    self.memo.insert(addr, (0, 1));
++                    return Ok(Some((0, 1)));
++                }
++                (Node::Inline(children), Some(addr))
+             }
+             Value::Map(m) => {
+                 let addr = m.addr();
+@@ -1228,12 +1533,7 @@ impl Walker<'_> {
+                 }
+                 (Node::Map(m.clone()), Some(addr))
+             }
+-            Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
+-                if let Value::Function(c) = v {
+-                    for k in c.properties.keys() {
+-                        self.size = self.size.saturating_add(k.len());
+-                    }
+-                }
++            Value::Spread(_) | Value::Generator(_) => {
+                 let cells = cells_of(v);
+                 self.size = self.size.saturating_add(cells.len().saturating_mul(std::mem::size_of::<CellRef>()));
+                 let mut children = Vec::new();
+@@ -1390,7 +1690,12 @@ impl Value {
+ 
+     /// (subnet patch) A new object holding `map`.
+     pub fn object(map: ObjectMap) -> Value {
+-        Value::Object(Shared::new(map))
++        Value::Object(Shared::new(ObjectData::from(map)))
++    }
++
++    /// (subnet patch) A new function.
++    pub fn function(closure: Closure) -> Value {
++        Value::Function(Shared::new(closure))
+     }
+ 
+     pub fn type_name(&self) -> &'static str {
+@@ -1526,6 +1831,11 @@ impl Value {
+             (Value::Array(a), Value::Array(b)) => a.ptr_eq(b),
+             (Value::Object(a), Value::Object(b)) => a.ptr_eq(b),
+             (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
++            (Value::Function(a), Value::Function(b)) => a.ptr_eq(b),
++            (
++                Value::BuiltinMethod { object_name: o1, method_name: m1 },
++                Value::BuiltinMethod { object_name: o2, method_name: m2 },
++            ) => o1 == o2 && m1 == m2,
+             _ => false,
+         }
+     }
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index ca9c595..cb761ee 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -5,25 +5,24 @@ use indexmap::IndexMap;
+ 
+ use crate::error::{Result, ZapcodeError};
+ use crate::sandbox::{ResourceLimits, ResourceTracker, MAX_STRING_BYTES, MAX_VALUE_DEPTH};
+-use crate::value::Value;
++use crate::value::{ObjectData, ObjectKind, ObjectRef, Value};
+ 
+ /// Register built-in global objects and functions.
+ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     // Register known globals as objects whose methods the VM intercepts.
+-    // (subnet patch) Each carries its name under `BUILTIN_KEY`: that, not
+-    // the name it was loaded by, is what makes `x.m` a built-in method, so
+-    // a script's own `console` (or a `Math` passed around) is what it is.
+-    let builtin = |name: &str| {
+-        let mut m = IndexMap::new();
+-        m.insert(Arc::from(BUILTIN_KEY), Value::String(Arc::from(name)));
+-        m
++    // (subnet patch) Each is marked as the built-in it is (outside its
++    // properties): that, not the name it was loaded by, is what makes `x.m`
++    // a built-in method, so a script's own `console` (or a `Math` passed
++    // around) is what it is.
++    let builtin = |name: &str, props: IndexMap<Arc<str>, Value>| {
++        Value::Object(ObjectRef::new(ObjectData::with_kind(props, ObjectKind::Builtin(Arc::from(name)))))
+     };
+     for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
+-        globals.insert(name.to_string(), Value::object(builtin(name)));
++        globals.insert(name.to_string(), builtin(name, IndexMap::new()));
+     }
+ 
+     // Math gets its constants as real properties
+-    let mut math = builtin("Math");
++    let mut math = IndexMap::new();
+     math.insert(Arc::from("PI"), Value::Float(std::f64::consts::PI));
+     math.insert(Arc::from("E"), Value::Float(std::f64::consts::E));
+     math.insert(Arc::from("LN2"), Value::Float(std::f64::consts::LN_2));
+@@ -35,17 +34,14 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+         Arc::from("SQRT1_2"),
+         Value::Float(1.0 / std::f64::consts::SQRT_2),
+     );
+-    globals.insert("Math".to_string(), Value::object(math));
++    globals.insert("Math".to_string(), builtin("Math", math));
+ }
+ 
+-/// (subnet patch) The key a built-in global object keeps its name under.
+-pub(crate) const BUILTIN_KEY: &str = "__builtin__";
+-
+ /// (subnet patch) The name of the built-in global `v` is, if it is one.
+ pub(crate) fn builtin_name(v: &Value) -> Option<Arc<str>> {
+     match v {
+-        Value::Object(o) => match o.get(BUILTIN_KEY) {
+-            Some(Value::String(n)) => Some(n),
++        Value::Object(o) => match o.borrow().kind() {
++            ObjectKind::Builtin(n) => Some(n.clone()),
+             _ => None,
+         },
+         _ => None,
+@@ -251,7 +247,9 @@ fn call_json_method(
+     match method {
+         "stringify" => {
+             let val = args.first().unwrap_or(&Value::Undefined);
+-            let json = value_to_json(val, tracker, limits)?;
++            let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
++            let json = stringify(val, cap, &mut |o| Ok(o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect()))?;
++            tracker.check_alloc_request(json.len(), limits)?;
+             Ok(Some(Value::String(Arc::from(json.as_str()))))
+         }
+         "parse" => {
+@@ -270,24 +268,9 @@ fn call_json_method(
+     }
+ }
+ 
+-/// (subnet patch) Keys the VM keeps on objects for itself: never listed,
+-/// never serialised.
+-pub(crate) fn is_internal_key(k: &str) -> bool {
+-    matches!(
+-        k,
+-        BUILTIN_KEY | PROTO_KEY | FN_KEY | "__class_name__" | "__constructor__" | "__prototype__" | "__super__"
+-    )
+-}
+-
+-/// (subnet patch) Where an object's prototype is kept: an instance's is its
+-/// class's (or constructor function's) `prototype`, a class's prototype's is
+-/// its parent's, a class's is its parent class. A property an object lacks
+-/// is looked up along that chain.
+-pub(crate) const PROTO_KEY: &str = "__proto__";
+-
+-/// (subnet patch) On an instance of a function that has no `prototype`
+-/// object: the function's id, for `instanceof`.
+-pub(crate) const FN_KEY: &str = "__fn__";
++/// (subnet patch) An object's own enumerable properties, in order, as
++/// `JSON.stringify` writes them (the VM's version runs getters).
++pub(crate) type Entries<'a> = dyn FnMut(&ObjectRef) -> Result<Vec<(Arc<str>, Value)>> + 'a;
+ 
+ /// A JSON string literal, escaped as JSON requires (control characters too).
+ fn json_quote(s: &str) -> String {
+@@ -319,7 +302,7 @@ fn json_quote(s: &str) -> String {
+ /// out. A circular structure is a TypeError, as in JavaScript; nesting past
+ /// `MAX_VALUE_DEPTH` is refused; and output is capped as it is written (a
+ /// shared DAG expands exponentially).
+-fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -> Result<bool> {
++fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize, entries: &mut Entries<'_>) -> Result<bool> {
+     if out.len() > cap {
+         return Err(ZapcodeError::AllocationLimitExceeded);
+     }
+@@ -345,7 +328,7 @@ fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -
+                 if i > 0 {
+                     out.push(',');
+                 }
+-                if !json_of(v, out, active, cap)? {
++                if !json_of(v, out, active, cap, entries)? {
+                     out.push_str("null");
+                 }
+             }
+@@ -356,14 +339,14 @@ fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -
+             enter_json(map.addr(), active)?;
+             out.push('{');
+             let mut first = true;
+-            for (k, v) in map.to_map().iter().filter(|(k, _)| !is_internal_key(k)) {
++            for (k, v) in entries(map)? {
+                 let mark = out.len();
+                 if !first {
+                     out.push(',');
+                 }
+-                out.push_str(&json_quote(k));
++                out.push_str(&json_quote(&k));
+                 out.push(':');
+-                if json_of(v, out, active, cap)? {
++                if json_of(&v, out, active, cap, entries)? {
+                     first = false;
+                 } else {
+                     out.truncate(mark);
+@@ -387,16 +370,15 @@ fn enter_json(addr: usize, active: &mut Vec<usize>) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn value_to_json(val: &Value, tracker: &ResourceTracker, limits: &ResourceLimits) -> Result<String> {
+-    let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
++/// `JSON.stringify(val)`, at most `cap` bytes, objects listed by `entries`.
++pub(crate) fn stringify(val: &Value, cap: usize, entries: &mut Entries<'_>) -> Result<String> {
+     let mut out = String::new();
+-    if !json_of(val, &mut out, &mut Vec::new(), cap)? {
++    if !json_of(val, &mut out, &mut Vec::new(), cap, entries)? {
+         return Ok("undefined".to_string());
+     }
+     if out.len() > cap {
+         return Err(ZapcodeError::AllocationLimitExceeded);
+     }
+-    tracker.check_alloc_request(out.len(), limits)?;
+     Ok(out)
+ }
+ 
+@@ -1150,54 +1132,14 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             let obj = args.first().unwrap_or(&Value::Undefined);
+             match obj {
+                 Value::Object(map) => {
+-                    let keys: Vec<Value> = map.borrow().keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
++                    let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
+                     Ok(Some(Value::array(keys)))
+                 }
+                 _ => Ok(Some(Value::array(Vec::new()))),
+             }
+         }
+-        "values" => {
+-            let obj = args.first().unwrap_or(&Value::Undefined);
+-            match obj {
+-                Value::Object(map) => {
+-                    let values: Vec<Value> = map.borrow().iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
+-                    Ok(Some(Value::array(values)))
+-                }
+-                _ => Ok(Some(Value::array(Vec::new()))),
+-            }
+-        }
+-        "entries" => {
+-            let obj = args.first().unwrap_or(&Value::Undefined);
+-            match obj {
+-                Value::Object(map) => {
+-                    let entries: Vec<Value> = map
+-                        .borrow()
+-                        .iter()
+-                        .filter(|(k, _)| !is_internal_key(k))
+-                        .map(|(k, v)| Value::array(vec![Value::String(k.clone()), v.clone()]))
+-                        .collect();
+-                    Ok(Some(Value::array(entries)))
+-                }
+-                _ => Ok(Some(Value::array(Vec::new()))),
+-            }
+-        }
+-        "assign" => {
+-            // (subnet patch) Into the target itself, which is returned.
+-            let target = match args.first() {
+-                Some(Value::Object(map)) => map.clone(),
+-                _ => IndexMap::new().into(),
+-            };
+-            for src in args.iter().skip(1) {
+-                if let Value::Object(map) = src {
+-                    for (k, v) in map.to_map() {
+-                        if !is_internal_key(&k) {
+-                            target.insert(k, v);
+-                        }
+-                    }
+-                }
+-            }
+-            Ok(Some(Value::Object(target)))
+-        }
++        // (subnet patch) `values`, `entries` and `assign` are the VM's: they
++        // run getters.
+         // (subnet patch) From an iterable of `[key, value]` pairs (an array
+         // of them, or a Map).
+         "fromEntries" => {
+@@ -1288,18 +1230,16 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+                 return Ok(Some(val));
+             }
+             let mut obj = IndexMap::new();
+-            obj.insert(Arc::from("__promise__"), Value::Bool(true));
+             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+             obj.insert(Arc::from("value"), val);
+-            Ok(Some(Value::object(obj)))
++            Ok(Some(promise(obj)))
+         }
+         "reject" => {
+             let reason = args.first().cloned().unwrap_or(Value::Undefined);
+             let mut obj = IndexMap::new();
+-            obj.insert(Arc::from("__promise__"), Value::Bool(true));
+             obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
+             obj.insert(Arc::from("reason"), reason);
+-            Ok(Some(Value::object(obj)))
++            Ok(Some(promise(obj)))
+         }
+         "all" => {
+             // Basic Promise.all: takes an array of resolved promises and returns
+@@ -1325,21 +1265,29 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+                 }
+             }
+             let mut obj = IndexMap::new();
+-            obj.insert(Arc::from("__promise__"), Value::Bool(true));
+             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+             obj.insert(Arc::from("value"), Value::array(results));
+-            Ok(Some(Value::object(obj)))
++            Ok(Some(promise(obj)))
+         }
+         _ => Ok(None),
+     }
+ }
+ 
+-/// Check if a value is a promise object (has __promise__: true).
++/// (subnet patch) A promise the VM made: marked as one outside its
++/// properties (so no data can pass for one), which are not enumerable.
++fn promise(props: IndexMap<Arc<str>, Value>) -> Value {
++    let mut data = ObjectData::with_kind(props, ObjectKind::Promise);
++    for k in ["status", "value", "reason"] {
++        data.hide(Arc::from(k));
++    }
++    Value::Object(ObjectRef::new(data))
++}
++
++/// Check if a value is a promise object (subnet patch: one the VM made).
+ pub fn is_promise(val: &Value) -> bool {
+-    if let Value::Object(map) = val {
+-        matches!(map.get("__promise__"), Some(Value::Bool(true)))
+-    } else {
+-        false
++    match val {
++        Value::Object(map) => matches!(map.borrow().kind(), ObjectKind::Promise),
++        _ => false,
+     }
+ }
+ 
+@@ -1350,10 +1298,9 @@ pub fn make_resolved_promise(val: Value) -> Value {
+         return val;
+     }
+     let mut obj = IndexMap::new();
+-    obj.insert(Arc::from("__promise__"), Value::Bool(true));
+     obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+     obj.insert(Arc::from("value"), val);
+-    Value::object(obj)
++    promise(obj)
+ }
+ 
+ // ── Helpers ──────────────────────────────────────────────────────────
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 291c81e..0fd8014 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -3,7 +3,7 @@ use std::sync::Arc;
+ 
+ use indexmap::IndexMap;
+ 
+-use crate::compiler::instruction::{Constant, Instruction};
++use crate::compiler::instruction::{Constant, Instruction, MethodKind, PropTag};
+ use crate::compiler::{Capture, CompiledProgram};
+ use crate::error::{Result, ZapcodeError};
+ use crate::sandbox::{
+@@ -11,7 +11,7 @@ use crate::sandbox::{
+ };
+ use crate::snapshot::ZapcodeSnapshot;
+ use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
+-use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, MapRef, ObjectRef, SuspendedFrame, Value};
++use crate::value::{Accessor, CellRef, ClassData, Closure, Collector, FunctionId, FunctionRef, GeneratorObject, MapRef, ObjectData, ObjectKind, ObjectRef, SuspendedFrame, Value};
+ 
+ mod builtins;
+ 
+@@ -81,6 +81,10 @@ pub(crate) struct CallFrame {
+     /// alone does not say: a method call has one too.
+     #[serde(default)]
+     pub(crate) construct: Construct,
++    /// (subnet patch) The running method's home object (see
++    /// `Closure::home`): where `super.x` looks, one step up its chain.
++    #[serde(default)]
++    pub(crate) home: Option<Value>,
+ }
+ 
+ impl CallFrame {
+@@ -96,6 +100,7 @@ impl CallFrame {
+             cells: Vec::new(),
+             upvalues: Vec::new(),
+             construct: Construct::No,
++            home: None,
+         }
+     }
+ 
+@@ -441,17 +446,16 @@ impl Vm {
+             }
+             // (subnet patch) The frames' cells, as one closure holding them
+             // all, so each is counted once however many closures share it.
+-            let cells = Value::Function(Closure {
+-                func_id: FunctionId(0),
+-                captured: self
+-                    .frames
++            let cells = Value::function(Closure::new(
++                FunctionId(0),
++                self.frames
+                     .iter()
+                     .flat_map(|f| f.cells.iter().flatten().chain(f.upvalues.iter()))
+                     .cloned()
+                     .collect(),
+-                properties: IndexMap::new(),
+-            });
++            ));
+             roots.push(&cells);
++            roots.extend(self.frames.iter().filter_map(|f| f.home.as_ref()));
+             for cont in &self.continuations {
+                 match cont {
+                     Continuation::ArrayMap {
+@@ -558,9 +562,9 @@ impl Vm {
+     fn write_back(&mut self, source: &ReceiverSource, value: Value) -> Result<()> {
+         // (subnet patch) Arrays and objects are references: a mutation is
+         // already where it belongs, and writing the receiver back would only
+-        // clobber a variable reassigned meanwhile. Functions are still
+-        // value-typed.
+-        if matches!(value, Value::Array(_) | Value::Object(_)) {
++        // clobber a variable reassigned meanwhile. So are functions, Sets
++        // and Maps.
++        if matches!(value, Value::Array(_) | Value::Object(_) | Value::Function(_) | Value::Map(_)) {
+             return Ok(());
+         }
+         let hops = Self::source_path_depth(source);
+@@ -575,8 +579,8 @@ impl Vm {
+     }
+ 
+     /// Write a value back to the variable a method receiver was loaded from.
+-    /// (subnet patch) Only functions still need this (their own properties
+-    /// are value-typed); arrays and objects are references.
++    /// (subnet patch) Containers and functions are references and never
++    /// need it (see `write_back`).
+     ///
+     /// The caller is responsible for having admitted whatever is new about
+     /// `value` — see `admit_inserted`.
+@@ -736,13 +740,14 @@ impl Vm {
+     /// Common setup for calling a closure: inject captures, bind params, push frame.
+     fn push_call_frame(
+         &mut self,
+-        closure: &Closure,
++        closure: &FunctionRef,
+         args: &[Value],
+         this_value: Option<Value>,
+     ) -> Result<()> {
+         self.tracker.push_frame();
+         self.tracker.check_stack(&self.limits)?;
+ 
++        let closure = closure.borrow();
+         let func = &self.program.functions[closure.func_id.0];
+         let locals = Self::bind_params(&func.params, args, func.local_count);
+ 
+@@ -768,6 +773,8 @@ impl Vm {
+         frame.receiver_source = receiver_source;
+         // (subnet patch) Its captured variables, shared, not copied.
+         frame.upvalues = closure.captured.clone();
++        frame.home = closure.home.clone();
++        drop(closure);
+         self.frames.push(frame);
+         Ok(())
+     }
+@@ -884,10 +891,11 @@ impl Vm {
+         let callback_result = self.pop()?;
+ 
+         // Unwrap internal promise values: async callbacks return
+-        // {__promise__: true, status: "resolved", value: X} or {status: "rejected", ...}.
+-        // Only unwrap objects with the __promise__ marker to avoid mangling user objects.
++        // {status: "resolved", value: X} or {status: "rejected", ...}.
++        // Only unwrap the VM's own promises (subnet patch: marked as such
++        // outside their keys) to avoid mangling user objects.
+         let callback_result = if let Value::Object(map) = callback_result.clone() {
+-            if !matches!(map.get("__promise__"), Some(Value::Bool(true))) {
++            if !builtins::is_promise(&callback_result) {
+                 // Not an internal promise — leave untouched
+                 callback_result
+             } else {
+@@ -994,17 +1002,24 @@ impl Vm {
+     /// stack, and a native overflow is an uncatchable abort — so nesting here
+     /// carries its own, much smaller budget.
+     fn call_function_internal(&mut self, callee: &Value, args: Vec<Value>) -> Result<Value> {
++        self.call_method_internal(callee, None, args)
++    }
++
++    /// (subnet patch) As `call_function_internal`, with a `this`: a getter
++    /// or setter run where a value is needed at once.
++    #[inline(never)]
++    fn call_method_internal(&mut self, callee: &Value, this: Option<Value>, args: Vec<Value>) -> Result<Value> {
+         self.native_call_depth += 1;
+         if self.native_call_depth > MAX_NATIVE_CALL_DEPTH {
+             self.native_call_depth -= 1;
+             return Err(ZapcodeError::StackOverflow(self.native_call_depth));
+         }
+-        let result = self.call_function_nested(callee, args);
++        let result = self.call_function_nested(callee, this, args);
+         self.native_call_depth -= 1;
+         result
+     }
+ 
+-    fn call_function_nested(&mut self, callee: &Value, args: Vec<Value>) -> Result<Value> {
++    fn call_function_nested(&mut self, callee: &Value, this: Option<Value>, args: Vec<Value>) -> Result<Value> {
+         let closure = match callee {
+             Value::Function(c) => c.clone(),
+             other => {
+@@ -1016,7 +1031,8 @@ impl Vm {
+         };
+ 
+         let target_frame_depth = self.frames.len();
+-        self.push_call_frame(&closure, &args, None)?;
++        self.last_receiver_source = None;
++        self.push_call_frame(&closure, &args, this)?;
+ 
+         // Run until the new frame returns
+         loop {
+@@ -1090,7 +1106,7 @@ impl Vm {
+     /// Check if a callback value is an async function that might suspend.
+     fn is_async_callback(&self, callback: &Value) -> bool {
+         if let Value::Function(closure) = callback {
+-            if let Some(func) = self.program.functions.get(closure.func_id.0) {
++            if let Some(func) = self.program.functions.get(closure.func_id().0) {
+                 return func.is_async;
+             }
+         }
+@@ -1926,226 +1942,16 @@ impl Vm {
+                 }
+                 self.push_new(Value::array(arr))?;
+             }
+-            Instruction::CreateObject(count) => {
+-
+-                // Each of `count` entries is either a normal property — [key,
+-                // value] with value on top — or a single `Value::Spread(source)`.
+-                enum Entry {
+-                    Kv(Value, Value),
+-                    Spread(Value),
+-                }
+-
+-                let mut entries = Vec::with_capacity(count);
+-                for _ in 0..count {
+-                    match self.pop()? {
+-                        Value::Spread(inner) => entries.push(Entry::Spread(*inner)),
+-                        val => {
+-                            let key = self.pop()?;
+-                            entries.push(Entry::Kv(key, val));
+-                        }
+-                    }
+-                }
+-                entries.reverse();
+-
+-                let mut obj: IndexMap<Arc<str>, Value> = IndexMap::new();
+-                for entry in entries {
+-                    match entry {
+-                        Entry::Kv(key, val) => {
+-                            let k = match key {
+-                                Value::String(k) => k,
+-                                other => Arc::from(other.to_js_string().as_str()),
+-                            };
+-                            obj.insert(k, val);
+-                        }
+-                        // Merge the source's own enumerable properties; a later
+-                        // key overrides an earlier one (keeping its position).
+-                        Entry::Spread(src) => match src {
+-                            Value::Object(map) => {
+-                                // (subnet patch) Own properties: not the
+-                                // VM's keys, so not the prototype.
+-                                for (k, v) in map.to_map() {
+-                                    if !builtins::is_internal_key(&k) {
+-                                        obj.insert(k, v);
+-                                    }
+-                                }
+-                            }
+-                            Value::Array(items) => {
+-                                for (i, v) in items.to_vec().into_iter().enumerate() {
+-                                    obj.insert(Arc::from(i.to_string().as_str()), v);
+-                                }
+-                            }
+-                            Value::String(s) => {
+-                                for (i, c) in s.chars().enumerate() {
+-                                    obj.insert(
+-                                        Arc::from(i.to_string().as_str()),
+-                                        Value::String(Arc::from(c.to_string().as_str())),
+-                                    );
+-                                }
+-                            }
+-                            // {...null}, {...undefined}, {...5}: no own props — ignore.
+-                            _ => {}
+-                        },
+-                    }
+-                }
+-                self.push_new(Value::object(obj))?;
+-            }
+-            Instruction::GetProperty(name) => {
+-                let obj = self.pop()?;
+-                let obj_slot = self.stack.len();
+-                let inherited_source = self.take_load_source(obj_slot);
+-                let result = self.get_property(&obj, &name)?;
+-                if matches!(result, Value::BuiltinMethod { .. } | Value::Function(_)) {
+-                    // A method: `obj` is the receiver, so mutations to it go
+-                    // back wherever `obj` itself lives.
+-                    self.last_receiver = Some(obj);
+-                    self.last_receiver_source = inherited_source;
+-                } else {
+-                    self.last_receiver_source = None;
+-                    self.push(result)?;
+-                    // Stepping *through* a property: what is now on the stack
+-                    // lives at `<source of obj>.name`. Recording that path is
+-                    // what stops `o.a.r()` writing `o.a` back over `o`.
+-                    if let Some(base) = inherited_source {
+-                        self.record_load_source(
+-                            obj_slot,
+-                            ReceiverSource::Property {
+-                                base: Box::new(base),
+-                                key: name.to_string(),
+-                            },
+-                        );
+-                    }
+-                    return Ok(None);
+-                }
+-                self.push(result)?;
+-            }
+-            Instruction::SetProperty(name) => {
+-                // Stack: [value_to_store, object] with object on top
+-                // (compile_store pushes object after the value)
+-                let obj_val = self.pop()?;
+-                let value = self.pop()?;
+-                match obj_val {
+-                    // (subnet patch) A class's `prototype` is not writable
+-                    // (and `C.prototype.m = …` stores it back: a no-op).
+-                    Value::Object(obj) if name == "prototype" && obj.contains_key("__class_name__") => {
+-                        drop(value);
+-                        self.push(Value::Object(obj))?;
+-                    }
+-                    Value::Object(obj) => {
+-                        // (subnet patch) In place: only the new value is admitted.
+-                        self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+-                        let old = obj.insert(Arc::from(name.as_str()), value);
+-                        drop(old);
+-                        // Push the object back so compile_store can store it
+-                        // (the same reference: a no-op for the parent).
+-                        self.push(Value::Object(obj))?;
+-                    }
+-                    // Functions are objects: own properties (incl. `prototype`)
+-                    // are stored on the closure and written back to the variable.
+-                    Value::Function(mut closure) => {
+-                        closure.properties.insert(Arc::from(name.as_str()), value);
+-                        self.push_new(Value::Function(closure))?;
+-                    }
+-                    _ => {
+-                        return Err(ZapcodeError::TypeError(format!(
+-                            "cannot set property '{}' on {}",
+-                            name,
+-                            obj_val.type_name()
+-                        )));
+-                    }
+-                }
+-            }
+-            Instruction::GetIndex => {
+-                let index = self.pop()?;
+-                let obj = self.pop()?;
+-                let obj_slot = self.stack.len();
+-                let inherited_source = self.take_load_source(obj_slot);
+-                let result = match (&obj, &index) {
+-                    (Value::Array(arr), Value::Int(i)) if *i >= 0 => {
+-                        arr.get(*i as usize).unwrap_or(Value::Undefined)
+-                    }
+-                    (Value::Array(arr), Value::Float(f)) if *f >= 0.0 => {
+-                        arr.get(*f as usize).unwrap_or(Value::Undefined)
+-                    }
+-                    (Value::Object(map), Value::String(key)) => {
+-                        map.get(key.as_ref()).or_else(|| inherited(map, key)).unwrap_or(Value::Undefined)
+-                    }
+-                    (Value::Object(map), _) => {
+-                        let key: Arc<str> = Arc::from(index.to_js_string().as_str());
+-                        map.get(key.as_ref()).or_else(|| inherited(map, &key)).unwrap_or(Value::Undefined)
+-                    }
+-                    (Value::String(s), Value::Int(i)) => s
+-                        .chars()
+-                        .nth(*i as usize)
+-                        .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+-                        .unwrap_or(Value::Undefined),
+-                    _ => Value::Undefined,
+-                };
+-                // As `GetProperty`: an element reached by index is one hop
+-                // from wherever the container lives.
+-                let key = match (&obj, &index) {
+-                    (Value::Array(_), Value::Int(i)) if *i >= 0 => Some(i.to_string()),
+-                    (Value::Object(_), Value::String(k)) => Some(k.to_string()),
+-                    (Value::Object(_), _) => Some(index.to_js_string()),
+-                    _ => None,
+-                };
+-                self.push(result)?;
+-                if let (Some(key), Some(base)) = (key, inherited_source) {
+-                    self.record_load_source(
+-                        obj_slot,
+-                        ReceiverSource::Property {
+-                            base: Box::new(base),
+-                            key,
+-                        },
+-                    );
+-                }
+-            }
+-            Instruction::SetIndex => {
+-                let index = self.pop()?;
+-                let obj = self.pop()?;
+-                let value = self.pop()?;
+-                // (subnet patch) In place: only the new value is admitted.
+-                if matches!(obj, Value::Array(_) | Value::Object(_)) {
+-                    self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+-                }
+-                match &obj {
+-                    Value::Array(arr) => {
+-                        let idx = match &index {
+-                            Value::Int(i) if *i >= 0 => *i as usize,
+-                            Value::Float(f) if *f >= 0.0 && *f == (*f as usize as f64) => {
+-                                *f as usize
+-                            }
+-                            _ => {
+-                                // Negative or non-numeric index: treat as no-op (like JS)
+-                                self.push(obj)?;
+-                                return Ok(None);
+-                            }
+-                        };
+-                        let mut items = arr.borrow_mut();
+-                        // Cap maximum sparse array growth to prevent memory exhaustion
+-                        if idx > items.len() + 1024 {
+-                            return Err(ZapcodeError::RuntimeError(format!(
+-                                "array index {} too far beyond length {}",
+-                                idx,
+-                                items.len()
+-                            )));
+-                        }
+-                        while items.len() <= idx {
+-                            items.push(Value::Undefined);
+-                        }
+-                        let old = std::mem::replace(&mut items[idx], value);
+-                        drop(items);
+-                        drop(old);
+-                    }
+-                    Value::Object(map) => {
+-                        let key: Arc<str> = Arc::from(index.to_js_string().as_str());
+-                        let old = map.insert(key, value);
+-                        drop(old);
+-                    }
+-                    _ => {}
+-                }
+-                // Push the object back so compile_store can store it to the
+-                // variable (the same reference).
+-                self.push(obj)?;
++            Instruction::CreateObject(count) => self.op_create_object(count, None)?,
++            Instruction::CreateObjectWith(tags) => self.op_create_object(tags.len(), Some(&tags))?,
++            Instruction::GetProperty(name) => self.op_get_property(&name)?,
++            Instruction::SetProperty(name) => self.op_set_property(&name)?,
++            Instruction::GetIndex => self.op_get_index()?,
++            Instruction::SetIndex => self.op_set_index()?,
++            Instruction::GetSuper(name) => self.op_get_super(name)?,
++            Instruction::ClearReceiver => {
++                self.last_receiver = None;
++                self.last_receiver_source = None;
+             }
+             Instruction::Spread => {
+                 // Wrap the top value in a transient marker that CreateArray /
+@@ -2159,7 +1965,8 @@ impl Vm {
+                 let result = match &right {
+                     Value::Object(map) => {
+                         let key = left.to_js_string();
+-                        map.contains_key(key.as_str()) || inherited(map, &key).is_some()
++                        // (subnet patch) Own or inherited, data or accessor.
++                        !matches!(lookup(map, &key), Found::Missing)
+                     }
+                     Value::Array(arr) => {
+                         if let Value::Int(i) = left {
+@@ -2168,6 +1975,7 @@ impl Vm {
+                             false
+                         }
+                     }
++                    Value::Function(f) => f.get(&left.to_js_string()).is_some(),
+                     _ => false,
+                 };
+                 self.push(Value::Bool(result))?;
+@@ -2177,16 +1985,18 @@ impl Vm {
+                 let left = self.pop()?;
+                 // (subnet patch) Whether the class's (or function's)
+                 // prototype is on the instance's prototype chain.
++                let class_proto = match &right {
++                    Value::Object(c) => c.borrow().class().map(|c| c.prototype.clone()),
++                    _ => None,
++                };
+                 let result = match (&left, &right) {
+-                    (_, Value::Object(class_obj)) if class_obj.contains_key("__class_name__") => {
+-                        match class_obj.get("__prototype__") {
+-                            Some(Value::Object(proto)) => inherits_from(&left, &proto),
+-                            _ => false,
+-                        }
+-                    }
+-                    (_, Value::Function(f)) => match f.properties.get("prototype") {
+-                        Some(Value::Object(proto)) => inherits_from(&left, proto),
+-                        _ => matches!(&left, Value::Object(o) if matches!(o.get(builtins::FN_KEY), Some(Value::Int(id)) if id == f.func_id.0 as i64)),
++                    (_, Value::Object(_)) if class_proto.is_some() => match class_proto {
++                        Some(Value::Object(proto)) => inherits_from(&left, &proto),
++                        _ => false,
++                    },
++                    (_, Value::Function(f)) => match f.get("prototype") {
++                        Some(Value::Object(proto)) => inherits_from(&left, &proto),
++                        _ => false,
+                     },
+                     // (subnet patch) `instanceof Set`, `Map`, `Array`, `Object`.
+                     (_, Value::Object(_)) => match builtins::builtin_name(&right) {
+@@ -2239,12 +2049,12 @@ impl Vm {
+                     self.tracker.track_allocation(&self.limits)?;
+                     captured.push(CellRef::cell(this));
+                 }
+-                let closure = Closure {
+-                    func_id: FunctionId(func_idx),
+-                    captured,
+-                    properties: IndexMap::new(),
+-                };
+-                self.push_new(Value::Function(closure))?;
++                let mut closure = Closure::new(FunctionId(func_idx), captured);
++                // (subnet patch) An arrow's `super` is that of where it is made.
++                if is_arrow {
++                    closure.home = self.current_frame().home.clone();
++                }
++                self.push_new(Value::function(closure))?;
+             }
+             Instruction::Call(arg_count) => {
+                 let args = self.pop_args(arg_count)?;
+@@ -2252,7 +2062,7 @@ impl Vm {
+                 let callee = self.pop()?;
+                 match callee {
+                     Value::Function(closure) => {
+-                        let func_idx = closure.func_id.0;
++                        let func_idx = closure.func_id().0;
+                         let is_generator = self.program.functions[func_idx].is_generator;
+ 
+                         // Generator function: create a Generator object instead of running
+@@ -2260,8 +2070,8 @@ impl Vm {
+                             let gen_id = self.alloc_generator_id();
+                             let gen_obj = GeneratorObject {
+                                 id: gen_id,
+-                                func_id: closure.func_id,
+-                                captured: closure.captured.clone(),
++                                func_id: closure.func_id(),
++                                captured: closure.borrow().captured.clone(),
+                                 args,
+                                 suspended: None,
+                                 done: false,
+@@ -2435,6 +2245,12 @@ impl Vm {
+                                     None
+                                 }
+                             }
++                            // (subnet patch) What lists an object's own
++                            // properties runs their getters.
++                            "JSON" if method_name.as_ref() == "stringify" => Some(self.json_stringify(&args)?),
++                            "Object" if matches!(method_name.as_ref(), "values" | "entries" | "assign") => {
++                                Some(self.object_listing(&method_name, args)?)
++                            }
+                             global_name => builtins::call_global_method(
+                                 global_name,
+                                 &method_name,
+@@ -2840,7 +2656,7 @@ impl Vm {
+             Instruction::DestructureObject(keys) => {
+                 let obj = self.pop()?;
+                 for key in keys {
+-                    let val = self.get_property(&obj, &key)?;
++                    let val = self.read_property(&obj, &key)?;
+                     self.push(val)?;
+                 }
+             }
+@@ -2863,7 +2679,7 @@ impl Vm {
+             Instruction::Nop => {}
+             Instruction::ObjectRest(keys) => {
+                 let obj = self.pop()?;
+-                let rest = object_rest(&obj, &keys);
++                let rest = self.object_rest(&obj, &keys)?;
+                 self.push_new(rest)?;
+             }
+ 
+@@ -2916,156 +2732,13 @@ impl Vm {
+             // Classes
+             Instruction::CreateClass {
+                 name,
+-                n_methods,
+-                n_statics,
++                method_kinds,
++                static_kinds,
+                 has_super,
+-            } => {
+-                // Stack layout (top to bottom):
+-                // constructor closure (or undefined)
+-                // n_methods * (closure, method_name_string) pairs
+-                // n_statics * (closure, method_name_string) pairs
+-                // [optional super class if has_super]
+-
+-                let constructor = self.pop()?;
+-
+-                // Pop instance methods
+-                let mut prototype = IndexMap::new();
+-                for _ in 0..n_methods {
+-                    let method_closure = self.pop()?;
+-                    let method_name = self.pop()?;
+-                    if let Value::String(mn) = method_name {
+-                        prototype.insert(mn, method_closure);
+-                    }
+-                }
+-
+-                // Pop static methods
+-                let mut statics = IndexMap::new();
+-                for _ in 0..n_statics {
+-                    let method_closure = self.pop()?;
+-                    let method_name = self.pop()?;
+-                    if let Value::String(mn) = method_name {
+-                        statics.insert(mn, method_closure);
+-                    }
+-                }
+-
+-                // Pop super class if present
+-                let super_class = if has_super { Some(self.pop()?) } else { None };
+-
+-                // (subnet patch) The methods stay on the prototype, which
+-                // inherits from the parent's; the class inherits the
+-                // parent's statics. Before, the parent's methods were copied
+-                // into ours, and every instance got a copy of them all.
+-                if let Some(Value::Object(ref sc)) = super_class {
+-                    if let Some(super_proto @ Value::Object(_)) = sc.get("__prototype__") {
+-                        prototype.insert(Arc::from(builtins::PROTO_KEY), super_proto);
+-                    }
+-                }
+-
+-                // Build the class object
+-                let mut class_obj = IndexMap::new();
+-                class_obj.insert(
+-                    Arc::from("__class_name__"),
+-                    Value::String(Arc::from(name.as_str())),
+-                );
+-                class_obj.insert(Arc::from("__constructor__"), constructor);
+-                class_obj.insert(Arc::from("__prototype__"), Value::object(prototype));
+-
+-                // Store super class reference for super() calls
+-                if let Some(sc) = super_class {
+-                    if matches!(sc, Value::Object(_)) {
+-                        class_obj.insert(Arc::from(builtins::PROTO_KEY), sc.clone());
+-                    }
+-                    class_obj.insert(Arc::from("__super__"), sc);
+-                }
+-
+-                // Add static methods directly on the class object
+-                for (k, v) in statics {
+-                    class_obj.insert(k, v);
+-                }
+-
+-                self.push_new(Value::object(class_obj))?;
+-            }
+-
+-            Instruction::Construct(arg_count) => {
+-                let args = self.pop_args(arg_count)?;
++                ..
++            } => self.op_create_class(&name, &method_kinds, &static_kinds, has_super)?,
+ 
+-                let callee = self.pop()?;
+-
+-                match &callee {
+-                    Value::Object(class_obj) if class_obj.contains_key("__class_name__") => {
+-                        // (subnet patch) A new instance: its own fields
+-                        // only, its methods found through its prototype.
+-                        let mut instance = IndexMap::new();
+-                        if let Some(proto @ Value::Object(_)) = class_obj.get("__prototype__") {
+-                            instance.insert(Arc::from(builtins::PROTO_KEY), proto);
+-                        }
+-                        let instance_val = Value::object(instance);
+-
+-                        // Call the constructor with `this` bound to the instance.
+-                        // (subnet patch) A class without one runs its nearest
+-                        // ancestor's, as an implicit constructor would.
+-                        let (ctor, owner) = own_or_inherited_constructor(class_obj);
+-                        if let Some(ctor) = ctor {
+-                            if let Value::Function(closure) = ctor {
+-                                // Clear receiver source — constructors should not
+-                                // write back to a receiver variable.
+-                                self.last_receiver_source = None;
+-                                self.push_call_frame(&closure, &args, Some(instance_val))?;
+-                                if let Some(f) = self.frames.last_mut() {
+-                                    f.home_class = owner.map(Box::new);
+-                                    f.construct = Construct::New;
+-                                }
+-                                self.last_receiver = None;
+-                            } else {
+-                                // No valid constructor, just return the instance
+-                                self.push_new(instance_val)?;
+-                            }
+-                        } else {
+-                            // No constructor, just return the instance
+-                            self.push_new(instance_val)?;
+-                        }
+-                    }
+-                    // (subnet patch) `new Set(…)`, `new Map(…)`.
+-                    Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
+-                        let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
+-                        let made = construct_collection(is_set, args.first())?;
+-                        self.push_new(made)?;
+-                    }
+-                    Value::Function(closure) if self.program.functions[closure.func_id.0].is_arrow => {
+-                        return Err(ZapcodeError::TypeError(format!(
+-                            "{} is not a constructor",
+-                            self.program.functions[closure.func_id.0].name.as_deref().unwrap_or("an arrow function")
+-                        )));
+-                    }
+-                    Value::Function(closure) => {
+-                        // `new` on a plain function: create `this`, (subnet
+-                        // patch) inheriting from the function's `prototype`
+-                        // (or, when it has none, marked as the function's for
+-                        // `instanceof`), and run the body with `this` bound.
+-                        let mut instance = IndexMap::new();
+-                        match closure.properties.get("prototype") {
+-                            Some(proto @ Value::Object(_)) => {
+-                                instance.insert(Arc::from(builtins::PROTO_KEY), proto.clone());
+-                            }
+-                            _ => {
+-                                instance.insert(Arc::from(builtins::FN_KEY), Value::Int(closure.func_id.0 as i64));
+-                            }
+-                        }
+-                        self.last_receiver_source = None;
+-                        self.push_call_frame(closure, &args, Some(Value::object(instance)))?;
+-                        if let Some(f) = self.frames.last_mut() {
+-                            f.construct = Construct::New;
+-                        }
+-                        self.last_receiver = None;
+-                    }
+-                    _ => {
+-                        return Err(ZapcodeError::TypeError(format!(
+-                            "{} is not a constructor",
+-                            callee.to_js_string()
+-                        )));
+-                    }
+-                }
+-            }
++            Instruction::Construct(arg_count) => self.op_construct(arg_count)?,
+ 
+             // (subnet patch) `this` is the running frame's own: what the
+             // function was called on, or an arrow's from where it was made.
+@@ -3092,11 +2765,12 @@ impl Vm {
+                 // running (not any class found among the globals), and the
+                 // constructor it has or inherits.
+                 let parent = self.frames.iter().rev().find_map(|f| f.home_class.as_deref()).and_then(|c| match c {
+-                    Value::Object(c) => c.get("__super__"),
++                    Value::Object(c) => c.borrow().class().and_then(|c| c.parent.clone()),
+                     _ => None,
+                 });
+                 let (super_ctor, owner) = match &parent {
+                     Some(Value::Object(p)) => own_or_inherited_constructor(p),
++                    Some(f @ Value::Function(_)) => (Some(f.clone()), None),
+                     _ => (None, None),
+                 };
+ 
+@@ -3118,6 +2792,560 @@ impl Vm {
+         Ok(None)
+     }
+ 
++    /// (subnet patch) An object literal: `count` entries, each a key and a
++    /// value or a `Value::Spread` of a source; `tags` (in source order) say
++    /// which, and which keys get a getter or setter.
++    #[inline(never)]
++    fn op_create_object(&mut self, count: usize, tags: Option<&[PropTag]>) -> Result<()> {
++        // Each entry is either a normal property — [key, value] with value on
++        // top — or a single `Value::Spread(source)`.
++        enum Entry {
++            Kv(Value, Value, PropTag),
++            Spread(Value),
++        }
++
++        let mut entries = Vec::with_capacity(count);
++        for i in (0..count).rev() {
++            let tag = tags.and_then(|t| t.get(i).copied());
++            match self.pop()? {
++                Value::Spread(inner) if tag.is_none_or(|t| t == PropTag::Spread) => entries.push(Entry::Spread(*inner)),
++                val => {
++                    let key = self.pop()?;
++                    entries.push(Entry::Kv(key, val, tag.unwrap_or(PropTag::Init)));
++                }
++            }
++        }
++        entries.reverse();
++
++        let obj = ObjectRef::from(IndexMap::new());
++        for entry in entries {
++            match entry {
++                Entry::Kv(key, val, tag) => {
++                    let k = match key {
++                        Value::String(k) => k,
++                        other => Arc::from(other.to_js_string().as_str()),
++                    };
++                    match tag {
++                        PropTag::Get | PropTag::Set => obj.borrow_mut().define_accessor(k, val, tag == PropTag::Set),
++                        _ => {
++                            obj.insert(k, val);
++                        }
++                    }
++                }
++                // Merge the source's own enumerable properties; a later
++                // key overrides an earlier one (keeping its position).
++                Entry::Spread(src) => match src {
++                    Value::Object(map) => {
++                        // (subnet patch) Own enumerable properties, getters
++                        // run: not the prototype, not hidden keys.
++                        for (k, v) in self.own_entries(&map)? {
++                            obj.insert(k, v);
++                        }
++                    }
++                    Value::Array(items) => {
++                        for (i, v) in items.to_vec().into_iter().enumerate() {
++                            obj.insert(Arc::from(i.to_string().as_str()), v);
++                        }
++                    }
++                    Value::String(s) => {
++                        for (i, c) in s.chars().enumerate() {
++                            obj.insert(
++                                Arc::from(i.to_string().as_str()),
++                                Value::String(Arc::from(c.to_string().as_str())),
++                            );
++                        }
++                    }
++                    // {...null}, {...undefined}, {...5}: no own props — ignore.
++                    _ => {}
++                },
++            }
++        }
++        self.push_new(Value::Object(obj))
++    }
++
++    /// (subnet patch) `o.name`: a method found is called on `o`; a getter
++    /// runs as a call whose result lands where the value would.
++    #[inline(never)]
++    fn op_get_property(&mut self, name: &str) -> Result<()> {
++        let obj = self.pop()?;
++        let obj_slot = self.stack.len();
++        let inherited_source = self.take_load_source(obj_slot);
++        let result = match self.get_property(&obj, name)? {
++            Got::Value(v) => v,
++            Got::Getter(g) => return self.call_getter(g, obj),
++        };
++        if matches!(result, Value::BuiltinMethod { .. } | Value::Function(_)) {
++            // A method: `obj` is the receiver, so mutations to it go
++            // back wherever `obj` itself lives.
++            self.last_receiver = Some(obj);
++            self.last_receiver_source = inherited_source;
++            self.push(result)
++        } else {
++            self.last_receiver_source = None;
++            self.push(result)?;
++            // Stepping *through* a property: what is now on the stack
++            // lives at `<source of obj>.name`. Recording that path is
++            // what stops `o.a.r()` writing `o.a` back over `o`.
++            if let Some(base) = inherited_source {
++                self.record_load_source(
++                    obj_slot,
++                    ReceiverSource::Property {
++                        base: Box::new(base),
++                        key: name.to_string(),
++                    },
++                );
++            }
++            Ok(())
++        }
++    }
++
++    /// (subnet patch) `o[k]`: as `o.k` (a method found is called on `o`,
++    /// a getter runs), arrays and strings indexed by number.
++    #[inline(never)]
++    fn op_get_index(&mut self) -> Result<()> {
++        let index = self.pop()?;
++        let obj = self.pop()?;
++        let obj_slot = self.stack.len();
++        let inherited_source = self.take_load_source(obj_slot);
++        let got = match (&obj, &index) {
++            (Value::Array(arr), Value::Int(i)) if *i >= 0 => Got::Value(arr.get(*i as usize).unwrap_or(Value::Undefined)),
++            (Value::Array(arr), Value::Float(f)) if *f >= 0.0 => Got::Value(arr.get(*f as usize).unwrap_or(Value::Undefined)),
++            (Value::String(s), Value::Int(i)) => Got::Value(
++                s.chars()
++                    .nth(*i as usize)
++                    .map(|c| Value::String(Arc::from(c.to_string().as_str())))
++                    .unwrap_or(Value::Undefined),
++            ),
++            (Value::Null | Value::Undefined, _) => Got::Value(Value::Undefined),
++            (_, Value::String(k)) => self.get_property(&obj, k)?,
++            _ => self.get_property(&obj, &index.to_js_string())?,
++        };
++        let result = match got {
++            Got::Value(v) => v,
++            Got::Getter(g) => return self.call_getter(g, obj),
++        };
++        if matches!(result, Value::BuiltinMethod { .. } | Value::Function(_)) {
++            // (subnet patch) `o[k]()` is a method call too.
++            self.last_receiver = Some(obj);
++            self.last_receiver_source = inherited_source;
++            return self.push(result);
++        }
++        // As `GetProperty`: an element reached by index is one hop
++        // from wherever the container lives.
++        let key = match (&obj, &index) {
++            (Value::Array(_), Value::Int(i)) if *i >= 0 => Some(i.to_string()),
++            (Value::Object(_), Value::String(k)) => Some(k.to_string()),
++            (Value::Object(_), _) => Some(index.to_js_string()),
++            _ => None,
++        };
++        self.push(result)?;
++        if let (Some(key), Some(base)) = (key, inherited_source) {
++            self.record_load_source(
++                obj_slot,
++                ReceiverSource::Property {
++                    base: Box::new(base),
++                    key,
++                },
++            );
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) Run a getter on `this` as a call: its result is left
++    /// on the stack, as the property's value would be (and it may suspend).
++    fn call_getter(&mut self, getter: Value, this: Value) -> Result<()> {
++        self.last_receiver = None;
++        self.last_receiver_source = None;
++        match getter {
++            Value::Function(f) => self.push_call_frame(&f, &[], Some(this)),
++            _ => self.push(Value::Undefined),
++        }
++    }
++
++    /// (subnet patch) A property's value at once, a getter run nested.
++    fn read_property(&mut self, obj: &Value, name: &str) -> Result<Value> {
++        match self.get_property(obj, name)? {
++            Got::Value(v) => Ok(v),
++            Got::Getter(g) => self.call_method_internal(&g, Some(obj.clone()), Vec::new()),
++        }
++    }
++
++    /// (subnet patch) Assign `o[key]`: through a setter if `o` has or
++    /// inherits one (a getter alone makes the property read-only).
++    fn set_object_property(&mut self, obj: &ObjectRef, key: Arc<str>, value: Value) -> Result<()> {
++        if let Found::Accessor(a) = lookup(obj, &key) {
++            return match a.set {
++                Some(setter) => self.call_method_internal(&setter, Some(Value::Object(obj.clone())), vec![value]).map(drop),
++                None => Err(ZapcodeError::TypeError(format!(
++                    "Cannot set property {key} of an object which has only a getter"
++                ))),
++            };
++        }
++        // (subnet patch) In place: only the new value is admitted.
++        self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
++        let old = obj.insert(key, value);
++        drop(old);
++        Ok(())
++    }
++
++    #[inline(never)]
++    fn op_set_property(&mut self, name: &str) -> Result<()> {
++        // Stack: [value_to_store, object] with object on top
++        // (compile_store pushes object after the value)
++        let obj_val = self.pop()?;
++        let value = self.pop()?;
++        match obj_val {
++            // (subnet patch) A class's `prototype` is not writable
++            // (and `C.prototype.m = …` stores it back: a no-op).
++            Value::Object(obj) if name == "prototype" && obj.borrow().class().is_some() => {
++                drop(value);
++                self.push(Value::Object(obj))
++            }
++            Value::Object(obj) => {
++                self.set_object_property(&obj, Arc::from(name), value)?;
++                // Push the object back so compile_store can store it
++                // (the same reference: a no-op for the parent).
++                self.push(Value::Object(obj))
++            }
++            // Functions are objects: own properties (incl. `prototype`).
++            // (subnet patch) A function is a reference: in place.
++            Value::Function(f) => {
++                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
++                let old = f.insert(Arc::from(name), value);
++                drop(old);
++                self.push(Value::Function(f))
++            }
++            _ => Err(ZapcodeError::TypeError(format!(
++                "cannot set property '{}' on {}",
++                name,
++                obj_val.type_name()
++            ))),
++        }
++    }
++
++    #[inline(never)]
++    fn op_set_index(&mut self) -> Result<()> {
++        let index = self.pop()?;
++        let obj = self.pop()?;
++        let value = self.pop()?;
++        match &obj {
++            Value::Array(arr) => {
++                // (subnet patch) In place: only the new value is admitted.
++                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
++                let idx = match &index {
++                    Value::Int(i) if *i >= 0 => *i as usize,
++                    Value::Float(f) if *f >= 0.0 && *f == (*f as usize as f64) => *f as usize,
++                    _ => {
++                        // Negative or non-numeric index: treat as no-op (like JS)
++                        return self.push(obj);
++                    }
++                };
++                let mut items = arr.borrow_mut();
++                // Cap maximum sparse array growth to prevent memory exhaustion
++                if idx > items.len() + 1024 {
++                    return Err(ZapcodeError::RuntimeError(format!(
++                        "array index {} too far beyond length {}",
++                        idx,
++                        items.len()
++                    )));
++                }
++                while items.len() <= idx {
++                    items.push(Value::Undefined);
++                }
++                let old = std::mem::replace(&mut items[idx], value);
++                drop(items);
++                drop(old);
++            }
++            Value::Object(map) => {
++                let key: Arc<str> = match &index {
++                    Value::String(k) => k.clone(),
++                    other => Arc::from(other.to_js_string().as_str()),
++                };
++                if !(key.as_ref() == "prototype" && map.borrow().class().is_some()) {
++                    self.set_object_property(map, key, value)?;
++                }
++            }
++            Value::Function(f) => {
++                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
++                let old = f.insert(Arc::from(index.to_js_string().as_str()), value);
++                drop(old);
++            }
++            _ => {}
++        }
++        // Push the object back so compile_store can store it to the
++        // variable (the same reference).
++        self.push(obj)
++    }
++
++    /// (subnet patch) `super.name` / `super[key]`: looked up from the
++    /// running method's home object's prototype, read (a getter run, a
++    /// method called) with the current `this`.
++    #[inline(never)]
++    fn op_get_super(&mut self, name: Option<String>) -> Result<()> {
++        let key = match name {
++            Some(n) => n,
++            None => self.pop()?.to_js_string(),
++        };
++        let this = self.current_frame().this_value.clone().unwrap_or(Value::Undefined);
++        let start = match &self.current_frame().home {
++            Some(Value::Object(home)) => home.proto(),
++            _ => None,
++        };
++        let found = match &start {
++            Some(Value::Object(p)) => lookup(p, &key),
++            _ => Found::Missing,
++        };
++        match found {
++            Found::Accessor(Accessor { get: Some(g), .. }) => self.call_getter(g, this),
++            Found::Data(v) => {
++                if matches!(v, Value::Function(_) | Value::BuiltinMethod { .. }) {
++                    self.last_receiver = Some(this);
++                    self.last_receiver_source = None;
++                }
++                self.push(v)
++            }
++            _ => self.push(Value::Undefined),
++        }
++    }
++
++    /// (subnet patch) A function's `prototype` object, made (and kept) the
++    /// first time it is needed, so it is the same object every time.
++    fn function_prototype(&mut self, f: &FunctionRef) -> Result<Value> {
++        if let Some(p @ Value::Object(_)) = f.get("prototype") {
++            return Ok(p);
++        }
++        self.tracker.track_allocation(&self.limits)?;
++        let proto = Value::object(IndexMap::new());
++        if f.get("prototype").is_none() {
++            f.insert(Arc::from("prototype"), proto.clone());
++        }
++        Ok(proto)
++    }
++
++    /// (subnet patch) A class: its methods, getters and setters on its
++    /// prototype (which inherits from the parent's), its statics on the
++    /// class (which inherits from the parent class), none of them
++    /// enumerable; each method knows where it lives, for `super`.
++    #[inline(never)]
++    fn op_create_class(&mut self, name: &str, method_kinds: &[MethodKind], static_kinds: &[MethodKind], has_super: bool) -> Result<()> {
++        // Stack layout (top to bottom):
++        // constructor closure (or undefined)
++        // n_methods * (closure, method_name_string) pairs
++        // n_statics * (closure, method_name_string) pairs
++        // [optional super class if has_super]
++        let constructor = self.pop()?;
++        let mut methods = Vec::with_capacity(method_kinds.len());
++        for _ in 0..method_kinds.len() {
++            let f = self.pop()?;
++            let n = self.pop()?;
++            methods.push((n, f));
++        }
++        methods.reverse();
++        let mut statics = Vec::with_capacity(static_kinds.len());
++        for _ in 0..static_kinds.len() {
++            let f = self.pop()?;
++            let n = self.pop()?;
++            statics.push((n, f));
++        }
++        statics.reverse();
++        let super_class = if has_super { Some(self.pop()?) } else { None };
++
++        let parent_proto = match &super_class {
++            None => None,
++            Some(Value::Object(sc)) if sc.borrow().class().is_some() => sc.borrow().class().map(|c| c.prototype.clone()),
++            Some(Value::Function(f)) => Some(self.function_prototype(f)?),
++            Some(other) => {
++                return Err(ZapcodeError::TypeError(format!(
++                    "Class extends value {} is not a constructor",
++                    other.to_js_string()
++                )))
++            }
++        };
++        let prototype = ObjectRef::new(ObjectData::new(IndexMap::new(), parent_proto));
++        let class_obj = ObjectRef::new(ObjectData::with_kind(
++            IndexMap::new(),
++            ObjectKind::Class(Box::new(ClassData {
++                name: Arc::from(name),
++                constructor: constructor.clone(),
++                prototype: Value::Object(prototype.clone()),
++                parent: super_class.clone(),
++            })),
++        ));
++        // The class inherits the parent's statics.
++        if let Some(sc @ Value::Object(_)) = &super_class {
++            class_obj.borrow_mut().proto = Some(sc.clone());
++        }
++        if let Value::Function(c) = &constructor {
++            c.borrow_mut().home = Some(Value::Object(prototype.clone()));
++        }
++        for ((n, f), kind) in methods.into_iter().zip(method_kinds) {
++            define_member(&prototype, n, f, *kind);
++        }
++        for ((n, f), kind) in statics.into_iter().zip(static_kinds) {
++            define_member(&class_obj, n, f, *kind);
++        }
++        self.tracker.track_allocation(&self.limits)?;
++        self.push_new(Value::Object(class_obj))
++    }
++
++    #[inline(never)]
++    fn op_construct(&mut self, arg_count: usize) -> Result<()> {
++        let args = self.pop_args(arg_count)?;
++        let callee = self.pop()?;
++        let class_proto = match &callee {
++            Value::Object(c) => c.borrow().class().map(|c| c.prototype.clone()),
++            _ => None,
++        };
++        match &callee {
++            Value::Object(class_obj) if class_proto.is_some() => {
++                // (subnet patch) A new instance: its own fields
++                // only, its methods found through its prototype.
++                let instance_val = Value::Object(ObjectRef::new(ObjectData::new(IndexMap::new(), class_proto)));
++
++                // Call the constructor with `this` bound to the instance.
++                // (subnet patch) A class without one runs its nearest
++                // ancestor's, as an implicit constructor would.
++                match own_or_inherited_constructor(class_obj) {
++                    (Some(Value::Function(closure)), owner) => {
++                        // Clear receiver source — constructors should not
++                        // write back to a receiver variable.
++                        self.last_receiver_source = None;
++                        self.push_call_frame(&closure, &args, Some(instance_val))?;
++                        if let Some(f) = self.frames.last_mut() {
++                            f.home_class = owner.map(Box::new);
++                            f.construct = Construct::New;
++                        }
++                        self.last_receiver = None;
++                        Ok(())
++                    }
++                    // No constructor, just return the instance
++                    _ => self.push_new(instance_val),
++                }
++            }
++            // (subnet patch) `new Set(…)`, `new Map(…)`.
++            Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
++                let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
++                let made = construct_collection(is_set, args.first())?;
++                self.push_new(made)
++            }
++            Value::Function(closure) if self.program.functions[closure.func_id().0].is_arrow => Err(ZapcodeError::TypeError(format!(
++                "{} is not a constructor",
++                self.program.functions[closure.func_id().0].name.as_deref().unwrap_or("an arrow function")
++            ))),
++            Value::Function(closure) => {
++                // `new` on a plain function: create `this`, (subnet patch)
++                // inheriting from the function's `prototype`, and run the
++                // body with `this` bound.
++                let proto = self.function_prototype(closure)?;
++                let instance = Value::Object(ObjectRef::new(ObjectData::new(IndexMap::new(), Some(proto))));
++                self.last_receiver_source = None;
++                self.push_call_frame(closure, &args, Some(instance))?;
++                if let Some(f) = self.frames.last_mut() {
++                    f.construct = Construct::New;
++                }
++                self.last_receiver = None;
++                Ok(())
++            }
++            _ => Err(ZapcodeError::TypeError(format!(
++                "{} is not a constructor",
++                callee.to_js_string()
++            ))),
++        }
++    }
++
++    /// (subnet patch) An object's own enumerable properties, in order, its
++    /// getters run (on it).
++    fn own_entries(&mut self, obj: &ObjectRef) -> Result<Vec<(Arc<str>, Value)>> {
++        let (mut entries, accessors) = {
++            let data = obj.borrow();
++            let entries: Vec<(Arc<str>, Value)> = data.enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
++            (entries, data.has_accessors())
++        };
++        if accessors {
++            for (k, v) in entries.iter_mut() {
++                let acc = obj.borrow().accessor(k).cloned();
++                if let Some(a) = acc {
++                    *v = match a.get {
++                        Some(g) => self.call_method_internal(&g, Some(Value::Object(obj.clone())), Vec::new())?,
++                        None => Value::Undefined,
++                    };
++                }
++            }
++        }
++        Ok(entries)
++    }
++
++    /// (subnet patch) `JSON.stringify(v)`: own enumerable properties, their
++    /// getters run.
++    #[inline(never)]
++    fn json_stringify(&mut self, args: &[Value]) -> Result<Value> {
++        let val = args.first().cloned().unwrap_or(Value::Undefined);
++        let cap = MAX_STRING_BYTES.min(self.limits.memory_limit_bytes);
++        let json = builtins::stringify(&val, cap, &mut |o| self.own_entries(o))?;
++        self.tracker.check_alloc_request(json.len(), &self.limits)?;
++        Ok(Value::String(Arc::from(json.as_str())))
++    }
++
++    /// (subnet patch) `Object.values`, `Object.entries`, `Object.assign`:
++    /// own enumerable properties, getters run (and setters, assigning).
++    #[inline(never)]
++    fn object_listing(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
++        match method {
++            "assign" => {
++                // Into the target itself, which is returned.
++                let target = match args.first() {
++                    Some(Value::Object(map)) => map.clone(),
++                    _ => ObjectRef::from(IndexMap::new()),
++                };
++                for src in args.iter().skip(1) {
++                    if let Value::Object(map) = src {
++                        for (k, v) in self.own_entries(map)? {
++                            self.set_object_property(&target, k, v)?;
++                        }
++                    }
++                }
++                Ok(Value::Object(target))
++            }
++            _ => {
++                let entries = match args.first() {
++                    Some(Value::Object(map)) => self.own_entries(map)?,
++                    _ => Vec::new(),
++                };
++                Ok(Value::array(
++                    entries
++                        .into_iter()
++                        .map(|(k, v)| if method == "values" { v } else { Value::array(vec![Value::String(k), v]) })
++                        .collect(),
++                ))
++            }
++        }
++    }
++
++    /// (subnet patch) `{ a, ...rest } = v`: v's own enumerable properties
++    /// but `keys`.
++    fn object_rest(&mut self, v: &Value, keys: &[String]) -> Result<Value> {
++        let mut out = IndexMap::new();
++        match v {
++            Value::Object(o) => {
++                for (k, val) in self.own_entries(o)? {
++                    if !keys.iter().any(|x| x.as_str() == k.as_ref()) {
++                        out.insert(k, val);
++                    }
++                }
++            }
++            Value::Array(a) => {
++                for (i, val) in a.borrow().iter().enumerate() {
++                    let k = i.to_string();
++                    if !keys.contains(&k) {
++                        out.insert(Arc::from(k.as_str()), val.clone());
++                    }
++                }
++            }
++            _ => {}
++        }
++        Ok(Value::object(out))
++    }
++
+     /// (subnet patch) Pop a call's `n` arguments, spreading `...xs` among
+     /// them into their items.
+     #[inline(never)]
+@@ -3230,7 +3458,9 @@ impl Vm {
+         self.execute_array_callback_method(items, "map", vec![args[1].clone()])
+     }
+ 
+-    fn get_property(&self, obj: &Value, name: &str) -> Result<Value> {
++    /// A property of `obj`: its value, or (subnet patch) the getter to run
++    /// for it (on `obj`).
++    fn get_property(&mut self, obj: &Value, name: &str) -> Result<Got> {
+         // Property access on null/undefined throws TypeError (like JS)
+         if matches!(obj, Value::Null | Value::Undefined) {
+             return Err(ZapcodeError::TypeError(format!(
+@@ -3239,103 +3469,164 @@ impl Vm {
+                 name
+             )));
+         }
+-        match obj {
++        let value = match obj {
+             Value::Object(map) => {
+-                // Check if property exists as a real value on the object
+-                if let Some(val) = map.get(name) {
+-                    if !matches!(val, Value::Undefined) {
+-                        return Ok(val);
++                // (subnet patch) Own or along the prototype chain, data or
++                // accessor.
++                match lookup(map, name) {
++                    Found::Data(v) if !matches!(v, Value::Undefined) => return Ok(Got::Value(v)),
++                    Found::Accessor(a) => {
++                        return Ok(match a.get {
++                            Some(g) => Got::Getter(g),
++                            None => Got::Value(Value::Undefined),
++                        })
+                     }
+-                } else if let Some(val) = inherited(map, name) {
+-                    // (subnet patch) From the prototype chain.
+-                    return Ok(val);
+-                } else if name == "prototype" {
+-                    // (subnet patch) A class's `prototype`.
+-                    if let (true, Some(proto)) = (map.contains_key("__class_name__"), map.get("__prototype__")) {
+-                        return Ok(proto);
++                    _ => {}
++                }
++                // (subnet patch) A class's `prototype` and `name`.
++                if let Some(c) = map.borrow().class() {
++                    match name {
++                        "prototype" => return Ok(Got::Value(c.prototype.clone())),
++                        "name" => return Ok(Got::Value(Value::String(c.name.clone()))),
++                        _ => {}
+                     }
+                 }
+                 // Check if this is a promise instance — expose .then/.catch/.finally
+                 if builtins::is_promise(obj) && is_promise_method(name) {
+-                    return Ok(Value::BuiltinMethod {
++                    return Ok(Got::Value(Value::BuiltinMethod {
+                         object_name: Arc::from("__promise__"),
+                         method_name: Arc::from(name),
+-                    });
++                    }));
+                 }
+                 // A built-in global object: a built-in method handle.
+                 // (subnet patch) Known by the object's own mark, not by the
+                 // name last loaded: a script's own `console` is its own.
+                 if let Some(global_name) = builtins::builtin_name(obj) {
+-                    return Ok(Value::BuiltinMethod {
++                    return Ok(Got::Value(Value::BuiltinMethod {
+                         object_name: global_name,
+                         method_name: Arc::from(name),
+-                    });
++                    }));
+                 }
+-                Ok(Value::Undefined)
++                Value::Undefined
+             }
+             Value::Array(arr) => match name {
+-                "length" => Ok(Value::Int(arr.len() as i64)),
+-                _ if is_array_method(name) => Ok(Value::BuiltinMethod {
++                "length" => Value::Int(arr.len() as i64),
++                _ if is_array_method(name) => Value::BuiltinMethod {
+                     object_name: Arc::from("__array__"),
+                     method_name: Arc::from(name),
+-                }),
+-                _ => {
+-                    if let Ok(idx) = name.parse::<usize>() {
+-                        Ok(arr.get(idx).unwrap_or(Value::Undefined))
+-                    } else {
+-                        Ok(Value::Undefined)
+-                    }
+-                }
++                },
++                _ => match name.parse::<usize>() {
++                    Ok(idx) => arr.get(idx).unwrap_or(Value::Undefined),
++                    Err(_) => Value::Undefined,
++                },
+             },
+             Value::String(s) => match name {
+-                "length" => Ok(Value::Int(s.chars().count() as i64)),
+-                _ if is_string_method(name) => Ok(Value::BuiltinMethod {
++                "length" => Value::Int(s.chars().count() as i64),
++                _ if is_string_method(name) => Value::BuiltinMethod {
+                     object_name: Arc::from("__string__"),
+                     method_name: Arc::from(name),
+-                }),
+-                _ => Ok(Value::Undefined),
++                },
++                _ => match name.parse::<usize>() {
++                    Ok(i) => s
++                        .chars()
++                        .nth(i)
++                        .map(|c| Value::String(Arc::from(c.to_string().as_str())))
++                        .unwrap_or(Value::Undefined),
++                    Err(_) => Value::Undefined,
++                },
+             },
+             // (subnet patch) Set and Map.
+             Value::Map(m) => match name {
+-                "size" => Ok(Value::Int(m.borrow().len() as i64)),
+-                _ if is_collection_method(name, m.borrow().is_set) => Ok(Value::BuiltinMethod {
++                "size" => Value::Int(m.borrow().len() as i64),
++                _ if is_collection_method(name, m.borrow().is_set) => Value::BuiltinMethod {
+                     object_name: Arc::from("__collection__"),
+                     method_name: Arc::from(name),
+-                }),
+-                _ => Ok(Value::Undefined),
++                },
++                _ => Value::Undefined,
+             },
+             Value::Generator(_) => match name {
+-                "next" | "return" | "throw" => Ok(Value::BuiltinMethod {
++                "next" | "return" | "throw" => Value::BuiltinMethod {
+                     object_name: Arc::from("__generator__"),
+                     method_name: Arc::from(name),
+-                }),
+-                _ => Ok(Value::Undefined),
++                },
++                _ => Value::Undefined,
+             },
+             Value::Function(closure) => {
+-                if let Some(val) = closure.properties.get(name) {
+-                    return Ok(val.clone());
++                if let Some(val) = closure.get(name) {
++                    return Ok(Got::Value(val));
+                 }
++                let func = &self.program.functions[closure.func_id().0];
+                 match name {
+-                    // `prototype` auto-exists as an object; a subsequent write
+-                    // (`F.prototype.m = …`) is persisted back via SetProperty.
+-                    "prototype" => Ok(Value::object(IndexMap::new())),
+-                    "name" => {
+-                        let n = self.program.functions[closure.func_id.0]
+-                            .name
+-                            .clone()
+-                            .unwrap_or_default();
+-                        Ok(Value::String(Arc::from(n.as_str())))
+-                    }
+-                    "length" => {
+-                        let len = self.program.functions[closure.func_id.0].params.len();
+-                        Ok(Value::Int(len as i64))
+-                    }
+-                    _ => Ok(Value::Undefined),
++                    // (subnet patch) `prototype` is made the first time it
++                    // is read, and kept: the same object every time. An
++                    // arrow has none.
++                    "prototype" if func.is_arrow => Value::Undefined,
++                    "prototype" => self.function_prototype(closure)?,
++                    "name" => Value::String(Arc::from(func.name.clone().unwrap_or_default().as_str())),
++                    "length" => Value::Int(func.params.len() as i64),
++                    _ => Value::Undefined,
+                 }
+             }
+-            _ => Ok(Value::Undefined),
++            _ => Value::Undefined,
++        };
++        Ok(Got::Value(value))
++    }
++}
++
++/// (subnet patch) What reading a property gives: a value, or a getter to
++/// run for it.
++enum Got {
++    Value(Value),
++    Getter(Value),
++}
++
++/// (subnet patch) Where a key is found on an object or along its
++/// prototype chain.
++enum Found {
++    Data(Value),
++    Accessor(Accessor),
++    Missing,
++}
++
++/// (subnet patch) Look `key` up on `obj`, then along its prototype chain
++/// (bounded, so a long chain is cut off rather than walked for ever).
++fn lookup(obj: &ObjectRef, key: &str) -> Found {
++    let mut cur = obj.clone();
++    for _ in 0..=MAX_VALUE_DEPTH {
++        let next = {
++            let data = cur.borrow();
++            if let Some(a) = data.accessor(key) {
++                return Found::Accessor(a.clone());
++            }
++            if let Some(v) = data.get(key) {
++                return Found::Data(v.clone());
++            }
++            match &data.proto {
++                Some(Value::Object(p)) => p.clone(),
++                _ => return Found::Missing,
++            }
++        };
++        cur = next;
++    }
++    Found::Missing
++}
++
++/// (subnet patch) A class member on `target` (a class's prototype, or the
++/// class itself for a static): not enumerable, and knowing its home.
++fn define_member(target: &ObjectRef, name: Value, f: Value, kind: MethodKind) {
++    let Value::String(n) = name else { return };
++    if let Value::Function(c) = &f {
++        c.borrow_mut().home = Some(Value::Object(target.clone()));
++    }
++    let mut t = target.borrow_mut();
++    match kind {
++        MethodKind::Method => {
++            t.insert(n.clone(), f);
+         }
++        MethodKind::Get => t.define_accessor(n.clone(), f, false),
++        MethodKind::Set => t.define_accessor(n.clone(), f, true),
+     }
++    t.hide(n);
+ }
+ 
+ // Re-export for the ParamPattern type used in function calls
+@@ -3463,28 +3754,14 @@ fn construct_collection(is_set: bool, source: Option<&Value>) -> Result<Value> {
+     Ok(made)
+ }
+ 
+-/// (subnet patch) A property `map` lacks, found along its prototype chain
+-/// (bounded: the chain is made of plain properties, so it may be a cycle).
+-fn inherited(map: &ObjectRef, name: &str) -> Option<Value> {
+-    let mut cur = map.get(builtins::PROTO_KEY);
+-    for _ in 0..MAX_VALUE_DEPTH {
+-        let Some(Value::Object(o)) = cur else { return None };
+-        if let Some(v) = o.get(name) {
+-            return Some(v);
+-        }
+-        cur = o.get(builtins::PROTO_KEY);
+-    }
+-    None
+-}
+-
+ /// (subnet patch) Whether `proto` is on `v`'s prototype chain.
+ fn inherits_from(v: &Value, proto: &ObjectRef) -> bool {
+     let Value::Object(o) = v else { return false };
+-    let mut cur = o.get(builtins::PROTO_KEY);
+-    for _ in 0..MAX_VALUE_DEPTH {
++    let mut cur = o.proto();
++    for _ in 0..=MAX_VALUE_DEPTH {
+         match cur {
+             Some(Value::Object(p)) if p.ptr_eq(proto) => return true,
+-            Some(Value::Object(p)) => cur = p.get(builtins::PROTO_KEY),
++            Some(Value::Object(p)) => cur = p.proto(),
+             _ => return false,
+         }
+     }
+@@ -3502,30 +3779,6 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
+     }
+ }
+ 
+-/// (subnet patch) `{ a, ...rest } = v`: v's own properties but `keys`.
+-fn object_rest(v: &Value, keys: &[String]) -> Value {
+-    let mut out = IndexMap::new();
+-    match v {
+-        Value::Object(o) => {
+-            for (k, val) in o.borrow().iter() {
+-                if !builtins::is_internal_key(k) && !keys.iter().any(|x| x.as_str() == k.as_ref()) {
+-                    out.insert(k.clone(), val.clone());
+-                }
+-            }
+-        }
+-        Value::Array(a) => {
+-            for (i, val) in a.borrow().iter().enumerate() {
+-                let k = i.to_string();
+-                if !keys.contains(&k) {
+-                    out.insert(Arc::from(k.as_str()), val.clone());
+-                }
+-            }
+-        }
+-        _ => {}
+-    }
+-    Value::object(out)
+-}
+-
+ /// Main entry point: compile and run TypeScript code.
+ pub struct ZapcodeRun {
+     source: String,
+@@ -3732,13 +3985,19 @@ pub fn eval_ts_with_output(source: &str) -> Result<(Value, String)> {
+ /// class it belongs to.
+ fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option<Value>) {
+     let mut cur = class_obj.clone();
+-    // Bounded: a class's parent chain could be made circular by assignment.
++    // Bounded, as every walk up a chain is.
+     for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
+-        if let Some(c @ Value::Function(_)) = cur.get("__constructor__") {
++        let (ctor, parent) = match cur.borrow().class() {
++            Some(c) => (c.constructor.clone(), c.parent.clone()),
++            None => return (None, None),
++        };
++        if let c @ Value::Function(_) = ctor {
+             return (Some(c), Some(Value::Object(cur)));
+         }
+-        match cur.get("__super__") {
++        match parent {
+             Some(Value::Object(p)) => cur = p,
++            // (subnet patch) `class B extends F`, F a function.
++            Some(f @ Value::Function(_)) => return (Some(f), None),
+             _ => return (None, None),
+         }
+     }
+diff --git a/crates/zapcode-core/tests/async_await.rs b/crates/zapcode-core/tests/async_await.rs
+index 09eed1a..226fe55 100644
+--- a/crates/zapcode-core/tests/async_await.rs
++++ b/crates/zapcode-core/tests/async_await.rs
+@@ -480,7 +480,8 @@ fn test_promise_resolve_creates_object() {
+     match result {
+         Value::Object(map) => {
+             let map = map.borrow();
+-            assert_eq!(map.get("__promise__"), Some(&Value::Bool(true)));
++            // (subnet patch) Marked as a promise outside its keys.
++            assert_eq!(map.get("__promise__"), None);
+             assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
+             assert_eq!(map.get("value"), Some(&Value::Int(42)));
+         }
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 66ad663..2e3e142 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -953,7 +953,8 @@ fn instances_own_their_fields_and_inherit_their_methods() {
+          JSON.stringify([Object.keys(x), Object.entries(x), Object.values(x), JSON.stringify(x), Object.keys({ ...x }), \
+            Object.keys(Object.assign({}, x)), x.n(), typeof x['m'], 'm' in x, 'zz' in x, typeof x.m, B.s(), Object.keys(A)])",
+     );
+-    assert_eq!(v, r#"[["b","a","c"],[["b",1],["a",2],["c",3]],[1,2,3],"{\"b\":1,\"a\":2,\"c\":3}",["b","a","c"],["b","a","c"],5,"function",true,false,"function","s",["s"]]"#);
++    // (0015: statics are not enumerable, so `Object.keys(A)` is empty.)
++    assert_eq!(v, r#"[["b","a","c"],[["b",1],["a",2],["c",3]],[1,2,3],"{\"b\":1,\"a\":2,\"c\":3}",["b","a","c"],["b","a","c"],5,"function",true,false,"function","s",[]]"#);
+     // A spread copy is a plain object: no methods, no class.
+     assert_eq!(text("class A { m() { return 1; } } const c = { ...new A() }; JSON.stringify([typeof c.m, c instanceof A])"), "[\"undefined\",false]");
+     // Destructuring finds an inherited method.
+@@ -988,9 +989,10 @@ fn instanceof_follows_the_prototype_chain() {
+ }
+ 
+ #[test]
+-fn a_prototype_cycle_does_not_hang() {
+-    let v = eval_ts("const a = {}; const b = { __proto__: a }; a.__proto__ = b; class C {} [a.x, 'x' in a, a instanceof C, a['y']]").unwrap();
+-    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined])");
++fn proto_keys_make_no_prototype_cycle() {
++    // (0015: `__proto__` is an ordinary key, so this makes no chain at all.)
++    let v = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; a.__proto__ = b; class C {} [a.x, 'x' in a, a instanceof C, a['y'], a.__proto__ === b]").unwrap();
++    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined, Bool(true)])");
+ }
+ 
+ #[test]
+@@ -1005,3 +1007,175 @@ fn instances_and_their_prototypes_survive_a_suspension() {
+     assert_eq!(format!("{v:?}"), r#"String("[21,31,\"late2\",\"late3\",[\"n\"],true,true,false]")"#);
+     assert_eq!(calls, 2);
+ }
++
++// ── 0015: the prototype off the key space, super calls, receivers of computed calls, function identity, accessors ──
++
++#[test]
++fn proto_is_an_ordinary_key() {
++    // Parsed, quoted in a literal, computed, assigned: an own property, listed
++    // and written out, never a prototype.
++    let v = text(
++        r#"const p = JSON.parse('{"__proto__": {"m": 1, "admin": true}, "y": 2}');
++           const k = '__proto__'; const lit = { "__proto__": { admin: true } }; const comp = { [k]: { admin: true } };
++           const q = {}; q.__proto__ = { admin: true }; const r = {}; r[k] = 3;
++           JSON.stringify([Object.keys(p), p.admin, p.m, 'admin' in p, p.__proto__.admin, JSON.stringify(p),
++             lit.admin, Object.keys(lit), comp.admin, Object.keys(comp), q.admin, Object.keys(q), r.__proto__, Object.entries(r),
++             Object.keys({ ...p }), Object.keys(Object.assign({}, p))])"#,
++    );
++    assert_eq!(
++        v,
++        r#"[["__proto__","y"],null,null,false,true,"{\"__proto__\":{\"m\":1,\"admin\":true},\"y\":2}",null,["__proto__"],null,["__proto__"],null,["__proto__"],3,[["__proto__",3]],["__proto__","y"],["__proto__","y"]]"#
++    );
++    // Class instances keep their real prototype whatever keys they get.
++    assert_eq!(
++        text("class A { m() { return 'm'; } } const a = new A(); a.__proto__ = {}; a['__proto__'] = 1; JSON.stringify([a.m(), a instanceof A, Object.keys(a)])"),
++        r#"["m",true,["__proto__"]]"#
++    );
++    // Nor do the VM's other marks live among the keys: data shaped like them
++    // is data.
++    assert_eq!(
++        text(r#"const o = JSON.parse('{"__builtin__": "Math", "__fn__": 0, "__class_name__": "A", "__prototype__": {}, "__super__": {}}'); JSON.stringify([Object.keys(o).length, typeof o.max, o instanceof Object])"#),
++        "[5,\"undefined\",true]"
++    );
++}
++
++#[test]
++fn a_parsed_proto_from_a_tool_stays_data() {
++    let code = r#"const o = JSON.parse(ext('{"__proto__": {"admin": true, "toString": 1}, "id": 7}'));
++        const fake = JSON.parse(ext('{"__promise__": true, "status": "rejected", "reason": "boom"}'));
++        const awaited = await fake;
++        JSON.stringify([o.admin, o.id, Object.keys(o), o.__proto__.admin, awaited === fake, Object.keys(fake)])"#;
++    let (v, calls) = run_ext(code);
++    assert_eq!(calls, 2);
++    assert_eq!(
++        v,
++        Value::String(r#"[null,7,["__proto__","id"],true,true,["__promise__","status","reason"]]"#.into())
++    );
++}
++
++#[test]
++fn super_calls_reach_the_parents_members_with_this() {
++    let v = text(
++        "class A { constructor() { this.n = 1; } m() { return 'A' + this.n; } get g() { return 'g' + this.n; } static s() { return 'sA' + this.k; } } \
++         class B extends A { m() { return 'B' + super.m(); } static s() { return 'sB' + super.s(); } } \
++         class C extends B { constructor() { super(); this.n = 3; this.early = super.m(); } m() { return 'C' + super.m() + super.g + super['m'](); } \
++           later() { return [1, 2].map((x) => super.m() + x); } static s() { return 'sC' + super.s(); } } \
++         function plain() { return typeof super.m; } \
++         C.k = 9; const c = new C(); JSON.stringify([c.m(), c.early, c.later(), C.s(), B.s(), plain()])",
++    );
++    // Outside a method, `super.x` is undefined.
++    assert_eq!(v, r#"["CBA3g3BA3","BA3",["BA31","BA32"],"sCsBsA9","sBsAundefined","undefined"]"#);
++    // A method found on the parent and called through `super` sees the
++    // instance, and changes it.
++    assert_eq!(int("class A { inc() { this.c = (this.c || 0) + 1; return this; } } class B extends A { inc() { super.inc(); return super.inc(); } } const b = new B(); b.inc() === b ? b.c : -1"), 2);
++}
++
++#[test]
++fn computed_member_calls_pass_their_receiver() {
++    let v = text(
++        "const o = { n: 5, m(x) { return this.n + (x || 0); }, inner: { n: 7, m() { return this.n; } } }; const k = 'm'; \
++         const xs = [{ n: 3, f() { return this.n; } }]; const arr = [3, 1, 2]; \
++         JSON.stringify([o[k](), o['m'](1), xs[0].f(), xs[0]['f'](), o['inner'].m(), o.inner[k](), o[k + ''](2), \
++           o?.m(), o?.[k](), o.m?.(), o?.inner?.[k](), arr['sort']()[0], 'ab'['toUpperCase']()])",
++    );
++    assert_eq!(v, "[5,6,3,3,7,7,7,5,5,5,7,1,\"AB\"]");
++    // A nullish base skips the call and its arguments.
++    assert_eq!(
++        text("let ran = 0; const n = null; const o = {}; JSON.stringify([n?.m(ran++), n?.[0](ran++), o.f?.(ran++), ran])"),
++        "[null,null,null,0]"
++    );
++    // A plain call has no receiver, whatever was read last.
++    assert_eq!(text("const o = { m() { return typeof this; } }; const f = o.m; const g = o['m']; JSON.stringify([f(), g(), o.m()])"), r#"["undefined","undefined","object"]"#);
++    // An optional member leaves one value (it left its object too).
++    assert_eq!(text("const o = { a: 1 }; const n = null; JSON.stringify([o?.a, n?.a, o?.['a'], 2])"), "[1,null,1,2]");
++}
++
++#[test]
++fn functions_compare_by_identity() {
++    let v = eval_ts(
++        "class A { m() {} } const a = new A(), b = new A(); function f() {} const g = f; const mk = () => () => 1; \
++         const s = new Set([f, g, mk(), mk()]); const m = new Map([[f, 'f']]); m.set(g, 'g'); \
++         [a.m === a.m, a.m === b.m, a.m === A.prototype.m, f === f, g === f, f !== g, mk() === mk(), (() => 1) === (() => 1), \
++          s.size, m.size, m.get(f), s.has(f), s.has(mk()), [f, mk].includes(mk), [mk, f].indexOf(f), [mk()].includes(mk()), \
++          Math.max === Math.max, A === A]",
++    )
++    .unwrap();
++    assert_eq!(
++        format!("{v:?}"),
++        format!("{:?}", eval_ts("[true, true, true, true, true, false, false, false, 3, 1, 'g', true, false, true, 1, false, true, true]").unwrap())
++    );
++    // A function's properties are its own, seen through every alias.
++    assert_eq!(text("function f() {} const g = f; g.tag = 'x'; const o = { f }; o.f.n = 1; JSON.stringify([f.tag, f.n, f.prototype === g.prototype])"), r#"["x",1,true]"#);
++}
++
++#[test]
++fn getters_and_setters_in_classes_and_literals() {
++    let v = text(
++        "class A { constructor() { this._x = 1; } get x() { return this._x * 10; } set x(v) { this._x = v; } \
++           get only() { return 'ro'; } static get s() { return 'S' + this.k; } static set s(v) { this.k = v; } } \
++         class B extends A { get y() { return this.x + 1; } } \
++         const a = new A(); a.x = 4; const b = new B(); b.x = 2; A.s = 7; \
++         JSON.stringify([a.x, typeof a.x, a._x, b.x, b.y, 'x' in a, A.s, B.s, a.only, \
++           Object.keys(a), JSON.stringify(a), Object.keys(b), JSON.stringify(b), Object.keys(A), Object.keys(A.prototype)])",
++    );
++    assert_eq!(v, r#"[40,"number",4,20,21,true,"S7","S7","ro",["_x"],"{\"_x\":4}",["_x"],"{\"_x\":2}",["k"],[]]"#);
++    // A getter alone makes the property read-only.
++    assert!(eval_ts("class A { get x() { return 1; } } const a = new A(); a.x = 2;").unwrap_err().to_string().contains("only a getter"));
++    // In an object literal accessors are own and enumerable: listed, written
++    // out, spread and copied with their getters run.
++    let v = text(
++        "let reads = 0; const o = { get a() { reads++; return 1; }, b: 2, set c(v) { this.b = v; }, get d() { return this.b * 2; }, set d(v) { this.b = v / 2; } }; \
++         o.c = 5; o.d = 30; \
++         JSON.stringify([JSON.stringify(o), Object.keys(o), Object.values(o), Object.entries(o).length, o.a, o.b, o.d, \
++           JSON.stringify({ ...o }), JSON.stringify(Object.assign({}, o)), reads])",
++    );
++    assert_eq!(v, r#"["{\"a\":1,\"b\":15,\"d\":30}",["a","b","c","d"],[1,15,null,30],4,1,15,30,"{\"a\":1,\"b\":15,\"d\":30}","{\"a\":1,\"b\":15,\"d\":30}",6]"#);
++    // Destructuring runs getters too.
++    assert_eq!(text("const { a, ...rest } = { get a() { return 1; }, get b() { return 2; } }; JSON.stringify([a, rest])"), r#"[1,{"b":2}]"#);
++}
++
++#[test]
++fn static_methods_are_not_enumerable() {
++    let v = text(
++        "class C { static s() { return 1; } static get g() { return 2; } m() {} } class D extends C {} C.count = 1; \
++         JSON.stringify([Object.keys(C), JSON.stringify(C), Object.keys(D), C.s(), D.s(), D.g, C.name, Object.keys(C.prototype), Object.entries(C)])",
++    );
++    assert_eq!(v, r#"[["count"],"{\"count\":1}",[],1,1,2,"C",[],[["count",1]]]"#);
++}
++
++#[test]
++fn functions_accessors_and_prototypes_survive_a_suspension() {
++    let code = "class A { constructor(n) { this._n = n; } get n() { return ext(this._n); } set n(v) { this._n = v; } m() { return this._n; } } \
++        class B extends A { m() { return super.m() + 1; } get n() { return super.n + 1; } set n(v) { this._n = v; } } \
++        function F() {} const fp = F.prototype; const fs = new Set([F]); \
++        const a = new A(1); const before = a.m; const first = a.n; \
++        const b = new B(2); const second = b.n; b.n = 5; const third = ext(b.m()); \
++        JSON.stringify([first, second, third, a.m === before, a.m === b.m, a.m === A.prototype.m, F.prototype === fp, fs.has(F), \
++          new F() instanceof F, b instanceof A, Object.keys(b), JSON.stringify({ get z() { return 1; } })])";
++    let (v, calls) = run_ext(code);
++    assert_eq!(calls, 3);
++    assert_eq!(v, Value::String(r#"[10,21,60,true,false,true,true,true,true,true,["_n"],"{\"z\":1}"]"#.into()));
++}
++
++#[test]
++fn accessors_that_recurse_are_bounded() {
++    // A getter read as a property is a call (bounded by the stack depth);
++    // one run while listing properties, or a setter, nests natively (bounded
++    // by the native budget). None of them aborts.
++    for code in [
++        "class A { get x() { return this.x; } } new A().x",
++        "class A { set x(v) { this.x = v; } } const a = new A(); a.x = 1;",
++        "const o = { get a() { return JSON.stringify(o); } }; JSON.stringify(o)",
++        "const o = { get a() { return { ...o }; } }; ({ ...o })",
++    ] {
++        let code = code.to_string();
++        let e = std::thread::Builder::new()
++            .stack_size(4 << 20)
++            .spawn(move || eval_ts(&code))
++            .unwrap()
++            .join()
++            .expect("no abort")
++            .unwrap_err();
++        assert!(matches!(e, zapcode_core::ZapcodeError::StackOverflow(_)), "{e}");
++    }
++}

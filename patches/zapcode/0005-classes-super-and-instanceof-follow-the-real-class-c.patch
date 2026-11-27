@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Fri, 27 Nov 2026 07:22:30 +0100
-Subject: [PATCH 05/14] classes: super() and instanceof follow the real class
+Subject: [PATCH 05/15] classes: super() and instanceof follow the real class
  chain
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

@@ -480,7 +480,8 @@ fn test_promise_resolve_creates_object() {
     match result {
         Value::Object(map) => {
             let map = map.borrow();
-            assert_eq!(map.get("__promise__"), Some(&Value::Bool(true)));
+            // (subnet patch) Marked as a promise outside its keys.
+            assert_eq!(map.get("__promise__"), None);
             assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
             assert_eq!(map.get("value"), Some(&Value::Int(42)));
         }

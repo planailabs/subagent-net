@@ -1097,31 +1097,24 @@ impl<'a> AstLowerer<'a> {
                         ast::MethodDefinitionKind::Constructor => {
                             constructor = Some(Box::new(func_def));
                         }
-                        ast::MethodDefinitionKind::Method => {
+                        // (subnet patch) Getters and setters are accessors.
+                        kind @ (ast::MethodDefinitionKind::Method
+                        | ast::MethodDefinitionKind::Get
+                        | ast::MethodDefinitionKind::Set) => {
+                            let kind = match kind {
+                                ast::MethodDefinitionKind::Get => MethodKind::Get,
+                                ast::MethodDefinitionKind::Set => MethodKind::Set,
+                                _ => MethodKind::Method,
+                            };
+                            let m = ClassMethod {
+                                name: method_name,
+                                func: func_def,
+                                kind,
+                            };
                             if method.r#static {
-                                static_methods.push(ClassMethod {
-                                    name: method_name,
-                                    func: func_def,
-                                });
+                                static_methods.push(m);
                             } else {
-                                methods.push(ClassMethod {
-                                    name: method_name,
-                                    func: func_def,
-                                });
-                            }
-                        }
-                        ast::MethodDefinitionKind::Get | ast::MethodDefinitionKind::Set => {
-                            // Getters/setters: treat as regular methods for now
-                            if method.r#static {
-                                static_methods.push(ClassMethod {
-                                    name: method_name,
-                                    func: func_def,
-                                });
-                            } else {
-                                methods.push(ClassMethod {
-                                    name: method_name,
-                                    func: func_def,
-                                });
+                                methods.push(m);
                             }
                         }
                     }
@@ -1251,6 +1244,14 @@ impl<'a> AstLowerer<'a> {
                         ast::ObjectPropertyKind::ObjectProperty(p) => {
                             let key = self.lower_property_key(&p.key)?;
                             let computed = p.computed;
+                            // (subnet patch) A computed key is evaluated.
+                            let key_expr = match (&p.key, computed) {
+                                (k, true) => match k.as_expression() {
+                                    Some(e) => Some(Box::new(self.lower_expr(e)?)),
+                                    None => return Err(self.unsupported(p.span, "this computed key is not supported")),
+                                },
+                                _ => None,
+                            };
 
                             if p.shorthand {
                                 props.push(ObjProperty {
@@ -1258,6 +1259,7 @@ impl<'a> AstLowerer<'a> {
                                     key: key.clone(),
                                     value: Expr::Ident(key),
                                     computed: false,
+                                    key_expr: None,
                                 });
                             } else if p.method {
                                 let value = self.lower_expr(&p.value)?;
@@ -1266,14 +1268,22 @@ impl<'a> AstLowerer<'a> {
                                     key,
                                     value,
                                     computed,
+                                    key_expr,
                                 });
                             } else {
+                                // (subnet patch) `get a() {}`, `set a(v) {}`.
+                                let kind = match p.kind {
+                                    ast::PropertyKind::Get => PropKind::Get,
+                                    ast::PropertyKind::Set => PropKind::Set,
+                                    ast::PropertyKind::Init => PropKind::Init,
+                                };
                                 let value = self.lower_expr(&p.value)?;
                                 props.push(ObjProperty {
-                                    kind: PropKind::Init,
+                                    kind,
                                     key,
                                     value,
                                     computed,
+                                    key_expr,
                                 });
                             }
                         }
@@ -1284,6 +1294,7 @@ impl<'a> AstLowerer<'a> {
                                 key: String::new(),
                                 value: expr,
                                 computed: false,
+                                key_expr: None,
                             });
                         }
                     }

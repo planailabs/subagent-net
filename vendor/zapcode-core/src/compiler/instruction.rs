@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub use crate::parser::ir::MethodKind;
+
 /// Bytecode instructions for the Zapcode VM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Instruction {
@@ -118,12 +120,17 @@ pub enum Instruction {
     // Classes
     /// Create a class: pops constructor closure (or undefined), then n_methods method closures
     /// with method names, then n_static static closures with names, then optional super class.
-    /// Pushes the class object (an Object with __constructor__, __prototype__, __class_name__).
+    /// Pushes the class object (subnet patch: an object whose constructor,
+    /// prototype and parent are kept outside its properties).
+    /// (subnet patch) `method_kinds`/`static_kinds`: what each method (in
+    /// source order) is: a method, a getter or a setter.
     CreateClass {
         name: String,
         n_methods: usize,
         n_statics: usize,
         has_super: bool,
+        method_kinds: Vec<MethodKind>,
+        static_kinds: Vec<MethodKind>,
     },
     /// Construct: pops class object + args, creates instance, calls constructor, pushes instance.
     Construct(usize),
@@ -131,8 +138,8 @@ pub enum Instruction {
     LoadThis,
     /// Store a value as the current `this` (used for this.prop = val).
     StoreThis,
-    /// Call super constructor with n args. Pops args, looks up __super__.__constructor__,
-    /// calls it with current `this`.
+    /// Call super constructor with n args. Pops args, finds the running
+    /// constructor's class's parent's constructor, calls it with current `this`.
     CallSuper(usize),
 
     // Generators
@@ -152,6 +159,30 @@ pub enum Instruction {
     /// (subnet patch) `{ a, ...rest }`: pops an object, pushes a copy of its
     /// own properties without these keys.
     ObjectRest(Vec<String>),
+
+    /// (subnet patch) `super.name` (`None`: `super[key]`, the key popped):
+    /// the property of the running method's home object's prototype, read
+    /// with the current `this` (which a method found there is called on).
+    GetSuper(Option<String>),
+    /// (subnet patch) Forget the last receiver: a call that is not a method
+    /// call has no `this`.
+    ClearReceiver,
+    /// (subnet patch) As `CreateObject`, with what each entry is (in source
+    /// order): an object literal with getters or setters.
+    CreateObjectWith(Vec<PropTag>),
+}
+
+/// (subnet patch) An entry of `CreateObjectWith`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PropTag {
+    /// A key and a value.
+    Init,
+    /// A key and a getter.
+    Get,
+    /// A key and a setter.
+    Set,
+    /// A `Value::Spread` of a source.
+    Spread,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

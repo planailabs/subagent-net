@@ -11,8 +11,9 @@ use crate::sandbox::{MAX_STRING_BYTES, MAX_VALUE_DEPTH};
 /// An object's own properties, in insertion order.
 pub type ObjectMap = IndexMap<Arc<str>, Value>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum Value {
+    #[default]
     Undefined,
     Null,
     Bool(bool),
@@ -29,7 +30,9 @@ pub enum Value {
     /// Serializable because it can be live on the operand stack across a
     /// suspension (e.g. `[...a, await f()]`).
     Spread(Box<Value>),
-    Function(Closure),
+    /// (subnet patch) A reference to a function, shared like `Array`: `===`
+    /// is identity, and its own properties are seen through every alias.
+    Function(FunctionRef),
     /// Internal: a bound method on a built-in object (e.g., console.log, Math.floor).
     /// Not visible to user code — used to dispatch builtin calls.
     ///
@@ -55,11 +58,11 @@ pub enum Value {
 }
 
 /// Identifies a function in the compiled program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FunctionId(pub usize);
 
 /// A closure captures the enclosing scopes' variables.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Closure {
     pub func_id: FunctionId,
     /// (subnet patch) The variables it uses from the functions around it,
@@ -69,10 +72,22 @@ pub struct Closure {
     /// Globals are not captured: a closure reads them live.
     pub captured: Vec<CellRef>,
     /// Own properties assigned to the function object (e.g. `F.prototype`,
-    /// `f.meta = …`). Value-typed (unlike arrays and objects); written back on
-    /// mutation.
+    /// `f.meta = …`). (subnet patch) The function is a reference, so they
+    /// are changed in place.
     #[serde(default)]
     pub properties: IndexMap<Arc<str>, Value>,
+    /// (subnet patch) The object a method was defined on (a class's
+    /// prototype, or the class itself for a static), where `super.x` starts
+    /// looking one step up. An arrow has the one of where it was made.
+    #[serde(default)]
+    pub home: Option<Value>,
+}
+
+impl Closure {
+    /// A closure of `func_id` over `captured`, with no properties.
+    pub fn new(func_id: FunctionId, captured: Vec<CellRef>) -> Self {
+        Closure { func_id, captured, properties: IndexMap::new(), home: None }
+    }
 }
 
 /// The state of a generator object.
@@ -146,9 +161,193 @@ impl Contents for Vec<Value> {
     }
 }
 
-impl Contents for ObjectMap {
+/// (subnet patch) What an object holds: its own properties, and — outside
+/// them, so no key a script or a tool's data uses can reach them — its
+/// prototype and the VM's own links. Every string key, `__proto__`
+/// included, is an ordinary property.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ObjectData {
+    props: ObjectMap,
+    /// The object a property this one lacks is looked up on next.
+    pub proto: Option<Value>,
+    /// Non-enumerable keys, accessors, and what kind of object it is:
+    /// boxed, as most objects have none of them.
+    extra: Option<Box<Extra>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Extra {
+    /// Own keys that `Object.keys`, `JSON.stringify`, spread and the like
+    /// skip: methods on a class's prototype, statics on the class.
+    hidden: Vec<Arc<str>>,
+    /// Own accessor properties, by key. The key is in `props` too (holding
+    /// `undefined`), keeping its place among the others.
+    accessors: IndexMap<Arc<str>, Accessor>,
+    kind: ObjectKind,
+}
+
+/// (subnet patch) An accessor property's functions (either may be missing).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Accessor {
+    pub get: Option<Value>,
+    pub set: Option<Value>,
+}
+
+/// (subnet patch) What the VM made an object as.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum ObjectKind {
+    #[default]
+    Plain,
+    /// One of the built-in globals (`Math`, `JSON`, …), by name.
+    Builtin(Arc<str>),
+    /// A class.
+    Class(Box<ClassData>),
+    /// A promise the VM made (`status`, `value`, `reason` are its keys).
+    Promise,
+}
+
+/// (subnet patch) A class's own links.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClassData {
+    pub name: Arc<str>,
+    /// Its constructor function, or `undefined`.
+    pub constructor: Value,
+    /// The object its instances inherit from.
+    pub prototype: Value,
+    /// The class (or function) it extends.
+    pub parent: Option<Value>,
+}
+
+impl std::ops::Deref for ObjectData {
+    type Target = ObjectMap;
+    /// The own properties (enumerable or not, accessors as `undefined`).
+    fn deref(&self) -> &ObjectMap {
+        &self.props
+    }
+}
+
+impl From<ObjectMap> for ObjectData {
+    fn from(props: ObjectMap) -> Self {
+        ObjectData { props, proto: None, extra: None }
+    }
+}
+
+impl ObjectData {
+    pub fn new(props: ObjectMap, proto: Option<Value>) -> Self {
+        ObjectData { props, proto, extra: None }
+    }
+
+    pub fn with_kind(props: ObjectMap, kind: ObjectKind) -> Self {
+        let mut o = ObjectData::from(props);
+        o.extra_mut().kind = kind;
+        o
+    }
+
+    fn extra_mut(&mut self) -> &mut Extra {
+        self.extra.get_or_insert_with(Default::default)
+    }
+
+    pub fn kind(&self) -> &ObjectKind {
+        static PLAIN: ObjectKind = ObjectKind::Plain;
+        self.extra.as_ref().map_or(&PLAIN, |e| &e.kind)
+    }
+
+    pub fn class(&self) -> Option<&ClassData> {
+        match self.kind() {
+            ObjectKind::Class(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Set (or add) a data property. A data property replaces an accessor
+    /// of that key (as `Object.defineProperty` would).
+    pub fn insert(&mut self, key: Arc<str>, v: Value) -> Option<Value> {
+        if let Some(e) = self.extra.as_mut() {
+            e.accessors.shift_remove(&key);
+        }
+        self.props.insert(key, v)
+    }
+
+    /// Define the getter (or the setter) of an accessor property, keeping
+    /// its other half if it has one.
+    pub fn define_accessor(&mut self, key: Arc<str>, f: Value, is_setter: bool) {
+        if !self.props.contains_key(&key) {
+            self.props.insert(key.clone(), Value::Undefined);
+        }
+        let e = self.extra_mut();
+        let acc = e.accessors.entry(key).or_default();
+        if is_setter {
+            acc.set = Some(f);
+        } else {
+            acc.get = Some(f);
+        }
+    }
+
+    /// The own accessor of `key`, if it is one.
+    pub fn accessor(&self, key: &str) -> Option<&Accessor> {
+        self.extra.as_ref().and_then(|e| e.accessors.get(key))
+    }
+
+    /// Whether the object has any accessor of its own.
+    pub fn has_accessors(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| !e.accessors.is_empty())
+    }
+
+    /// Make `key` non-enumerable.
+    pub fn hide(&mut self, key: Arc<str>) {
+        let e = self.extra_mut();
+        if !e.hidden.contains(&key) {
+            e.hidden.push(key);
+        }
+    }
+
+    pub fn is_enumerable(&self, key: &str) -> bool {
+        self.extra.as_ref().is_none_or(|e| !e.hidden.iter().any(|k| k.as_ref() == key))
+    }
+
+    /// The own enumerable properties, in order (accessors as `undefined`).
+    pub fn enumerable(&self) -> impl Iterator<Item = (&Arc<str>, &Value)> {
+        let hidden: &[Arc<str>] = self.extra.as_ref().map_or(&[], |e| &e.hidden);
+        self.props.iter().filter(move |(k, _)| !hidden.contains(k))
+    }
+
+    /// The values held outside the properties: the prototype, accessors'
+    /// functions, a class's links.
+    fn links(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.proto.iter().cloned().collect();
+        if let Some(e) = &self.extra {
+            for a in e.accessors.values() {
+                out.extend(a.get.iter().cloned());
+                out.extend(a.set.iter().cloned());
+            }
+            if let ObjectKind::Class(c) = &e.kind {
+                out.push(c.constructor.clone());
+                out.push(c.prototype.clone());
+                out.extend(c.parent.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// The `i`th value a walk steps into: the properties' values, then
+    /// (`links`) the values outside them.
+    fn child(&self, i: usize, links: bool) -> Option<Value> {
+        if let Some((_, v)) = self.props.get_index(i) {
+            return Some(v.clone());
+        }
+        if !links {
+            return None;
+        }
+        self.links().into_iter().nth(i - self.props.len())
+    }
+}
+
+impl Contents for ObjectData {
     fn drain_values(&mut self, out: &mut Vec<Value>) {
-        out.extend(self.drain(..).map(|(_, v)| v));
+        out.extend(self.links());
+        out.extend(self.props.drain(..).map(|(_, v)| v));
+        self.proto = None;
+        self.extra = None;
     }
     fn wrap(shared: Shared<Self>) -> Container {
         Container::Object(shared)
@@ -161,6 +360,26 @@ impl Contents for ObjectMap {
     }
     fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
         WeakContainer::Object(weak)
+    }
+}
+
+impl Contents for Closure {
+    fn drain_values(&mut self, out: &mut Vec<Value>) {
+        std::mem::take(&mut self.captured).into_iter().for_each(|cell| unwrap_cell(cell, out));
+        out.extend(self.properties.drain(..).map(|(_, v)| v));
+        out.extend(self.home.take());
+    }
+    fn wrap(shared: Shared<Self>) -> Container {
+        Container::Function(shared)
+    }
+    fn unwrap(container: &Container) -> Option<Shared<Self>> {
+        match container {
+            Container::Function(f) => Some(f.clone()),
+            _ => None,
+        }
+    }
+    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
+        WeakContainer::Function(weak)
     }
 }
 
@@ -213,7 +432,6 @@ pub enum MapKey {
     Num(u64),
     Str(Arc<str>),
     Ref(usize),
-    Function(usize, Vec<usize>),
     Builtin(Arc<str>, Arc<str>),
     Other(u64),
 }
@@ -238,9 +456,7 @@ impl MapKey {
             Value::Array(a) => MapKey::Ref(a.addr()),
             Value::Object(o) => MapKey::Ref(o.addr()),
             Value::Map(m) => MapKey::Ref(m.addr()),
-            // Functions are values here: the same function made in the same
-            // place (sharing its captured variables) is the same key.
-            Value::Function(c) => MapKey::Function(c.func_id.0, c.captured.iter().map(Shared::addr).collect()),
+            Value::Function(f) => MapKey::Ref(f.addr()),
             Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
             Value::Generator(g) => MapKey::Other(g.id),
             Value::Spread(_) => MapKey::Other(u64::MAX),
@@ -397,9 +613,13 @@ fn drop_values(mut pending: Vec<Value>) {
                 }
             }
             Value::Spread(inner) => pending.push(*inner),
-            Value::Function(c) => {
-                c.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
-                pending.extend(c.properties.into_iter().map(|(_, v)| v));
+            Value::Function(f) => {
+                if let Ok(mut slot) = Arc::try_unwrap(f.0) {
+                    slot.data
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .drain_values(&mut pending);
+                }
             }
             Value::Generator(g) => {
                 g.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
@@ -431,7 +651,9 @@ pub struct Shared<T: Contents>(Arc<Slot<T>>);
 /// A reference to an array.
 pub type ArrayRef = Shared<Vec<Value>>;
 /// A reference to an object.
-pub type ObjectRef = Shared<ObjectMap>;
+pub type ObjectRef = Shared<ObjectData>;
+/// (subnet patch) A reference to a function.
+pub type FunctionRef = Shared<Closure>;
 /// (subnet patch) A captured variable: a reference to its value, shared by
 /// the frame that declared it and the closures that use it.
 pub type CellRef = Shared<CellData>;
@@ -540,9 +762,26 @@ impl ObjectRef {
     pub fn insert(&self, key: Arc<str>, v: Value) -> Option<Value> {
         self.borrow_mut().insert(key, v)
     }
-    /// A shallow copy of the properties.
+    /// A shallow copy of the own properties (enumerable or not).
     pub fn to_map(&self) -> ObjectMap {
-        self.borrow().clone()
+        self.borrow().props.clone()
+    }
+    /// (subnet patch) Its prototype.
+    pub fn proto(&self) -> Option<Value> {
+        self.borrow().proto.clone()
+    }
+}
+
+impl FunctionRef {
+    pub fn func_id(&self) -> FunctionId {
+        self.borrow().func_id
+    }
+    /// An own property of the function.
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.borrow().properties.get(key).cloned()
+    }
+    pub fn insert(&self, key: Arc<str>, v: Value) -> Option<Value> {
+        self.borrow_mut().properties.insert(key, v)
     }
 }
 
@@ -573,13 +812,13 @@ impl FromIterator<Value> for ArrayRef {
 
 impl FromIterator<(Arc<str>, Value)> for ObjectRef {
     fn from_iter<I: IntoIterator<Item = (Arc<str>, Value)>>(iter: I) -> Self {
-        Shared::new(iter.into_iter().collect())
+        Shared::new(ObjectData::from(iter.into_iter().collect::<ObjectMap>()))
     }
 }
 
 impl From<ObjectMap> for ObjectRef {
     fn from(m: ObjectMap) -> Self {
-        Shared::new(m)
+        Shared::new(ObjectData::from(m))
     }
 }
 
@@ -590,6 +829,7 @@ pub enum Container {
     Object(ObjectRef),
     Cell(CellRef),
     Map(MapRef),
+    Function(FunctionRef),
 }
 
 impl Container {
@@ -599,6 +839,7 @@ impl Container {
             Container::Object(o) => o.addr(),
             Container::Cell(c) => c.addr(),
             Container::Map(m) => m.addr(),
+            Container::Function(f) => f.addr(),
         }
     }
     fn clear(&self) {
@@ -612,6 +853,7 @@ impl Container {
                 let old = m.borrow_mut().clear();
                 drop(old);
             }
+            Container::Function(f) => drop(f.take()),
         }
     }
 }
@@ -663,6 +905,19 @@ impl fmt::Debug for ArrayRef {
 impl fmt::Debug for ObjectRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug_container(self.addr(), f, |f| f.debug_map().entries(self.borrow().iter()).finish())
+    }
+}
+
+impl fmt::Debug for FunctionRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_container(self.addr(), f, |f| {
+            let c = self.borrow();
+            f.debug_struct("Closure")
+                .field("func_id", &c.func_id)
+                .field("captured", &c.captured)
+                .field("properties", &c.properties)
+                .finish()
+        })
     }
 }
 
@@ -792,7 +1047,8 @@ impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
 
 #[derive(Serialize, Deserialize)]
 struct GraphBytes {
-    /// 0 = array, 1 = object, 2 = cell, 3 = set or map, per container id.
+    /// 0 = array, 1 = object, 2 = cell, 3 = set or map, 4 = function, per
+    /// container id.
     kinds: Vec<u8>,
     /// Each container's contents, by id.
     entries: Vec<Vec<u8>>,
@@ -831,6 +1087,10 @@ pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8
                 kinds.push(3);
                 postcard::to_allocvec(&*m.borrow())
             }
+            Container::Function(f) => {
+                kinds.push(4);
+                postcard::to_allocvec(&*f.borrow())
+            }
         }
         .map_err(|e| e.to_string())?;
         entries.push(bytes);
@@ -852,6 +1112,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
             1 => Container::Object(Shared::default()),
             2 => Container::Cell(Shared::default()),
             3 => Container::Map(Shared::default()),
+            4 => Container::Function(Shared::default()),
             _ => return Err(format!("unknown container kind {k}")),
         });
     }
@@ -865,7 +1126,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
                         a.replace(v);
                     }
                     Container::Object(o) => {
-                        let m: ObjectMap = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                        let m: ObjectData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
                         o.replace(m);
                     }
                     Container::Cell(c) => {
@@ -875,6 +1136,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
                     Container::Map(m) => {
                         let v: MapData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
                         m.replace(v);
+                    }
+                    Container::Function(f) => {
+                        let v: Closure = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                        f.replace(v);
                     }
                 }
             }
@@ -901,9 +1166,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
 #[doc(hidden)]
 pub enum WeakContainer {
     Array(Weak<Slot<Vec<Value>>>),
-    Object(Weak<Slot<ObjectMap>>),
+    Object(Weak<Slot<ObjectData>>),
     Cell(Weak<Slot<CellData>>),
     Map(Weak<Slot<MapData>>),
+    Function(Weak<Slot<Closure>>),
 }
 
 impl WeakContainer {
@@ -913,6 +1179,7 @@ impl WeakContainer {
             WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
             WeakContainer::Cell(w) => w.upgrade().map(|s| Container::Cell(Shared(s))),
             WeakContainer::Map(w) => w.upgrade().map(|s| Container::Map(Shared(s))),
+            WeakContainer::Function(w) => w.upgrade().map(|s| Container::Function(Shared(s))),
         }
     }
     fn alive(&self) -> bool {
@@ -921,6 +1188,7 @@ impl WeakContainer {
             WeakContainer::Object(w) => w.strong_count() > 0,
             WeakContainer::Cell(w) => w.strong_count() > 0,
             WeakContainer::Map(w) => w.strong_count() > 0,
+            WeakContainer::Function(w) => w.strong_count() > 0,
         }
     }
 }
@@ -1005,7 +1273,21 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
             }
             Value::Object(o) => {
                 if seen.insert(o.addr()) {
-                    stack.extend(o.borrow().values().cloned());
+                    let data = o.borrow();
+                    stack.extend(data.values().cloned());
+                    stack.extend(data.links());
+                }
+            }
+            Value::Function(f) => {
+                if seen.insert(f.addr()) {
+                    let c = f.borrow();
+                    stack.extend(c.properties.values().cloned());
+                    stack.extend(c.home.iter().cloned());
+                    for cell in &c.captured {
+                        if seen.insert(cell.addr()) {
+                            stack.push(cell.get());
+                        }
+                    }
                 }
             }
             Value::Map(m) => {
@@ -1029,10 +1311,9 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
     seen
 }
 
-/// (subnet patch) The cells a closure or generator holds.
+/// (subnet patch) The cells a generator holds.
 fn cells_of(v: &Value) -> Vec<CellRef> {
     match v {
-        Value::Function(c) => c.captured.clone(),
         Value::Generator(g) => {
             let mut cells = g.captured.clone();
             if let Some(frame) = &g.suspended {
@@ -1049,9 +1330,6 @@ fn cells_of(v: &Value) -> Vec<CellRef> {
 fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
     match v {
         Value::Spread(inner) => f(inner),
-        Value::Function(c) => {
-            c.properties.values().for_each(|v| f(v));
-        }
         Value::Generator(g) => {
             g.args.iter().for_each(|v| f(v));
             if let Some(frame) = &g.suspended {
@@ -1083,7 +1361,8 @@ pub(crate) enum WalkError {
 
 enum Node {
     Array(ArrayRef),
-    Object(ObjectRef),
+    /// (subnet patch) With its prototype and links, or not.
+    Object(ObjectRef, bool),
     /// (subnet patch) A captured variable, walked only by `measure(.., cells: true)`.
     Cell(CellRef),
     /// (subnet patch) A set's keys, or a map's keys and values.
@@ -1110,7 +1389,7 @@ impl Frame {
     fn child(&self, i: usize) -> Option<Item> {
         match &self.node {
             Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
-            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| Item::V(v.clone())),
+            Node::Object(o, links) => o.borrow().child(i, *links).map(Item::V),
             Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
             Node::Map(m) => m.borrow().child(i).map(Item::V),
             Node::Inline(v) => v.get(i).map(|item| match item {
@@ -1130,7 +1409,8 @@ struct Walker<'f> {
     stack: Vec<Frame>,
     max_depth: usize,
     reject_cycles: bool,
-    /// (subnet patch) Whether to walk into closures' captured variables.
+    /// (subnet patch) Whether to walk into closures' captured variables (and
+    /// a method's home), and into objects' prototypes and links.
     cells: bool,
     should_continue: &'f dyn Fn() -> bool,
 }
@@ -1200,13 +1480,38 @@ impl Walker<'_> {
                         self.size = self.size.saturating_add(k.len());
                     }
                 }
-                let empty = map.is_empty();
+                let empty = map.is_empty() && !(self.cells && (map.proto.is_some() || map.extra.is_some()));
                 drop(map);
                 if empty {
                     self.memo.insert(addr, (0, 1));
                     return Ok(Some((0, 1)));
                 }
-                (Node::Object(o.clone()), Some(addr))
+                (Node::Object(o.clone(), self.cells), Some(addr))
+            }
+            Value::Function(f) => {
+                let addr = f.addr();
+                if let Some(m) = self.memo.get(&addr) {
+                    return Ok(Some(*m));
+                }
+                if self.active.contains(&addr) {
+                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
+                }
+                let c = f.borrow();
+                for k in c.properties.keys() {
+                    self.size = self.size.saturating_add(k.len());
+                }
+                self.size = self.size.saturating_add(c.captured.len().saturating_mul(std::mem::size_of::<CellRef>()));
+                let mut children: Vec<Item> = c.properties.values().cloned().map(Item::V).collect();
+                if self.cells {
+                    children.extend(c.captured.iter().cloned().map(Item::C));
+                    children.extend(c.home.iter().cloned().map(Item::V));
+                }
+                drop(c);
+                if children.is_empty() {
+                    self.memo.insert(addr, (0, 1));
+                    return Ok(Some((0, 1)));
+                }
+                (Node::Inline(children), Some(addr))
             }
             Value::Map(m) => {
                 let addr = m.addr();
@@ -1228,12 +1533,7 @@ impl Walker<'_> {
                 }
                 (Node::Map(m.clone()), Some(addr))
             }
-            Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
-                if let Value::Function(c) = v {
-                    for k in c.properties.keys() {
-                        self.size = self.size.saturating_add(k.len());
-                    }
-                }
+            Value::Spread(_) | Value::Generator(_) => {
                 let cells = cells_of(v);
                 self.size = self.size.saturating_add(cells.len().saturating_mul(std::mem::size_of::<CellRef>()));
                 let mut children = Vec::new();
@@ -1390,7 +1690,12 @@ impl Value {
 
     /// (subnet patch) A new object holding `map`.
     pub fn object(map: ObjectMap) -> Value {
-        Value::Object(Shared::new(map))
+        Value::Object(Shared::new(ObjectData::from(map)))
+    }
+
+    /// (subnet patch) A new function.
+    pub fn function(closure: Closure) -> Value {
+        Value::Function(Shared::new(closure))
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -1526,6 +1831,11 @@ impl Value {
             (Value::Array(a), Value::Array(b)) => a.ptr_eq(b),
             (Value::Object(a), Value::Object(b)) => a.ptr_eq(b),
             (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
+            (Value::Function(a), Value::Function(b)) => a.ptr_eq(b),
+            (
+                Value::BuiltinMethod { object_name: o1, method_name: m1 },
+                Value::BuiltinMethod { object_name: o2, method_name: m2 },
+            ) => o1 == o2 && m1 == m2,
             _ => false,
         }
     }

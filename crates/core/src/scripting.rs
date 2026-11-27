@@ -137,7 +137,8 @@ const LANGUAGE: &str = "\
 Scripts are TypeScript, run by a small interpreter (types are stripped, not checked).
 
 There: `let`/`const` (block-scoped, as are functions declared in a block), functions (also nested), \
-arrow functions, closures, classes with `extends`, `super` and `instanceof`, `async`/`await`, generators, \
+arrow functions, closures, classes with `extends`, `super(…)`, `super.method()` and `instanceof`, getters and \
+setters (in classes and object literals), `async`/`await`, generators, \
 destructuring (nested, with defaults and `...rest`), spread (in arrays, objects and calls), optional \
 chaining, `??`, `Set`, `Map`, `Object.fromEntries`, \
 template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
@@ -158,7 +159,12 @@ Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `Symbol`, `W
 (`flags`: `i` for case-insensitive, `m`, `s`.) `Promise.all` works, but runs tool calls one after the \
 other: use `tools.parallel` for calls at once. Tool calls in a callback need an `async` one \
 (`xs.map(async (x) => await tools.a.b(x))` with `Promise.all`, or `forEach(async …)`); in a plain callback \
-they're an error, as their promises would be in JavaScript.";
+they're an error, as their promises would be in JavaScript.\n\
+\
+Known limits: `typeof` a class is `\"object\"`; there's no `Object.create`/`Object.setPrototypeOf` \
+(`__proto__` is an ordinary property); a setter can't make tool calls; `super.x = v` isn't there; reading a \
+block's `let` before its declaration gives `undefined` (no error); a Set's or Map's `keys()`/`values()`/`entries()` \
+are arrays.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {

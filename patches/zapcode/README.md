@@ -20,6 +20,7 @@ patches applied in order. The patches are the source; the tree is generated.
 | 0012 | a constructor's frame is marked as one (snapshots keep it): only it gives back its `this`, and only `super(…)` passes that down; a method called in a constructor no longer becomes the instance, and a method that returns nothing returns `undefined`, not its receiver |
 | 0013 | a function declared in a block is the block's, as in strict mode: hoisted to the top of its block, gone after it (or the outer binding again); top-level declarations stay function-scoped |
 | 0014 | arrows take `this` from where they were made (a function called bare has none); methods live on the class's prototype, found along a prototype chain (parents' methods and statics too), so instances own only their fields; `instanceof` follows that chain by identity, `new F() instanceof F` included |
+| 0015 | an object's prototype, a class's links, the built-ins' and promises' marks live outside its properties, so every key (`__proto__` too, parsed or written) is an ordinary property; `super.method()` and `super.x` (statics too); `o[k]()`, `o?.m()`, `o?.[k]()` pass their receiver (a nullish base skips the call), a plain call has none; functions are references (`===`, `Set`/`Map` keys and `includes` by identity, properties shared, kept by snapshots); getters and setters in classes and object literals; statics and prototype methods not enumerable; computed keys in object literals |
 
 Each patch builds and passes the tests that exist at it
 (`tests/subnet_patches.rs` grows with them).

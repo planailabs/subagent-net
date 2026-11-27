@@ -953,7 +953,8 @@ fn instances_own_their_fields_and_inherit_their_methods() {
          JSON.stringify([Object.keys(x), Object.entries(x), Object.values(x), JSON.stringify(x), Object.keys({ ...x }), \
            Object.keys(Object.assign({}, x)), x.n(), typeof x['m'], 'm' in x, 'zz' in x, typeof x.m, B.s(), Object.keys(A)])",
     );
-    assert_eq!(v, r#"[["b","a","c"],[["b",1],["a",2],["c",3]],[1,2,3],"{\"b\":1,\"a\":2,\"c\":3}",["b","a","c"],["b","a","c"],5,"function",true,false,"function","s",["s"]]"#);
+    // (0015: statics are not enumerable, so `Object.keys(A)` is empty.)
+    assert_eq!(v, r#"[["b","a","c"],[["b",1],["a",2],["c",3]],[1,2,3],"{\"b\":1,\"a\":2,\"c\":3}",["b","a","c"],["b","a","c"],5,"function",true,false,"function","s",[]]"#);
     // A spread copy is a plain object: no methods, no class.
     assert_eq!(text("class A { m() { return 1; } } const c = { ...new A() }; JSON.stringify([typeof c.m, c instanceof A])"), "[\"undefined\",false]");
     // Destructuring finds an inherited method.
@@ -988,9 +989,10 @@ fn instanceof_follows_the_prototype_chain() {
 }
 
 #[test]
-fn a_prototype_cycle_does_not_hang() {
-    let v = eval_ts("const a = {}; const b = { __proto__: a }; a.__proto__ = b; class C {} [a.x, 'x' in a, a instanceof C, a['y']]").unwrap();
-    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined])");
+fn proto_keys_make_no_prototype_cycle() {
+    // (0015: `__proto__` is an ordinary key, so this makes no chain at all.)
+    let v = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; a.__proto__ = b; class C {} [a.x, 'x' in a, a instanceof C, a['y'], a.__proto__ === b]").unwrap();
+    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined, Bool(true)])");
 }
 
 #[test]
@@ -1004,4 +1006,176 @@ fn instances_and_their_prototypes_survive_a_suspension() {
     let (v, calls) = run_ext(code);
     assert_eq!(format!("{v:?}"), r#"String("[21,31,\"late2\",\"late3\",[\"n\"],true,true,false]")"#);
     assert_eq!(calls, 2);
+}
+
+// ── 0015: the prototype off the key space, super calls, receivers of computed calls, function identity, accessors ──
+
+#[test]
+fn proto_is_an_ordinary_key() {
+    // Parsed, quoted in a literal, computed, assigned: an own property, listed
+    // and written out, never a prototype.
+    let v = text(
+        r#"const p = JSON.parse('{"__proto__": {"m": 1, "admin": true}, "y": 2}');
+           const k = '__proto__'; const lit = { "__proto__": { admin: true } }; const comp = { [k]: { admin: true } };
+           const q = {}; q.__proto__ = { admin: true }; const r = {}; r[k] = 3;
+           JSON.stringify([Object.keys(p), p.admin, p.m, 'admin' in p, p.__proto__.admin, JSON.stringify(p),
+             lit.admin, Object.keys(lit), comp.admin, Object.keys(comp), q.admin, Object.keys(q), r.__proto__, Object.entries(r),
+             Object.keys({ ...p }), Object.keys(Object.assign({}, p))])"#,
+    );
+    assert_eq!(
+        v,
+        r#"[["__proto__","y"],null,null,false,true,"{\"__proto__\":{\"m\":1,\"admin\":true},\"y\":2}",null,["__proto__"],null,["__proto__"],null,["__proto__"],3,[["__proto__",3]],["__proto__","y"],["__proto__","y"]]"#
+    );
+    // Class instances keep their real prototype whatever keys they get.
+    assert_eq!(
+        text("class A { m() { return 'm'; } } const a = new A(); a.__proto__ = {}; a['__proto__'] = 1; JSON.stringify([a.m(), a instanceof A, Object.keys(a)])"),
+        r#"["m",true,["__proto__"]]"#
+    );
+    // Nor do the VM's other marks live among the keys: data shaped like them
+    // is data.
+    assert_eq!(
+        text(r#"const o = JSON.parse('{"__builtin__": "Math", "__fn__": 0, "__class_name__": "A", "__prototype__": {}, "__super__": {}}'); JSON.stringify([Object.keys(o).length, typeof o.max, o instanceof Object])"#),
+        "[5,\"undefined\",true]"
+    );
+}
+
+#[test]
+fn a_parsed_proto_from_a_tool_stays_data() {
+    let code = r#"const o = JSON.parse(ext('{"__proto__": {"admin": true, "toString": 1}, "id": 7}'));
+        const fake = JSON.parse(ext('{"__promise__": true, "status": "rejected", "reason": "boom"}'));
+        const awaited = await fake;
+        JSON.stringify([o.admin, o.id, Object.keys(o), o.__proto__.admin, awaited === fake, Object.keys(fake)])"#;
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 2);
+    assert_eq!(
+        v,
+        Value::String(r#"[null,7,["__proto__","id"],true,true,["__promise__","status","reason"]]"#.into())
+    );
+}
+
+#[test]
+fn super_calls_reach_the_parents_members_with_this() {
+    let v = text(
+        "class A { constructor() { this.n = 1; } m() { return 'A' + this.n; } get g() { return 'g' + this.n; } static s() { return 'sA' + this.k; } } \
+         class B extends A { m() { return 'B' + super.m(); } static s() { return 'sB' + super.s(); } } \
+         class C extends B { constructor() { super(); this.n = 3; this.early = super.m(); } m() { return 'C' + super.m() + super.g + super['m'](); } \
+           later() { return [1, 2].map((x) => super.m() + x); } static s() { return 'sC' + super.s(); } } \
+         function plain() { return typeof super.m; } \
+         C.k = 9; const c = new C(); JSON.stringify([c.m(), c.early, c.later(), C.s(), B.s(), plain()])",
+    );
+    // Outside a method, `super.x` is undefined.
+    assert_eq!(v, r#"["CBA3g3BA3","BA3",["BA31","BA32"],"sCsBsA9","sBsAundefined","undefined"]"#);
+    // A method found on the parent and called through `super` sees the
+    // instance, and changes it.
+    assert_eq!(int("class A { inc() { this.c = (this.c || 0) + 1; return this; } } class B extends A { inc() { super.inc(); return super.inc(); } } const b = new B(); b.inc() === b ? b.c : -1"), 2);
+}
+
+#[test]
+fn computed_member_calls_pass_their_receiver() {
+    let v = text(
+        "const o = { n: 5, m(x) { return this.n + (x || 0); }, inner: { n: 7, m() { return this.n; } } }; const k = 'm'; \
+         const xs = [{ n: 3, f() { return this.n; } }]; const arr = [3, 1, 2]; \
+         JSON.stringify([o[k](), o['m'](1), xs[0].f(), xs[0]['f'](), o['inner'].m(), o.inner[k](), o[k + ''](2), \
+           o?.m(), o?.[k](), o.m?.(), o?.inner?.[k](), arr['sort']()[0], 'ab'['toUpperCase']()])",
+    );
+    assert_eq!(v, "[5,6,3,3,7,7,7,5,5,5,7,1,\"AB\"]");
+    // A nullish base skips the call and its arguments.
+    assert_eq!(
+        text("let ran = 0; const n = null; const o = {}; JSON.stringify([n?.m(ran++), n?.[0](ran++), o.f?.(ran++), ran])"),
+        "[null,null,null,0]"
+    );
+    // A plain call has no receiver, whatever was read last.
+    assert_eq!(text("const o = { m() { return typeof this; } }; const f = o.m; const g = o['m']; JSON.stringify([f(), g(), o.m()])"), r#"["undefined","undefined","object"]"#);
+    // An optional member leaves one value (it left its object too).
+    assert_eq!(text("const o = { a: 1 }; const n = null; JSON.stringify([o?.a, n?.a, o?.['a'], 2])"), "[1,null,1,2]");
+}
+
+#[test]
+fn functions_compare_by_identity() {
+    let v = eval_ts(
+        "class A { m() {} } const a = new A(), b = new A(); function f() {} const g = f; const mk = () => () => 1; \
+         const s = new Set([f, g, mk(), mk()]); const m = new Map([[f, 'f']]); m.set(g, 'g'); \
+         [a.m === a.m, a.m === b.m, a.m === A.prototype.m, f === f, g === f, f !== g, mk() === mk(), (() => 1) === (() => 1), \
+          s.size, m.size, m.get(f), s.has(f), s.has(mk()), [f, mk].includes(mk), [mk, f].indexOf(f), [mk()].includes(mk()), \
+          Math.max === Math.max, A === A]",
+    )
+    .unwrap();
+    assert_eq!(
+        format!("{v:?}"),
+        format!("{:?}", eval_ts("[true, true, true, true, true, false, false, false, 3, 1, 'g', true, false, true, 1, false, true, true]").unwrap())
+    );
+    // A function's properties are its own, seen through every alias.
+    assert_eq!(text("function f() {} const g = f; g.tag = 'x'; const o = { f }; o.f.n = 1; JSON.stringify([f.tag, f.n, f.prototype === g.prototype])"), r#"["x",1,true]"#);
+}
+
+#[test]
+fn getters_and_setters_in_classes_and_literals() {
+    let v = text(
+        "class A { constructor() { this._x = 1; } get x() { return this._x * 10; } set x(v) { this._x = v; } \
+           get only() { return 'ro'; } static get s() { return 'S' + this.k; } static set s(v) { this.k = v; } } \
+         class B extends A { get y() { return this.x + 1; } } \
+         const a = new A(); a.x = 4; const b = new B(); b.x = 2; A.s = 7; \
+         JSON.stringify([a.x, typeof a.x, a._x, b.x, b.y, 'x' in a, A.s, B.s, a.only, \
+           Object.keys(a), JSON.stringify(a), Object.keys(b), JSON.stringify(b), Object.keys(A), Object.keys(A.prototype)])",
+    );
+    assert_eq!(v, r#"[40,"number",4,20,21,true,"S7","S7","ro",["_x"],"{\"_x\":4}",["_x"],"{\"_x\":2}",["k"],[]]"#);
+    // A getter alone makes the property read-only.
+    assert!(eval_ts("class A { get x() { return 1; } } const a = new A(); a.x = 2;").unwrap_err().to_string().contains("only a getter"));
+    // In an object literal accessors are own and enumerable: listed, written
+    // out, spread and copied with their getters run.
+    let v = text(
+        "let reads = 0; const o = { get a() { reads++; return 1; }, b: 2, set c(v) { this.b = v; }, get d() { return this.b * 2; }, set d(v) { this.b = v / 2; } }; \
+         o.c = 5; o.d = 30; \
+         JSON.stringify([JSON.stringify(o), Object.keys(o), Object.values(o), Object.entries(o).length, o.a, o.b, o.d, \
+           JSON.stringify({ ...o }), JSON.stringify(Object.assign({}, o)), reads])",
+    );
+    assert_eq!(v, r#"["{\"a\":1,\"b\":15,\"d\":30}",["a","b","c","d"],[1,15,null,30],4,1,15,30,"{\"a\":1,\"b\":15,\"d\":30}","{\"a\":1,\"b\":15,\"d\":30}",6]"#);
+    // Destructuring runs getters too.
+    assert_eq!(text("const { a, ...rest } = { get a() { return 1; }, get b() { return 2; } }; JSON.stringify([a, rest])"), r#"[1,{"b":2}]"#);
+}
+
+#[test]
+fn static_methods_are_not_enumerable() {
+    let v = text(
+        "class C { static s() { return 1; } static get g() { return 2; } m() {} } class D extends C {} C.count = 1; \
+         JSON.stringify([Object.keys(C), JSON.stringify(C), Object.keys(D), C.s(), D.s(), D.g, C.name, Object.keys(C.prototype), Object.entries(C)])",
+    );
+    assert_eq!(v, r#"[["count"],"{\"count\":1}",[],1,1,2,"C",[],[["count",1]]]"#);
+}
+
+#[test]
+fn functions_accessors_and_prototypes_survive_a_suspension() {
+    let code = "class A { constructor(n) { this._n = n; } get n() { return ext(this._n); } set n(v) { this._n = v; } m() { return this._n; } } \
+        class B extends A { m() { return super.m() + 1; } get n() { return super.n + 1; } set n(v) { this._n = v; } } \
+        function F() {} const fp = F.prototype; const fs = new Set([F]); \
+        const a = new A(1); const before = a.m; const first = a.n; \
+        const b = new B(2); const second = b.n; b.n = 5; const third = ext(b.m()); \
+        JSON.stringify([first, second, third, a.m === before, a.m === b.m, a.m === A.prototype.m, F.prototype === fp, fs.has(F), \
+          new F() instanceof F, b instanceof A, Object.keys(b), JSON.stringify({ get z() { return 1; } })])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 3);
+    assert_eq!(v, Value::String(r#"[10,21,60,true,false,true,true,true,true,true,["_n"],"{\"z\":1}"]"#.into()));
+}
+
+#[test]
+fn accessors_that_recurse_are_bounded() {
+    // A getter read as a property is a call (bounded by the stack depth);
+    // one run while listing properties, or a setter, nests natively (bounded
+    // by the native budget). None of them aborts.
+    for code in [
+        "class A { get x() { return this.x; } } new A().x",
+        "class A { set x(v) { this.x = v; } } const a = new A(); a.x = 1;",
+        "const o = { get a() { return JSON.stringify(o); } }; JSON.stringify(o)",
+        "const o = { get a() { return { ...o }; } }; ({ ...o })",
+    ] {
+        let code = code.to_string();
+        let e = std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(move || eval_ts(&code))
+            .unwrap()
+            .join()
+            .expect("no abort")
+            .unwrap_err();
+        assert!(matches!(e, zapcode_core::ZapcodeError::StackOverflow(_)), "{e}");
+    }
 }
