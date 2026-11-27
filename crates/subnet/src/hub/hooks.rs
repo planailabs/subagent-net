@@ -92,13 +92,19 @@ impl Hub {
     /// mailbox of the hook run's own; the deciding agent is cancelled after.
     async fn hook_agent(&self, agent: AgentId, hook: &HookSpec, mixture: &str, question: &Value) -> Result<Outcome, String> {
         let inbox = Addr::Mailbox(format!("hook:{agent}:{}:{}", hook.name, uuid::Uuid::new_v4().simple()));
-        let prompt = format!(
+        // A script type reads the question itself; a model gets it explained.
+        let script = {
+            let c = self.cluster();
+            let ty = c.spec.mixtures.get(mixture).map_or(mixture, |m| m.agent.as_str());
+            c.spec.agents.get(ty).is_some_and(|a| a.script.is_some())
+        };
+        let prompt = if script { question.to_string() } else { format!(
             "You decide for a hook ({}, at {}) of the agent {agent}: something in its work waits for your decision.\n\n{}\n\nAnswer with only a JSON object: {{\"decision\": …, \"reason\": …}} where decision is {}. Any decision may also carry \"inject\": a list of messages the agent reads before its next model call.",
             hook.name,
             hook.on.name(),
             serde_json::to_string_pretty(question).unwrap_or_default(),
             decisions(hook.on),
-        );
+        ) };
         let s = self.spawn(&inbox, mixture, prompt).await.map_err(|e| e.to_string())?;
         let answer = loop {
             let waiting = self.mail.notified();

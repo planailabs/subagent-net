@@ -110,3 +110,29 @@ async fn run_script_runs_code_for_a_caller_outside_the_cluster() {
     assert!(e.to_string().contains("doesn't list scripting"), "{e}");
     assert!(n.hub.script_skill("coder", "tools").await.unwrap().contains("declare const agent"));
 }
+
+#[tokio::test]
+async fn a_script_type_decides_for_a_hook() {
+    let judge = r#"agent "judge" {
+  nodes = ["s"]
+  script = <<-TS
+    async function main(msg, ctx) {
+      const q = JSON.parse(msg.content);
+      return q.input.tool === "list_agents" ? { decision: "deny", reason: "not for " + q.agent.type.split("@")[0] } : { decision: "allow" };
+    }
+  TS
+}
+hook "guard" {
+  on    = "pre_tool"
+  tools = ["list_agents"]
+  run   { spawn = "judge" }
+}
+"#;
+    let cluster = format!("{}{}{judge}", nodes(&["s"]), agent("worker", CODER, "{llm}", &["s"], "  hooks = [\"guard\"]"));
+    let n = Net::new(&cluster).await;
+    n.node("s").await;
+    n.llm.push(CODER, |_| tool_call("c1", "list_agents", json!({})));
+    n.llm.push(CODER, |body| text(&[&last_tool_result(body)]));
+    n.spawn("worker", "list").await;
+    assert_eq!(n.mail().await["content"], "[denied by hook guard: not for worker]");
+}

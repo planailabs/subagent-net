@@ -562,7 +562,7 @@ async function main(msg, ctx) {
 }
 ```
 
-- **The code:** `file("x.ts")` (its text as it is), or a heredoc. Cluster files don't evaluate HCL templates, so a template literal's `${x}` stays as written.
+- **The code:** `file("x.ts")`, its text as it is: the way to write scripts. A heredoc works for short ones, but HCL parses each `${…}` in it: a plain one (`${msg.content}`) stays as written, anything HCL can't parse (`${xs.join(",")}`) is an error.
 - **No model needed:** `credential` and `model` are only for `ctx.think`; any other type must have them.
 - **Turns:** each turn is one run of `main(msg, ctx)` (`msg`: `{from, content}`), and its return value is the turn's answer (`null`: none). Messages that arrive during a run are queued for the next turn.
 - **`ctx.think(prompt)`:** a model call with the type's model, without tools (an inner call, `__think`). Its answer and usage are logged, never asked for again. It's refused if the type has no `model`.
@@ -572,9 +572,34 @@ async function main(msg, ctx) {
 
 ### Hooks and routes
 
-- **Hooks:** a hook can be a script, `run { ts = "…", mcp = ["contacts"] }`. Applying the cluster makes it a hidden script type (`hook:<name>`, with those MCP types), so each run is a short-lived script agent spawned the way a `spawn` hook's agent is (a root of its own, without the judged agent's tenant). It runs `main({hook, point, agent, input})`, and its return value is the outcome. Timeouts, `on_lost` and recovery are as for any hook.
-- **Routes:** a route can deliver to a script, `deliver { ts = "…", mcp = [...] }`: a hidden script type `route:<name>`, whose agents run `main(event)` the same way. It delivers by its own calls (`agent.send`, tools); its return value is ignored.
-- Hidden types are left out of `list_types`.
+Script hooks and routes are script types, spawned as hooks and routes already spawn agents; there's no syntax of their own:
+
+```hcl
+agent "recipient-check" {
+  nodes  = ["gpu-1"]
+  script = file("hooks/recipient-check.ts")
+}
+mixture "recipient-check" {
+  agent = "recipient-check"
+  mcp   = ["contacts"]                 # the servers its code calls
+}
+hook "known-recipients" {
+  on    = "pre_tool"
+  tools = ["mail.send"]
+  run   { spawn = "recipient-check" }
+}
+```
+
+```ts
+async function main(msg, ctx) {
+  const { input, agent } = JSON.parse(msg.content);    // the hook's question
+  const c = JSON.parse(await tools.contacts.lookup({ email: input.args.to, tenant: agent.tenant }));
+  return c ? { decision: "allow" } : { decision: "ask", reason: input.args.to + " is unknown" };
+}
+```
+
+- **Hooks:** a `spawn` hook whose mixture (or type) is a script type gets the question itself as its message, JSON (`{hook, point, agent, input}`), instead of a model's instructions. Its returned object is the outcome. Timeouts, `on_lost` and recovery are as for any hook.
+- **Routes:** `deliver { spawn = "<script mixture>", prompt = … }`: `msg.content` is what `prompt` gives (say the event as JSON). It delivers by its own calls (`agent.send`, tools); what it returns goes to the route, as an agent's answer does.
 
 ### From outside
 
@@ -588,7 +613,7 @@ External MCP clients and apps reach the same engine through ops in the registry 
 - `core` (`scripting.rs`, `agent.rs`): the events and call states, answering `get_skill`, the guides, the TypeScript declarations of an agent's tools, and the prelude. Pure, like the rest of the state machine.
 - `crates/script` (no I/O; the node supplies every result): the driver around zapcode (start, suspend, resume, replay with its checks), the host answers, `re.*`, limits.
 - The node: the script host (`scripting.run`, `ResumeScript`, `__now`, `__random`, `__think`), the interpreters it keeps in memory.
-- The hub: `scripting.search`, `sleep`'s timers, the ops, the `scripting` MCP type in the cluster and the spec, hidden types for script hooks and routes.
+- The hub: `scripting.search`, `sleep`'s timers, the ops, the `scripting` MCP type in the cluster and the spec, the question as JSON for script hooks.
 
 ## Senses, streams and the switchboard
 
@@ -755,7 +780,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 
 ## Status
 
-Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`; the driver in `crates/script` with replay and its checks; the node's script host; `scripting.run`, `get_skill`, `search`, `sleep`, `ctx.think`; script agent types; the `run_script`, `script_skill` and `search_tools` ops. Not yet: script hooks and routes, and scripts in the web UI, the TUI and `subnet watch`):
+Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`; the driver in `crates/script` with replay and its checks; the node's script host; `scripting.run`, `get_skill`, `search`, `sleep`, `ctx.think`; script agent types; the `run_script`, `script_skill` and `search_tools` ops. script hooks and routes (script types spawned by them). Not yet: scripts in the web UI, the TUI and `subnet watch`):
 
 - **Agents:** core state machine (pause modes, recovery, approval, children, budgets, parallel tools, compaction), approval requests and client tools' calls as logged events, client tools (`client_tool`, `answer`), vision (images from tools, converted and attached for models that see; blob arguments), tenants and per-tenant MCP servers, snapshots, forks (with tree), upgrades onto a type's new version (residents automatically), internal and external executors.
 - **Hub:** sequencer, placement with dormancy and eviction, epoch fencing, reports, mailboxes, residents, MCP routing with mixture ACLs, blob store, active-standby HA with term fencing; Postgres and SQLite stores.
