@@ -1,0 +1,4009 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <claude@plan.ai>
+Date: Fri, 27 Nov 2026 07:19:38 +0100
+Subject: [PATCH 1/7] harden: James Tippett's harden/sandbox-untrusted-code,
+ merged onto upstream develop
+
+From github.com/jtippett/zapcode branch harden/sandbox-untrusted-code
+(8 commits: spread, switch break and in-place array mutation; destructured
+params, regex rejected instead of ignored; empty frame stack; parseInt and
+the other global functions; functions as objects; sandbox hardening;
+values admitted where built; an adversarial review's gaps), merged with
+upstream develop at d32a444 (stale try handlers, generator handler
+allocations). Conflicts resolved: loop frames keep both is_switch and
+try_depth; break and continue leave the try blocks they jump out of.
+---
+ crates/zapcode-core/examples/test262.rs       | 303 ++++++++
+ .../zapcode-core/src/compiler/instruction.rs  |   2 +
+ crates/zapcode-core/src/compiler/mod.rs       |  93 ++-
+ crates/zapcode-core/src/error.rs              |   6 +
+ crates/zapcode-core/src/parser/mod.rs         | 401 +++++++++-
+ crates/zapcode-core/src/sandbox.rs            | 106 +++
+ crates/zapcode-core/src/snapshot.rs           |  30 +-
+ crates/zapcode-core/src/value.rs              | 198 ++++-
+ crates/zapcode-core/src/vm/builtins.rs        | 321 +++++++-
+ crates/zapcode-core/src/vm/mod.rs             | 694 +++++++++++++++---
+ crates/zapcode-core/tests/builtins.rs         |  40 +
+ crates/zapcode-core/tests/control_flow.rs     |  36 +
+ crates/zapcode-core/tests/error_handling.rs   |   8 +
+ crates/zapcode-core/tests/functions.rs        |  46 ++
+ crates/zapcode-core/tests/hardening.rs        | 528 +++++++++++++
+ crates/zapcode-core/tests/objects_arrays.rs   |  74 ++
+ crates/zapcode-core/tests/receivers.rs        | 119 +++
+ crates/zapcode-core/tests/snapshot.rs         |  92 +++
+ 18 files changed, 2981 insertions(+), 116 deletions(-)
+ create mode 100644 crates/zapcode-core/examples/test262.rs
+ create mode 100644 crates/zapcode-core/tests/hardening.rs
+ create mode 100644 crates/zapcode-core/tests/receivers.rs
+
+diff --git a/crates/zapcode-core/examples/test262.rs b/crates/zapcode-core/examples/test262.rs
+new file mode 100644
+index 0000000..817498d
+--- /dev/null
++++ b/crates/zapcode-core/examples/test262.rs
+@@ -0,0 +1,303 @@
++//! Test262 conformance runner.
++//!
++//! Runs the vendored TC39 Test262 suite (see `just test262-fetch`) against
++//! zapcode-core and prints a categorized pass/fail/skip report — a standardized
++//! read on how much of ECMAScript we actually cover.
++//!
++//! Caveat: Test262's real harness (`sta.js`/`assert.js`) is built on the
++//! constructor-function + `.prototype` pattern, which zapcode does not support
++//! (plain functions aren't objects). We therefore run the real *test bodies*
++//! against a semantically-equivalent harness shim (built with `class`, which
++//! works) plus a light `assert.X(` -> `assertX(` source rewrite. Tests that use
++//! other harness helpers (propertyHelper, deepEqual, …) will fail — an honest
++//! reflection of coverage. Numbers are a gauge, not a certified conformance score.
++//!
++//! Usage:
++//!   cargo run --release --example test262 -- [path-substring-filter] [--limit N]
++
++use std::collections::BTreeMap;
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use zapcode_core::{ResourceLimits, VmState, ZapcodeRun};
++
++const HARNESS_SHIM: &str = r#"
++class Test262Error { constructor(message) { this.message = message || ""; } toString() { return "Test262Error: " + this.message; } }
++function $DONOTEVALUATE() { throw new Test262Error("This statement should not be evaluated."); }
++function assertTrue(cond, msg) { if (cond !== true) throw new Test262Error(msg || "Expected true"); }
++function sameValue(a, e) { return (a === e) ? (a !== 0 || 1 / a === 1 / e) : (a !== a && e !== e); }
++function assertSameValue(a, e, msg) { if (!sameValue(a, e)) throw new Test262Error(msg || "sameValue mismatch"); }
++function assertNotSameValue(a, e, msg) { if (sameValue(a, e)) throw new Test262Error(msg || "notSameValue"); }
++function assertThrows(ctor, fn, msg) { try { fn(); } catch (e) { return; } throw new Test262Error(msg || "expected throw"); }
++function assertCompareArray(a, b, msg) { if (a.length !== b.length) throw new Test262Error("compareArray length"); for (var i = 0; i < a.length; i++) { if (a[i] !== b[i]) throw new Test262Error("compareArray"); } }
++"#;
++
++#[derive(Default, Clone)]
++struct Stats {
++    pass: u32,
++    fail: u32,
++    skip: u32,
++    crash: u32,
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let mut filter = String::new();
++    let mut limit = usize::MAX;
++    let mut i = 0;
++    while i < args.len() {
++        if args[i] == "--limit" {
++            limit = args
++                .get(i + 1)
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(usize::MAX);
++            i += 2;
++        } else {
++            filter = args[i].clone();
++            i += 1;
++        }
++    }
++
++    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vendor/test262/test");
++    if !root.exists() {
++        eprintln!("vendor/test262 not found — run `just test262-fetch` first.");
++        std::process::exit(1);
++    }
++
++    let mut files = Vec::new();
++    collect(&root, &mut files);
++    files.sort();
++
++    // A malformed input that makes the VM panic must not abort the whole run —
++    // count it as a crash. Silence the default panic printout during the sweep.
++    std::panic::set_hook(Box::new(|_| {}));
++
++    let mut by_area: BTreeMap<String, Stats> = BTreeMap::new();
++    let mut total = Stats::default();
++    let mut ran = 0usize;
++
++    for path in &files {
++        let rel = path
++            .strip_prefix(&root)
++            .unwrap()
++            .to_string_lossy()
++            .to_string();
++        if !filter.is_empty() && !rel.contains(&filter) {
++            continue;
++        }
++        if ran >= limit {
++            break;
++        }
++        ran += 1;
++
++        let area = area_of(&rel);
++        let entry = by_area.entry(area).or_default();
++
++        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_one(path)))
++            .unwrap_or(Outcome::Crash);
++
++        match outcome {
++            Outcome::Pass => {
++                entry.pass += 1;
++                total.pass += 1;
++            }
++            Outcome::Fail => {
++                entry.fail += 1;
++                total.fail += 1;
++            }
++            Outcome::Skip => {
++                entry.skip += 1;
++                total.skip += 1;
++            }
++            Outcome::Crash => {
++                entry.crash += 1;
++                total.crash += 1;
++            }
++        }
++    }
++
++    // Report
++    println!(
++        "\n{:<40} {:>6} {:>6} {:>6} {:>6} {:>6}",
++        "AREA", "pass", "fail", "crash", "skip", "cov%"
++    );
++    println!("{}", "-".repeat(78));
++    for (area, s) in &by_area {
++        let denom = s.pass + s.fail + s.crash;
++        let cov = if denom > 0 {
++            100.0 * s.pass as f64 / denom as f64
++        } else {
++            0.0
++        };
++        println!(
++            "{:<40} {:>6} {:>6} {:>6} {:>6} {:>5.1}",
++            trunc(area, 40),
++            s.pass,
++            s.fail,
++            s.crash,
++            s.skip,
++            cov
++        );
++    }
++    let denom = total.pass + total.fail + total.crash;
++    let cov = if denom > 0 {
++        100.0 * total.pass as f64 / denom as f64
++    } else {
++        0.0
++    };
++    println!("{}", "-".repeat(78));
++    println!(
++        "{:<40} {:>6} {:>6} {:>6} {:>6} {:>5.1}",
++        "TOTAL", total.pass, total.fail, total.crash, total.skip, cov
++    );
++    println!(
++        "\n{} ran — {} pass / {} fail / {} crash / {} skip — {:.1}% of executed pass ({} VM panics)",
++        ran, total.pass, total.fail, total.crash, total.skip, cov, total.crash
++    );
++}
++
++enum Outcome {
++    Pass,
++    Fail,
++    Skip,
++    Crash,
++}
++
++fn run_one(path: &Path) -> Outcome {
++    let src = match fs::read_to_string(path) {
++        Ok(s) => s,
++        Err(_) => return Outcome::Skip,
++    };
++    let meta = frontmatter(&src);
++
++    // Structurally unrunnable in this engine — skipped, not counted as failures.
++    if meta.flags.iter().any(|f| f == "module" || f == "async") {
++        return Outcome::Skip;
++    }
++    // Harness helpers we don't shim: don't pretend to test them.
++    if src.contains("assert.throws.early")
++        || src.contains("verifyProperty(")
++        || src.contains("$262")
++    {
++        return Outcome::Skip;
++    }
++    // Dynamic code evaluation is a *deliberate* sandbox exclusion, not a coverage
++    // gap — skip rather than count as failures.
++    if src.contains("eval(") || src.contains("new Function(") || src.contains("Function(\"") {
++        return Outcome::Skip;
++    }
++
++    let program = if meta.flags.iter().any(|f| f == "raw") {
++        src.clone()
++    } else {
++        format!("{}\n{}", HARNESS_SHIM, rewrite_asserts(&src))
++    };
++
++    let limits = ResourceLimits {
++        memory_limit_bytes: 64 * 1024 * 1024,
++        time_limit_ms: 250,
++        max_stack_depth: 400,
++        max_allocations: 2_000_000,
++    };
++
++    let ran = ZapcodeRun::new(program, vec![], vec![], limits).and_then(|r| r.run(vec![]));
++
++    let threw = match ran {
++        Ok(rr) => !matches!(rr.state, VmState::Complete(_)),
++        Err(_) => true,
++    };
++
++    // Negative tests must throw (parse or runtime); positive tests must not.
++    if meta.negative {
++        if threw {
++            Outcome::Pass
++        } else {
++            Outcome::Fail
++        }
++    } else if threw {
++        Outcome::Fail
++    } else {
++        Outcome::Pass
++    }
++}
++
++/// Rewrite `assert.X(` calls into standalone shim functions, then bare `assert(`.
++fn rewrite_asserts(src: &str) -> String {
++    src.replace("assert.sameValue(", "assertSameValue(")
++        .replace("assert.notSameValue(", "assertNotSameValue(")
++        .replace("assert.throws(", "assertThrows(")
++        .replace("assert.compareArray(", "assertCompareArray(")
++        .replace("assert.compareIterator(", "assertCompareArray(")
++        .replace("assert(", "assertTrue(")
++}
++
++struct Meta {
++    flags: Vec<String>,
++    negative: bool,
++}
++
++fn frontmatter(src: &str) -> Meta {
++    let (mut flags, mut negative) = (Vec::new(), false);
++    if let (Some(a), Some(b)) = (src.find("/*---"), src.find("---*/")) {
++        if a < b {
++            let block = &src[a + 5..b];
++            for line in block.lines() {
++                let t = line.trim();
++                if let Some(rest) = t.strip_prefix("flags:") {
++                    flags = rest
++                        .trim()
++                        .trim_start_matches('[')
++                        .trim_end_matches(']')
++                        .split(',')
++                        .map(|s| s.trim().to_string())
++                        .filter(|s| !s.is_empty())
++                        .collect();
++                }
++                if t.starts_with("negative:") {
++                    negative = true;
++                }
++            }
++        }
++    }
++    Meta { flags, negative }
++}
++
++fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
++    let entries = match fs::read_dir(dir) {
++        Ok(e) => e,
++        Err(_) => return,
++    };
++    for entry in entries.flatten() {
++        let p = entry.path();
++        if p.is_dir() {
++            let name = p.file_name().unwrap_or_default().to_string_lossy();
++            // Skip i18n, experimental staging, and the harness self-tests
++            // (harness/ tests the helpers, not the language).
++            if name == "intl402" || name == "staging" || name == "harness" {
++                continue;
++            }
++            collect(&p, out);
++        } else if let Some(ext) = p.extension() {
++            if ext == "js" && !p.to_string_lossy().ends_with("_FIXTURE.js") {
++                out.push(p);
++            }
++        }
++    }
++}
++
++fn area_of(rel: &str) -> String {
++    let parts: Vec<&str> = rel.split('/').collect();
++    match parts.len() {
++        0 => "?".to_string(),
++        1 => parts[0].to_string(),
++        _ => format!("{}/{}", parts[0], parts[1]),
++    }
++}
++
++fn trunc(s: &str, n: usize) -> String {
++    if s.len() <= n {
++        s.to_string()
++    } else {
++        format!("{}…", &s[..n - 1])
++    }
++}
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index c8b8ef0..e55e087 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -60,6 +60,8 @@ pub enum Instruction {
+     Call(usize),
+     Return,
+     CallExternal(String, usize),
++    /// Call a global builtin function by name (e.g. parseInt, isNaN, Number).
++    CallBuiltin(String, usize),
+ 
+     // Control flow
+     Jump(usize),
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 5095c5a..d2bec55 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
+ 
+ use crate::error::{Result, ZapcodeError};
+ use crate::parser::ir::*;
++use crate::sandbox::MAX_SYNTAX_DEPTH;
+ use instruction::*;
+ 
+ /// Compiled program ready for VM execution.
+@@ -33,11 +34,27 @@ struct Compiler {
+     loop_stack: Vec<LoopInfo>,
+     try_depth: usize,
+     external_functions: HashSet<String>,
++    /// Recursion depth of `compile_statement` / `compile_expr`. The IR reaching
++    /// the compiler is already depth-bounded by the parser, but this is the
++    /// backstop that holds if IR is ever built by another route.
++    depth: usize,
++}
++
++/// Global functions dispatched via `Instruction::CallBuiltin`. Kept in sync with
++/// `builtins::call_global_function`.
++fn is_global_builtin_fn(name: &str) -> bool {
++    matches!(
++        name,
++        "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "String" | "Number" | "Boolean"
++    )
+ }
+ 
+ struct LoopInfo {
+     break_patches: Vec<usize>,
+     continue_patches: Vec<usize>,
++    // A `switch` participates in `break` targeting (break exits the switch) but
++    // NOT `continue` — a `continue` inside a switch targets the enclosing loop.
++    is_switch: bool,
+     try_depth: usize,
+ }
+ 
+@@ -51,6 +68,7 @@ impl Compiler {
+             loop_stack: Vec::new(),
+             try_depth: 0,
+             external_functions,
++            depth: 0,
+         }
+     }
+ 
+@@ -172,7 +190,27 @@ impl Compiler {
+         })
+     }
+ 
++    fn enter_level(&mut self) -> Result<()> {
++        self.depth += 1;
++        if self.depth > MAX_SYNTAX_DEPTH {
++            self.depth -= 1;
++            return Err(ZapcodeError::NestingLimitExceeded(MAX_SYNTAX_DEPTH));
++        }
++        Ok(())
++    }
++
++    fn exit_level(&mut self) {
++        self.depth -= 1;
++    }
++
+     fn compile_statement(&mut self, stmt: &Statement) -> Result<()> {
++        self.enter_level()?;
++        let out = self.compile_statement_inner(stmt);
++        self.exit_level();
++        out
++    }
++
++    fn compile_statement_inner(&mut self, stmt: &Statement) -> Result<()> {
+         match stmt {
+             Statement::VariableDecl { declarations, .. } => {
+                 for decl in declarations {
+@@ -225,6 +263,7 @@ impl Compiler {
+                 self.loop_stack.push(LoopInfo {
+                     break_patches: Vec::new(),
+                     continue_patches: Vec::new(),
++                    is_switch: false,
+                     try_depth: self.try_depth,
+                 });
+ 
+@@ -252,6 +291,7 @@ impl Compiler {
+                 self.loop_stack.push(LoopInfo {
+                     break_patches: Vec::new(),
+                     continue_patches: Vec::new(),
++                    is_switch: false,
+                     try_depth: self.try_depth,
+                 });
+ 
+@@ -287,6 +327,7 @@ impl Compiler {
+                 self.loop_stack.push(LoopInfo {
+                     break_patches: Vec::new(),
+                     continue_patches: Vec::new(),
++                    is_switch: false,
+                     try_depth: self.try_depth,
+                 });
+ 
+@@ -335,6 +376,7 @@ impl Compiler {
+                 self.loop_stack.push(LoopInfo {
+                     break_patches: Vec::new(),
+                     continue_patches: Vec::new(),
++                    is_switch: false,
+                     try_depth: self.try_depth,
+                 });
+ 
+@@ -422,10 +464,11 @@ impl Compiler {
+                 }
+             }
+             Statement::Break { .. } => {
+-                let Some(target_try_depth) = self.loop_stack.last().map(|info| info.try_depth)
+-                else {
++                // `break` exits the nearest loop OR switch, leaving the try
++                // blocks it's inside first.
++                let Some(target_try_depth) = self.loop_stack.last().map(|info| info.try_depth) else {
+                     return Err(ZapcodeError::CompileError(
+-                        "illegal break statement (not inside a loop)".to_string(),
++                        "illegal break statement (not inside a loop or switch)".to_string(),
+                     ));
+                 };
+                 for _ in target_try_depth..self.try_depth {
+@@ -435,8 +478,9 @@ impl Compiler {
+                 self.loop_stack.last_mut().unwrap().break_patches.push(idx);
+             }
+             Statement::Continue { .. } => {
+-                let Some(target_try_depth) = self.loop_stack.last().map(|info| info.try_depth)
+-                else {
++                // `continue` targets the nearest enclosing *loop*, skipping any
++                // switch frames in between (a switch is break-only).
++                let Some(target_try_depth) = self.loop_stack.iter().rev().find(|l| !l.is_switch).map(|info| info.try_depth) else {
+                     return Err(ZapcodeError::CompileError(
+                         "illegal continue statement (not inside a loop)".to_string(),
+                     ));
+@@ -445,11 +489,7 @@ impl Compiler {
+                     self.emit(Instruction::EndTry);
+                 }
+                 let idx = self.emit(Instruction::Jump(0));
+-                self.loop_stack
+-                    .last_mut()
+-                    .unwrap()
+-                    .continue_patches
+-                    .push(idx);
++                self.loop_stack.iter_mut().rev().find(|l| !l.is_switch).unwrap().continue_patches.push(idx);
+             }
+             Statement::FunctionDecl { func_index, .. } => {
+                 self.emit(Instruction::CreateClosure(*func_index));
+@@ -514,6 +554,15 @@ impl Compiler {
+ 
+                 let jump_end = self.emit(Instruction::Jump(0));
+ 
++                // A `break` inside a case must exit the switch. Register a
++                // switch frame so `break` jumps here (and `continue` skips it).
++                self.loop_stack.push(LoopInfo {
++                    break_patches: Vec::new(),
++                    continue_patches: Vec::new(),
++                    is_switch: true,
++                    try_depth: self.try_depth,
++                });
++
+                 // Compile case bodies
+                 let mut body_starts = Vec::new();
+                 for case in cases {
+@@ -526,6 +575,12 @@ impl Compiler {
+                 let end = self.current_offset();
+                 self.emit(Instruction::Pop); // pop discriminant
+ 
++                // `break` targets the Pop, so it also cleans up the discriminant.
++                let switch_frame = self.loop_stack.pop().expect("switch frame present");
++                for patch in switch_frame.break_patches {
++                    self.patch_jump(patch, end);
++                }
++
+                 // Patch jumps
+                 for (i, &jump) in case_jumps.iter().enumerate() {
+                     if jump != 0 {
+@@ -602,6 +657,13 @@ impl Compiler {
+     }
+ 
+     fn compile_expr(&mut self, expr: &Expr) -> Result<()> {
++        self.enter_level()?;
++        let out = self.compile_expr_inner(expr);
++        self.exit_level();
++        out
++    }
++
++    fn compile_expr_inner(&mut self, expr: &Expr) -> Result<()> {
+         match expr {
+             Expr::NumberLit(n) => {
+                 if *n == (*n as i64) as f64 && !n.is_nan() && n.is_finite() {
+@@ -946,6 +1008,17 @@ impl Compiler {
+                         return Ok(());
+                     }
+                 }
++                // Direct call to a global builtin function (parseInt, Number, …),
++                // unless shadowed by a local of the same name.
++                if let Expr::Ident(name) = callee.as_ref() {
++                    if self.resolve_local(name).is_none() && is_global_builtin_fn(name) {
++                        for arg in args {
++                            self.compile_expr(arg)?;
++                        }
++                        self.emit(Instruction::CallBuiltin(name.clone(), args.len()));
++                        return Ok(());
++                    }
++                }
+                 self.compile_expr(callee)?;
+                 for arg in args {
+                     self.compile_expr(arg)?;
+diff --git a/crates/zapcode-core/src/error.rs b/crates/zapcode-core/src/error.rs
+index 84e3177..edd0e00 100644
+--- a/crates/zapcode-core/src/error.rs
++++ b/crates/zapcode-core/src/error.rs
+@@ -35,6 +35,12 @@ pub enum ZapcodeError {
+     #[error("allocation limit exceeded")]
+     AllocationLimitExceeded,
+ 
++    #[error("nesting limit exceeded: {0} levels deep")]
++    NestingLimitExceeded(usize),
++
++    #[error("source too large: {0} bytes")]
++    SourceTooLarge(usize),
++
+     #[error("snapshot error: {0}")]
+     SnapshotError(String),
+ 
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index fb26274..f1a6ac8 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -7,8 +7,13 @@ use oxc_parser::Parser;
+ use oxc_span::SourceType;
+ 
+ use crate::error::{Result, ZapcodeError};
++use crate::sandbox::{MAX_SOURCE_BYTES, MAX_SYNTAX_DEPTH};
+ 
+ pub fn parse(source: &str) -> Result<Program> {
++    // Bound the *shape* of the source before any recursive-descent code — our
++    // own or oxc's — touches it. See `syntax_guard`.
++    syntax_guard(source)?;
++
+     // Auto-wrap trailing object literals: `{ key: value }` → `({ key: value })`
+     // This avoids the JS ambiguity where `{` at statement start is a block.
+     let source = wrap_trailing_object(source);
+@@ -31,6 +36,350 @@ pub fn parse(source: &str) -> Result<Program> {
+     })
+ }
+ 
++/// Refuse source whose *shape* would overflow the native stack during parsing.
++///
++/// Parsing, lowering and compiling are recursive descent, and the upstream
++/// `oxc_parser` carries no recursion guard — a few hundred nested parentheses
++/// abort the process before any zapcode code runs. So the shape is bounded
++/// here, lexically, before the parser is handed anything.
++///
++/// The scan skips string literals, template *data* and comments so that
++/// brackets inside data are not mistaken for syntax — but the `${…}` of a
++/// template holds a real expression and is scanned normally (nested templates
++/// included). When in doubt the scan over-counts: a false positive rejects
++/// code the lowering depth counters would have rejected anyway, while a false
++/// negative lets the parser overflow the native stack. It bounds:
++///
++///   * bracket nesting — `(`, `[`, `{`, including `${` inside templates;
++///   * right-leaning *expression descent* — the constructs that make the
++///     parser recurse without a bracket: angle nesting `<` (how *types* nest,
++///     `Array<Array<…>>`, and how JSX nests), arrows `=>` (a right-leaning
++///     arrow body descends), right-associative `**`, and right-associative
++///     assignment `=`. None of them has a lexically visible end (`>` is
++///     ambiguous with comparison and `=>`), so one shared count is kept and
++///     reset at `;`, `,`, any round/square/curly bracket, and statement
++///     keywords (`let`, `if`, …). Between those resets an expression
++///     containing 64 of these is a 64-deep comparison, shift, or operator
++///     chain — which the lowering counter rejects anyway — so in practice
++///     nothing newly fails here that wouldn't fail there;
++///   * runs of prefix operators — `!`, `~`, unary `+`/`-`, and the prefix
++///     keywords `void`, `typeof`, `delete`, `new`, `await`, `yield`;
++///   * chains of conditional expressions — `a ? b : c ? d : …`, counted per
++///     expression (the count resets at a `;`, a `,`, or any bracket) so that a
++///     large file full of unrelated ternaries is not mistaken for a deep one.
++///     `?.` only skips counting when it is genuinely optional chaining — per
++///     spec, `?.` followed by a digit is a ternary `?` plus a float literal;
++///   * runs of labels — `a: b: c: …`, where each `identifier:` descends one
++///     level. Ternary colons and object keys always have a value between them,
++///     so they never accumulate.
++///
++/// Constructs that only make *zapcode's* lowering descend (long `a + b + c`
++/// chains, long `a.b.c` chains) are caught by the depth counters in
++/// `AstLowerer` and the compiler instead: `oxc` parses those iteratively.
++fn syntax_guard(source: &str) -> Result<()> {
++    if source.len() > MAX_SOURCE_BYTES {
++        return Err(ZapcodeError::SourceTooLarge(source.len()));
++    }
++
++    /// Prefix-application keywords: each one makes the parser descend into its
++    /// operand, so a run of them is native recursion.
++    const PREFIX_KEYWORDS: &[&[u8]] = &[b"void", b"typeof", b"delete", b"new", b"await", b"yield"];
++    /// Statement-starting keywords: they end any expression context, so the
++    /// angle count (which cannot see its own end) restarts here.
++    const STATEMENT_KEYWORDS: &[&[u8]] = &[
++        b"let",
++        b"const",
++        b"var",
++        b"if",
++        b"else",
++        b"for",
++        b"while",
++        b"do",
++        b"switch",
++        b"case",
++        b"default",
++        b"return",
++        b"throw",
++        b"function",
++        b"class",
++        b"try",
++        b"catch",
++        b"finally",
++        b"break",
++        b"continue",
++        b"import",
++        b"export",
++        b"interface",
++        b"type",
++        b"enum",
++        b"namespace",
++        b"declare",
++        b"extends",
++        b"implements",
++    ];
++
++    fn is_ident(c: u8) -> bool {
++        c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
++    }
++
++    let bytes = source.as_bytes();
++    let len = bytes.len();
++    let mut i = 0usize;
++    let mut bracket_depth = 0usize;
++    let mut expr_descent = 0usize;
++    let mut unary_run = 0usize;
++    let mut question_marks = 0usize;
++    let mut label_run = 0usize;
++    // Bracket depth at which each open template literal started. Template
++    // *data* is scanned only while `bracket_depth` equals the top of this
++    // stack; inside `${…}` the normal scanner runs, so interpolation brackets
++    // count like everywhere else.
++    let mut template_stack: Vec<usize> = Vec::new();
++    // Last significant (non-whitespace, non-comment) byte, used to tell a
++    // keyword from a property access (`x.void`) or member name (`x.new`).
++    // 0 means "expression position": a keyword here is a real keyword.
++    let mut prev_sig: u8 = 0;
++
++    let too_deep = |d: usize| ZapcodeError::NestingLimitExceeded(d);
++
++    while i < len {
++        let c = bytes[i];
++
++        // Template *data*: only escapes, `${`, and the closing backtick
++        // matter; everything else is inert text.
++        if matches!(template_stack.last(), Some(&start) if start == bracket_depth) {
++            match c {
++                b'\\' => {
++                    i += 2;
++                    continue;
++                }
++                b'`' => {
++                    template_stack.pop();
++                    i += 1;
++                    unary_run = 0;
++                    label_run = 0;
++                    prev_sig = b'`';
++                    continue;
++                }
++                b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
++                    bracket_depth += 1;
++                    if bracket_depth > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(bracket_depth));
++                    }
++                    i += 2;
++                    prev_sig = b'{';
++                    continue;
++                }
++                _ => {
++                    i += 1;
++                    continue;
++                }
++            }
++        }
++
++        match c {
++            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
++                while i < len && bytes[i] != b'\n' {
++                    i += 1;
++                }
++            }
++            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
++                i += 2;
++                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
++                    i += 1;
++                }
++                i = (i + 2).min(len);
++            }
++            b'\'' | b'"' => {
++                let quote = c;
++                i += 1;
++                while i < len && bytes[i] != quote {
++                    i += if bytes[i] == b'\\' { 2 } else { 1 };
++                }
++                i += 1;
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = quote;
++            }
++            b'`' => {
++                template_stack.push(bracket_depth);
++                i += 1;
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = b'`';
++            }
++            b'(' | b'[' | b'{' => {
++                bracket_depth += 1;
++                if bracket_depth > MAX_SYNTAX_DEPTH {
++                    return Err(too_deep(bracket_depth));
++                }
++                i += 1;
++                unary_run = 0;
++                question_marks = 0;
++                label_run = 0;
++                expr_descent = 0;
++                prev_sig = c;
++            }
++            b')' | b']' | b'}' => {
++                bracket_depth = bracket_depth.saturating_sub(1);
++                i += 1;
++                unary_run = 0;
++                question_marks = 0;
++                label_run = 0;
++                expr_descent = 0;
++                prev_sig = c;
++            }
++            b';' | b',' => {
++                i += 1;
++                unary_run = 0;
++                question_marks = 0;
++                label_run = 0;
++                expr_descent = 0;
++                prev_sig = c;
++            }
++            b'<' => {
++                // Types and JSX nest here. Never matched against `>`
++                // (ambiguous with comparison and `=>`); the count restarts at
++                // expression boundaries instead — see the doc comment.
++                expr_descent += 1;
++                if expr_descent > MAX_SYNTAX_DEPTH {
++                    return Err(too_deep(expr_descent));
++                }
++                i += 1;
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = c;
++            }
++            b'=' => {
++                if i + 1 < len && bytes[i + 1] == b'>' {
++                    // Arrow: the body descends a level (right-leaning).
++                    expr_descent += 1;
++                    if expr_descent > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(expr_descent));
++                    }
++                    i += 2;
++                } else if i + 1 < len && bytes[i + 1] == b'=' {
++                    // `==` / `===` — comparison, no descent.
++                    while i < len && bytes[i] == b'=' {
++                        i += 1;
++                    }
++                } else {
++                    // Assignment: right-associative, so a chain descends.
++                    expr_descent += 1;
++                    if expr_descent > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(expr_descent));
++                    }
++                    i += 1;
++                }
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = b'=';
++            }
++            b'*' => {
++                if i + 1 < len && bytes[i + 1] == b'*' {
++                    // `**`: right-associative, so a chain descends.
++                    expr_descent += 1;
++                    if expr_descent > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(expr_descent));
++                    }
++                    i += 2;
++                } else {
++                    i += 1;
++                }
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = b'*';
++            }
++            b'!' | b'~' | b'-' | b'+' => {
++                // `!=`, `-=`, `+=` and friends are binary; only a bare prefix
++                // operator makes the parser descend another level.
++                if i + 1 < len && bytes[i + 1] == b'=' {
++                    unary_run = 0;
++                } else {
++                    unary_run += 1;
++                    if unary_run > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(unary_run));
++                    }
++                }
++                i += 1;
++                label_run = 0;
++                prev_sig = c;
++            }
++            b'?' => {
++                // `?.` is optional chaining only when not followed by a digit;
++                // per spec `a ?.5 : b` is a ternary `?` plus a float literal.
++                // `??` is nullish coalescing. Neither opens a conditional.
++                let next = bytes.get(i + 1).copied();
++                let after = bytes.get(i + 2).copied();
++                if next == Some(b'.') && !matches!(after, Some(b'0'..=b'9')) || next == Some(b'?') {
++                    i += 2;
++                } else {
++                    question_marks += 1;
++                    if question_marks > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(question_marks));
++                    }
++                    i += 1;
++                }
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = b'?';
++            }
++            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
++            _ if is_ident(c) => {
++                let start = i;
++                while i < len && is_ident(bytes[i]) {
++                    i += 1;
++                }
++                let word = &bytes[start..i];
++                // A keyword directly after an identifier-ish byte or `.` is a
++                // property or variable name, not a keyword (`x.typeof`).
++                let keyword_position = prev_sig == 0 || (!is_ident(prev_sig) && prev_sig != b'.');
++                if keyword_position && PREFIX_KEYWORDS.contains(&word) {
++                    unary_run += 1;
++                    if unary_run > MAX_SYNTAX_DEPTH {
++                        return Err(too_deep(unary_run));
++                    }
++                    label_run = 0;
++                    prev_sig = 0;
++                } else if keyword_position && STATEMENT_KEYWORDS.contains(&word) {
++                    unary_run = 0;
++                    label_run = 0;
++                    expr_descent = 0;
++                    prev_sig = 0;
++                } else {
++                    // Plain identifier: a following `:` (modulo whitespace)
++                    // makes it a label — one more level of descent.
++                    let mut k = i;
++                    while k < len && matches!(bytes[k], b' ' | b'\t' | b'\r' | b'\n') {
++                        k += 1;
++                    }
++                    if k < len && bytes[k] == b':' && bytes.get(k + 1) != Some(&b':') {
++                        label_run += 1;
++                        if label_run > MAX_SYNTAX_DEPTH {
++                            return Err(too_deep(label_run));
++                        }
++                        unary_run = 0;
++                        i = k + 1;
++                        prev_sig = 0;
++                    } else {
++                        unary_run = 0;
++                        label_run = 0;
++                        prev_sig = bytes[i - 1];
++                    }
++                }
++            }
++            _ => {
++                unary_run = 0;
++                label_run = 0;
++                prev_sig = c;
++                i += 1;
++            }
++        }
++    }
++
++    Ok(())
++}
++
+ /// If the source ends with a `{ ... }` block that looks like an object literal
+ /// (contains `key: value` or `key,` patterns), wrap it in `(...)` so oxc
+ /// parses it as an expression instead of a block statement.
+@@ -174,6 +523,14 @@ struct AstLowerer<'a> {
+     source: &'a str,
+     body: Vec<Statement>,
+     functions: Vec<FunctionDef>,
++    /// Current recursion depth of `lower_statement` / `lower_expr`.
++    ///
++    /// `syntax_guard` bounds *bracket* nesting before parsing, but oxc parses
++    /// long `a + b + c` and `a.b.c` chains iteratively while producing a deeply
++    /// left-leaning AST — which this lowerer then walks recursively. Without
++    /// this counter such a chain overflows the native stack here, after the
++    /// pre-parse guard has already passed.
++    depth: usize,
+ }
+ 
+ impl<'a> AstLowerer<'a> {
+@@ -182,6 +539,7 @@ impl<'a> AstLowerer<'a> {
+             source,
+             body: Vec::new(),
+             functions: Vec::new(),
++            depth: 0,
+         }
+     }
+ 
+@@ -210,7 +568,30 @@ impl<'a> AstLowerer<'a> {
+         Ok(())
+     }
+ 
++    /// Enter one level of recursive lowering, refusing to descend past
++    /// `MAX_SYNTAX_DEPTH`. Every early return below must be paired with
++    /// `exit_level`, which is why the two callers are thin wrappers.
++    fn enter_level(&mut self) -> Result<()> {
++        self.depth += 1;
++        if self.depth > MAX_SYNTAX_DEPTH {
++            self.depth -= 1;
++            return Err(ZapcodeError::NestingLimitExceeded(MAX_SYNTAX_DEPTH));
++        }
++        Ok(())
++    }
++
++    fn exit_level(&mut self) {
++        self.depth -= 1;
++    }
++
+     fn lower_statement(&mut self, stmt: &ast::Statement<'_>) -> Result<Statement> {
++        self.enter_level()?;
++        let out = self.lower_statement_inner(stmt);
++        self.exit_level();
++        out
++    }
++
++    fn lower_statement_inner(&mut self, stmt: &ast::Statement<'_>) -> Result<Statement> {
+         match stmt {
+             ast::Statement::VariableDeclaration(decl) => self.lower_var_decl(decl),
+             ast::Statement::ExpressionStatement(expr_stmt) => {
+@@ -794,6 +1175,13 @@ impl<'a> AstLowerer<'a> {
+     }
+ 
+     fn lower_expr(&mut self, expr: &ast::Expression<'_>) -> Result<Expr> {
++        self.enter_level()?;
++        let out = self.lower_expr_inner(expr);
++        self.exit_level();
++        out
++    }
++
++    fn lower_expr_inner(&mut self, expr: &ast::Expression<'_>) -> Result<Expr> {
+         match expr {
+             ast::Expression::NumericLiteral(lit) => Ok(Expr::NumberLit(lit.value)),
+             ast::Expression::StringLiteral(lit) => Ok(Expr::StringLit(lit.value.to_string())),
+@@ -809,9 +1197,16 @@ impl<'a> AstLowerer<'a> {
+                     exprs: exprs?,
+                 })
+             }
+-            ast::Expression::RegExpLiteral(re) => Ok(Expr::RegExpLit {
+-                pattern: format!("{:?}", re.regex.pattern),
+-                flags: re.regex.flags.to_string(),
++            // Regular expressions are not implemented. Rather than silently
++            // lowering to `undefined` — which makes `str.replace(/re/, x)` a
++            // no-op that returns the original string (a silent wrong answer) —
++            // reject them up front with a clear, located error.
++            ast::Expression::RegExpLiteral(re) => Err(ZapcodeError::UnsupportedSyntax {
++                span: format!("{}:{}", re.span.start, re.span.end),
++                description: "regular expressions are not supported; use string \
++                              methods (includes, indexOf, split, replace with a \
++                              string argument) instead"
++                    .to_string(),
+             }),
+             ast::Expression::Identifier(id) => {
+                 let name = id.name.to_string();
+diff --git a/crates/zapcode-core/src/sandbox.rs b/crates/zapcode-core/src/sandbox.rs
+index dafda12..33f8925 100644
+--- a/crates/zapcode-core/src/sandbox.rs
++++ b/crates/zapcode-core/src/sandbox.rs
+@@ -1,7 +1,63 @@
+ use serde::{Deserialize, Serialize};
+ 
++/// Maximum nesting depth of a runtime [`Value`](crate::Value).
++///
++/// Every traversal of a `Value` — clone, drop, `Display`, `JSON.stringify`,
++/// postcard serialization, and any host-binding encoder — recurses once per
++/// level on the **native** stack. A native stack overflow is an uncatchable
++/// signal that aborts the whole process, so the depth is capped at
++/// construction: a value deeper than this can never exist, which makes every
++/// one of those traversals bounded at once.
++///
++/// Calibrated against the smallest stack this engine ships on: a BEAM dirty-CPU
++/// scheduler thread aborts around depth 800, so 64 leaves an order of magnitude
++/// of headroom. It also matches `JSON_MAX_DEPTH`, the limit `JSON.parse` has
++/// always enforced.
++pub const MAX_VALUE_DEPTH: usize = 64;
++
++/// Maximum nesting depth of source syntax (`(`, `[`, `{`, `${`, `<` in type
++/// arguments, prefix operators, conditional expressions, labels, and
++/// right-leaning `=>` / `**` / `=` chains).
++///
++/// Parsing, lowering and compiling are all recursive descent. The upstream
++/// `oxc_parser` has no recursion guard of its own, so this is enforced by a
++/// lexical pre-scan *before* the parser ever sees the source, and again by
++/// depth counters in lowering and compilation. A BEAM dirty-CPU scheduler
++/// thread aborts inside `oxc` at roughly 384 nested parentheses.
++pub const MAX_SYNTAX_DEPTH: usize = 64;
++
++/// Maximum number of *natively recursive* guest calls in flight.
++///
++/// Synchronous array callbacks (`map`, `filter`, `reduce`, `sort`, `flatMap`,
++/// …) run their callback in a nested native `execute` loop, so a callback that
++/// calls another array method recurses on the native stack. `max_stack_depth`
++/// counts VM frames and is far too coarse for this: 512 nested native loops
++/// overflow a 1 MB thread stack long before the frame guard fires.
++///
++/// Ordinary (non-callback) guest calls do not recurse natively and remain
++/// bounded by `max_stack_depth` alone, so this budget only constrains how
++/// deeply array callbacks may nest inside one another — 16 is far more than
++/// idiomatic code uses, and costs about 128 KB of native stack in a release
++/// build (roughly 8 KB per level; an unoptimised build costs ~20x that).
++pub const MAX_NATIVE_CALL_DEPTH: usize = 16;
++
++/// Maximum length of a single guest string, in bytes.
++///
++/// A per-string cap that predates the memory limit and still serves as a cheap
++/// first line of defence: it fails a runaway concatenation before any
++/// accounting is consulted.
++pub const MAX_STRING_BYTES: usize = 10_000_000;
++
++/// Maximum accepted source length in bytes.
++///
++/// A bound on parser work and on the size of the compiled program; the depth
++/// guards above bound its shape.
++pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct ResourceLimits {
++    /// Hard ceiling on live guest memory, in bytes. Enforced by periodically
++    /// measuring the retained size of everything the VM can still reach.
+     pub memory_limit_bytes: usize,
+     pub time_limit_ms: u64,
+     pub max_stack_depth: usize,
+@@ -25,6 +81,11 @@ pub struct ResourceTracker {
+     pub allocations: usize,
+     pub current_stack_depth: usize,
+     pub peak_stack_depth: usize,
++    /// Bytes constructed since the last live-memory audit. Charging is cheap
++    /// and approximate; it only decides *when* to run the exact measurement.
++    bytes_since_audit: usize,
++    /// Live bytes measured by the most recent audit.
++    pub last_measured_bytes: usize,
+     start_time: Option<std::time::Instant>,
+ }
+ 
+@@ -69,6 +130,51 @@ impl ResourceTracker {
+         Ok(())
+     }
+ 
++    /// Refuse an allocation of `bytes` that cannot possibly fit under the limit,
++    /// *before* it is made. Guards the count-driven builtins (`repeat`, `fill`,
++    /// `padStart`, …) where one instruction can ask for gigabytes.
++    pub fn check_alloc_request(
++        &self,
++        bytes: usize,
++        limits: &ResourceLimits,
++    ) -> crate::error::Result<()> {
++        if bytes > limits.memory_limit_bytes {
++            return Err(crate::ZapcodeError::MemoryLimitExceeded(format!(
++                "allocation of {} bytes exceeds the {} byte memory limit",
++                bytes, limits.memory_limit_bytes
++            )));
++        }
++        Ok(())
++    }
++
++    /// Record that `bytes` of value data were just constructed. Returns `true`
++    /// when enough has accumulated that the caller should run a live-memory
++    /// audit (the accurate, sharing-aware measurement).
++    pub fn charge_bytes(&mut self, bytes: usize, limits: &ResourceLimits) -> bool {
++        self.bytes_since_audit = self.bytes_since_audit.saturating_add(bytes);
++        // Audit once per quarter-limit of construction. Between audits the VM
++        // can therefore overshoot by at most a quarter of the limit plus one
++        // single allocation, which `check_alloc_request` bounds by the limit.
++        self.bytes_since_audit > limits.memory_limit_bytes / 4
++    }
++
++    /// Record the result of a live-memory audit and fail if it exceeds the cap.
++    pub fn record_audit(
++        &mut self,
++        live_bytes: usize,
++        limits: &ResourceLimits,
++    ) -> crate::error::Result<()> {
++        self.bytes_since_audit = 0;
++        self.last_measured_bytes = live_bytes;
++        if live_bytes > limits.memory_limit_bytes {
++            return Err(crate::ZapcodeError::MemoryLimitExceeded(format!(
++                "{} bytes live exceeds the {} byte limit",
++                live_bytes, limits.memory_limit_bytes
++            )));
++        }
++        Ok(())
++    }
++
+     pub fn push_frame(&mut self) {
+         self.current_stack_depth += 1;
+         if self.current_stack_depth > self.peak_stack_depth {
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index e72eedb..395b260 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -6,7 +6,7 @@ use crate::compiler::CompiledProgram;
+ use crate::error::{Result, ZapcodeError};
+ use crate::sandbox::ResourceLimits;
+ use crate::value::Value;
+-use crate::vm::{CallFrame, Continuation, TryInfo, Vm, VmState};
++use crate::vm::{CallFrame, Continuation, ReceiverSource, TryInfo, Vm, VmState};
+ 
+ /// Internal serializable representation of VM state at a suspension point.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -21,6 +21,13 @@ struct VmSnapshot {
+     stdout: String,
+     limits: ResourceLimits,
+     external_functions: Vec<String>,
++    /// The pending method receiver, if the run suspended between resolving a
++    /// method and calling it — `xs.concat(await f())` does exactly that.
++    /// Without it the call resumes with no `this` and quietly misbehaves.
++    #[serde(default)]
++    last_receiver: Option<Value>,
++    #[serde(default)]
++    last_receiver_source: Option<ReceiverSource>,
+ }
+ 
+ /// A snapshot of VM state at a suspension point.
+@@ -52,6 +59,8 @@ impl ZapcodeSnapshot {
+             stdout: vm.stdout.clone(),
+             limits: vm.limits.clone(),
+             external_functions: vm.external_functions.iter().cloned().collect(),
++            last_receiver: vm.last_receiver.clone(),
++            last_receiver_source: vm.last_receiver_source.clone(),
+         };
+ 
+         let data = postcard::to_allocvec(&snapshot)
+@@ -67,16 +76,27 @@ impl ZapcodeSnapshot {
+     }
+ 
+     /// Deserialize a snapshot from bytes.
++    ///
++    /// The payload is decoded as part of loading, not deferred to `resume`.
++    /// postcard is not self-describing, so the outer wrapper alone accepts
++    /// almost any byte string — including an empty one — and a caller that got
++    /// `Ok` back would reasonably believe it held a resumable snapshot.
+     pub fn load(bytes: &[u8]) -> Result<Self> {
+-        postcard::from_bytes(bytes)
++        let snapshot: Self = postcard::from_bytes(bytes)
++            .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))?;
++        snapshot.decode_payload()?;
++        Ok(snapshot)
++    }
++
++    fn decode_payload(&self) -> Result<VmSnapshot> {
++        postcard::from_bytes(&self.data)
+             .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))
+     }
+ 
+     /// Resume execution with a return value from the external function.
+     /// Returns a `VmState` which may be `Complete` or another `Suspended`.
+     pub fn resume(self, return_value: Value) -> Result<VmState> {
+-        let vm_snap: VmSnapshot = postcard::from_bytes(&self.data)
+-            .map_err(|e| ZapcodeError::SnapshotError(format!("resume decode failed: {}", e)))?;
++        let vm_snap: VmSnapshot = self.decode_payload()?;
+ 
+         let user_globals: HashMap<String, Value> = vm_snap.globals.into_iter().collect();
+         let ext_set: HashSet<String> = vm_snap.external_functions.into_iter().collect();
+@@ -92,6 +112,8 @@ impl ZapcodeSnapshot {
+             vm_snap.limits,
+             ext_set,
+         );
++        vm.last_receiver = vm_snap.last_receiver;
++        vm.last_receiver_source = vm_snap.last_receiver_source;
+ 
+         // Push the return value onto the stack — this is the result the
+         // `CallExternal` instruction was waiting for.
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 5991fec..d144284 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -13,18 +13,32 @@ pub enum Value {
+     String(Arc<str>),
+     Array(Vec<Value>),
+     Object(IndexMap<Arc<str>, Value>),
++    /// Internal, transient marker produced by the `Spread` instruction and
++    /// consumed by `CreateArray`/`CreateObject`. Never surfaces to user code.
++    /// Serializable because it can be live on the operand stack across a
++    /// suspension (e.g. `[...a, await f()]`).
++    Spread(Box<Value>),
+     Function(Closure),
+-    /// A generator object — calling function* creates one of these.
+-    /// Generators are stateful and cannot be serialized mid-yield.
+-    #[serde(skip)]
+-    Generator(GeneratorObject),
+     /// Internal: a bound method on a built-in object (e.g., console.log, Math.floor).
+     /// Not visible to user code — used to dispatch builtin calls.
+-    #[serde(skip)]
++    ///
++    /// Serializable because it can be live on the operand stack across a
++    /// suspension: `Math.max(await f(), 2)` evaluates the method value first,
++    /// then suspends while evaluating an argument. Skipping it made every such
++    /// run impossible to snapshot.
+     BuiltinMethod {
+         object_name: Arc<str>,
+         method_name: Arc<str>,
+     },
++    /// A generator object — calling function* creates one of these.
++    /// Generators are stateful and cannot be serialized mid-yield.
++    ///
++    /// Keep skipped variants last: `serde` derives serialization tags over
++    /// every variant but deserialization tags over the live ones only, so a
++    /// skipped variant in front of a live one shifts the tag and makes the
++    /// value serialize cleanly and then fail to load.
++    #[serde(skip)]
++    Generator(GeneratorObject),
+ }
+ 
+ /// Identifies a function in the compiled program.
+@@ -36,6 +50,10 @@ pub struct FunctionId(pub usize);
+ pub struct Closure {
+     pub func_id: FunctionId,
+     pub captured: Vec<(String, Value)>,
++    /// Own properties assigned to the function object (e.g. `F.prototype`,
++    /// `f.meta = …`). Value-typed like arrays/objects; written back on mutation.
++    #[serde(default)]
++    pub properties: IndexMap<Arc<str>, Value>,
+ }
+ 
+ /// The state of a generator object.
+@@ -73,6 +91,7 @@ impl Value {
+             Value::Object(_) => "object",
+             Value::Function(_) | Value::BuiltinMethod { .. } => "function",
+             Value::Generator(_) => "object",
++            Value::Spread(_) => "object",
+         }
+     }
+ 
+@@ -87,7 +106,8 @@ impl Value {
+             | Value::Object(_)
+             | Value::Function(_)
+             | Value::BuiltinMethod { .. }
+-            | Value::Generator(_) => true,
++            | Value::Generator(_)
++            | Value::Spread(_) => true,
+         }
+     }
+ 
+@@ -132,7 +152,85 @@ impl Value {
+             Value::Object(_) => "[object Object]".to_string(),
+             Value::Function(_) | Value::BuiltinMethod { .. } => "function".to_string(),
+             Value::Generator(_) => "[object Generator]".to_string(),
++            Value::Spread(_) => "[object Spread]".to_string(),
++        }
++    }
++
++    /// True if this value nests deeper than `max` levels.
++    ///
++    /// Iterative on purpose: this is the guard that keeps every *recursive*
++    /// traversal of a `Value` (clone, drop, `Display`, `JSON.stringify`,
++    /// postcard, host encoders) bounded, so it must not itself recurse.
++    pub fn exceeds_depth(&self, max: usize) -> bool {
++        self.depth_checked_size(max).is_none()
++    }
++
++    /// Measure this value's retained bytes while checking its nesting depth,
++    /// returning `None` if it nests deeper than `max`.
++    ///
++    /// One walk rather than two: admitting a value to the VM needs both
++    /// answers, and this runs on every composite push.
++    pub fn depth_checked_size(&self, max: usize) -> Option<usize> {
++        use std::collections::HashSet;
++
++        let mut seen_strings: Option<HashSet<usize>> = None;
++        let mut total: usize = 0;
++        let mut stack: Vec<(&Value, usize)> = vec![(self, 0)];
++
++        while let Some((v, depth)) = stack.pop() {
++            if depth > max {
++                return None;
++            }
++            total = total.saturating_add(std::mem::size_of::<Value>());
++            let child = depth + 1;
++            match v {
++                Value::String(s) => {
++                    if first_sight(&mut seen_strings, s) {
++                        total = total.saturating_add(s.len());
++                    }
++                }
++                Value::Array(items) => {
++                    total = total.saturating_add(items.capacity() * std::mem::size_of::<Value>());
++                    stack.extend(items.iter().map(|c| (c, child)));
++                }
++                Value::Object(map) => {
++                    total = total.saturating_add(
++                        map.len()
++                            * (std::mem::size_of::<Value>() + std::mem::size_of::<Arc<str>>()),
++                    );
++                    for (k, val) in map {
++                        if first_sight(&mut seen_strings, k) {
++                            total = total.saturating_add(k.len());
++                        }
++                        stack.push((val, child));
++                    }
++                }
++                Value::Spread(inner) => stack.push((inner.as_ref(), child)),
++                Value::Function(closure) => {
++                    for (name, val) in &closure.captured {
++                        total = total.saturating_add(name.len());
++                        stack.push((val, child));
++                    }
++                    for (k, val) in &closure.properties {
++                        total = total.saturating_add(k.len());
++                        stack.push((val, child));
++                    }
++                }
++                Value::Generator(gen_obj) => {
++                    for (name, val) in &gen_obj.captured {
++                        total = total.saturating_add(name.len());
++                        stack.push((val, child));
++                    }
++                    if let Some(frame) = &gen_obj.suspended {
++                        stack.extend(frame.locals.iter().map(|c| (c, child)));
++                        stack.extend(frame.stack.iter().map(|c| (c, child)));
++                    }
++                }
++                _ => {}
++            }
+         }
++
++        Some(total)
+     }
+ 
+     /// Strict equality (===)
+@@ -162,3 +260,91 @@ impl PartialEq for Value {
+         self.strict_eq(other)
+     }
+ }
++
++/// Measures how many bytes of heap the given values retain between them.
++///
++/// Deduplicates strings by `Arc` identity: assigning one string to a thousand
++/// array slots shares a single buffer, and charging for it a thousand times
++/// would fail a run that is nowhere near the memory limit. Arrays and objects
++/// are value-typed (deep-copied on assignment), so they are never shared and
++/// need no such bookkeeping.
++///
++/// The result is an estimate — it counts the payload of every live container
++/// and string, not allocator overhead.
++///
++/// `should_continue` is polled every 65,536 nodes so a walk over a very large
++/// live set still honours the wall-clock limit; returning `false` aborts the
++/// walk with `None`.
++pub fn retained_size<'a, I>(roots: I, should_continue: &dyn Fn() -> bool) -> Option<usize>
++where
++    I: IntoIterator<Item = &'a Value>,
++{
++    use std::collections::HashSet;
++
++    let mut seen_strings: Option<HashSet<usize>> = None;
++    let mut total: usize = 0;
++    let mut stack: Vec<&Value> = roots.into_iter().collect();
++    let mut nodes: usize = 0;
++
++    while let Some(v) = stack.pop() {
++        nodes += 1;
++        if nodes.is_multiple_of(65_536) && !should_continue() {
++            return None;
++        }
++        total = total.saturating_add(std::mem::size_of::<Value>());
++        match v {
++            Value::String(s) => {
++                if first_sight(&mut seen_strings, s) {
++                    total = total.saturating_add(s.len());
++                }
++            }
++            Value::Array(items) => {
++                total = total.saturating_add(items.capacity() * std::mem::size_of::<Value>());
++                stack.extend(items.iter());
++            }
++            Value::Object(map) => {
++                total = total.saturating_add(
++                    map.len() * (std::mem::size_of::<Value>() + std::mem::size_of::<Arc<str>>()),
++                );
++                for (k, val) in map {
++                    if first_sight(&mut seen_strings, k) {
++                        total = total.saturating_add(k.len());
++                    }
++                    stack.push(val);
++                }
++            }
++            Value::Spread(inner) => stack.push(inner.as_ref()),
++            Value::Function(closure) => {
++                for (name, val) in &closure.captured {
++                    total = total.saturating_add(name.len());
++                    stack.push(val);
++                }
++                for (k, val) in &closure.properties {
++                    total = total.saturating_add(k.len());
++                    stack.push(val);
++                }
++            }
++            Value::Generator(gen_obj) => {
++                for (name, val) in &gen_obj.captured {
++                    total = total.saturating_add(name.len());
++                    stack.push(val);
++                }
++                if let Some(frame) = &gen_obj.suspended {
++                    stack.extend(frame.locals.iter());
++                    stack.extend(frame.stack.iter());
++                }
++            }
++            _ => {}
++        }
++    }
++
++    Some(total)
++}
++
++/// True the first time this exact `Arc<str>` buffer is seen. The set is only
++/// allocated once a value actually contains a string, so the common case of
++/// measuring a small numeric value allocates nothing.
++fn first_sight(seen: &mut Option<std::collections::HashSet<usize>>, s: &Arc<str>) -> bool {
++    seen.get_or_insert_with(Default::default)
++        .insert(Arc::as_ptr(s) as *const u8 as usize)
++}
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 2b20d44..208c278 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -4,6 +4,7 @@ use std::sync::Arc;
+ use indexmap::IndexMap;
+ 
+ use crate::error::{Result, ZapcodeError};
++use crate::sandbox::{ResourceLimits, ResourceTracker, MAX_STRING_BYTES, MAX_VALUE_DEPTH};
+ use crate::value::Value;
+ 
+ /// Register built-in global objects and functions.
+@@ -32,14 +33,21 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+ }
+ 
+ /// Execute a built-in method call. Returns Some(value) if handled, None if not a builtin.
++///
++/// `tracker`/`limits` let the size-driven methods refuse an over-limit result
++/// *before* it is built: a builtin that constructs a megabytes-to-gigabytes
++/// value natively and is only measured afterwards has already put the host at
++/// its peak.
+ pub fn call_builtin(
+     object: &Value,
+     method: &str,
+     args: &[Value],
+     _stdout: &mut String,
++    tracker: &ResourceTracker,
++    limits: &ResourceLimits,
+ ) -> Result<Option<Value>> {
+     match object {
+-        Value::String(s) => call_string_method(s, method, args),
++        Value::String(s) => call_string_method(s, method, args, tracker, limits),
+         Value::Array(arr) => call_array_method(arr, method, args),
+         _ => Ok(None),
+     }
+@@ -51,13 +59,15 @@ pub fn call_global_method(
+     method: &str,
+     args: &[Value],
+     stdout: &mut String,
++    tracker: &ResourceTracker,
++    limits: &ResourceLimits,
+ ) -> Result<Option<Value>> {
+     match global_name {
+         "console" => call_console_method(method, args, stdout),
+         "Math" => call_math_method(method, args),
+         "JSON" => call_json_method(method, args),
+         "Object" => call_object_method(method, args),
+-        "Array" => call_array_static_method(method, args),
++        "Array" => call_array_static_method(method, args, tracker, limits),
+         "Promise" => call_promise_method(method, args),
+         _ => Ok(None),
+     }
+@@ -263,11 +273,14 @@ fn value_to_json(val: &Value) -> String {
+         Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) => {
+             "undefined".to_string()
+         }
++        // Transient internal marker; never reaches user-visible JSON.
++        Value::Spread(_) => "undefined".to_string(),
+     }
+ }
+ 
+-/// Maximum nesting depth for JSON parsing to prevent stack overflow.
+-const JSON_MAX_DEPTH: usize = 64;
++/// Maximum nesting depth for JSON parsing. Kept equal to the runtime value
++/// cap so that anything `JSON.parse` accepts can also be constructed.
++const JSON_MAX_DEPTH: usize = MAX_VALUE_DEPTH;
+ 
+ fn json_to_value(s: &str) -> Result<Value> {
+     json_to_value_depth(s, 0)
+@@ -275,9 +288,9 @@ fn json_to_value(s: &str) -> Result<Value> {
+ 
+ fn json_to_value_depth(s: &str, depth: usize) -> Result<Value> {
+     if depth > JSON_MAX_DEPTH {
+-        return Err(ZapcodeError::RuntimeError(
+-            "JSON nesting depth exceeded (max 64)".to_string(),
+-        ));
++        return Err(ZapcodeError::RuntimeError(format!(
++            "JSON nesting depth exceeded (max {JSON_MAX_DEPTH})"
++        )));
+     }
+     let s = s.trim();
+     if s == "null" {
+@@ -410,7 +423,13 @@ fn find_json_colon(s: &str) -> Option<usize> {
+ 
+ // ── String methods ───────────────────────────────────────────────────
+ 
+-fn call_string_method(s: &Arc<str>, method: &str, args: &[Value]) -> Result<Option<Value>> {
++fn call_string_method(
++    s: &Arc<str>,
++    method: &str,
++    args: &[Value],
++    tracker: &ResourceTracker,
++    limits: &ResourceLimits,
++) -> Result<Option<Value>> {
+     let result = match method {
+         "length" => Value::Int(s.len() as i64),
+         "charAt" => {
+@@ -490,7 +509,7 @@ fn call_string_method(s: &Arc<str>, method: &str, args: &[Value]) -> Result<Opti
+         "repeat" => {
+             let count = arg_int(args, 0).max(0) as usize;
+             let result_len = s.len().saturating_mul(count);
+-            if result_len > 10_000_000 {
++            if result_len > MAX_STRING_BYTES {
+                 return Err(ZapcodeError::AllocationLimitExceeded);
+             }
+             Value::String(Arc::from(s.repeat(count).as_str()))
+@@ -503,6 +522,9 @@ fn call_string_method(s: &Arc<str>, method: &str, args: &[Value]) -> Result<Opti
+                 " ".to_string()
+             };
+             let current_len = s.len();
++            if target_len > MAX_STRING_BYTES {
++                return Err(ZapcodeError::AllocationLimitExceeded);
++            }
+             if current_len >= target_len {
+                 Value::String(s.clone())
+             } else {
+@@ -519,6 +541,9 @@ fn call_string_method(s: &Arc<str>, method: &str, args: &[Value]) -> Result<Opti
+                 " ".to_string()
+             };
+             let current_len = s.len();
++            if target_len > MAX_STRING_BYTES {
++                return Err(ZapcodeError::AllocationLimitExceeded);
++            }
+             if current_len >= target_len {
+                 Value::String(s.clone())
+             } else {
+@@ -529,6 +554,17 @@ fn call_string_method(s: &Arc<str>, method: &str, args: &[Value]) -> Result<Opti
+         }
+         "split" => {
+             let separator = arg_str(args, 0);
++            // Size the result *before* building it: an empty separator turns
++            // a 10 MB string into ~10 M one-char strings (~700 MB of Values).
++            let parts = if separator.is_empty() {
++                s.chars().count()
++            } else {
++                s.matches(&*separator).count().saturating_add(1)
++            };
++            let estimate = parts
++                .saturating_mul(2 * std::mem::size_of::<Value>())
++                .saturating_add(s.len());
++            tracker.check_alloc_request(estimate, limits)?;
+             let parts: Vec<Value> = if separator.is_empty() {
+                 s.chars()
+                     .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+@@ -543,14 +579,49 @@ fn call_string_method(s: &Arc<str>, method: &str, args: &[Value]) -> Result<Opti
+         "replace" => {
+             let search = arg_str(args, 0);
+             let replacement = arg_str(args, 1);
++            // Cap the result before building it (replacen allocates the full
++            // new string up front).
++            let result_len = if s.contains(&*search) {
++                s.len()
++                    .saturating_sub(search.len())
++                    .saturating_add(replacement.len())
++            } else {
++                s.len()
++            };
++            if result_len > MAX_STRING_BYTES {
++                return Err(ZapcodeError::AllocationLimitExceeded);
++            }
+             Value::String(Arc::from(s.replacen(&*search, &replacement, 1).as_str()))
+         }
+         "replaceAll" => {
+             let search = arg_str(args, 0);
+             let replacement = arg_str(args, 1);
++            // As `replace`, but the amplification is per match: 9 MB of `x`
++            // replaced by 100 bytes each is ~900 MB built natively.
++            let count = if search.is_empty() {
++                s.len().saturating_add(1)
++            } else {
++                s.matches(&*search).count()
++            };
++            let result_len = if replacement.len() > search.len() {
++                s.len()
++                    .saturating_add(count.saturating_mul(replacement.len() - search.len()))
++            } else {
++                s.len()
++            };
++            if result_len > MAX_STRING_BYTES {
++                return Err(ZapcodeError::AllocationLimitExceeded);
++            }
+             Value::String(Arc::from(s.replace(&*search, &replacement).as_str()))
+         }
+         "concat" => {
++            let mut result_len = s.len();
++            for arg in args {
++                result_len = result_len.saturating_add(arg.to_js_string().len());
++            }
++            if result_len > MAX_STRING_BYTES {
++                return Err(ZapcodeError::AllocationLimitExceeded);
++            }
+             let mut result = s.to_string();
+             for arg in args {
+                 result.push_str(&arg.to_js_string());
+@@ -601,6 +672,15 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+                 arg_str(args, 0)
+             };
+             let joined: Vec<String> = arr.iter().map(|v| v.to_js_string()).collect();
++            // The join itself is one big native allocation: cap it first.
++            let total: usize = joined
++                .iter()
++                .map(|p| p.len())
++                .fold(0, usize::saturating_add)
++                .saturating_add(sep.len().saturating_mul(joined.len().saturating_sub(1)));
++            if total > MAX_STRING_BYTES {
++                return Err(ZapcodeError::AllocationLimitExceeded);
++            }
+             Value::String(Arc::from(joined.join(&sep).as_str()))
+         }
+         "slice" => {
+@@ -707,6 +787,216 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+     Ok(Some(result))
+ }
+ 
++/// Dispatch a global builtin function call (parseInt, isNaN, Number, …).
++/// Returns `None` only for an unrecognized name (the compiler shouldn't emit one).
++pub fn call_global_function(name: &str, args: &[Value]) -> Option<Value> {
++    let value = match name {
++        "parseInt" => parse_int(args),
++        "parseFloat" => parse_float(args),
++        "isNaN" => Value::Bool(arg_num(args, 0).is_nan()),
++        "isFinite" => Value::Bool(arg_num(args, 0).is_finite()),
++        "String" => match args.first() {
++            Some(v) => Value::String(Arc::from(v.to_js_string().as_str())),
++            None => Value::String(Arc::from("")),
++        },
++        "Number" => match args.first() {
++            Some(v) => narrow_number(v.to_number()),
++            None => Value::Int(0),
++        },
++        "Boolean" => Value::Bool(args.first().map(|v| v.is_truthy()).unwrap_or(false)),
++        _ => return None,
++    };
++    Some(value)
++}
++
++/// Represent a finite integral number as `Int` (nicer `===`), else `Float`.
++fn narrow_number(n: f64) -> Value {
++    if n.is_finite() && n.fract() == 0.0 && n.abs() < i64::MAX as f64 {
++        Value::Int(n as i64)
++    } else {
++        Value::Float(n)
++    }
++}
++
++fn parse_int(args: &[Value]) -> Value {
++    let s = args.first().map(|v| v.to_js_string()).unwrap_or_default();
++    let chars: Vec<char> = s.trim_start().chars().collect();
++    let mut i = 0;
++    let mut sign = 1.0;
++    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
++        if chars[i] == '-' {
++            sign = -1.0;
++        }
++        i += 1;
++    }
++
++    let radix_arg = args.get(1).map(|v| v.to_number()).unwrap_or(f64::NAN);
++    let mut radix: i64 = if radix_arg.is_nan() || radix_arg == 0.0 {
++        0
++    } else {
++        radix_arg as i64
++    };
++    if radix != 0 && !(2..=36).contains(&radix) {
++        return Value::Float(f64::NAN);
++    }
++    if (radix == 0 || radix == 16)
++        && i + 1 < chars.len()
++        && chars[i] == '0'
++        && (chars[i + 1] == 'x' || chars[i + 1] == 'X')
++    {
++        i += 2;
++        radix = 16;
++    }
++    if radix == 0 {
++        radix = 10;
++    }
++
++    let mut value = 0.0;
++    let mut any = false;
++    while i < chars.len() {
++        match chars[i].to_digit(36) {
++            Some(d) if (d as i64) < radix => {
++                value = value * radix as f64 + d as f64;
++                any = true;
++                i += 1;
++            }
++            _ => break,
++        }
++    }
++    if !any {
++        return Value::Float(f64::NAN);
++    }
++    narrow_number(sign * value)
++}
++
++fn parse_float(args: &[Value]) -> Value {
++    let s = args.first().map(|v| v.to_js_string()).unwrap_or_default();
++    let s = s.trim_start();
++    if s.starts_with("Infinity") || s.starts_with("+Infinity") {
++        return Value::Float(f64::INFINITY);
++    }
++    if s.starts_with("-Infinity") {
++        return Value::Float(f64::NEG_INFINITY);
++    }
++    let b = s.as_bytes();
++    let n = b.len();
++    let mut i = 0;
++    if i < n && (b[i] == b'+' || b[i] == b'-') {
++        i += 1;
++    }
++    let mut saw_digit = false;
++    while i < n && b[i].is_ascii_digit() {
++        i += 1;
++        saw_digit = true;
++    }
++    if i < n && b[i] == b'.' {
++        i += 1;
++        while i < n && b[i].is_ascii_digit() {
++            i += 1;
++            saw_digit = true;
++        }
++    }
++    if saw_digit && i < n && (b[i] == b'e' || b[i] == b'E') {
++        let mut j = i + 1;
++        if j < n && (b[j] == b'+' || b[j] == b'-') {
++            j += 1;
++        }
++        if j < n && b[j].is_ascii_digit() {
++            while j < n && b[j].is_ascii_digit() {
++                j += 1;
++            }
++            i = j;
++        }
++    }
++    if !saw_digit {
++        return Value::Float(f64::NAN);
++    }
++    s[..i]
++        .parse::<f64>()
++        .map(Value::Float)
++        .unwrap_or(Value::Float(f64::NAN))
++}
++
++/// True for array methods that mutate the receiver in place. These are dispatched
++/// through [`call_array_mutator`] so the mutation is written back to the source
++/// variable (arrays are value-typed on the VM stack).
++pub(crate) fn is_mutating_array_method(method: &str) -> bool {
++    matches!(
++        method,
++        "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "fill"
++    )
++}
++
++/// Apply an in-place array mutation, returning the method's JS result value.
++/// The caller is responsible for writing `arr` back to the receiver variable.
++pub(crate) fn call_array_mutator(
++    arr: &mut Vec<Value>,
++    method: &str,
++    args: &[Value],
++) -> Option<Value> {
++    let result = match method {
++        "push" => {
++            arr.extend(args.iter().cloned());
++            Value::Int(arr.len() as i64)
++        }
++        "pop" => arr.pop().unwrap_or(Value::Undefined),
++        "shift" => {
++            if arr.is_empty() {
++                Value::Undefined
++            } else {
++                arr.remove(0)
++            }
++        }
++        "unshift" => {
++            for (i, a) in args.iter().enumerate() {
++                arr.insert(i, a.clone());
++            }
++            Value::Int(arr.len() as i64)
++        }
++        "reverse" => {
++            arr.reverse();
++            Value::Array(arr.clone())
++        }
++        "fill" => {
++            let len = arr.len();
++            let fill_val = args.first().cloned().unwrap_or(Value::Undefined);
++            let start = if args.len() > 1 {
++                normalize_index(arg_int(args, 1), len as i64)
++            } else {
++                0
++            };
++            let end = if args.len() > 2 {
++                normalize_index(arg_int(args, 2), len as i64)
++            } else {
++                len
++            };
++            for item in arr.iter_mut().take(end.min(len)).skip(start) {
++                *item = fill_val.clone();
++            }
++            Value::Array(arr.clone())
++        }
++        "splice" => {
++            let len = arr.len() as i64;
++            let raw_start = if args.is_empty() { 0 } else { arg_int(args, 0) };
++            let start = if raw_start < 0 {
++                (len + raw_start).max(0) as usize
++            } else {
++                (raw_start as usize).min(arr.len())
++            };
++            let delete_count = if args.len() > 1 {
++                (arg_int(args, 1).max(0) as usize).min(arr.len() - start)
++            } else {
++                arr.len() - start
++            };
++            let inserts = args.iter().skip(2).cloned();
++            let deleted: Vec<Value> = arr.splice(start..start + delete_count, inserts).collect();
++            Value::Array(deleted)
++        }
++        _ => return None,
++    };
++    Some(result)
++}
++
+ // ── Object static methods ────────────────────────────────────────────
+ 
+ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+@@ -766,7 +1056,12 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+     }
+ }
+ 
+-fn call_array_static_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
++fn call_array_static_method(
++    method: &str,
++    args: &[Value],
++    tracker: &ResourceTracker,
++    limits: &ResourceLimits,
++) -> Result<Option<Value>> {
+     match method {
+         "isArray" => {
+             let val = args.first().unwrap_or(&Value::Undefined);
+@@ -777,6 +1072,12 @@ fn call_array_static_method(method: &str, args: &[Value]) -> Result<Option<Value
+             match val {
+                 Value::Array(arr) => Ok(Some(Value::Array(arr.clone()))),
+                 Value::String(s) => {
++                    // As `split`: size the element Vec before building it.
++                    let chars = s.chars().count();
++                    let estimate = chars
++                        .saturating_mul(2 * std::mem::size_of::<Value>())
++                        .saturating_add(s.len());
++                    tracker.check_alloc_request(estimate, limits)?;
+                     let chars: Vec<Value> = s
+                         .chars()
+                         .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index a1b4917..ca5fe2c 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -6,7 +6,9 @@ use indexmap::IndexMap;
+ use crate::compiler::instruction::{Constant, Instruction};
+ use crate::compiler::CompiledProgram;
+ use crate::error::{Result, ZapcodeError};
+-use crate::sandbox::{ResourceLimits, ResourceTracker};
++use crate::sandbox::{
++    ResourceLimits, ResourceTracker, MAX_NATIVE_CALL_DEPTH, MAX_STRING_BYTES, MAX_VALUE_DEPTH,
++};
+ use crate::snapshot::ZapcodeSnapshot;
+ use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
+ use crate::value::{Closure, FunctionId, GeneratorObject, SuspendedFrame, Value};
+@@ -33,6 +35,13 @@ pub(crate) enum ReceiverSource {
+     /// The receiver was loaded from a local variable at the given slot index
+     /// in the frame at the given depth (index into `self.frames`).
+     Local { frame_index: usize, slot: usize },
++    /// The receiver was reached by stepping through a property (or index) of
++    /// another source: `o.a.r()` makes `o.a` the receiver, and mutations to it
++    /// belong in `o.a` — not, as they once did, on top of `o` itself.
++    Property {
++        base: Box<ReceiverSource>,
++        key: String,
++    },
+ }
+ 
+ /// A call frame in the VM stack.
+@@ -90,15 +99,27 @@ pub struct Vm {
+     /// Active continuations for array callback methods that may suspend.
+     pub(crate) continuations: Vec<Continuation>,
+     /// The last object a property was accessed on — used for method dispatch.
+-    last_receiver: Option<Value>,
++    pub(crate) last_receiver: Option<Value>,
+     /// Where the last receiver came from — used to write back `this` mutations.
+-    last_receiver_source: Option<ReceiverSource>,
++    pub(crate) last_receiver_source: Option<ReceiverSource>,
+     /// The name of the last global loaded — used to identify known globals.
+     last_global_name: Option<String>,
+-    /// Tracks the source of the most recent Load instruction for receiver tracking.
+-    last_load_source: Option<ReceiverSource>,
++    /// Where recently loaded values came from, each tagged with the stack slot
++    /// it was pushed into.
++    ///
++    /// Two entries is enough for every shape the compiler emits: a member
++    /// access reads the slot one below the top (`o.a`), while an index access
++    /// reads two below (`xs[i]`, whose index operand sits in the slot
++    /// between). Tagging by slot is what makes this safe — a source is only
++    /// ever used for the exact value it was recorded for, and any push into a
++    /// slot clears whatever was recorded for it.
++    last_load_sources: [Option<(usize, ReceiverSource)>; 2],
+     /// Counter for assigning unique generator IDs.
+     next_generator_id: u64,
++    /// How many guest calls are currently running inside a *nested native*
++    /// `execute` loop (synchronous array callbacks and promise callbacks).
++    /// Unlike ordinary calls, each of these consumes real native stack.
++    native_call_depth: usize,
+     generator_try_handlers: HashMap<u64, Vec<SuspendedTryHandler>>,
+ }
+ 
+@@ -139,8 +160,9 @@ impl Vm {
+             last_receiver: None,
+             last_receiver_source: None,
+             last_global_name: None,
+-            last_load_source: None,
++            last_load_sources: [None, None],
+             next_generator_id: 0,
++            native_call_depth: 0,
+             generator_try_handlers: HashMap::new(),
+         }
+     }
+@@ -186,8 +208,9 @@ impl Vm {
+             last_receiver: None,
+             last_receiver_source: None,
+             last_global_name: None,
+-            last_load_source: None,
++            last_load_sources: [None, None],
+             next_generator_id: 0,
++            native_call_depth: 0,
+             generator_try_handlers: HashMap::new(),
+         }
+     }
+@@ -199,18 +222,254 @@ impl Vm {
+         self.execute()
+     }
+ 
++    /// Push a value that already exists in the VM — a variable being loaded, an
++    /// argument being passed, a result being moved.
++    ///
++    /// Deliberately O(1). Such a value was admitted by `push_new` when it was
++    /// built, and re-pushing it neither deepens it nor allocates, so re-walking
++    /// it here would make an ordinary loop over a large array quadratic.
+     fn push(&mut self, value: Value) -> Result<()> {
+         self.tracker.track_allocation(&self.limits)?;
++        self.clear_load_source(self.stack.len());
+         self.stack.push(value);
+         Ok(())
+     }
+ 
++    /// Push a value that was just *constructed*: enforce the nesting cap and
++    /// charge its size towards the memory limit.
++    ///
++    /// This is the one gate values enter through, so it is what upholds the
++    /// invariant that nothing reachable from the VM nests deeper than
++    /// `MAX_VALUE_DEPTH`. That invariant is what keeps every recursive walk of a
++    /// `Value` bounded — clone, `Display`, `JSON.stringify`, postcard, the host
++    /// encoders, and `Drop`, which is uncatchable and fires on error paths.
++    ///
++    /// Depth only ever grows by placing a value inside a container, so every
++    /// site that builds an array, an object, a closure, a generator, a spread
++    /// marker or a class instance must push through here. Sites that merely
++    /// move an existing value use `push`.
++    fn push_new(&mut self, value: Value) -> Result<()> {
++        let size = value
++            .depth_checked_size(MAX_VALUE_DEPTH)
++            .ok_or(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH))?;
++        self.tracker.check_alloc_request(size, &self.limits)?;
++        if self.tracker.charge_bytes(size, &self.limits) {
++            self.audit_memory()?;
++        }
++        self.tracker.track_allocation(&self.limits)?;
++        self.clear_load_source(self.stack.len());
++        self.stack.push(value);
++        Ok(())
++    }
++
++    /// Forget any provenance recorded for a stack slot that is about to hold a
++    /// different value.
++    fn clear_load_source(&mut self, slot: usize) {
++        for entry in self.last_load_sources.iter_mut() {
++            if matches!(entry, Some((i, _)) if *i == slot) {
++                *entry = None;
++            }
++        }
++    }
++
++    /// Record where the value now sitting in `slot` came from.
++    fn record_load_source(&mut self, slot: usize, source: ReceiverSource) {
++        self.last_load_sources[1] = self.last_load_sources[0].take();
++        self.last_load_sources[0] = Some((slot, source));
++    }
++
++    /// Take the provenance of the value in `slot`, if it is still known.
++    fn take_load_source(&mut self, slot: usize) -> Option<ReceiverSource> {
++        for entry in self.last_load_sources.iter_mut() {
++            if matches!(entry, Some((i, _)) if *i == slot) {
++                return entry.take().map(|(_, source)| source);
++            }
++        }
++        None
++    }
++
++    /// Measure everything the VM can still reach and fail if it exceeds
++    /// `memory_limit_bytes`.
++    ///
++    /// Charging is an approximation used only to decide when to run this; the
++    /// verdict comes from this exact, sharing-aware measurement, so repeatedly
++    /// building and discarding a large value does not accumulate a phantom
++    /// charge the way a pure high-water counter would.
++    ///
++    /// `stdout` is part of the measurement: it is retained by the VM and
++    /// returned to the host, so it is live memory like any other.
++    fn audit_memory(&mut self) -> Result<()> {
++        let live = {
++            let mut roots: Vec<&Value> = Vec::new();
++            roots.extend(self.stack.iter());
++            roots.extend(self.globals.values());
++            for frame in &self.frames {
++                roots.extend(frame.locals.iter());
++                roots.extend(frame.this_value.iter());
++            }
++            for cont in &self.continuations {
++                match cont {
++                    Continuation::ArrayMap {
++                        callback,
++                        source,
++                        results,
++                        ..
++                    } => {
++                        roots.push(callback);
++                        roots.extend(source.iter());
++                        roots.extend(results.iter());
++                    }
++                    Continuation::ArrayForEach {
++                        callback, source, ..
++                    } => {
++                        roots.push(callback);
++                        roots.extend(source.iter());
++                    }
++                }
++            }
++            roots.extend(self.last_receiver.iter());
++            // A huge live set makes the walk itself long; honour the
++            // wall-clock limit inside it.
++            match crate::value::retained_size(roots, &|| {
++                self.tracker.check_time(&self.limits).is_ok()
++            }) {
++                Some(size) => size.saturating_add(self.stdout.len()),
++                None => {
++                    // The walk aborted because the time check failed; surface
++                    // that error (the re-check cannot pass here).
++                    self.tracker.check_time(&self.limits)?;
++                    0
++                }
++            }
++        };
++        self.tracker.record_audit(live, &self.limits)
++    }
++
+     fn pop(&mut self) -> Result<Value> {
+         self.stack
+             .pop()
+             .ok_or_else(|| ZapcodeError::RuntimeError("stack underflow".to_string()))
+     }
+ 
++    /// Admit the values an in-place array method is about to insert.
++    ///
++    /// `arr.push(x)` deepens the array to `1 + depth(x)` and grows it by
++    /// `size(x)`, so the arguments alone decide both answers — and checking
++    /// only them keeps building an array linear rather than quadratic.
++    /// `fill` is the exception: it replicates its argument across the array,
++    /// so it is charged per slot.
++    fn admit_inserted(&mut self, args: &[Value], method: &str, arr_len: usize) -> Result<()> {
++        let mut inserted = 0usize;
++        for arg in args {
++            let size = arg
++                .depth_checked_size(MAX_VALUE_DEPTH - 1)
++                .ok_or(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH))?;
++            inserted = inserted.saturating_add(size);
++        }
++        if method == "fill" {
++            inserted = inserted.saturating_mul(arr_len);
++        }
++        self.tracker.check_alloc_request(inserted, &self.limits)?;
++        if self.tracker.charge_bytes(inserted, &self.limits) {
++            self.audit_memory()?;
++        }
++        Ok(())
++    }
++
++    /// How many property hops a source takes before it reaches a variable.
++    /// A bare global or local is zero; `o.a.b` is two.
++    fn source_path_depth(source: &ReceiverSource) -> usize {
++        let mut hops = 0;
++        let mut cur = source;
++        while let ReceiverSource::Property { base, .. } = cur {
++            hops += 1;
++            cur = base;
++        }
++        hops
++    }
++
++    /// Read whatever a receiver source currently points at.
++    fn read_source(&self, source: &ReceiverSource) -> Option<Value> {
++        match source {
++            ReceiverSource::Global(name) => self.globals.get(name).cloned(),
++            ReceiverSource::Local { frame_index, slot } => self
++                .frames
++                .get(*frame_index)
++                .and_then(|f| f.locals.get(*slot))
++                .cloned(),
++            ReceiverSource::Property { base, key } => match self.read_source(base)? {
++                Value::Object(map) => map.get(key.as_str()).cloned(),
++                Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i).cloned()),
++                _ => None,
++            },
++        }
++    }
++
++    /// Write a receiver back to where it came from, admitting the extra depth
++    /// a property path adds.
++    ///
++    /// The value was measured as a root, but it lands `hops` levels down, so
++    /// the depth invariant needs the remaining budget checked here. A bare
++    /// variable costs nothing, which keeps the common `arr.push(x)` path as
++    /// cheap as it was.
++    fn write_back(&mut self, source: &ReceiverSource, value: Value) -> Result<()> {
++        let hops = Self::source_path_depth(source);
++        if hops > 0 {
++            let budget = MAX_VALUE_DEPTH.saturating_sub(hops);
++            if value.depth_checked_size(budget).is_none() {
++                return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
++            }
++        }
++        self.write_back_unchecked(source, value);
++        Ok(())
++    }
++
++    /// Write a value back to the variable a method receiver was loaded from.
++    /// Used to give value-typed arrays/objects reference-like mutation semantics
++    /// for in-place methods (e.g. `arr.push(x)`) and `this` mutation.
++    ///
++    /// The caller is responsible for having admitted whatever is new about
++    /// `value` — see `admit_inserted`.
++    fn write_back_unchecked(&mut self, source: &ReceiverSource, value: Value) {
++        match source {
++            ReceiverSource::Global(name) => {
++                self.globals.insert(name.clone(), value);
++            }
++            ReceiverSource::Local { frame_index, slot } => {
++                if let Some(target_frame) = self.frames.get_mut(*frame_index) {
++                    while target_frame.locals.len() <= *slot {
++                        target_frame.locals.push(Value::Undefined);
++                    }
++                    target_frame.locals[*slot] = value;
++                }
++            }
++            ReceiverSource::Property { base, key } => {
++                // Rebuild the parent with the new child in place, then write
++                // that back one level up. The recursion is as deep as the
++                // member chain that produced the path, which the syntax guard
++                // already bounds.
++                match self.read_source(base) {
++                    Some(Value::Object(mut map)) => {
++                        map.insert(Arc::from(key.as_str()), value);
++                        self.write_back_unchecked(base, Value::Object(map));
++                    }
++                    Some(Value::Array(mut arr)) => {
++                        if let Ok(i) = key.parse::<usize>() {
++                            if i < arr.len() {
++                                arr[i] = value;
++                                self.write_back_unchecked(base, Value::Array(arr));
++                            }
++                        }
++                    }
++                    // The base is gone, or is no longer a container: there is
++                    // nowhere to write to, so drop the mutation rather than
++                    // resurrect a stale parent.
++                    _ => {}
++                }
++            }
++        }
++    }
++
+     fn pop_call_frame(&mut self) -> Option<CallFrame> {
+         let frame = self.frames.pop()?;
+         self.tracker.pop_frame();
+@@ -576,7 +835,7 @@ impl Vm {
+                     Ok(true)
+                 } else {
+                     // All done — push final array, no clone needed
+-                    self.push(Value::Array(results))?;
++                    self.push_new(Value::Array(results))?;
+                     Ok(true)
+                 }
+             }
+@@ -615,7 +874,25 @@ impl Vm {
+ 
+     /// Call a function value with the given arguments and run it to completion.
+     /// Returns the function's return value.
++    ///
++    /// This drives a *nested* `execute` loop, so it recurses on the native
++    /// stack once per level: a callback that calls another array method lands
++    /// back here one frame deeper. `max_stack_depth` counts VM frames and is
++    /// far too coarse to bound that — 512 nested loops overflow a 1 MB thread
++    /// stack, and a native overflow is an uncatchable abort — so nesting here
++    /// carries its own, much smaller budget.
+     fn call_function_internal(&mut self, callee: &Value, args: Vec<Value>) -> Result<Value> {
++        self.native_call_depth += 1;
++        if self.native_call_depth > MAX_NATIVE_CALL_DEPTH {
++            self.native_call_depth -= 1;
++            return Err(ZapcodeError::StackOverflow(self.native_call_depth));
++        }
++        let result = self.call_function_nested(callee, args);
++        self.native_call_depth -= 1;
++        result
++    }
++
++    fn call_function_nested(&mut self, callee: &Value, args: Vec<Value>) -> Result<Value> {
+         let closure = match callee {
+             Value::Function(c) => c.clone(),
+             other => {
+@@ -1011,7 +1288,25 @@ impl Vm {
+         id
+     }
+ 
+-    fn generator_next(&mut self, mut gen_obj: GeneratorObject, arg: Value) -> Result<Value> {
++    /// Resume a generator and run it to its next yield or return.
++    ///
++    /// This drives a *nested* dispatch loop, so like `call_function_internal`
++    /// it recurses on the native stack once per level: a generator body that
++    /// calls another generator's `.next()` lands back here one frame deeper.
++    /// `max_stack_depth` counts VM frames and is far too coarse to bound that,
++    /// so it shares the same small budget as nested array callbacks.
++    fn generator_next(&mut self, gen_obj: GeneratorObject, arg: Value) -> Result<Value> {
++        self.native_call_depth += 1;
++        if self.native_call_depth > MAX_NATIVE_CALL_DEPTH {
++            self.native_call_depth -= 1;
++            return Err(ZapcodeError::StackOverflow(self.native_call_depth));
++        }
++        let result = self.generator_next_inner(gen_obj, arg);
++        self.native_call_depth -= 1;
++        result
++    }
++
++    fn generator_next_inner(&mut self, mut gen_obj: GeneratorObject, arg: Value) -> Result<Value> {
+         if gen_obj.done {
+             return Ok(self.make_iterator_result(Value::Undefined, true));
+         }
+@@ -1101,22 +1396,37 @@ impl Vm {
+ 
+     /// Store generator state back into the globals registry.
+     /// For done generators, the key is removed to prevent unbounded growth.
+-    fn store_generator(&mut self, gen_obj: GeneratorObject) {
++    /// Park a suspended generator in the registry it is looked up from.
++    ///
++    /// Wrapping a frame's locals and operand stack in a `GeneratorObject` adds
++    /// a level to each of them, and this is the one place a value becomes
++    /// reachable without passing `push_new` — so it admits here instead.
++    /// Without it a generator that suspends over already-deep values could sit
++    /// in `globals` one level past the cap.
++    fn store_generator(&mut self, gen_obj: GeneratorObject) -> Result<()> {
+         let gen_key = format!("__gen_{}", gen_obj.id);
+         if gen_obj.done {
+             self.globals.remove(&gen_key);
+             self.generator_try_handlers.remove(&gen_obj.id);
+-        } else {
+-            self.globals.insert(gen_key, Value::Generator(gen_obj));
++            return Ok(());
+         }
++        let parked = Value::Generator(gen_obj);
++        let size = parked
++            .depth_checked_size(MAX_VALUE_DEPTH)
++            .ok_or(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH))?;
++        if self.tracker.charge_bytes(size, &self.limits) {
++            self.audit_memory()?;
++        }
++        self.globals.insert(gen_key, parked);
++        Ok(())
+     }
+ 
+     /// Mark a generator as done, store it, and return the final iterator result.
+-    fn finish_generator(&mut self, mut gen_obj: GeneratorObject, value: Value) -> Value {
++    fn finish_generator(&mut self, mut gen_obj: GeneratorObject, value: Value) -> Result<Value> {
+         gen_obj.done = true;
+         gen_obj.suspended = None;
+-        self.store_generator(gen_obj);
+-        self.make_iterator_result(value, true)
++        self.store_generator(gen_obj)?;
++        Ok(self.make_iterator_result(value, true))
+     }
+ 
+     fn run_generator_until_yield_or_return(
+@@ -1147,7 +1457,7 @@ impl Vm {
+                 }
+                 let frame = self.pop_call_frame().unwrap();
+                 self.stack.truncate(frame.stack_base);
+-                let result = self.finish_generator(gen_obj, Value::Undefined);
++                let result = self.finish_generator(gen_obj, Value::Undefined)?;
+                 return Ok(result);
+             }
+             let instr = instructions[frame.ip].clone();
+@@ -1193,7 +1503,7 @@ impl Vm {
+                     stack: frame_stack,
+                 });
+                 gen_obj.done = false;
+-                self.store_generator(gen_obj);
++                self.store_generator(gen_obj)?;
+                 return Ok(self.make_iterator_result(yielded_value, false));
+             }
+             if matches!(instr, Instruction::Return) {
+@@ -1207,7 +1517,7 @@ impl Vm {
+                 }
+                 let frame = self.pop_call_frame().unwrap();
+                 self.stack.truncate(frame.stack_base);
+-                let result = self.finish_generator(gen_obj, return_val);
++                let result = self.finish_generator(gen_obj, return_val)?;
+                 return Ok(result);
+             }
+             let result = self.dispatch(instr);
+@@ -1221,7 +1531,7 @@ impl Vm {
+                 Ok(None) => {
+                     if self.frames.len() == target_frame_depth {
+                         let return_val = self.pop().unwrap_or(Value::Undefined);
+-                        let result = self.finish_generator(gen_obj, return_val);
++                        let result = self.finish_generator(gen_obj, return_val)?;
+                         return Ok(result);
+                     }
+                 }
+@@ -1267,11 +1577,14 @@ impl Vm {
+                 let frame_index = self.frames.len() - 1;
+                 let frame = self.current_frame();
+                 let val = frame.locals.get(idx).cloned().unwrap_or(Value::Undefined);
+-                self.last_load_source = Some(ReceiverSource::Local {
+-                    frame_index,
+-                    slot: idx,
+-                });
+                 self.push(val)?;
++                self.record_load_source(
++                    self.stack.len() - 1,
++                    ReceiverSource::Local {
++                        frame_index,
++                        slot: idx,
++                    },
++                );
+             }
+             Instruction::StoreLocal(idx) => {
+                 let val = self.pop()?;
+@@ -1287,12 +1600,11 @@ impl Vm {
+                 // Only track receiver source for user-defined globals — builtins
+                 // (console, Math, JSON, etc.) contain non-serializable BuiltinMethod
+                 // values that would break snapshot serialization if written back.
+-                if Self::BUILTIN_GLOBAL_NAMES.contains(&name.as_str()) {
+-                    self.last_load_source = None;
+-                } else {
+-                    self.last_load_source = Some(ReceiverSource::Global(name));
+-                }
++                let builtin = Self::BUILTIN_GLOBAL_NAMES.contains(&name.as_str());
+                 self.push(val)?;
++                if !builtin {
++                    self.record_load_source(self.stack.len() - 1, ReceiverSource::Global(name));
++                }
+             }
+             Instruction::StoreGlobal(name) => {
+                 let val = self.pop()?;
+@@ -1318,7 +1630,7 @@ impl Vm {
+                     (Value::String(a), _) => {
+                         let rhs = right.to_js_string();
+                         let new_len = a.len().saturating_add(rhs.len());
+-                        if new_len > 10_000_000 {
++                        if new_len > MAX_STRING_BYTES {
+                             return Err(ZapcodeError::AllocationLimitExceeded);
+                         }
+                         let mut s = a.to_string();
+@@ -1328,7 +1640,7 @@ impl Vm {
+                     (_, Value::String(b)) => {
+                         let lhs = left.to_js_string();
+                         let new_len = lhs.len().saturating_add(b.len());
+-                        if new_len > 10_000_000 {
++                        if new_len > MAX_STRING_BYTES {
+                             return Err(ZapcodeError::AllocationLimitExceeded);
+                         }
+                         let mut s = lhs;
+@@ -1478,46 +1790,139 @@ impl Vm {
+             // Objects & Arrays
+             Instruction::CreateArray(count) => {
+                 self.tracker.track_allocation(&self.limits)?;
+-                let mut arr = Vec::with_capacity(count);
++                let mut popped = Vec::with_capacity(count);
+                 for _ in 0..count {
+-                    arr.push(self.pop()?);
++                    popped.push(self.pop()?);
++                }
++                popped.reverse();
++
++                // Size the flattened result first. `a = [...a, ...a]` doubles an
++                // array per iteration, and a spread element contributes its whole
++                // source, so the element count is not `count`.
++                let flattened_len = popped
++                    .iter()
++                    .map(|v| match v {
++                        Value::Spread(inner) => match inner.as_ref() {
++                            Value::Array(items) => items.len(),
++                            Value::String(s) => s.chars().count(),
++                            _ => 1,
++                        },
++                        _ => 1,
++                    })
++                    .fold(0usize, usize::saturating_add);
++                self.tracker.check_alloc_request(
++                    flattened_len.saturating_mul(std::mem::size_of::<Value>()),
++                    &self.limits,
++                )?;
++
++                let mut arr = Vec::with_capacity(count);
++                for v in popped {
++                    match v {
++                        // A spread element flattens its source into the array.
++                        Value::Spread(inner) => match *inner {
++                            Value::Array(items) => arr.extend(items),
++                            Value::String(s) => arr.extend(
++                                s.chars()
++                                    .map(|c| Value::String(Arc::from(c.to_string().as_str()))),
++                            ),
++                            other => {
++                                return Err(ZapcodeError::TypeError(format!(
++                                    "{} is not iterable (cannot spread into array)",
++                                    other.type_name()
++                                )));
++                            }
++                        },
++                        other => arr.push(other),
++                    }
+                 }
+-                arr.reverse();
+-                self.push(Value::Array(arr))?;
++                self.push_new(Value::Array(arr))?;
+             }
+             Instruction::CreateObject(count) => {
+                 self.tracker.track_allocation(&self.limits)?;
+-                let mut obj = IndexMap::new();
+-                // Pop key-value pairs (or spread values)
+-                let mut entries = Vec::new();
++
++                // Each of `count` entries is either a normal property — [key,
++                // value] with value on top — or a single `Value::Spread(source)`.
++                enum Entry {
++                    Kv(Value, Value),
++                    Spread(Value),
++                }
++
++                let mut entries = Vec::with_capacity(count);
+                 for _ in 0..count {
+-                    let val = self.pop()?;
+-                    let key = self.pop()?;
+-                    entries.push((key, val));
++                    match self.pop()? {
++                        Value::Spread(inner) => entries.push(Entry::Spread(*inner)),
++                        val => {
++                            let key = self.pop()?;
++                            entries.push(Entry::Kv(key, val));
++                        }
++                    }
+                 }
+                 entries.reverse();
+-                for (key, val) in entries {
+-                    match key {
+-                        Value::String(k) => {
+-                            obj.insert(k, val);
+-                        }
+-                        _ => {
+-                            let k: Arc<str> = Arc::from(key.to_js_string().as_str());
++
++                let mut obj: IndexMap<Arc<str>, Value> = IndexMap::new();
++                for entry in entries {
++                    match entry {
++                        Entry::Kv(key, val) => {
++                            let k = match key {
++                                Value::String(k) => k,
++                                other => Arc::from(other.to_js_string().as_str()),
++                            };
+                             obj.insert(k, val);
+                         }
++                        // Merge the source's own enumerable properties; a later
++                        // key overrides an earlier one (keeping its position).
++                        Entry::Spread(src) => match src {
++                            Value::Object(map) => {
++                                for (k, v) in map {
++                                    obj.insert(k, v);
++                                }
++                            }
++                            Value::Array(items) => {
++                                for (i, v) in items.into_iter().enumerate() {
++                                    obj.insert(Arc::from(i.to_string().as_str()), v);
++                                }
++                            }
++                            Value::String(s) => {
++                                for (i, c) in s.chars().enumerate() {
++                                    obj.insert(
++                                        Arc::from(i.to_string().as_str()),
++                                        Value::String(Arc::from(c.to_string().as_str())),
++                                    );
++                                }
++                            }
++                            // {...null}, {...undefined}, {...5}: no own props — ignore.
++                            _ => {}
++                        },
+                     }
+                 }
+-                self.push(Value::Object(obj))?;
++                self.push_new(Value::Object(obj))?;
+             }
+             Instruction::GetProperty(name) => {
+                 let obj = self.pop()?;
++                let obj_slot = self.stack.len();
++                let inherited_source = self.take_load_source(obj_slot);
+                 let result = self.get_property(&obj, &name)?;
+-                // Store receiver for method calls
+                 if matches!(result, Value::BuiltinMethod { .. } | Value::Function(_)) {
++                    // A method: `obj` is the receiver, so mutations to it go
++                    // back wherever `obj` itself lives.
+                     self.last_receiver = Some(obj);
+-                    self.last_receiver_source = self.last_load_source.take();
++                    self.last_receiver_source = inherited_source;
+                 } else {
+                     self.last_receiver_source = None;
++                    self.push(result)?;
++                    // Stepping *through* a property: what is now on the stack
++                    // lives at `<source of obj>.name`. Recording that path is
++                    // what stops `o.a.r()` writing `o.a` back over `o`.
++                    if let Some(base) = inherited_source {
++                        self.record_load_source(
++                            obj_slot,
++                            ReceiverSource::Property {
++                                base: Box::new(base),
++                                key: name.to_string(),
++                            },
++                        );
++                    }
++                    return Ok(None);
+                 }
+                 self.push(result)?;
+             }
+@@ -1530,7 +1935,13 @@ impl Vm {
+                     Value::Object(mut obj) => {
+                         obj.insert(Arc::from(name.as_str()), value);
+                         // Push modified object back so compile_store can store it
+-                        self.push(Value::Object(obj))?;
++                        self.push_new(Value::Object(obj))?;
++                    }
++                    // Functions are objects: own properties (incl. `prototype`)
++                    // are stored on the closure and written back to the variable.
++                    Value::Function(mut closure) => {
++                        closure.properties.insert(Arc::from(name.as_str()), value);
++                        self.push_new(Value::Function(closure))?;
+                     }
+                     _ => {
+                         return Err(ZapcodeError::TypeError(format!(
+@@ -1544,6 +1955,8 @@ impl Vm {
+             Instruction::GetIndex => {
+                 let index = self.pop()?;
+                 let obj = self.pop()?;
++                let obj_slot = self.stack.len();
++                let inherited_source = self.take_load_source(obj_slot);
+                 let result = match (&obj, &index) {
+                     (Value::Array(arr), Value::Int(i)) => {
+                         arr.get(*i as usize).cloned().unwrap_or(Value::Undefined)
+@@ -1565,7 +1978,24 @@ impl Vm {
+                         .unwrap_or(Value::Undefined),
+                     _ => Value::Undefined,
+                 };
++                // As `GetProperty`: an element reached by index is one hop
++                // from wherever the container lives.
++                let key = match (&obj, &index) {
++                    (Value::Array(_), Value::Int(i)) if *i >= 0 => Some(i.to_string()),
++                    (Value::Object(_), Value::String(k)) => Some(k.to_string()),
++                    (Value::Object(_), _) => Some(index.to_js_string()),
++                    _ => None,
++                };
+                 self.push(result)?;
++                if let (Some(key), Some(base)) = (key, inherited_source) {
++                    self.record_load_source(
++                        obj_slot,
++                        ReceiverSource::Property {
++                            base: Box::new(base),
++                            key,
++                        },
++                    );
++                }
+             }
+             Instruction::SetIndex => {
+                 let index = self.pop()?;
+@@ -1604,10 +2034,13 @@ impl Vm {
+                     _ => {}
+                 }
+                 // Push modified object back so compile_store can store it to the variable
+-                self.push(obj)?;
++                self.push_new(obj)?;
+             }
+             Instruction::Spread => {
+-                // Handled contextually in CreateArray/CreateObject
++                // Wrap the top value in a transient marker that CreateArray /
++                // CreateObject recognize and flatten.
++                let v = self.pop()?;
++                self.push_new(Value::Spread(Box::new(v)))?;
+             }
+             Instruction::In => {
+                 let right = self.pop()?;
+@@ -1674,8 +2107,9 @@ impl Vm {
+                 let closure = Closure {
+                     func_id: FunctionId(func_idx),
+                     captured,
++                    properties: IndexMap::new(),
+                 };
+-                self.push(Value::Function(closure))?;
++                self.push_new(Value::Function(closure))?;
+             }
+             Instruction::Call(arg_count) => {
+                 let mut args = Vec::with_capacity(arg_count);
+@@ -1723,7 +2157,7 @@ impl Vm {
+                                 format!("__gen_{}", gen_id),
+                                 Value::Generator(gen_obj.clone()),
+                             );
+-                            self.push(Value::Generator(gen_obj))?;
++                            self.push_new(Value::Generator(gen_obj))?;
+                             self.last_receiver = None;
+                             self.last_receiver_source = None;
+                         } else {
+@@ -1736,7 +2170,31 @@ impl Vm {
+                         method_name,
+                     } => {
+                         let receiver = self.last_receiver.take();
++                        // console.* appends to `stdout`, which is live memory
++                        // (returned to the host): charge the append so audits
++                        // get scheduled, exactly as for value construction.
++                        let stdout_before = self.stdout.len();
+                         let result = match object_name.as_ref() {
++                            "__array__" if builtins::is_mutating_array_method(&method_name) => {
++                                // Owned in-place mutation, then write the result
++                                // back to the receiver variable (arrays are
++                                // value-typed on the stack).
++                                if let Some(Value::Array(mut arr)) = receiver {
++                                    // Only the arguments are new: the array
++                                    // itself was admitted when it was built, so
++                                    // checking the whole thing on every `push`
++                                    // would make building an array quadratic.
++                                    self.admit_inserted(&args, &method_name, arr.len())?;
++                                    let ret =
++                                        builtins::call_array_mutator(&mut arr, &method_name, &args);
++                                    if let Some(source) = self.last_receiver_source.take() {
++                                        self.write_back(&source, Value::Array(arr))?;
++                                    }
++                                    ret
++                                } else {
++                                    None
++                                }
++                            }
+                             "__array__" => {
+                                 if let Some(Value::Array(arr)) = &receiver {
+                                     // Check if this is a callback method first
+@@ -1762,6 +2220,8 @@ impl Vm {
+                                             &method_name,
+                                             &args,
+                                             &mut self.stdout,
++                                            &self.tracker,
++                                            &self.limits,
+                                         )?,
+                                     }
+                                 } else {
+@@ -1775,6 +2235,8 @@ impl Vm {
+                                         &method_name,
+                                         &args,
+                                         &mut self.stdout,
++                                        &self.tracker,
++                                        &self.limits,
+                                     )?
+                                 } else {
+                                     None
+@@ -1811,7 +2273,7 @@ impl Vm {
+                                             if let Some(Value::Generator(g)) =
+                                                 self.globals.remove(&gen_key)
+                                             {
+-                                                let result = self.finish_generator(g, val);
++                                                let result = self.finish_generator(g, val)?;
+                                                 Some(result)
+                                             } else {
+                                                 Some(self.make_iterator_result(val, true))
+@@ -1835,10 +2297,19 @@ impl Vm {
+                                 &method_name,
+                                 &args,
+                                 &mut self.stdout,
++                                &self.tracker,
++                                &self.limits,
+                             )?,
+                         };
++                        // console.* appended to `stdout`: charge it now that
++                        // the call is done, and audit if the quarter-limit
++                        // has accumulated.
++                        let appended = self.stdout.len().saturating_sub(stdout_before);
++                        if appended > 0 && self.tracker.charge_bytes(appended, &self.limits) {
++                            self.audit_memory()?;
++                        }
+                         match result {
+-                            Some(val) => self.push(val)?,
++                            Some(val) => self.push_new(val)?,
+                             None => {
+                                 return Err(ZapcodeError::TypeError(format!(
+                                     "{}.{} is not a function",
+@@ -1878,20 +2349,8 @@ impl Vm {
+                     // that the method receiver came from. This ensures that
+                     // value-type semantics work correctly for method calls
+                     // that mutate `this` properties (e.g., this.count += 1).
+-                    if let Some(ref source) = frame.receiver_source {
+-                        match source {
+-                            ReceiverSource::Global(name) => {
+-                                self.globals.insert(name.clone(), this_val.clone());
+-                            }
+-                            ReceiverSource::Local { frame_index, slot } => {
+-                                if let Some(target_frame) = self.frames.get_mut(*frame_index) {
+-                                    while target_frame.locals.len() <= *slot {
+-                                        target_frame.locals.push(Value::Undefined);
+-                                    }
+-                                    target_frame.locals[*slot] = this_val.clone();
+-                                }
+-                            }
+-                        }
++                    if let Some(source) = frame.receiver_source.clone() {
++                        self.write_back(&source, this_val.clone())?;
+                     }
+                     if matches!(return_val, Value::Undefined) {
+                         this_val.clone()
+@@ -1922,6 +2381,22 @@ impl Vm {
+                     snapshot,
+                 }));
+             }
++            Instruction::CallBuiltin(name, arg_count) => {
++                let mut args = Vec::with_capacity(arg_count);
++                for _ in 0..arg_count {
++                    args.push(self.pop()?);
++                }
++                args.reverse();
++                match builtins::call_global_function(&name, &args) {
++                    Some(val) => self.push_new(val)?,
++                    None => {
++                        return Err(ZapcodeError::TypeError(format!(
++                            "{} is not a function",
++                            name
++                        )))
++                    }
++                }
++            }
+ 
+             // Control flow
+             Instruction::Jump(target) => {
+@@ -1959,7 +2434,7 @@ impl Vm {
+                     Value::Array(arr) => {
+                         // Push an iterator object: [array, index]
+                         let iter_obj = Value::Array(vec![Value::Array(arr), Value::Int(0)]);
+-                        self.push(iter_obj)?;
++                        self.push_new(iter_obj)?;
+                     }
+                     Value::String(s) => {
+                         let chars: Vec<Value> = s
+@@ -1967,7 +2442,7 @@ impl Vm {
+                             .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+                             .collect();
+                         let iter_obj = Value::Array(vec![Value::Array(chars), Value::Int(0)]);
+-                        self.push(iter_obj)?;
++                        self.push_new(iter_obj)?;
+                     }
+                     Value::Generator(gen_obj) => {
+                         let iter_obj = Value::Array(vec![
+@@ -1975,7 +2450,7 @@ impl Vm {
+                             Value::Int(gen_obj.id as i64),
+                             Value::Bool(false),
+                         ]);
+-                        self.push(iter_obj)?;
++                        self.push_new(iter_obj)?;
+                     }
+                     _ => {
+                         return Err(ZapcodeError::TypeError(format!(
+@@ -2052,13 +2527,13 @@ impl Vm {
+                             let new_iter =
+                                 Value::Array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
+                             // Push updated iterator back, then the value
+-                            self.push(new_iter)?;
++                            self.push_new(new_iter)?;
+                             self.push(value)?;
+                         } else {
+                             // Done — increment index past the end so IteratorDone sees idx > len
+                             let new_iter =
+                                 Value::Array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
+-                            self.push(new_iter)?;
++                            self.push_new(new_iter)?;
+                             self.push(Value::Undefined)?;
+                         }
+                     }
+@@ -2174,8 +2649,22 @@ impl Vm {
+                     parts.push(self.pop()?);
+                 }
+                 parts.reverse();
+-                let result: String = parts.iter().map(|v| v.to_js_string()).collect();
+-                self.push(Value::String(Arc::from(result.as_str())))?;
++                let rendered: Vec<String> = parts.iter().map(|v| v.to_js_string()).collect();
++                // Size the result *before* building it. `s = `${s}${s}`` doubles
++                // a string every iteration; without this the join happens first
++                // and the limit is only noticed once gigabytes are already
++                // resident. `Add` has capped single concatenations all along —
++                // template literals were the hole.
++                let total: usize = rendered
++                    .iter()
++                    .map(|s| s.len())
++                    .fold(0, usize::saturating_add);
++                if total > MAX_STRING_BYTES {
++                    return Err(ZapcodeError::AllocationLimitExceeded);
++                }
++                self.tracker.check_alloc_request(total, &self.limits)?;
++                let result: String = rendered.concat();
++                self.push_new(Value::String(Arc::from(result.as_str())))?;
+             }
+ 
+             // Destructuring
+@@ -2319,7 +2808,7 @@ impl Vm {
+                     class_obj.insert(k, v);
+                 }
+ 
+-                self.push(Value::Object(class_obj))?;
++                self.push_new(Value::Object(class_obj))?;
+             }
+ 
+             Instruction::Construct(arg_count) => {
+@@ -2360,16 +2849,33 @@ impl Vm {
+                                 self.last_receiver = None;
+                             } else {
+                                 // No valid constructor, just return the instance
+-                                self.push(instance_val)?;
++                                self.push_new(instance_val)?;
+                             }
+                         } else {
+                             // No constructor, just return the instance
+-                            self.push(instance_val)?;
++                            self.push_new(instance_val)?;
+                         }
+                     }
+                     Value::Function(closure) => {
+-                        // `new` on a plain function — just call it
+-                        self.push_call_frame(closure, &args, None)?;
++                        // `new` on a plain function: create `this`, copy the
++                        // function's prototype methods onto it (mirrors class
++                        // construction — no live prototype chain), run the body
++                        // with `this` bound. The Return handler writes back the
++                        // mutated `this`.
++                        let mut instance = IndexMap::new();
++                        if let Some(Value::Object(proto)) = closure.properties.get("prototype") {
++                            for (k, v) in proto {
++                                instance.insert(k.clone(), v.clone());
++                            }
++                        }
++                        if let Some(name) = self.program.functions[closure.func_id.0].name.clone() {
++                            instance.insert(
++                                Arc::from("__class__"),
++                                Value::String(Arc::from(name.as_str())),
++                            );
++                        }
++                        self.last_receiver_source = None;
++                        self.push_call_frame(closure, &args, Some(Value::Object(instance)))?;
+                         self.last_receiver = None;
+                     }
+                     _ => {
+@@ -2511,6 +3017,28 @@ impl Vm {
+                 }),
+                 _ => Ok(Value::Undefined),
+             },
++            Value::Function(closure) => {
++                if let Some(val) = closure.properties.get(name) {
++                    return Ok(val.clone());
++                }
++                match name {
++                    // `prototype` auto-exists as an object; a subsequent write
++                    // (`F.prototype.m = …`) is persisted back via SetProperty.
++                    "prototype" => Ok(Value::Object(IndexMap::new())),
++                    "name" => {
++                        let n = self.program.functions[closure.func_id.0]
++                            .name
++                            .clone()
++                            .unwrap_or_default();
++                        Ok(Value::String(Arc::from(n.as_str())))
++                    }
++                    "length" => {
++                        let len = self.program.functions[closure.func_id.0].params.len();
++                        Ok(Value::Int(len as i64))
++                    }
++                    _ => Ok(Value::Undefined),
++                }
++            }
+             _ => Ok(Value::Undefined),
+         }
+     }
+diff --git a/crates/zapcode-core/tests/builtins.rs b/crates/zapcode-core/tests/builtins.rs
+index c69bb02..2651c70 100644
+--- a/crates/zapcode-core/tests/builtins.rs
++++ b/crates/zapcode-core/tests/builtins.rs
+@@ -574,3 +574,43 @@ fn test_array_some_empty() {
+     let result = eval_ts("[].some((x) => x > 0)").unwrap();
+     assert_eq!(result, Value::Bool(false));
+ }
++
++// ── global builtin functions (regression: parseInt/parseFloat were missing) ──
++
++#[test]
++fn test_parse_int() {
++    assert_eq!(eval_ts("parseInt('42px')").unwrap(), Value::Int(42));
++    assert_eq!(eval_ts("parseInt('  -7')").unwrap(), Value::Int(-7));
++    assert_eq!(eval_ts("parseInt('0xFF')").unwrap(), Value::Int(255));
++    assert_eq!(eval_ts("parseInt('101', 2)").unwrap(), Value::Int(5));
++    assert_eq!(eval_ts("parseInt('ff', 16)").unwrap(), Value::Int(255));
++    assert!(matches!(eval_ts("parseInt('abc')").unwrap(), Value::Float(f) if f.is_nan()));
++}
++
++#[test]
++fn test_parse_float() {
++    assert_eq!(eval_ts("parseFloat('2.5xyz')").unwrap(), Value::Float(2.5));
++    assert_eq!(
++        eval_ts("parseFloat('  1e3')").unwrap(),
++        Value::Float(1000.0)
++    );
++    assert!(matches!(eval_ts("parseFloat('nope')").unwrap(), Value::Float(f) if f.is_nan()));
++}
++
++#[test]
++fn test_isnan_isfinite_number_string_boolean() {
++    assert_eq!(eval_ts("isNaN(NaN)").unwrap(), Value::Bool(true));
++    assert_eq!(eval_ts("isNaN(3)").unwrap(), Value::Bool(false));
++    assert_eq!(eval_ts("isFinite(1/0)").unwrap(), Value::Bool(false));
++    assert_eq!(eval_ts("isFinite(42)").unwrap(), Value::Bool(true));
++    assert_eq!(eval_ts("Number('42')").unwrap(), Value::Int(42));
++    assert_eq!(eval_ts("String(42)").unwrap(), Value::String("42".into()));
++    assert_eq!(eval_ts("Boolean(0)").unwrap(), Value::Bool(false));
++}
++
++#[test]
++fn test_global_builtin_shadowed_by_local() {
++    // A local named `Number` must win over the builtin.
++    let r = eval_ts("const Number = (x) => x + 1; Number(41)").unwrap();
++    assert_eq!(r, Value::Int(42));
++}
+diff --git a/crates/zapcode-core/tests/control_flow.rs b/crates/zapcode-core/tests/control_flow.rs
+index 3de06d8..859250a 100644
+--- a/crates/zapcode-core/tests/control_flow.rs
++++ b/crates/zapcode-core/tests/control_flow.rs
+@@ -75,3 +75,39 @@ fn test_nullish_coalescing_defined() {
+     let result = eval_ts("0 ?? 42").unwrap();
+     assert_eq!(result, Value::Int(0));
+ }
++
++// ── switch (regression: bare `break` looped forever → allocation blowup) ─────
++
++#[test]
++fn test_switch_basic_match_and_break() {
++    let r = eval_ts(
++        "let r = 'none'; switch (2) { case 1: r = 'one'; break; case 2: r = 'two'; break; } r",
++    )
++    .unwrap();
++    assert_eq!(r, Value::String("two".into()));
++}
++
++#[test]
++fn test_switch_default() {
++    let r = eval_ts("let r = 'x'; switch (9) { case 1: r = 'one'; break; default: r = 'def'; } r")
++        .unwrap();
++    assert_eq!(r, Value::String("def".into()));
++}
++
++#[test]
++fn test_switch_fallthrough() {
++    let r = eval_ts(
++        "let r = 0; switch (1) { case 1: r += 1; case 2: r += 10; break; case 3: r += 100; } r",
++    )
++    .unwrap();
++    assert_eq!(r, Value::Int(11));
++}
++
++#[test]
++fn test_switch_break_inside_loop_breaks_switch_only() {
++    // break exits the switch (not the loop): n=1 adds 1, n=2 hits default (+100);
++    // the loop still runs both iterations and the trailing `t += 1000` each time.
++    let src = "let t = 0; for (const n of [1, 2]) { switch (n) { case 1: t += 1; break; default: t += 100; } t += 1000; } t";
++    let r = eval_ts(src).unwrap();
++    assert_eq!(r, Value::Int(2101));
++}
+diff --git a/crates/zapcode-core/tests/error_handling.rs b/crates/zapcode-core/tests/error_handling.rs
+index 598e888..ecf9021 100644
+--- a/crates/zapcode-core/tests/error_handling.rs
++++ b/crates/zapcode-core/tests/error_handling.rs
+@@ -144,6 +144,14 @@ fn test_try_no_error() {
+     assert_eq!(result, Value::Int(42));
+ }
+ 
++#[test]
++fn test_regex_literal_is_rejected_not_silently_ignored() {
++    // Regex is unsupported; it must be a loud error, not a silent no-op.
++    let err = zapcode_core::vm::eval_ts("'abc123'.replace(/[0-9]+/, '#')").unwrap_err();
++    let msg = err.to_string();
++    assert!(msg.contains("regular expressions"), "got: {msg}");
++}
++
+ #[test]
+ fn test_throw_from_nested_callback_does_not_panic() {
+     let result = eval_ts(
+diff --git a/crates/zapcode-core/tests/functions.rs b/crates/zapcode-core/tests/functions.rs
+index 8255fe5..7bee54a 100644
+--- a/crates/zapcode-core/tests/functions.rs
++++ b/crates/zapcode-core/tests/functions.rs
+@@ -79,3 +79,49 @@ fn test_entries_map_destructure() {
+         eval_ts("Object.entries({ a: 1, b: 2 }).map(([k, v]) => `${k}${v}`).join(',')").unwrap();
+     assert_eq!(r, Value::String("a1,b2".into()));
+ }
++
++// ── functions as objects (regression: functions weren't objects) ─────────────
++
++#[test]
++fn test_function_holds_properties() {
++    assert_eq!(
++        eval_ts("function f(){} f.x = 7; f.x").unwrap(),
++        Value::Int(7)
++    );
++}
++
++#[test]
++fn test_function_name_and_length() {
++    assert_eq!(
++        eval_ts("function foo(){} foo.name").unwrap(),
++        Value::String("foo".into())
++    );
++    assert_eq!(
++        eval_ts("function f(a, b, c){} f.length").unwrap(),
++        Value::Int(3)
++    );
++}
++
++#[test]
++fn test_new_on_function_creates_this() {
++    assert_eq!(
++        eval_ts("function F(){ this.x = 5; } new F().x").unwrap(),
++        Value::Int(5)
++    );
++}
++
++#[test]
++fn test_constructor_prototype_whole_object() {
++    let r = eval_ts(
++        "function F(){} F.prototype = { greet() { return 'hi'; } }; const o = new F(); o.greet()",
++    )
++    .unwrap();
++    assert_eq!(r, Value::String("hi".into()));
++}
++
++#[test]
++fn test_constructor_prototype_nested_assign() {
++    // The classic (and Test262-harness) pattern: F.prototype.method = function(){}
++    let r = eval_ts("function Box(v){ this.v = v; } Box.prototype.get = function(){ return this.v; }; new Box(42).get()").unwrap();
++    assert_eq!(r, Value::Int(42));
++}
+diff --git a/crates/zapcode-core/tests/hardening.rs b/crates/zapcode-core/tests/hardening.rs
+new file mode 100644
+index 0000000..996a36e
+--- /dev/null
++++ b/crates/zapcode-core/tests/hardening.rs
+@@ -0,0 +1,528 @@
++//! Regression tests for the untrusted-code hardening work.
++//!
++//! Every case here aborted the whole process before the fix: a native stack
++//! overflow is an uncatchable signal, not a catchable panic, so on a BEAM dirty
++//! scheduler one of these snippets took down every tenant on the node.
++//!
++//! Each runs on a deliberately small thread stack, so a regression shows up
++//! here as a hard abort of the test binary rather than as a quiet pass on a
++//! roomy stack. 4 MB is the same order as a BEAM dirty-CPU scheduler thread,
++//! and is many thousands of times smaller than any unguarded vector needs.
++//!
++//! Note the profile gap: an unoptimised `dispatch` frame costs roughly 170 KB
++//! of stack per nested native call, against roughly 8 KB in the release build
++//! that actually ships. These tests run unoptimised, so they exercise the
++//! guards under conditions far harsher than production; the constants
++//! themselves are calibrated against release frames.
++
++use zapcode_core::sandbox::{MAX_NATIVE_CALL_DEPTH, MAX_SYNTAX_DEPTH, MAX_VALUE_DEPTH};
++use zapcode_core::{ResourceLimits, Value, VmState, ZapcodeError, ZapcodeRun};
++
++const TEST_STACK_BYTES: usize = 4 * 1024 * 1024;
++
++/// The limits `ex_zapcode` ships to untrusted guest code.
++fn shipped_limits() -> ResourceLimits {
++    ResourceLimits {
++        memory_limit_bytes: 64 * 1024 * 1024,
++        time_limit_ms: 5_000,
++        max_stack_depth: 512,
++        max_allocations: 1_000_000,
++    }
++}
++
++/// Run `code` on a deliberately small stack and return the outcome.
++fn run_on_small_stack(code: &str) -> Result<Value, ZapcodeError> {
++    run_with(code, shipped_limits())
++}
++
++fn run_with(code: &str, limits: ResourceLimits) -> Result<Value, ZapcodeError> {
++    let code = code.to_string();
++    std::thread::Builder::new()
++        .stack_size(TEST_STACK_BYTES)
++        .spawn(move || {
++            let runner = ZapcodeRun::new(code, vec![], vec![], limits)?;
++            match runner.run(vec![])?.state {
++                VmState::Complete(v) => Ok(v),
++                VmState::Suspended { .. } => unreachable!("no external functions declared"),
++            }
++        })
++        .expect("spawn")
++        .join()
++        .expect("the guard must return an error, never abort or panic")
++}
++
++fn expect_err(code: &str) -> ZapcodeError {
++    match run_on_small_stack(code) {
++        Err(e) => e,
++        Ok(v) => panic!("expected a bounded error, got {v:?}"),
++    }
++}
++
++// ── P0.1 — value nesting must be capped at construction ──────────────────────
++//
++// `Value` is a recursive enum, so *every* walk of one recurses natively: clone,
++// Display, JSON.stringify, postcard, the host encoders, and Drop — which is
++// uncatchable and fires on the error paths. Capping depth at construction is
++// what makes all of them bounded at once.
++
++#[test]
++fn deeply_nested_array_is_refused_not_fatal() {
++    let e = expect_err("let a = []; let i = 0; while (i < 50000) { a = [a]; i = i + 1; } a");
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn deeply_nested_object_is_refused_not_fatal() {
++    let e = expect_err("let o = {}; let i = 0; while (i < 50000) { o = { n: o }; i = i + 1; } o");
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn deep_nesting_via_index_assignment_is_refused() {
++    let e = expect_err("let a = [0]; let i = 0; while (i < 500) { a[0] = a; i = i + 1; } a");
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn deep_nesting_via_push_is_refused() {
++    let e = expect_err(
++        "let a = []; let b = []; let i = 0; while (i < 500) { b = []; b.push(a); a = b; i = i + 1; } a",
++    );
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn deep_nesting_via_spread_is_refused() {
++    let e = expect_err("let a = [1]; let i = 0; while (i < 500) { a = [[...a]]; i = i + 1; } a");
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn json_stringify_of_deep_value_cannot_be_reached() {
++    // The cap is at construction, so `stringify` never sees a deep tree at all.
++    let e = expect_err(
++        "let a = []; let i = 0; while (i < 50000) { a = [a]; i = i + 1; } JSON.stringify(a)",
++    );
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn nesting_just_under_the_cap_still_works() {
++    let depth = MAX_VALUE_DEPTH - 2;
++    let code = format!("let a = []; let i = 0; while (i < {depth}) {{ a = [a]; i = i + 1; }} 1");
++    assert_eq!(run_on_small_stack(&code).unwrap(), Value::Int(1));
++}
++
++// ── P0.2 — source shape must be bounded before recursive descent ─────────────
++//
++// Two distinct hazards: `oxc_parser` has no recursion guard of its own (so the
++// shape is checked lexically *before* parsing), and zapcode's own lowering
++// recurses over chains that oxc parses iteratively.
++
++#[test]
++fn deeply_nested_parens_are_refused_before_parsing() {
++    let src = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn deeply_nested_brackets_are_refused_before_parsing() {
++    let src = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn deeply_nested_blocks_are_refused_before_parsing() {
++    let src = format!("{}1{}", "if(1){".repeat(50_000), "}".repeat(50_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn long_prefix_operator_runs_are_refused_before_parsing() {
++    let src = format!("{}1", "!".repeat(100_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn deeply_chained_conditionals_are_refused_before_parsing() {
++    let src = format!("{}1{}", "1?".repeat(20_000), ":1".repeat(20_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn long_binary_chains_are_refused_during_lowering() {
++    // oxc parses `1+1+1+…` iteratively but produces a deeply left-leaning AST,
++    // which the lowerer walks recursively — a lexical bracket scan cannot see
++    // this one, so the depth counter in `AstLowerer` is what catches it.
++    let src = format!("1{}", "+1".repeat(50_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn long_member_chains_are_refused_during_lowering() {
++    let src = format!("let o = {{a: 1}}; o{}", ".a".repeat(50_000));
++    assert!(matches!(
++        expect_err(&src),
++        ZapcodeError::NestingLimitExceeded(_)
++    ));
++}
++
++#[test]
++fn oversized_source_is_refused() {
++    let src = "let x = 1; ".repeat(200_000);
++    assert!(matches!(expect_err(&src), ZapcodeError::SourceTooLarge(_)));
++}
++
++#[test]
++fn brackets_inside_strings_and_comments_do_not_count() {
++    // The lexical guard must skip data, or ordinary code gets rejected.
++    let deep = "(".repeat(MAX_SYNTAX_DEPTH * 4);
++    let code = format!(
++        "// {deep}\n/* {deep} */\nconst s = \"{deep}\"; const t = `{deep}`; s.length + t.length"
++    );
++    let out = run_on_small_stack(&code).unwrap();
++    assert_eq!(out, Value::Int((deep.len() * 2) as i64));
++}
++
++#[test]
++fn ordinary_nesting_still_compiles() {
++    let code = r#"
++        const data = { rows: [{ id: 1, tags: ["a", "b"] }, { id: 2, tags: [] }] };
++        const label = data.rows.length > 1 ? "many" : data.rows.length === 1 ? "one" : "none";
++        `${label}:${data.rows.map(r => r.tags.join("/")).join(",")}`
++    "#;
++    assert_eq!(
++        run_on_small_stack(code).unwrap(),
++        Value::String("many:a/b,".into())
++    );
++}
++
++// ── P0.3 — nested array callbacks recurse on the native stack ────────────────
++
++#[test]
++fn nested_array_callback_recursion_is_bounded() {
++    // Each level is a nested native `execute` loop. `max_stack_depth` (512)
++    // counts VM frames and is far too coarse: 512 of these overflow a 1 MB
++    // thread stack before the frame guard ever fires.
++    let e = expect_err(
++        "function f(n){ if(n<=0) return 0; return [n-1].reduce((a,x)=>f(x),0);} f(1000)",
++    );
++    assert!(matches!(e, ZapcodeError::StackOverflow(_)), "{e}");
++}
++
++#[test]
++fn nested_map_recursion_is_bounded() {
++    let e = expect_err("function f(n){ if(n<=0) return 0; return [n-1].map(x=>f(x))[0];} f(1000)");
++    assert!(matches!(e, ZapcodeError::StackOverflow(_)), "{e}");
++}
++
++#[test]
++fn nested_sort_comparator_recursion_is_bounded() {
++    let e = expect_err(
++        "function f(n){ if(n<=0) return 0; return [n-1,n-1].sort((a,b)=>f(a))[0];} f(1000)",
++    );
++    assert!(matches!(e, ZapcodeError::StackOverflow(_)), "{e}");
++}
++
++#[test]
++fn callback_nesting_within_budget_still_works() {
++    // Realistic code nests a handful of callbacks; the budget must not bite it.
++    const _: () = assert!(MAX_NATIVE_CALL_DEPTH >= 8);
++    let code = "[[1,2],[3,4]].map(row => row.map(x => [x].reduce((a,b)=>a+b,0))).map(r => r[0]+r[1]).reduce((a,b)=>a+b,0)";
++    assert_eq!(run_on_small_stack(code).unwrap(), Value::Int(10));
++}
++
++// ── P1 — the advertised memory cap must be real ──────────────────────────────
++
++#[test]
++fn template_literal_doubling_hits_the_memory_cap() {
++    // Was uncapped and uncharged: this reached 10.5 GB resident before the
++    // time limit stopped it, while the configured cap said 64 MB.
++    let e = expect_err("let s='x'; let i=0; while(i<40){ s = `${s}${s}`; i=i+1; } s.length");
++    assert!(
++        matches!(
++            e,
++            ZapcodeError::MemoryLimitExceeded(_) | ZapcodeError::AllocationLimitExceeded
++        ),
++        "{e}"
++    );
++}
++
++#[test]
++fn array_spread_doubling_hits_the_memory_cap() {
++    let e = expect_err("let a=[0]; let i=0; while(i<40){ a=[...a,...a]; i=i+1; } a.length");
++    assert!(
++        matches!(
++            e,
++            ZapcodeError::MemoryLimitExceeded(_) | ZapcodeError::AllocationLimitExceeded
++        ),
++        "{e}"
++    );
++}
++
++#[test]
++fn a_small_memory_limit_is_enforced() {
++    let limits = ResourceLimits {
++        memory_limit_bytes: 2 * 1024 * 1024,
++        ..shipped_limits()
++    };
++    let code = "let a=[]; let i=0; while(i<200000){ a.push(i); i=i+1; } a.length";
++    let e = run_with(code, limits).expect_err("200k live elements exceed a 2 MB cap");
++    assert!(
++        matches!(
++            e,
++            ZapcodeError::MemoryLimitExceeded(_) | ZapcodeError::AllocationLimitExceeded
++        ),
++        "{e}"
++    );
++}
++
++#[test]
++fn repeatedly_allocating_and_discarding_does_not_trip_the_cap() {
++    // The cap is on *live* memory. A high-water counter would fail this run at
++    // 100 MB charged even though only 50 KB is ever reachable at once.
++    let code = "let n=0; let i=0; while(i<2000){ const s = 'y'.repeat(50000); n = n + s.length; i=i+1; } n";
++    assert_eq!(run_on_small_stack(code).unwrap(), Value::Int(100_000_000));
++}
++
++#[test]
++fn shared_strings_are_charged_once() {
++    // Values are cloned by value, but strings share one `Arc` buffer. Charging
++    // per reference would fail this run at ~500 MB when 5 MB is resident.
++    let code = "const s = 'x'.repeat(5000000); const a = [s,s,s,s,s,s,s,s,s,s]; a.length";
++    assert_eq!(run_on_small_stack(code).unwrap(), Value::Int(10));
++}
++
++#[test]
++fn pad_start_cannot_request_an_unbounded_string() {
++    let e = expect_err("'x'.padStart(1000000000, 'y').length");
++    assert!(matches!(e, ZapcodeError::AllocationLimitExceeded), "{e}");
++}
++
++#[test]
++fn repeat_cannot_request_an_unbounded_string() {
++    let e = expect_err("'x'.repeat(1000000000).length");
++    assert!(matches!(e, ZapcodeError::AllocationLimitExceeded), "{e}");
++}
++
++// ── Review follow-up: syntax-guard false negatives ───────────────────────────
++//
++// Each of these recurses in `oxc` without being counted by the first version
++// of the lexical guard, and aborted a 1 MB release stack before any backstop
++// ran. On this 4 MB unoptimised harness a guard regression shows up as the
++// test binary dying, not as a failure.
++
++#[test]
++fn brackets_inside_template_interpolations_count() {
++    // The first guard scanned `${…}` contents as inert template data.
++    let src = format!("`${{{}1{}}}", "(".repeat(2000), ")".repeat(2000));
++    let e = expect_err(&src);
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn ternary_before_a_float_literal_is_not_optional_chaining() {
++    // `?.` followed by a digit is `?` plus `.5` per spec; the guard skipped it.
++    let src = format!("1{}", "?.5:1".repeat(20000));
++    let e = expect_err(&src);
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn prefix_keyword_runs_are_refused() {
++    for src in [
++        format!("{}1", "void ".repeat(20000)),
++        format!("{}1", "typeof ".repeat(20000)),
++        format!("{}1", "delete ".repeat(20000)),
++        format!("{}Object", "new ".repeat(20000)),
++    ] {
++        let e = expect_err(&src);
++        assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++    }
++}
++
++#[test]
++fn label_runs_are_refused() {
++    let mut src = String::new();
++    for i in 0..20000 {
++        src.push_str(&format!("l{i}:"));
++    }
++    src.push_str("1;");
++    let e = expect_err(&src);
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn type_nesting_is_refused() {
++    // `Array<` costs 7 bytes per level, so the 1 MiB source cap alone admits
++    // enough nesting to overflow even a 32 MB worker stack. The lowerer
++    // erases types, so the lexical guard is the only line of defence here.
++    let src = format!(
++        "let x: {}number{} = 1; x",
++        "Array<".repeat(20000),
++        ">".repeat(20000)
++    );
++    let e = expect_err(&src);
++    assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn right_leaning_expression_chains_are_refused() {
++    // Arrows, `**`, and assignment are right-associative: the parser recurses
++    // once per link.
++    let arrow = format!("let f = {}1; f(0)", "x=>".repeat(2000));
++    let pow = format!("2{}", "**2".repeat(20000));
++    let mut assign = String::from("let a0=0;");
++    for i in 1..2000 {
++        assign.push_str(&format!("let a{i}=0;"));
++    }
++    for i in 0..2000 {
++        assign.push_str(&format!("a{i}="));
++    }
++    assign.push_str("1; a0");
++    for src in [arrow, pow, assign] {
++        let e = expect_err(&src);
++        assert!(matches!(e, ZapcodeError::NestingLimitExceeded(_)), "{e}");
++    }
++}
++
++#[test]
++fn guard_false_positives_stay_runnable() {
++    // A ternary whose alternate is a float literal: `?.5` is not chaining.
++    assert_eq!(run_on_small_stack("1 ? .5 : 2").unwrap(), Value::Float(0.5));
++    // Nested templates and brackets inside strings inside interpolations.
++    // (A template with a lone interpolation evaluates to the value itself —
++    // pre-existing engine semantics; what matters here is that nesting parses.)
++    assert_eq!(
++        run_on_small_stack("let a=1; `${`${`${a}`}`}`").unwrap(),
++        Value::Int(1)
++    );
++    assert_eq!(
++        run_on_small_stack("let s = `${'(((('}`; s.length").unwrap(),
++        Value::Int(4)
++    );
++    // Many comparisons across statements are not "type nesting".
++    let many_cmps = (0..100)
++        .map(|i| format!("let v{i} = {i} < 100;"))
++        .collect::<Vec<_>>()
++        .join("");
++    assert!(run_on_small_stack(&many_cmps).is_ok());
++    // Object keys are not labels; shallow type annotations are fine.
++    assert!(run_on_small_stack("let o = {a: 1, b: 2, c: 3}; o.a + o.b + o.c").is_ok());
++    assert_eq!(
++        run_on_small_stack("let x: Array<Array<number>> = [1]; x.length").unwrap(),
++        Value::Int(1)
++    );
++    // Currying within reason is fine.
++    assert_eq!(
++        run_on_small_stack("let f = x => y => z => x + y + z; f(1)(2)(3)").unwrap(),
++        Value::Int(6)
++    );
++}
++
++// ── Review follow-up: generator next() is a native-recursion entry point ─────
++
++#[test]
++fn nested_generator_next_recursion_is_bounded() {
++    // `generator_next` drives a nested dispatch loop but carried no native
++    // budget: this aborted a 1 MB stack at n=200 while max_stack_depth=512
++    // never engaged.
++    let e = expect_err(
++        "function* g(n){ if(n<=0){ yield 0; } else { yield g(n-1).next().value; } } g(500).next().value",
++    );
++    assert!(matches!(e, ZapcodeError::StackOverflow(_)), "{e}");
++}
++
++#[test]
++fn generator_nesting_within_budget_still_works() {
++    let code = "function* g(n){ if(n<=0){ yield 0; } else { yield g(n-1).next().value + 1; } } g(10).next().value";
++    assert_eq!(run_on_small_stack(code).unwrap(), Value::Int(10));
++}
++
++// ── Review follow-up: build-first / charge-never memory holes ────────────────
++
++#[test]
++fn console_output_counts_towards_live_memory() {
++    // `stdout` was never charged and was not an audit root: this loop grew to
++    // 3.6 GiB against the 64 MB cap and died by *timeout*. It must now die by
++    // the memory cap, promptly.
++    let e = expect_err("let i=0; while(i<100000){ console.log(\"x\".repeat(1000000)); i=i+1; } i");
++    assert!(
++        matches!(e, ZapcodeError::MemoryLimitExceeded(_)),
++        "expected the memory cap, not a timeout: {e}"
++    );
++}
++
++#[test]
++fn ordinary_logging_still_works() {
++    let code = "let i=0; while(i<100){ console.log('line ' + i); i=i+1; } i";
++    assert_eq!(run_on_small_stack(code).unwrap(), Value::Int(100));
++}
++
++#[test]
++fn replace_all_is_sized_before_built() {
++    // 9 MB of `x` with a 100-byte replacement is ~900 MB, built natively
++    // before the first check used to run.
++    let pad = "y".repeat(100);
++    let src =
++        format!("let s = \"x\".repeat(9000000); s = s.replaceAll(\"x\", \"{pad}\"); s.length");
++    let e = expect_err(&src);
++    assert!(matches!(e, ZapcodeError::AllocationLimitExceeded), "{e}");
++}
++
++#[test]
++fn string_concat_method_is_capped() {
++    let e = expect_err("let a = \"x\".repeat(6000000); let b = \"y\".repeat(6000000); a.concat(b)");
++    assert!(matches!(e, ZapcodeError::AllocationLimitExceeded), "{e}");
++}
++
++#[test]
++fn split_is_sized_before_built() {
++    // Empty separator: 9 MB in, ~9 M one-char strings out (~2 GB of Values).
++    let e = expect_err("let s = \"x\".repeat(9000000); s = s.split(\"\"); s.length");
++    assert!(matches!(e, ZapcodeError::MemoryLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn array_from_a_string_is_sized_before_built() {
++    let e = expect_err("let s = \"x\".repeat(9000000); Array.from(s).length");
++    assert!(matches!(e, ZapcodeError::MemoryLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn string_builtins_within_budget_still_work() {
++    assert_eq!(
++        run_on_small_stack("\"aaa\".replaceAll(\"a\", \"bbb\")").unwrap(),
++        Value::String("bbbbbbbbb".into())
++    );
++    assert_eq!(
++        run_on_small_stack("\"a,b,c\".split(\",\").length").unwrap(),
++        Value::Int(3)
++    );
++    assert_eq!(
++        run_on_small_stack("\"ab\".concat(\"cd\", \"ef\")").unwrap(),
++        Value::String("abcdef".into())
++    );
++    assert_eq!(
++        run_on_small_stack("[1,2,3].join(\"-\")").unwrap(),
++        Value::String("1-2-3".into())
++    );
++}
+diff --git a/crates/zapcode-core/tests/objects_arrays.rs b/crates/zapcode-core/tests/objects_arrays.rs
+index 71d79b3..ab7914b 100644
+--- a/crates/zapcode-core/tests/objects_arrays.rs
++++ b/crates/zapcode-core/tests/objects_arrays.rs
+@@ -226,3 +226,77 @@ fn test_if_block_with_user_function_and_object_arg() {
+     let result = eval_ts("function f(x){ return x; }\nif (true) { f({ a: 1 }); }").unwrap();
+     assert_eq!(result, Value::Undefined);
+ }
++
++// ── spread (regression: were silently-wrong / crashing) ──────────────────────
++
++#[test]
++fn test_array_spread_flattens() {
++    // (Value's PartialEq is JS ===, so arrays compare by reference — assert via join.)
++    let r = eval_ts("const a = [1, 2]; const b = [...a, 3]; b.join(',')").unwrap();
++    assert_eq!(r, Value::String("1,2,3".into()));
++}
++
++#[test]
++fn test_array_spread_middle_and_multiple() {
++    let r = eval_ts("const a = [1]; const b = [2, 3]; [0, ...a, ...b, 4].join(',')").unwrap();
++    assert_eq!(r, Value::String("0,1,2,3,4".into()));
++}
++
++#[test]
++fn test_object_spread() {
++    let r = eval_ts("const a = { x: 1 }; const b = { ...a, y: 2 }; b.x + b.y").unwrap();
++    assert_eq!(r, Value::Int(3));
++}
++
++#[test]
++fn test_object_spread_overrides_later_wins() {
++    let r = eval_ts("const o = { ...{ a: 1, b: 2 }, b: 3 }; o.b").unwrap();
++    assert_eq!(r, Value::Int(3));
++}
++
++// ── in-place array mutation (regression: push/pop/etc. never persisted) ──────
++
++#[test]
++fn test_push_persists() {
++    let r = eval_ts("const a = []; a.push(1); a.push(2, 3); a.join(',')").unwrap();
++    assert_eq!(r, Value::String("1,2,3".into()));
++}
++
++#[test]
++fn test_push_in_loop_builds_array() {
++    let r =
++        eval_ts("const a = []; for (const n of [1, 2, 3]) { a.push(n * 2); } a.join(',')").unwrap();
++    assert_eq!(r, Value::String("2,4,6".into()));
++}
++
++#[test]
++fn test_pop_shift_unshift() {
++    let r =
++        eval_ts("const a = [1, 2]; a.unshift(0); const p = a.pop(); a.shift(); [p, a.join(',')]")
++            .unwrap();
++    match r {
++        Value::Array(v) => {
++            assert_eq!(v[0], Value::Int(2));
++            assert_eq!(v[1], Value::String("1".into()));
++        }
++        other => panic!("expected array, got {:?}", other),
++    }
++}
++
++#[test]
++fn test_reverse_in_place() {
++    let r = eval_ts("const a = [1, 2, 3]; a.reverse(); a.join(',')").unwrap();
++    assert_eq!(r, Value::String("3,2,1".into()));
++}
++
++#[test]
++fn test_splice_mutates_and_returns_removed() {
++    let r = eval_ts("const a = [1, 2, 3, 4]; const removed = a.splice(1, 2, 'x'); removed.join(',') + '|' + a.join(',')").unwrap();
++    assert_eq!(r, Value::String("2,3|1,x,4".into()));
++}
++
++#[test]
++fn test_fill_in_place() {
++    let r = eval_ts("const a = [1, 2, 3]; a.fill(0, 1); a.join(',')").unwrap();
++    assert_eq!(r, Value::String("1,0,0".into()));
++}
+diff --git a/crates/zapcode-core/tests/receivers.rs b/crates/zapcode-core/tests/receivers.rs
+new file mode 100644
+index 0000000..66d72ca
+--- /dev/null
++++ b/crates/zapcode-core/tests/receivers.rs
+@@ -0,0 +1,119 @@
++//! Regression tests for method-receiver bookkeeping.
++//!
++//! A method call has to remember *where its receiver lives* so that mutations
++//! to `this` can be written back — arrays and objects are value-typed on the
++//! stack, so an in-place `push` would otherwise be lost. That bookkeeping used
++//! to record only the last variable that had been loaded, which made it wrong
++//! for any receiver reached through more than one step: `o.a.r()` recorded `o`
++//! while the receiver was `o.a`, so returning from `r` wrote `o.a` over `o`
++//! itself. Silently, with no error — the failure mode these tests exist to
++//! prevent.
++
++use zapcode_core::vm::eval_ts;
++use zapcode_core::Value;
++
++fn json(code: &str) -> String {
++    match eval_ts(code).unwrap() {
++        Value::String(s) => s.to_string(),
++        other => panic!("expected a string, got {other:?}"),
++    }
++}
++
++#[test]
++fn calling_through_two_levels_leaves_the_base_intact() {
++    // `o` must still be `{a: {...}}` afterwards, not the inner object.
++    let out = json(
++        r#"const o = {"a": {"r": (n) => n + 1}};
++           const x = o.a.r(1);
++           JSON.stringify([x, Object.keys(o)])"#,
++    );
++    assert_eq!(out, r#"[2,["a"]]"#);
++}
++
++#[test]
++fn a_namespaced_call_surface_survives_repeated_use() {
++    // The shape the API bridge generates: `apis.<name>.request(...)`. This used
++    // to work exactly once per run, because the first call replaced `apis`
++    // with the namespace object it had just called through.
++    let out = json(
++        r#"const apis = {"pet": {"request": (p) => "pet " + p},
++                         "store": {"request": (p) => "store " + p}};
++           const a = apis.pet.request("/pets");
++           const b = apis.pet.request("/pets/1");
++           const c = apis.store.request("/orders");
++           JSON.stringify([a, b, c, Object.keys(apis)])"#,
++    );
++    assert_eq!(
++        out,
++        r#"["pet /pets","pet /pets/1","store /orders",["pet","store"]]"#
++    );
++}
++
++#[test]
++fn in_place_mutation_through_a_property_lands_in_the_property() {
++    let out = json(r#"const o = {"a": []}; o.a.push(1); o.a.push(2); JSON.stringify(o)"#);
++    assert_eq!(out, r#"{"a":[1,2]}"#);
++}
++
++#[test]
++fn in_place_mutation_through_an_index_lands_in_the_element() {
++    let out = json(r#"const xs = [[], []]; xs[0].push("f"); xs[1].push("s"); JSON.stringify(xs)"#);
++    assert_eq!(out, r#"[["f"],["s"]]"#);
++}
++
++#[test]
++fn in_place_mutation_through_a_computed_index_lands_in_the_element() {
++    // The index operand occupies a stack slot between the container and the
++    // element, so this is the case that needs provenance tracked by slot
++    // rather than "the most recent load".
++    let out = json(
++        r#"const xs = [[], []];
++           let i = 1;
++           xs[i].push("here");
++           JSON.stringify(xs)"#,
++    );
++    assert_eq!(out, r#"[[],["here"]]"#);
++}
++
++#[test]
++fn deep_this_mutation_lands_in_the_nested_object() {
++    let out = json(
++        r#"const o = {"c": {"n": 0, "bump": function() { this.n = this.n + 1; return this.n; }}};
++           const a = o.c.bump();
++           const b = o.c.bump();
++           JSON.stringify([a, b, o.c.n])"#,
++    );
++    assert_eq!(out, "[1,2,2]");
++}
++
++#[test]
++fn a_builtin_method_does_not_disturb_its_base() {
++    let out = json(
++        r#"const spec = {"info": {"title": "PetStore"}};
++           JSON.stringify([spec.info.title.toLowerCase(), Object.keys(spec)])"#,
++    );
++    assert_eq!(out, r#"["petstore",["info"]]"#);
++}
++
++#[test]
++fn a_receiver_that_is_not_a_variable_is_not_written_back_anywhere() {
++    // The receiver here is a fresh object from a call, so there is no variable
++    // to write back to. It must not inherit whatever was loaded last.
++    let out = json(
++        r#"const keep = {"n": 99};
++           const mk = () => ({"n": 0, "bump": function(){ this.n = this.n + 1; return this.n; }});
++           const v = mk().bump();
++           JSON.stringify([v, keep.n])"#,
++    );
++    assert_eq!(out, "[1,99]");
++}
++
++#[test]
++fn depth_one_calls_still_write_back() {
++    let out = json(
++        r#"const c = {"n": 0, "bump": function() { this.n = this.n + 1; return this.n; }};
++           c.bump(); c.bump();
++           JSON.stringify(c.n)"#,
++    );
++    assert_eq!(out, "2");
++}
+diff --git a/crates/zapcode-core/tests/snapshot.rs b/crates/zapcode-core/tests/snapshot.rs
+index 4476c5b..cad7a5a 100644
+--- a/crates/zapcode-core/tests/snapshot.rs
++++ b/crates/zapcode-core/tests/snapshot.rs
+@@ -394,3 +394,95 @@ fn test_snapshot_multi_await_with_let_and_console() {
+         _ => panic!("expected completion"),
+     }
+ }
++
++// ── Suspending inside a builtin call ─────────────────────────────────────────
++//
++// A method call evaluates the method value first and its arguments second, so
++// `xs.concat(await f())` leaves a `BuiltinMethod` on the operand stack and the
++// receiver in the VM's pending-receiver slot while it suspends. Neither was
++// captured: the method value was `#[serde(skip)]`, so *every* run that awaited
++// inside a builtin call — `Promise.all` among them — failed to snapshot at all.
++
++/// Drive a run to completion, answering each external call through a full
++/// dump → load round trip so every hop crosses serialization.
++fn drive(code: &str, answers: Vec<Value>) -> Value {
++    let runner = ZapcodeRun::new(
++        code.to_string(),
++        Vec::new(),
++        vec!["rpc".to_string()],
++        ResourceLimits::default(),
++    )
++    .unwrap();
++    let mut state = runner.start(Vec::new()).expect("start");
++    let mut answers = answers.into_iter();
++    for _ in 0..10 {
++        match state {
++            VmState::Complete(v) => return v,
++            VmState::Suspended { snapshot, .. } => {
++                let bytes = snapshot.dump().expect("dump");
++                let loaded = ZapcodeSnapshot::load(&bytes).expect("load");
++                state = loaded
++                    .resume(answers.next().unwrap_or(Value::Undefined))
++                    .expect("resume");
++            }
++        }
++    }
++    panic!("run did not settle");
++}
++
++fn drive_json(code: &str, answers: Vec<Value>) -> String {
++    match drive(code, answers) {
++        Value::String(s) => s.to_string(),
++        other => panic!("expected a string, got {other:?}"),
++    }
++}
++
++#[test]
++fn promise_all_over_external_calls_snapshots_and_resolves() {
++    // Resolved serially — one suspension per element — but it does run, and
++    // the results land in the right order.
++    let out = drive_json(
++        r#"const [x, y] = await Promise.all([rpc(1), rpc(2)]); JSON.stringify([x, y])"#,
++        vec![Value::Int(11), Value::Int(22)],
++    );
++    assert_eq!(out, "[11,22]");
++}
++
++#[test]
++fn awaiting_inside_a_global_builtin_call_snapshots() {
++    assert_eq!(
++        drive(
++            r#"const v = Math.max(await rpc(1), 2); v"#,
++            vec![Value::Int(7)]
++        ),
++        Value::Float(7.0)
++    );
++}
++
++#[test]
++fn a_pending_receiver_survives_a_suspension() {
++    // `xs` is the receiver, parked while the argument suspends. If it is lost,
++    // the resumed call has no `this` and quietly returns the wrong array.
++    let out = drive_json(
++        r#"const xs = [1,2]; const v = xs.concat(await rpc(1)); JSON.stringify(v)"#,
++        vec![Value::Int(9)],
++    );
++    assert_eq!(out, "[1,2,9]");
++}
++
++#[test]
++fn a_mutating_method_resumes_against_the_right_receiver() {
++    let out = drive_json(
++        r#"const xs = [1]; xs.push(await rpc(1)); JSON.stringify(xs)"#,
++        vec![Value::Int(5)],
++    );
++    assert_eq!(out, "[1,5]");
++}
++
++#[test]
++fn awaiting_inside_console_log_snapshots() {
++    assert_eq!(
++        drive(r#"console.log(await rpc(1)); 1"#, vec![Value::Int(3)]),
++        Value::Int(1)
++    );
++}

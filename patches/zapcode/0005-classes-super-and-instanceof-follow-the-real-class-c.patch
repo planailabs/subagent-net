@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 07:22:30 +0100
+Subject: [PATCH 5/7] classes: super() and instanceof follow the real class
+ chain
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`super(…)` searched the globals for any class with a parent and ran that
+parent's constructor: with several subclasses an arbitrary one, a class
+inside a function never, three levels an infinite loop. A constructor's
+frame now knows its class, and super() runs that class's parent (or the
+nearest ancestor with a constructor). A class without a constructor runs
+its parent's, and `instanceof` holds for every ancestor.
+---
+ crates/zapcode-core/src/vm/mod.rs           | 78 ++++++++++++++++-----
+ crates/zapcode-core/tests/subnet_patches.rs | 42 +++++++++++
+ 2 files changed, 102 insertions(+), 18 deletions(-)
+
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index a0fbdbc..16bd60f 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -55,6 +55,10 @@ pub(crate) struct CallFrame {
+     pub(crate) this_value: Option<Value>,
+     /// Where the method receiver came from, so we can write back mutations.
+     pub(crate) receiver_source: Option<ReceiverSource>,
++    /// (subnet patch) The class whose constructor this frame runs: where
++    /// `super(…)` looks for the parent.
++    #[serde(default)]
++    pub(crate) home_class: Option<Box<Value>>,
+ }
+ 
+ /// A continuation for array callback methods that may suspend (e.g., `.map()` with async callbacks).
+@@ -664,6 +668,7 @@ impl Vm {
+             stack_base: self.stack.len(),
+             this_value,
+             receiver_source,
++            home_class: None,
+         });
+         Ok(())
+     }
+@@ -679,6 +684,7 @@ impl Vm {
+             stack_base: 0,
+             this_value: None,
+             receiver_source: None,
++            home_class: None,
+         });
+ 
+         self.execute()
+@@ -1370,6 +1376,7 @@ impl Vm {
+                     stack_base,
+                     this_value: None,
+                     receiver_source: None,
++                    home_class: None,
+                 });
+                 self.run_generator_until_yield_or_return(gen_obj)
+             }
+@@ -1394,6 +1401,7 @@ impl Vm {
+                     stack_base,
+                     this_value: None,
+                     receiver_source: None,
++                    home_class: None,
+                 });
+                 let frame_depth = self.frames.len();
+                 if let Some(handlers) = self.generator_try_handlers.remove(&gen_obj.id) {
+@@ -2087,6 +2095,7 @@ impl Vm {
+                             (instance.get("__class__"), class_obj.get("__class_name__"))
+                         {
+                             inst_class == class_name
++                                || matches!(instance.get("__ancestors__"), Some(Value::Array(a)) if a.contains(class_name))
+                         } else {
+                             false
+                         }
+@@ -2862,16 +2871,35 @@ impl Vm {
+                         if let Some(class_name) = class_obj.get("__class_name__") {
+                             instance.insert(Arc::from("__class__"), class_name.clone());
+                         }
++                        // (subnet patch) Its ancestors' names too, so
++                        // `instanceof` a parent class holds.
++                        let mut ancestors = Vec::new();
++                        let mut up = class_obj.get("__super__");
++                        while let Some(Value::Object(sc)) = up {
++                            if let Some(n) = sc.get("__class_name__") {
++                                ancestors.push(n.clone());
++                            }
++                            up = sc.get("__super__");
++                        }
++                        if !ancestors.is_empty() {
++                            instance.insert(Arc::from("__ancestors__"), Value::Array(ancestors));
++                        }
+ 
+                         let instance_val = Value::Object(instance);
+ 
+-                        // Call the constructor with `this` bound to the instance
+-                        if let Some(ctor) = class_obj.get("__constructor__") {
++                        // Call the constructor with `this` bound to the instance.
++                        // (subnet patch) A class without one runs its nearest
++                        // ancestor's, as an implicit constructor would.
++                        let (ctor, owner) = own_or_inherited_constructor(&class_obj);
++                        if let Some(ctor) = ctor {
+                             if let Value::Function(closure) = ctor {
+                                 // Clear receiver source — constructors should not
+                                 // write back to a receiver variable.
+                                 self.last_receiver_source = None;
+-                                self.push_call_frame(closure, &args, Some(instance_val))?;
++                                self.push_call_frame(&closure, &args, Some(instance_val))?;
++                                if let Some(f) = self.frames.last_mut() {
++                                    f.home_class = owner.map(Box::new);
++                                }
+                                 self.last_receiver = None;
+                             } else {
+                                 // No valid constructor, just return the instance
+@@ -2948,25 +2976,24 @@ impl Vm {
+                     .find_map(|f| f.this_value.clone())
+                     .unwrap_or(Value::Undefined);
+ 
+-                // Find the super class constructor from the class that's being constructed.
+-                // We need to look it up from the globals — the class with __super__ key.
+-                // The super class info is stored on the class object.
+-                // We'll look through globals for the class that has __super__.
+-                let mut super_ctor = None;
+-                for val in self.globals.values() {
+-                    if let Value::Object(obj) = val {
+-                        if let Some(Value::Object(super_class)) = obj.get("__super__") {
+-                            if let Some(ctor) = super_class.get("__constructor__") {
+-                                super_ctor = Some(ctor.clone());
+-                                break;
+-                            }
+-                        }
+-                    }
+-                }
++                // (subnet patch) The parent of the class whose constructor is
++                // running (not any class found among the globals), and the
++                // constructor it has or inherits.
++                let parent = self.frames.iter().rev().find_map(|f| f.home_class.as_deref()).and_then(|c| match c {
++                    Value::Object(c) => c.get("__super__").cloned(),
++                    _ => None,
++                });
++                let (super_ctor, owner) = match &parent {
++                    Some(Value::Object(p)) => own_or_inherited_constructor(p),
++                    _ => (None, None),
++                };
+ 
+                 if let Some(Value::Function(closure)) = super_ctor {
+                     self.last_receiver_source = None;
+                     self.push_call_frame(&closure, &args, Some(this_val))?;
++                    if let Some(f) = self.frames.last_mut() {
++                        f.home_class = owner.map(Box::new);
++                    }
+                     self.last_receiver = None;
+                 } else {
+                     // No super constructor found — push undefined
+@@ -3315,3 +3342,18 @@ pub fn eval_ts_with_output(source: &str) -> Result<(Value, String)> {
+         ))),
+     }
+ }
++
++/// (subnet patch) A class's constructor, or its nearest ancestor's, and the
++/// class it belongs to.
++fn own_or_inherited_constructor(class_obj: &IndexMap<Arc<str>, Value>) -> (Option<Value>, Option<Value>) {
++    let mut cur = class_obj.clone();
++    loop {
++        if let Some(c @ Value::Function(_)) = cur.get("__constructor__") {
++            return (Some(c.clone()), Some(Value::Object(cur)));
++        }
++        match cur.get("__super__") {
++            Some(Value::Object(p)) => cur = p.clone(),
++            _ => return (None, None),
++        }
++    }
++}
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 55f8108..5fe07cf 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -74,3 +74,45 @@ fn errors_of_the_vm_are_still_caught_as_text() {
+     assert_eq!(v, Value::String("string".into()));
+ }
+ 
++// ── 0005: instanceof sees parent classes ─────────────────────────────────
++
++#[test]
++fn instanceof_holds_for_every_ancestor() {
++    let v = eval_ts(
++        "class A {} class B extends A { constructor() { super(); } } class C extends B { constructor() { super(); } } \
++         class X {} const c = new C(); [c instanceof C, c instanceof B, c instanceof A, c instanceof X]",
++    )
++    .unwrap();
++    assert_eq!(format!("{v:?}"), "Array([Bool(true), Bool(true), Bool(true), Bool(false)])");
++}
++
++// ── 0005: super() runs the parent of the class being constructed ─────────
++
++#[test]
++fn super_follows_the_class_chain() {
++    let v = eval_ts(
++        "class A { constructor(x) { this.a = x; } } class B extends A { constructor(x) { super(x + 1); this.b = x; } } \
++         class C extends B { constructor(x) { super(x * 10); this.c = x; } } const o = new C(1); [o.a, o.b, o.c]",
++    )
++    .unwrap();
++    assert_eq!(ints(&v), [11, 10, 1]);
++}
++
++#[test]
++fn siblings_each_reach_their_own_parent() {
++    let v = eval_ts(
++        "class P { constructor() { this.p = 1; } } class Q { constructor() { this.q = 2; } } \
++         class X extends P { constructor() { super(); } } class Y extends Q { constructor() { super(); } } \
++         [new X().p, new Y().q, new X().p]",
++    )
++    .unwrap();
++    assert_eq!(ints(&v), [1, 2, 1]);
++}
++
++#[test]
++fn a_class_without_a_constructor_runs_its_parents() {
++    let v = eval_ts("class E { constructor(m) { this.message = m; } } class T extends E {} const t = new T('hi'); [t.message, t instanceof E]").unwrap();
++    assert_eq!(format!("{v:?}"), r#"Array([String("hi"), Bool(true)])"#);
++}
++
++

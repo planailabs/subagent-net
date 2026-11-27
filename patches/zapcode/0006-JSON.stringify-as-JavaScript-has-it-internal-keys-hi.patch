@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 07:22:30 +0100
+Subject: [PATCH 6/7] JSON.stringify as JavaScript has it; internal keys hidden
+
+Strings and keys were written unescaped (a newline gave invalid JSON),
+and undefined or functions inside objects came out as `"k":undefined`.
+Now strings are escaped, objects leave such members out and arrays write
+null. Object.keys/values/entries and JSON leave out the keys the VM keeps
+on instances for itself (__class__, __ancestors__).
+---
+ crates/zapcode-core/src/vm/builtins.rs      | 60 ++++++++++++++++-----
+ crates/zapcode-core/tests/subnet_patches.rs | 17 ++++++
+ 2 files changed, 63 insertions(+), 14 deletions(-)
+
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 208c278..23f9cad 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -245,9 +245,40 @@ fn call_json_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+     }
+ }
+ 
+-fn value_to_json(val: &Value) -> String {
+-    match val {
+-        Value::Undefined => "undefined".to_string(),
++/// (subnet patch) Keys the VM keeps on objects for itself: never listed,
++/// never serialised.
++pub(crate) fn is_internal_key(k: &str) -> bool {
++    matches!(k, "__class__" | "__ancestors__")
++}
++
++/// A JSON string literal, escaped as JSON requires (control characters too).
++fn json_quote(s: &str) -> String {
++    let mut out = String::with_capacity(s.len() + 2);
++    out.push('"');
++    for c in s.chars() {
++        match c {
++            '"' => out.push_str("\\\""),
++            '\\' => out.push_str("\\\\"),
++            '\n' => out.push_str("\\n"),
++            '\r' => out.push_str("\\r"),
++            '\t' => out.push_str("\\t"),
++            '\u{8}' => out.push_str("\\b"),
++            '\u{c}' => out.push_str("\\f"),
++            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
++            c => out.push(c),
++        }
++    }
++    out.push('"');
++    out
++}
++
++/// What `JSON.stringify` gives for a value, as JavaScript has it: `None`
++/// for what it leaves out (undefined, functions), which an object drops and
++/// an array writes as `null`. (subnet patch: escapes strings and keys, and
++/// never writes `undefined` inside a document.)
++fn json_of(val: &Value) -> Option<String> {
++    Some(match val {
++        Value::Undefined | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => return None,
+         Value::Null => "null".to_string(),
+         Value::Bool(b) => b.to_string(),
+         Value::Int(n) => n.to_string(),
+@@ -258,24 +289,24 @@ fn value_to_json(val: &Value) -> String {
+                 n.to_string()
+             }
+         }
+-        Value::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
++        Value::String(s) => json_quote(s),
+         Value::Array(arr) => {
+-            let items: Vec<String> = arr.iter().map(value_to_json).collect();
++            let items: Vec<String> = arr.iter().map(|v| json_of(v).unwrap_or_else(|| "null".to_string())).collect();
+             format!("[{}]", items.join(","))
+         }
+         Value::Object(map) => {
+             let pairs: Vec<String> = map
+                 .iter()
+-                .map(|(k, v)| format!("\"{}\":{}", k, value_to_json(v)))
++                .filter(|(k, _)| !is_internal_key(k))
++                .filter_map(|(k, v)| json_of(v).map(|j| format!("{}:{}", json_quote(k), j)))
+                 .collect();
+             format!("{{{}}}", pairs.join(","))
+         }
+-        Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) => {
+-            "undefined".to_string()
+-        }
+-        // Transient internal marker; never reaches user-visible JSON.
+-        Value::Spread(_) => "undefined".to_string(),
+-    }
++    })
++}
++
++fn value_to_json(val: &Value) -> String {
++    json_of(val).unwrap_or_else(|| "undefined".to_string())
+ }
+ 
+ /// Maximum nesting depth for JSON parsing. Kept equal to the runtime value
+@@ -1005,7 +1036,7 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             let obj = args.first().unwrap_or(&Value::Undefined);
+             match obj {
+                 Value::Object(map) => {
+-                    let keys: Vec<Value> = map.keys().map(|k| Value::String(k.clone())).collect();
++                    let keys: Vec<Value> = map.keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
+                     Ok(Some(Value::Array(keys)))
+                 }
+                 _ => Ok(Some(Value::Array(Vec::new()))),
+@@ -1015,7 +1046,7 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             let obj = args.first().unwrap_or(&Value::Undefined);
+             match obj {
+                 Value::Object(map) => {
+-                    let values: Vec<Value> = map.values().cloned().collect();
++                    let values: Vec<Value> = map.iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
+                     Ok(Some(Value::Array(values)))
+                 }
+                 _ => Ok(Some(Value::Array(Vec::new()))),
+@@ -1027,6 +1058,7 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+                 Value::Object(map) => {
+                     let entries: Vec<Value> = map
+                         .iter()
++                        .filter(|(k, _)| !is_internal_key(k))
+                         .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
+                         .collect();
+                     Ok(Some(Value::Array(entries)))
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 5fe07cf..4e149ac 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -116,3 +116,20 @@ fn a_class_without_a_constructor_runs_its_parents() {
+ }
+ 
+ 
++// ── 0006: JSON.stringify as JavaScript has it; internal keys hidden ──────
++
++#[test]
++fn stringify_escapes_and_leaves_out_what_json_has_no_value_for() {
++    let v = eval_ts(r#"JSON.stringify({ "a\"b": "line\none\ttab\u0001", f: () => 1, u: undefined, xs: [undefined, 1] })"#).unwrap();
++    assert_eq!(v, Value::String(r#"{"a\"b":"line\none\ttab\u0001","xs":[null,1]}"#.into()));
++    // It parses back.
++    let v = eval_ts(r#"JSON.parse(JSON.stringify({ s: "a\nb" })).s"#).unwrap();
++    assert_eq!(v, Value::String("a\nb".into()));
++}
++
++#[test]
++fn instances_list_and_serialise_only_their_own_fields() {
++    let v = eval_ts("class E { constructor(m) { this.message = m; } } class D extends E { constructor(m) { super(m); } } const d = new D('x'); [Object.keys(d).join(','), JSON.stringify(d)]").unwrap();
++    assert_eq!(format!("{v:?}"), r#"Array([String("message"), String("{\"message\":\"x\"}")])"#);
++}
++

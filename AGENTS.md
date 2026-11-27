@@ -13,6 +13,7 @@ Distributed network of resumable LLM agents, written in Rust (web UI: Vue + Parc
 ## Rules
 
 - `core`, `cluster` and `switchboard` stay free of I/O. `Agent::apply` must remain pure and deterministic.
+- `vendor/zapcode-core` is generated: upstream zapcode plus `patches/zapcode/*.patch`. Change it only by a patch (`scripts/zapcode edit`, commit, `scripts/zapcode export`); `scripts/zapcode check` verifies the tree matches.
 - Change the schema only through `sqlx migrate`, in both `crates/subnet/migrations/postgres` and `crates/subnet/migrations/sqlite` (a test checks they match).
 - Every operation is defined once in the ops registry; don't hand-write MCP tools, REST handlers or CLI commands for it.
 - Toolchain comes from the nix devshell (`nix develop`, or direnv): rust-overlay stable, Postgres, sqlx-cli, node.

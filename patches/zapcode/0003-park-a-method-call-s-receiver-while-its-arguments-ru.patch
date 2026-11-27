@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 07:22:30 +0100
+Subject: [PATCH 3/7] park a method call's receiver while its arguments run
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The receiver of `o.m(…)` lived in one VM field until the call, so an argument
+that resolved a method itself (`s.push(t.f())`, `out.push(tools.x.y(…))`)
+overwrote it, and the call went to the wrong object or failed. The compiler
+now parks it (SaveReceiver) after the callee and takes it back
+(RestoreReceiver) before Call; the parked receivers are part of a snapshot
+and unwind with a caught throw.
+---
+ .../zapcode-core/src/compiler/instruction.rs  |  5 ++
+ crates/zapcode-core/src/compiler/mod.rs       |  9 ++++
+ crates/zapcode-core/src/snapshot.rs           |  5 ++
+ crates/zapcode-core/src/vm/mod.rs             | 21 ++++++++
+ crates/zapcode-core/tests/subnet_patches.rs   | 54 +++++++++++++++++++
+ 5 files changed, 94 insertions(+)
+ create mode 100644 crates/zapcode-core/tests/subnet_patches.rs
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index e55e087..fffb96c 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -58,6 +58,11 @@ pub enum Instruction {
+     // Functions
+     CreateClosure(usize),
+     Call(usize),
++    /// (subnet patch) Park the receiver a member callee just resolved, so
++    /// the call's arguments may access properties (and suspend) freely.
++    SaveReceiver,
++    /// (subnet patch) Take the parked receiver back right before `Call`.
++    RestoreReceiver,
+     Return,
+     CallExternal(String, usize),
+     /// Call a global builtin function by name (e.g. parseInt, isNaN, Number).
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index d2bec55..2183dfd 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -1020,9 +1020,18 @@ impl Compiler {
+                     }
+                 }
+                 self.compile_expr(callee)?;
++                // A method call: its receiver waits on a stack of its own while
++                // the arguments run (they may resolve methods themselves).
++                let method = matches!(callee.as_ref(), Expr::Member { .. } | Expr::ComputedMember { .. });
++                if method {
++                    self.emit(Instruction::SaveReceiver);
++                }
+                 for arg in args {
+                     self.compile_expr(arg)?;
+                 }
++                if method {
++                    self.emit(Instruction::RestoreReceiver);
++                }
+                 self.emit(Instruction::Call(args.len()));
+             }
+             Expr::New { callee, args } => {
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index 395b260..55e9f89 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -28,6 +28,9 @@ struct VmSnapshot {
+     last_receiver: Option<Value>,
+     #[serde(default)]
+     last_receiver_source: Option<ReceiverSource>,
++    /// (subnet patch) Receivers of method calls whose arguments are running.
++    #[serde(default)]
++    receivers: Vec<(Option<Value>, Option<ReceiverSource>)>,
+ }
+ 
+ /// A snapshot of VM state at a suspension point.
+@@ -61,6 +64,7 @@ impl ZapcodeSnapshot {
+             external_functions: vm.external_functions.iter().cloned().collect(),
+             last_receiver: vm.last_receiver.clone(),
+             last_receiver_source: vm.last_receiver_source.clone(),
++            receivers: vm.receivers.clone(),
+         };
+ 
+         let data = postcard::to_allocvec(&snapshot)
+@@ -114,6 +118,7 @@ impl ZapcodeSnapshot {
+         );
+         vm.last_receiver = vm_snap.last_receiver;
+         vm.last_receiver_source = vm_snap.last_receiver_source;
++        vm.receivers = vm_snap.receivers;
+ 
+         // Push the return value onto the stack — this is the result the
+         // `CallExternal` instruction was waiting for.
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index ca5fe2c..7fa3143 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -121,6 +121,8 @@ pub struct Vm {
+     /// Unlike ordinary calls, each of these consumes real native stack.
+     native_call_depth: usize,
+     generator_try_handlers: HashMap<u64, Vec<SuspendedTryHandler>>,
++    /// (subnet patch) Receivers of method calls whose arguments are running.
++    pub(crate) receivers: Vec<(Option<Value>, Option<ReceiverSource>)>,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -128,6 +130,9 @@ pub(crate) struct TryInfo {
+     pub(crate) catch_ip: usize,
+     pub(crate) frame_depth: usize,
+     pub(crate) stack_depth: usize,
++    /// (subnet patch) Receivers parked when the try began.
++    #[serde(default)]
++    pub(crate) receivers_depth: usize,
+ }
+ 
+ struct SuspendedTryHandler {
+@@ -164,6 +169,7 @@ impl Vm {
+             next_generator_id: 0,
+             native_call_depth: 0,
+             generator_try_handlers: HashMap::new(),
++            receivers: Vec::new(),
+         }
+     }
+ 
+@@ -212,6 +218,7 @@ impl Vm {
+             next_generator_id: 0,
+             native_call_depth: 0,
+             generator_try_handlers: HashMap::new(),
++            receivers: Vec::new(),
+         }
+     }
+ 
+@@ -328,6 +335,7 @@ impl Vm {
+                 }
+             }
+             roots.extend(self.last_receiver.iter());
++            roots.extend(self.receivers.iter().filter_map(|(r, _)| r.as_ref()));
+             // A huge live set makes the walk itself long; honour the
+             // wall-clock limit inside it.
+             match crate::value::retained_size(roots, &|| {
+@@ -521,6 +529,7 @@ impl Vm {
+             };
+             callback_frame_index < try_info.frame_depth
+         });
++        self.receivers.truncate(try_info.receivers_depth);
+         while self.frames.len() > try_info.frame_depth {
+             self.pop_call_frame();
+         }
+@@ -1387,6 +1396,7 @@ impl Vm {
+                             catch_ip: handler.catch_ip,
+                             frame_depth,
+                             stack_depth: stack_base + handler.stack_offset,
++                            receivers_depth: self.receivers.len(),
+                         }));
+                 }
+                 self.run_generator_until_yield_or_return(gen_obj)
+@@ -2600,6 +2610,7 @@ impl Vm {
+                     catch_ip,
+                     frame_depth: self.frames.len(),
+                     stack_depth: self.stack.len(),
++                    receivers_depth: self.receivers.len(),
+                 });
+             }
+             Instruction::Throw => {
+@@ -2611,6 +2622,16 @@ impl Vm {
+                 self.try_stack.pop();
+             }
+ 
++            Instruction::SaveReceiver => {
++                let r = (self.last_receiver.take(), self.last_receiver_source.take());
++                self.receivers.push(r);
++            }
++            Instruction::RestoreReceiver => {
++                let (r, source) = self.receivers.pop().ok_or_else(|| ZapcodeError::RuntimeError("no parked receiver".to_string()))?;
++                self.last_receiver = r;
++                self.last_receiver_source = source;
++            }
++
+             // Typeof
+             Instruction::TypeOf => {
+                 let val = self.pop()?;
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+new file mode 100644
+index 0000000..d5fec5e
+--- /dev/null
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -0,0 +1,54 @@
++//! Regression tests for subagent-net's patches (patches/zapcode/ in subagent-net).
++
++use zapcode_core::vm::eval_ts;
++use zapcode_core::{ResourceLimits, Value, VmState, ZapcodeRun, ZapcodeSnapshot};
++
++/// Runs `code` with one external, `ext(x)`, answering `x * 10`, and every
++/// suspension going through bytes (as across processes).
++fn run_ext(code: &str) -> (Value, usize) {
++    let runner = ZapcodeRun::new(code.to_string(), vec![], vec!["ext".into()], ResourceLimits::default()).unwrap();
++    let mut state = runner.start(vec![]).unwrap();
++    let mut calls = 0;
++    loop {
++        match state {
++            VmState::Complete(v) => return (v, calls),
++            VmState::Suspended { args, snapshot, .. } => {
++                calls += 1;
++                let snapshot = ZapcodeSnapshot::load(&snapshot.dump().unwrap()).unwrap();
++                let answer = match &args[0] {
++                    Value::Int(n) => Value::Int(n * 10),
++                    other => other.clone(),
++                };
++                state = snapshot.resume(answer).unwrap();
++            }
++        }
++    }
++}
++
++fn ints(v: &Value) -> Vec<i64> {
++    match v {
++        Value::Array(a) => a.iter().map(|x| if let Value::Int(n) = x { *n } else { panic!("{x:?}") }).collect(),
++        other => panic!("not an array: {other:?}"),
++    }
++}
++
++// ── 0003: a method's receiver survives its arguments ─────────────────────
++
++#[test]
++fn receiver_survives_property_access_in_arguments() {
++    let v = eval_ts("const s = []; const o = { a: 1 }; function f() { return o.a; } s.push(f()); s.push(o.a); s").unwrap();
++    assert_eq!(ints(&v), [1, 1]);
++}
++
++#[test]
++fn receiver_survives_a_suspension_in_its_arguments() {
++    let (v, calls) = run_ext("const t = { x: { f: (n) => ext(n) } }; const s = []; for (const i of [1, 2, 3]) { s.push(t.x.f(i)); } s");
++    assert_eq!((ints(&v), calls), (vec![10, 20, 30], 3));
++}
++
++#[test]
++fn receivers_unwind_with_a_caught_throw() {
++    let v = eval_ts("const s = []; function bad() { throw 'x'; } try { s.push(bad()); } catch (e) {} s.push(2); s").unwrap();
++    assert_eq!(ints(&v), [2]);
++}
++

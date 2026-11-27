@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# vendor/zapcode-core is upstream zapcode at $REV with patches/zapcode/*.patch
+# applied. The patches are the source; the tree is generated from them.
+#
+#   scripts/zapcode check    the tree matches upstream + patches (exit 1 if not)
+#   scripts/zapcode apply    regenerate the tree from upstream + patches
+#   scripts/zapcode edit     a clone at target/zapcode-src with each patch as a
+#                            commit: change things there and commit
+#   scripts/zapcode export   the clone's commits become patches/zapcode/ again,
+#                            and the tree is regenerated from them
+set -euo pipefail
+
+UPSTREAM=https://github.com/TheUncharted/zapcode
+REV=d32a4445ad150ddd7e67ba35fe06c5f2188f6f9a # develop, 2026-08-29
+CRATE=crates/zapcode-core
+
+root=$(git rev-parse --show-toplevel)
+patches=$root/patches/zapcode
+tree=$root/vendor/zapcode-core
+work=$root/target/zapcode-src
+
+# Upstream at $REV with the patches applied as commits, in $1.
+patched() {
+	rm -rf "$1"
+	git clone -q "$UPSTREAM" "$1"
+	git -C "$1" checkout -q -b subnet "$REV"
+	git -C "$1" -c user.name=subnet -c user.email=subnet@localhost am -q --whitespace=nowarn "$patches"/*.patch
+}
+
+case "${1:-}" in
+check)
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	patched "$tmp/z"
+	diff -r "$tmp/z/$CRATE" "$tree"
+	echo "vendor/zapcode-core is upstream $REV + patches/zapcode"
+	;;
+apply)
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	patched "$tmp/z"
+	rm -rf "$tree"
+	cp -r "$tmp/z/$CRATE" "$tree"
+	;;
+edit)
+	patched "$work"
+	echo "edit and commit in $work, then: scripts/zapcode export"
+	;;
+export)
+	[ -d "$work" ] || { echo "no $work: run scripts/zapcode edit first" >&2; exit 1; }
+	rm -f "$patches"/*.patch
+	git -C "$work" format-patch -q --zero-commit --no-signature -o "$patches" "$REV"..HEAD
+	"$0" apply
+	;;
+*)
+	sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+	;;
+esac

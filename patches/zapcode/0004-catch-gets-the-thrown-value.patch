@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 07:22:30 +0100
+Subject: [PATCH 4/7] catch gets the thrown value
+
+`throw x` became a RuntimeError holding `x` as text, so `catch (e)` got a
+string: `e instanceof ToolError` and `e.message` never worked. A thrown
+value is now carried as it is (ZapcodeError::Thrown); errors of the VM
+itself are still caught as their text. Uncaught, an object reads as its
+`name: message`.
+---
+ crates/zapcode-core/src/error.rs            | 20 +++++++++++++++++++
+ crates/zapcode-core/src/vm/mod.rs           | 11 ++++++++---
+ crates/zapcode-core/tests/subnet_patches.rs | 22 +++++++++++++++++++++
+ 3 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/crates/zapcode-core/src/error.rs b/crates/zapcode-core/src/error.rs
+index edd0e00..1b97927 100644
+--- a/crates/zapcode-core/src/error.rs
++++ b/crates/zapcode-core/src/error.rs
+@@ -46,6 +46,26 @@ pub enum ZapcodeError {
+ 
+     #[error("sandbox violation: {0}")]
+     SandboxViolation(String),
++
++    /// (subnet patch) A value the guest threw: `catch` gets it as it was
++    /// thrown (an object stays an object), not as its text.
++    #[error("runtime error: {}", thrown_text(.0))]
++    Thrown(crate::value::Value),
++}
++
++/// A thrown value as text: an object's `message` (after its `name`, if it
++/// has one), anything else as JavaScript would print it.
++fn thrown_text(v: &crate::value::Value) -> String {
++    use crate::value::Value;
++    if let Value::Object(o) = v {
++        if let Some(Value::String(m)) = o.get("message") {
++            return match o.get("name") {
++                Some(Value::String(n)) if !n.is_empty() => format!("{n}: {m}"),
++                _ => m.to_string(),
++            };
++        }
++    }
++    v.to_js_string()
+ }
+ 
+ pub type Result<T> = std::result::Result<T, ZapcodeError>;
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 7fa3143..a0fbdbc 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -534,7 +534,13 @@ impl Vm {
+             self.pop_call_frame();
+         }
+         self.stack.truncate(try_info.stack_depth);
+-        self.push(Value::String(Arc::from(err.to_string())))?;
++        // What `catch` binds: the thrown value itself, or the VM's own error
++        // as its text (as before).
++        let caught = match err {
++            ZapcodeError::Thrown(v) => v.clone(),
++            e => Value::String(Arc::from(e.to_string())),
++        };
++        self.push(caught)?;
+         let frame = self
+             .frames
+             .last_mut()
+@@ -2615,8 +2621,7 @@ impl Vm {
+             }
+             Instruction::Throw => {
+                 let val = self.pop()?;
+-                let msg = val.to_js_string();
+-                return Err(ZapcodeError::RuntimeError(msg));
++                return Err(ZapcodeError::Thrown(val));
+             }
+             Instruction::EndTry => {
+                 self.try_stack.pop();
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index d5fec5e..55f8108 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -52,3 +52,25 @@ fn receivers_unwind_with_a_caught_throw() {
+     assert_eq!(ints(&v), [2]);
+ }
+ 
++// ── 0004: catch gets the thrown value ────────────────────────────────────
++
++#[test]
++fn catch_gets_the_thrown_object() {
++    let v = eval_ts("let r; try { throw { code: 7 }; } catch (e) { r = e.code; } r").unwrap();
++    assert_eq!(v, Value::Int(7));
++    let v = eval_ts("let r; try { throw 'plain'; } catch (e) { r = e; } r").unwrap();
++    assert_eq!(v, Value::String("plain".into()));
++}
++
++#[test]
++fn an_uncaught_object_reads_as_its_message() {
++    let e = eval_ts("class ToolError { constructor(m) { this.name = 'ToolError'; this.message = m; } } throw new ToolError('boom')").unwrap_err().to_string();
++    assert_eq!(e, "runtime error: ToolError: boom");
++}
++
++#[test]
++fn errors_of_the_vm_are_still_caught_as_text() {
++    let v = eval_ts("let r; try { null.x; } catch (e) { r = typeof e; } r").unwrap();
++    assert_eq!(v, Value::String("string".into()));
++}
++

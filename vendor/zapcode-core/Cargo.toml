@@ -1,0 +1,21 @@
+[package]
+name = "zapcode-core"
+version = "1.5.3" # x-release-please-version
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/TheUncharted/zapcode"
+description = "A minimal, secure TypeScript subset interpreter — parse, compile, execute, snapshot"
+homepage = "https://github.com/TheUncharted/zapcode"
+keywords = ["typescript", "interpreter", "sandbox", "ai", "mcp"]
+categories = ["compilers", "wasm"]
+
+[dependencies]
+oxc_parser = "0.117.0"
+oxc_ast = "0.117.0"
+oxc_allocator = "0.117.0"
+oxc_span = "0.117.0"
+oxc_syntax = "0.117.0"
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+postcard = { version = "1.1.3", features = ["alloc"] }
+indexmap = { version = "2.13.0", features = ["serde"] }
+thiserror = "2.0.18"
