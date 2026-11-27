@@ -144,7 +144,7 @@ String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`
 
 Not there: `var`, `import`/`require`, `eval`, `Date` (use `now()`, unix ms; `Math.random()` is \
 `random()`, logged), timers (use `sleep`), `Set`, `Map`, `Symbol`, `WeakMap`, `Object.fromEntries`, \
-`Promise.race`, decorators, spread in a call's arguments (`f(...xs)`: use `f.apply` or a loop), nested \
+`Promise.race`, decorators, spread in a call's arguments (`f(...xs)`: pass the array, or loop), nested \
 object patterns (`{ a: { b } }`), and **regular expressions**: a regex literal is an error. Use
 
 - `re.test(pattern, text, flags?)` → boolean

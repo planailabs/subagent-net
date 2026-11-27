@@ -1,0 +1,58 @@
+{
+  "engine": "zapcode-2b5ecf49d3a9",
+  "source": "class Error { constructor(message) { this.name = \"Error\"; this.message = message; } }\nclass TypeError extends Error { constructor(message) { super(message); this.name = \"TypeError\"; } }\nclass ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } }\nclass Denied extends Error { constructor(message, by) { super(message); this.name = \"Denied\"; this.by = by; } }\nfunction __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\nfunction __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\nconst __logs = [];\nfunction __line(xs) { return xs.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \"); }\nconst console = { log: (...xs) => { __logs.push(__line(xs)); }, info: (...xs) => { __logs.push(__line(xs)); }, warn: (...xs) => { __logs.push(__line(xs)); }, error: (...xs) => { __logs.push(__line(xs)); } };\nconst tools = {\n  gitlab: { list_merge_requests: (args) => __c(\"gitlab.list_merge_requests\", args) },\n  web: { search: (args) => __c(\"web.search\", args), fetch: (args) => __c(\"web.fetch\", args) },\n  shell: { run: (args) => __c(\"shell.run\", args) },\n  parallel: (calls) => JSON.parse(__call(\"__parallel\", JSON.stringify(calls))).map((r) => __u(r)),\n};\nconst agent = { spawn: (type, prompt) => JSON.parse(__c(\"spawn_agent\", { type: type, prompt: prompt })), send: (to, content) => JSON.parse(__c(\"send_message\", { to: to, content: content })), wait: (ids) => JSON.parse(__c(\"wait_for\", { ids: ids })), list: () => JSON.parse(__c(\"list_agents\", {})), types: () => JSON.parse(__c(\"list_types\", {})) };\nconst mailbox = { take: (name, max) => JSON.parse(__c(\"mailbox_take\", { name: name, max: max })), peek: (name, max) => JSON.parse(__c(\"mailbox_peek\", { name: name, max: max })) };\nconst blob = { get: (ref) => JSON.parse(__c(\"blob_get\", { ref: ref })) };\nconst client = {  };\nfunction now() { return Number(__c(\"__now\", {})); }\nfunction random() { return Number(__c(\"__random\", {})); }\nMath.random = () => random();\nfunction sleep(d) { __c(\"__sleep\", { d: d }); }\nfunction __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\nconst re = {\n  test: (pattern, text, flags) => __re(\"test\", pattern, text, null, flags),\n  match: (pattern, text, flags) => __re(\"match\", pattern, text, null, flags),\n  matchAll: (pattern, text, flags) => __re(\"matchAll\", pattern, text, null, flags),\n  replace: (pattern, text, replacement, flags) => __re(\"replace\", pattern, text, replacement, flags),\n  split: (pattern, text, flags) => __re(\"split\", pattern, text, null, flags),\n};\n\nasync function __main() {\n\n            let cursor = null; const open = [];\n            do {\n              const page = JSON.parse(await tools.gitlab.list_merge_requests({ state: \"opened\", cursor }));\n              for (const mr of page.items) if (mr.labels.includes(\"review\")) open.push(mr);\n              cursor = page.next;\n            } while (cursor && open.length < 5);\n            return open.map((mr) => `!${mr.iid} ${mr.title}`).join(\"\\n\");\n        \n}\nconst __out = await __main();\nJSON.stringify({ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") })\n",
+  "journal": [
+    {
+      "calls": [
+        {
+          "name": "gitlab.list_merge_requests",
+          "input": {
+            "state": "opened",
+            "cursor": null
+          }
+        }
+      ],
+      "results": [
+        {
+          "content": "{\"items\":[{\"iid\":0,\"title\":\"mr 0\",\"labels\":[\"review\"]},{\"iid\":1,\"title\":\"mr 1\",\"labels\":[]},{\"iid\":2,\"title\":\"mr 2\",\"labels\":[\"review\"]}],\"next\":1}"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "gitlab.list_merge_requests",
+          "input": {
+            "state": "opened",
+            "cursor": 1
+          }
+        }
+      ],
+      "results": [
+        {
+          "content": "{\"items\":[{\"iid\":3,\"title\":\"mr 3\",\"labels\":[\"review\"]},{\"iid\":4,\"title\":\"mr 4\",\"labels\":[]},{\"iid\":5,\"title\":\"mr 5\",\"labels\":[\"review\"]}],\"next\":2}"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "gitlab.list_merge_requests",
+          "input": {
+            "state": "opened",
+            "cursor": 2
+          }
+        }
+      ],
+      "results": [
+        {
+          "content": "{\"items\":[{\"iid\":6,\"title\":\"mr 6\",\"labels\":[\"review\"]},{\"iid\":7,\"title\":\"mr 7\",\"labels\":[]},{\"iid\":8,\"title\":\"mr 8\",\"labels\":[\"review\"]}],\"next\":3}"
+        }
+      ]
+    }
+  ],
+  "end": {
+    "value": "!0 mr 0\n!2 mr 2\n!3 mr 3\n!5 mr 5\n!6 mr 6\n!8 mr 8",
+    "console": ""
+  }
+}

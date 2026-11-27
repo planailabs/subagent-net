@@ -1,0 +1,88 @@
+{
+  "engine": "zapcode-2b5ecf49d3a9",
+  "source": "class Error { constructor(message) { this.name = \"Error\"; this.message = message; } }\nclass TypeError extends Error { constructor(message) { super(message); this.name = \"TypeError\"; } }\nclass ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } }\nclass Denied extends Error { constructor(message, by) { super(message); this.name = \"Denied\"; this.by = by; } }\nfunction __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\nfunction __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\nconst __logs = [];\nfunction __line(xs) { return xs.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \"); }\nconst console = { log: (...xs) => { __logs.push(__line(xs)); }, info: (...xs) => { __logs.push(__line(xs)); }, warn: (...xs) => { __logs.push(__line(xs)); }, error: (...xs) => { __logs.push(__line(xs)); } };\nconst tools = {\n  gitlab: { list_merge_requests: (args) => __c(\"gitlab.list_merge_requests\", args) },\n  web: { search: (args) => __c(\"web.search\", args), fetch: (args) => __c(\"web.fetch\", args) },\n  shell: { run: (args) => __c(\"shell.run\", args) },\n  parallel: (calls) => JSON.parse(__call(\"__parallel\", JSON.stringify(calls))).map((r) => __u(r)),\n};\nconst agent = { spawn: (type, prompt) => JSON.parse(__c(\"spawn_agent\", { type: type, prompt: prompt })), send: (to, content) => JSON.parse(__c(\"send_message\", { to: to, content: content })), wait: (ids) => JSON.parse(__c(\"wait_for\", { ids: ids })), list: () => JSON.parse(__c(\"list_agents\", {})), types: () => JSON.parse(__c(\"list_types\", {})) };\nconst mailbox = { take: (name, max) => JSON.parse(__c(\"mailbox_take\", { name: name, max: max })), peek: (name, max) => JSON.parse(__c(\"mailbox_peek\", { name: name, max: max })) };\nconst blob = { get: (ref) => JSON.parse(__c(\"blob_get\", { ref: ref })) };\nconst client = {  };\nfunction now() { return Number(__c(\"__now\", {})); }\nfunction random() { return Number(__c(\"__random\", {})); }\nMath.random = () => random();\nfunction sleep(d) { __c(\"__sleep\", { d: d }); }\nfunction __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\nconst re = {\n  test: (pattern, text, flags) => __re(\"test\", pattern, text, null, flags),\n  match: (pattern, text, flags) => __re(\"match\", pattern, text, null, flags),\n  matchAll: (pattern, text, flags) => __re(\"matchAll\", pattern, text, null, flags),\n  replace: (pattern, text, replacement, flags) => __re(\"replace\", pattern, text, replacement, flags),\n  split: (pattern, text, flags) => __re(\"split\", pattern, text, null, flags),\n};\n\nasync function __main() {\n\n            const t0 = now();\n            await sleep(\"10m\");\n            const r = Math.random();\n            const kids = [(await agent.spawn(\"helper\", \"a\")).id];\n            const reports = await agent.wait(kids);\n            return { waited: now() - t0 >= 0, r, reports: Object.keys(reports).length };\n        \n}\nconst __out = await __main();\nJSON.stringify({ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") })\n",
+  "journal": [
+    {
+      "calls": [
+        {
+          "name": "__now",
+          "input": {}
+        }
+      ],
+      "results": [
+        {
+          "content": "1700000000000"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "__sleep",
+          "input": {
+            "d": "10m"
+          }
+        }
+      ],
+      "results": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "spawn_agent",
+          "input": {
+            "type": "helper",
+            "prompt": "a"
+          }
+        }
+      ],
+      "results": [
+        {
+          "content": "{\"id\":\"agent-1\"}"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "wait_for",
+          "input": {
+            "ids": [
+              "agent-1"
+            ]
+          }
+        }
+      ],
+      "results": [
+        {
+          "content": "{\"agent-1\":[{\"status\":\"idle\",\"content\":\"ok\"}]}"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "__now",
+          "input": {}
+        }
+      ],
+      "results": [
+        {
+          "content": "1700000004000"
+        }
+      ]
+    }
+  ],
+  "end": {
+    "value": {
+      "waited": true,
+      "r": 0.5,
+      "reports": 1
+    },
+    "console": ""
+  }
+}

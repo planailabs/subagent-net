@@ -534,7 +534,7 @@ The journal is the source of truth; the interpreter's state is a cache in the no
   - at every call it checks that the call's `(name, input)` is what the journal has;
   - at the end of the journal it goes on live; on another engine than the run's, it logs `ScriptReplayed` first.
 - **Divergence fails loudly.** A call that doesn't match means the engine (or the code) behaves differently. `scripting.run`'s result is then the error "the run changed at call n (was X, now Y)", and the model can run the script again. A script agent fails with that error, and can be resumed once it's fixed. Nothing is papered over.
-- **Upgrading zapcode:** a test replays recorded journals on the new revision and must match. Changing the patches or the base revision is gated on it.
+- **Upgrading zapcode:** recorded runs (`crates/script/tests/journals/`: each one's whole program, journal and end) must replay to the same end on the new engine (`crates/script/tests/corpus.rs`). Changing the patches or the base revision is gated on it.
 
 ### Script agent types
 
