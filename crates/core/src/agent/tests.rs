@@ -43,7 +43,7 @@ impl H {
         self.ev(Event::LlmDone)
     }
     fn result(&mut self, id: &str, s: &str) -> Vec<Effect> {
-        self.ev(Event::ToolResult { call_id: id.into(), content: s.into(), is_error: false })
+        self.ev(Event::ToolResult { call_id: id.into(), content: s.into(), is_error: false, usage: None })
     }
     fn pause(&mut self, mode: PauseMode) -> Vec<Effect> {
         self.ev(Event::PauseRequested { mode })
@@ -799,7 +799,7 @@ fn events_roundtrip_through_json() {
         Event::Inbox { from: Addr::Client("c".into()), content: "x".into(), reply: true },
         Event::LlmDelta { delta: Delta { content: Some("a".into()), ..Default::default() } },
         Event::LlmDone,
-        Event::ToolResult { call_id: "c".into(), content: "r".into(), is_error: true },
+        Event::ToolResult { call_id: "c".into(), content: "r".into(), is_error: true, usage: None },
         Event::ChildReport { id: kid(1), status: Status::Failed, content: "e".into() },
         Event::PauseRequested { mode: PauseMode::Quick },
         Event::Cancelled,
@@ -1580,3 +1580,202 @@ fn an_answer_of_nothing_isnt_kept_as_a_message() {
     h.crash();
 }
 
+
+// ── scripts (scripting.run) ──────────────────────────────────────────────
+
+fn scripting_spec() -> Spec {
+    let mut s = spec();
+    let t = |n: &str| ToolDef { name: n.into(), description: format!("{n}."), parameters: json!({"type": "object"}) };
+    s.tools = vec![t("web.search"), t("web.fetch"), t("shell.run"), t("ask")];
+    s.tools.extend(crate::scripting::tools());
+    s.tools.extend(crate::tools::builtin_tools());
+    s.lazy = vec!["web.fetch".into()];
+    s.client_tools = vec!["ask".into()];
+    s.scripting = Some(crate::scripting::Limits { max_calls: 3, ..Default::default() });
+    s
+}
+
+impl H {
+    /// The model calls scripting.run (call `c1`) and the node starts it.
+    fn start_run(&mut self) {
+        self.user("go");
+        self.call(0, "c1", "scripting.run", r#"{"code":"…"}"#);
+        let fx = self.done();
+        assert_eq!(tool_effect(&fx).function.name, "scripting.run");
+        assert!(self.ev(Event::ScriptStarted { call_id: "c1".into(), code: "blob:aa".into(), engine: "z1".into() }).is_empty());
+    }
+    fn script(&mut self, n: usize, calls: &[(&str, Value)]) -> Vec<Effect> {
+        let calls = calls.iter().map(|(name, input)| ScriptCallItem { name: name.to_string(), input: input.clone() }).collect();
+        self.ev(Event::ScriptCall { call_id: "c1".into(), n, calls })
+    }
+    fn journal(&self) -> Vec<Suspension> {
+        self.a.script_run("c1").expect("a run").2.to_vec()
+    }
+}
+
+fn resume_effect(fx: &[Effect]) -> bool {
+    fx.contains(&Effect::ResumeScript { call_id: "c1".into() })
+}
+
+#[test]
+fn a_script_runs_its_calls_as_calls_of_the_step_and_ends_as_the_tool_result() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    assert!(h.a.inflight(), "its interpreter runs");
+    let fx = h.script(0, &[("web.search", json!({"q": "x"}))]);
+    let call = tool_effect(&fx);
+    assert_eq!((call.id.as_str(), call.function.name.as_str(), call.function.arguments.as_str()), ("c1/0", "web.search", r#"{"q":"x"}"#));
+    // Its answer goes back to the run, not to the transcript.
+    let fx = h.result("c1/0", "hits");
+    assert!(resume_effect(&fx), "{fx:?}");
+    // Several at once; a lazy tool needs no loading in a script.
+    let fx = h.script(1, &[("web.fetch", json!({"url": "a"})), ("web.fetch", json!({"url": "b"}))]);
+    let ids: Vec<String> = fx.iter().filter_map(|e| if let Effect::CallTool { call, .. } = e { Some(call.id.clone()) } else { None }).collect();
+    assert_eq!(ids, ["c1/1.0", "c1/1.1"]);
+    assert!(h.result("c1/1.1", "B").is_empty(), "the run waits for both");
+    assert!(resume_effect(&h.result("c1/1.0", "A")));
+    let j = h.journal();
+    assert_eq!(j.len(), 2);
+    assert_eq!(j[1].results.iter().map(|r| r.as_ref().unwrap().content.as_str()).collect::<Vec<_>>(), ["A", "B"], "in the order the script made them");
+    // The run's end is the call's result; the model goes on.
+    assert_eq!(h.result("c1", r#"{"value":2,"console":""}"#), vec![Effect::CallLlm]);
+    let tool_msgs: Vec<_> = h.a.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.tool_call_id.clone().unwrap()).collect();
+    assert_eq!(tool_msgs, ["c1"]);
+    h.crash();
+}
+
+#[test]
+fn hooks_and_approvals_judge_a_scripts_calls_but_not_its_clock() {
+    let mut s = scripting_spec();
+    s.hooks = vec![hook("guard", HookPoint::PreTool, &["*"])];
+    s.approve = vec!["shell.run".into()];
+    let mut h = H::new(s);
+    h.user("go");
+    h.call(0, "c1", "scripting.run", r#"{"code":"…"}"#);
+    let fx = h.done();
+    let id = match &fx[..] {
+        [Effect::RunHook { id, .. }] => id.clone(),
+        other => panic!("scripting.run is judged too: {other:?}"),
+    };
+    let fx = h.ev(Event::HookDone { id, outcome: crate::hooks::Outcome::allow() });
+    assert_eq!(tool_effect(&fx).function.name, "scripting.run");
+    h.ev(Event::ScriptStarted { call_id: "c1".into(), code: "blob:aa".into(), engine: "z1".into() });
+    // The clock isn't asked about.
+    let fx = h.script(0, &[("__now", json!({}))]);
+    assert_eq!(tool_effect(&fx).function.name, "__now");
+    assert!(resume_effect(&h.result("c1/0", "1700000000000")));
+    // A tool is: its hook, then its approval.
+    let fx = h.script(1, &[("shell.run", json!({"cmd": "ls"}))]);
+    let Effect::RunHook { id, input, .. } = &fx[0] else { panic!("{fx:?}") };
+    assert_eq!(input["call_id"], "c1/1");
+    let fx = h.ev(Event::HookDone { id: id.clone(), outcome: crate::hooks::Outcome::allow() });
+    assert!(matches!(&fx[..], [Effect::RequestApproval { call, .. }] if call.id == "c1/1"), "{fx:?}");
+    assert_eq!(h.a.awaiting_approval()[0].id, "c1/1");
+    // Denied: the run hears it as a refusal.
+    let fx = h.ev(Event::Approval { call_id: "c1/1".into(), approved: false, reason: Some("no".into()) });
+    assert!(resume_effect(&fx));
+    let r = h.journal()[1].results[0].clone().unwrap();
+    assert_eq!(crate::scripting::host_answer(&r.content, r.is_error, "shell.run")["kind"], "denied");
+    h.crash();
+}
+
+#[test]
+fn a_client_tool_called_by_a_script_waits_for_its_answer() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    let fx = h.script(0, &[("ask", json!({"question": "sure?"}))]);
+    assert!(matches!(&fx[..], [Effect::AskClient { call }] if call.id == "c1/0"), "{fx:?}");
+    assert!(h.a.awaits_client("c1/0"));
+    assert!(!h.a.inflight(), "nothing runs while it waits");
+    assert!(resume_effect(&h.result("c1/0", "yes")));
+}
+
+#[test]
+fn a_run_goes_on_after_a_crash_from_its_journal() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    // Crash while its interpreter computes: resumed from the (empty) journal.
+    assert!(resume_effect(&h.crash()));
+    h.script(0, &[("web.search", json!({}))]);
+    // Crash while its call runs: the call is retried (or aborted) as any.
+    let fx = h.crash();
+    assert!(matches!(&fx[..], [Effect::CallTool { call, retry: true }] if call.id == "c1/0"), "{fx:?}");
+    assert!(resume_effect(&h.result("c1/0", "hits")));
+    // Crash between the answer and the next call: resumed with the answer.
+    assert!(resume_effect(&h.crash()));
+    // A proposal from before the crash (the old interpreter's) is stale.
+    assert!(h.script(0, &[("web.search", json!({}))]).is_empty());
+    assert_eq!(h.journal().len(), 1);
+}
+
+#[test]
+fn a_hard_pause_stops_the_interpreter_and_a_resume_goes_on() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    assert_eq!(h.pause(PauseMode::Hard), vec![Effect::AbortInflight]);
+    assert!(h.a.is_paused());
+    assert!(resume_effect(&h.resume()));
+    // A quick pause: the running call finishes, the run waits at its next one.
+    h.script(0, &[("web.search", json!({}))]);
+    assert!(h.pause(PauseMode::Quick).is_empty());
+    assert!(h.result("c1/0", "x").is_empty(), "paused: not resumed yet");
+    assert!(resume_effect(&h.resume()));
+}
+
+#[test]
+fn calls_a_script_may_not_make_are_answered_at_once() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    let fx = h.script(0, &[("load_tools", json!({})), ("scripting.run", json!({})), ("nope.x", json!({}))]);
+    assert!(resume_effect(&fx), "{fx:?}");
+    let errs: Vec<String> = h.journal()[0].results.iter().map(|r| r.clone().unwrap().content).collect();
+    assert!(errs[0].contains("can't be called") && errs[1].contains("can't be called") && errs[2].contains("no tool"), "{errs:?}");
+    // max_calls (3) counts every call it made, refused ones too.
+    let fx = h.script(1, &[("web.search", json!({}))]);
+    assert!(resume_effect(&fx), "{fx:?}");
+    assert!(h.journal()[1].results[0].clone().unwrap().content.contains("max_calls"));
+}
+
+#[test]
+fn a_run_makes_at_most_max_calls_calls() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    let fx = h.script(0, &[("web.search", json!({})), ("web.search", json!({})), ("web.search", json!({})), ("web.search", json!({}))]);
+    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::CallTool { .. })).count(), 3);
+    assert!(h.journal()[0].results[3].clone().unwrap().content.contains("max_calls"));
+}
+
+#[test]
+fn a_scripts_sleep_is_timed_by_the_hub_and_survives_a_crash() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    let fx = h.script(0, &[("__sleep", json!({"until": 5000}))]);
+    assert_eq!(fx, vec![Effect::Sleep { call_id: "c1/0".into(), until: 5000 }]);
+    assert!(!h.a.inflight());
+    assert_eq!(h.crash(), vec![Effect::Sleep { call_id: "c1/0".into(), until: 5000 }]);
+    assert!(resume_effect(&h.result("c1/0", "")));
+}
+
+#[test]
+fn a_thought_counts_towards_the_budget() {
+    let mut h = H::new(scripting_spec());
+    h.start_run();
+    h.script(0, &[("__think", json!({"prompt": "why?"}))]);
+    let usage = Usage { prompt_tokens: 10, completion_tokens: 5, cached_prompt_tokens: 0 };
+    let fx = h.ev(Event::ToolResult { call_id: "c1/0".into(), content: "because".into(), is_error: false, usage: Some(usage) });
+    assert!(resume_effect(&fx));
+    assert_eq!(h.a.usage.prompt_tokens + h.a.usage.completion_tokens, 15);
+}
+
+#[test]
+fn get_skill_is_answered_in_place() {
+    let mut h = H::new(scripting_spec());
+    h.user("go");
+    h.call(0, "c1", "scripting.get_skill", r#"{"name":"tools"}"#);
+    assert_eq!(h.done(), vec![Effect::CallLlm]);
+    let guide = h.a.messages.last().unwrap().content.clone().unwrap();
+    assert!(guide.contains("search(args: Record<string, unknown>)") && guide.contains("declare const client"), "{guide}");
+    h.call(0, "c2", "scripting.get_skill", r#"{"name":"nope"}"#);
+    h.done();
+    assert!(h.a.messages.last().unwrap().content.clone().unwrap().contains("no guide"));
+}

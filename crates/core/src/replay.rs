@@ -53,6 +53,12 @@ pub enum StepKind {
     CompactFailed,
     CompactRequested,
     HookDone,
+    /// A script run started (`scripting.run`, a script agent's turn).
+    ScriptStarted,
+    /// A script called the host (one call, or several at once).
+    ScriptCall,
+    /// A run was rebuilt on another engine than it started on.
+    ScriptReplayed,
 }
 
 impl StepKind {
@@ -61,7 +67,7 @@ impl StepKind {
         match self {
             StepKind::Input => Cause::Input,
             StepKind::Stream | StepKind::StreamAborted | StepKind::StreamFailed => Cause::Model,
-            StepKind::ToolResult | StepKind::ToolAborted | StepKind::ApprovalRequested | StepKind::ClientToolCall | StepKind::Approval => Cause::Tool,
+            StepKind::ToolResult | StepKind::ToolAborted | StepKind::ApprovalRequested | StepKind::ClientToolCall | StepKind::Approval | StepKind::ScriptCall => Cause::Tool,
             StepKind::Compacted | StepKind::CompactFailed | StepKind::CompactRequested => Cause::Context,
             _ => Cause::Control,
         }
@@ -131,6 +137,13 @@ impl Folder {
             return;
         }
         self.flush();
+        // A script's calls are named in its suspension (their results carry only ids).
+        if let Event::ScriptCall { call_id, n, calls } = ev {
+            for (k, c) in calls.iter().enumerate() {
+                let id = if calls.len() == 1 { format!("{call_id}/{n}") } else { format!("{call_id}/{n}.{k}") };
+                self.names.insert(id, c.name.clone());
+            }
+        }
         if let Some((kind, key, label, preview, dg)) = self.event(ev) {
             self.out.push(Step { seq, last: seq, at_ms: at, kind, key, label, preview, digest: dg });
         }
@@ -201,7 +214,7 @@ impl Folder {
                 head(content),
                 digest(&["inbox", content]),
             ),
-            Event::ToolResult { call_id, content, is_error } => {
+            Event::ToolResult { call_id, content, is_error, .. } => {
                 let n = name(call_id);
                 let verdict = if *is_error { "error" } else { "ok" };
                 let label = format!("{n} → {verdict} ({} chars)", content.chars().count());
@@ -239,6 +252,34 @@ impl Folder {
                     digest(&["approval_requested", name, &input, why]),
                 )
             }
+            Event::ScriptStarted { engine, .. } => (
+                StepKind::ScriptStarted,
+                "script_started".into(),
+                format!("script started ({engine})"),
+                head(engine),
+                digest(&["script_started"]),
+            ),
+            Event::ScriptCall { calls, .. } => {
+                let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                let inputs: Vec<String> = calls.iter().map(|c| c.input.to_string()).collect();
+                let mut parts = vec!["script_call"];
+                parts.extend(names.iter().copied());
+                parts.extend(inputs.iter().map(String::as_str));
+                (
+                    StepKind::ScriptCall,
+                    format!("script_call:{}", names.join(",")),
+                    format!("script calls {}", names.join(", ")),
+                    head(&inputs.join(" ")),
+                    digest(&parts),
+                )
+            }
+            Event::ScriptReplayed { from_engine, to_engine, .. } => (
+                StepKind::ScriptReplayed,
+                "script_replayed".into(),
+                format!("script rebuilt on {to_engine} (started on {from_engine})"),
+                head(to_engine),
+                digest(&["script_replayed", to_engine]),
+            ),
             Event::ClientToolCall { name, input, .. } => {
                 let input = input.to_string();
                 (
@@ -654,7 +695,7 @@ mod tests {
         let mut ev = vec![task("fix the bug")];
         ev.push(call("c1", "read_file", r#"{"path":"x"}"#));
         ev.extend(say(answer));
-        ev.push(Event::ToolResult { call_id: "c1".into(), content: result.into(), is_error: false });
+        ev.push(Event::ToolResult { call_id: "c1".into(), content: result.into(), is_error: false, usage: None });
         ev.extend(say("done"));
         ev
     }
@@ -676,7 +717,7 @@ mod tests {
         let mut ev = vec![task("t")];
         ev.push(call("c1", "read_file", "{}"));
         ev.push(Event::LlmDone);
-        ev.push(Event::ToolResult { call_id: "c1".into(), content: "ok".into(), is_error: false });
+        ev.push(Event::ToolResult { call_id: "c1".into(), content: "ok".into(), is_error: false, usage: None });
         let s = steps(0, &ev);
         assert_eq!(s.len(), 3, "task, stream, result");
         assert_eq!(s[2].key, "tool:read_file");
@@ -725,7 +766,7 @@ mod tests {
     fn an_extra_step_is_extra() {
         let a = steps(0, &run("answer", "result"));
         let mut more = run("answer", "result");
-        more.push(Event::ToolResult { call_id: "c1".into(), content: "again".into(), is_error: false });
+        more.push(Event::ToolResult { call_id: "c1".into(), content: "again".into(), is_error: false, usage: None });
         let b = steps(0, &more);
         let d = diff(&a, &b);
         assert_eq!(d.only_b, 1);
@@ -756,7 +797,7 @@ mod tests {
         let a = steps(0, &run("answer", "result"));
         let mut ev = run("answer", "result");
         ev.push(Event::Cancelled);
-        ev.push(Event::ToolResult { call_id: "c1".into(), content: "late".into(), is_error: false });
+        ev.push(Event::ToolResult { call_id: "c1".into(), content: "late".into(), is_error: false, usage: None });
         let d = diff(&a, &steps(0, &ev));
         let first = d.first.expect("must diverge");
         assert_eq!(first.cause, Cause::Extra);

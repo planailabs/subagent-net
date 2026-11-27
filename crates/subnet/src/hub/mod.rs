@@ -1155,7 +1155,7 @@ impl Hub {
             return bad(format!("{id} isn't waiting for an answer to a client tool call {call_id:?}"));
         }
         let content = if is_error { format!("error: {content}") } else { content };
-        self.commit(&mut st, id, vec![Event::ToolResult { call_id, content, is_error }]).await?;
+        self.commit(&mut st, id, vec![Event::ToolResult { call_id, content, is_error, usage: None }]).await?;
         Ok(Done::OK)
     }
 
@@ -1510,7 +1510,7 @@ impl Hub {
             None => tenant,
         };
         let hooks = def.hooks.iter().filter_map(|h| c.hooks.get(h).map(|d| d.spec(h))).collect();
-        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools };
+        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting: None };
         Ok((spec, reserved))
     }
 

@@ -522,8 +522,12 @@ impl Runner {
                 Effect::RequestApproval { call, .. } => {
                     tracing::info!(agent = %self.id, tool = %call.function.name, "waiting for approval");
                 }
-                // The hub routes reports and runs hooks from its own replica.
-                Effect::Report { .. } | Effect::RunHook { .. } => {}
+                // The hub routes reports, runs hooks and times sleeps from its own replica.
+                Effect::Report { .. } | Effect::RunHook { .. } | Effect::Sleep { .. } => {}
+                // ponytail: no script host on nodes yet (mixtures can't list `scripting` yet either).
+                Effect::ResumeScript { call_id } => {
+                    tracing::error!(agent = %self.id, %call_id, "this node can't run scripts yet");
+                }
                 // Nothing runs a client tool: whoever drives the agent answers.
                 Effect::AskClient { call } => {
                     tracing::info!(agent = %self.id, tool = %call.function.name, "waiting for the client's answer");
@@ -682,8 +686,8 @@ impl ToolTask {
     async fn run(self, call: ToolCall, retry: bool) {
         let aborted = || Event::ToolAborted { call_id: call.id.clone() };
         let done = |r: Result<String, String>| match r {
-            Ok(content) => Event::ToolResult { call_id: call.id.clone(), content, is_error: false },
-            Err(e) => Event::ToolResult { call_id: call.id.clone(), content: format!("error: {e}"), is_error: true },
+            Ok(content) => Event::ToolResult { call_id: call.id.clone(), content, is_error: false, usage: None },
+            Err(e) => Event::ToolResult { call_id: call.id.clone(), content: format!("error: {e}"), is_error: true, usage: None },
         };
         let name = call.function.name.as_str();
         let r = match builtin_op(&call) {

@@ -181,6 +181,10 @@ pub struct Spec {
     /// type's `client_tool`s): no node runs them; a call waits for `answer`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_tools: Vec<String>,
+    /// Its mixture lists `scripting`: it has `scripting.*`, and scripts it
+    /// runs have these limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripting: Option<crate::scripting::Limits>,
 }
 
 impl Spec {
@@ -205,6 +209,7 @@ impl Spec {
             grep_except: vec![],
             call_reasons: false,
             client_tools: vec![],
+            scripting: None,
         }
     }
 }
@@ -257,6 +262,10 @@ pub enum Event {
         content: String,
         #[serde(default)]
         is_error: bool,
+        /// Tokens a script's `ctx.think` spent (its model call); counted
+        /// towards the budget.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     ToolAborted {
         call_id: String,
@@ -348,6 +357,64 @@ pub enum Event {
         name: String,
         input: Value,
     },
+    /// A script started (`scripting.run`): its code (`blob:<sha256>`) and
+    /// the engine that runs it.
+    ScriptStarted {
+        call_id: String,
+        code: String,
+        engine: String,
+    },
+    /// A script called the host: its `n`th suspension, one call or several
+    /// at once (`tools.parallel`). Each is a call of its own, `<call_id>/<n>`
+    /// (several: `<call_id>/<n>.<k>`), whose answer is its `ToolResult`.
+    ScriptCall {
+        call_id: String,
+        n: usize,
+        calls: Vec<ScriptCallItem>,
+    },
+    /// A run was rebuilt from its log on another engine than it started on.
+    ScriptReplayed {
+        call_id: String,
+        from_engine: String,
+        to_engine: String,
+    },
+}
+
+/// One call a script made (`Event::ScriptCall`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptCallItem {
+    pub name: String,
+    #[serde(default)]
+    pub input: Value,
+}
+
+/// A script call's answer, as the run gets it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptResult {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+}
+
+/// One suspension of a run: what it called, and the answers so far.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Suspension {
+    pub calls: Vec<ScriptCallItem>,
+    pub results: Vec<Option<ScriptResult>>,
+}
+
+impl Suspension {
+    fn answered(&self) -> bool {
+        self.results.iter().all(Option::is_some)
+    }
+}
+
+/// Which run a call belongs to: its call, suspension and place in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptRef {
+    pub call: String,
+    pub n: usize,
+    pub k: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -384,6 +451,14 @@ pub enum Effect {
     /// Run a hook; propose `HookDone` with `id`. The hub performs this from
     /// its own replica.
     RunHook { id: String, hook: HookSpec, input: Value },
+    /// Go on with a script run (`call_id`): from its start when its journal
+    /// is empty, else with its newest suspension's answers (replaying the
+    /// journal first if the node has no live state for it). The node
+    /// proposes the next `ScriptCall`, or the run's `ToolResult`.
+    ResumeScript { call_id: String },
+    /// A script's `sleep`: commit `call_id`'s result at `until` (unix ms).
+    /// The hub performs this from its own replica.
+    Sleep { call_id: String, until: u64 },
 }
 
 /// Hooks run one after the other for one decision (a tool call, a message,
@@ -454,6 +529,18 @@ pub enum CallState {
         chain: HookChain,
         result: String,
     },
+    /// A script run (`scripting.run`): its journal, and whether its
+    /// interpreter is running on the node now (`vm`), between two calls.
+    Script {
+        code: String,
+        engine: String,
+        vm: bool,
+        journal: Vec<Suspension>,
+    },
+    /// A script's `sleep`, until then (unix ms).
+    Sleeping {
+        until: u64,
+    },
     Done,
 }
 
@@ -461,6 +548,13 @@ pub enum CallState {
 pub struct PendingCall {
     pub call: ToolCall,
     pub state: CallState,
+    /// A call a script made: its answer goes back to the run, not to the
+    /// transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptRef>,
+    /// Its result is an error (a script reads it as one).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -694,9 +788,19 @@ impl Agent {
             }
             _ => {}
         }
+        // Interpreters were lost with the node: runs go on from their logs.
+        self.stop_runs();
         // Tool-call fragments of a dead stream can't be continued.
         self.acc.tool_calls.clear();
         let mut fx = vec![];
+        // Sleeps are timed by the hub again.
+        if let Phase::Tools { calls } = &self.phase {
+            for c in calls {
+                if let CallState::Sleeping { until } = c.state {
+                    fx.push(Effect::Sleep { call_id: c.call.id.clone(), until });
+                }
+            }
+        }
         self.rerequest_approvals(&mut fx);
         // Hooks that were running: run again if that's safe, else their
         // on_lost decides.
@@ -867,7 +971,7 @@ impl Agent {
     fn run_of(&self, call_id: &str) -> Option<ToolCall> {
         let Phase::Tools { calls } = &self.phase else { return None };
         let c = calls.iter().find(|c| c.call.id == call_id)?;
-        match translate(&self.spec, &self.loaded, &c.call) {
+        match translate(&self.spec, &self.loaded, &c.call, c.script.is_some()) {
             Dispatch::Run(run) => Some(run),
             _ => None,
         }
@@ -1077,7 +1181,7 @@ impl Agent {
     fn rerequest_approvals(&self, fx: &mut Vec<Effect>) {
         if let (Phase::Tools { calls }, true) = (&self.phase, self.gate()) {
             for c in calls.iter().filter(|c| !self.announced.contains(&c.call.id)) {
-                let run = match translate(&self.spec, &self.loaded, &c.call) {
+                let run = match translate(&self.spec, &self.loaded, &c.call, c.script.is_some()) {
                     Dispatch::Run(run) => run,
                     _ => c.call.clone(),
                 };
@@ -1097,7 +1201,7 @@ impl Agent {
             Phase::Tools { calls } => calls
                 .iter()
                 .filter(|c| c.state == CallState::Client)
-                .map(|c| match translate(&self.spec, &self.loaded, &c.call) {
+                .map(|c| match translate(&self.spec, &self.loaded, &c.call, c.script.is_some()) {
                     Dispatch::Run(call) => call,
                     _ => c.call.clone(),
                 })
@@ -1117,7 +1221,7 @@ impl Agent {
             Phase::Tools { calls } => calls
                 .iter()
                 .filter(|c| c.state == CallState::Approval)
-                .map(|c| match translate(&self.spec, &self.loaded, &c.call) {
+                .map(|c| match translate(&self.spec, &self.loaded, &c.call, c.script.is_some()) {
                     Dispatch::Run(call) => call,
                     _ => c.call.clone(),
                 })
@@ -1135,7 +1239,7 @@ impl Agent {
     pub fn inflight(&self) -> bool {
         match &self.phase {
             Phase::Thinking { running } => *running,
-            Phase::Tools { calls } => calls.iter().any(|c| c.state == CallState::Running),
+            Phase::Tools { calls } => calls.iter().any(|c| c.state == CallState::Running || matches!(c.state, CallState::Script { vm: true, .. })),
             _ => false,
         }
     }
@@ -1421,7 +1525,7 @@ impl Agent {
                 let calls: Vec<_> = msg
                     .tool_calls
                     .iter()
-                    .map(|call| PendingCall { call: call.clone(), state: CallState::Queued { retry: false } })
+                    .map(|call| PendingCall { call: call.clone(), state: CallState::Queued { retry: false }, script: None, failed: false })
                     .collect();
                 let content = msg.content.clone().unwrap_or_default();
                 // An answer of nothing (no text, no calls) isn't a message:
@@ -1456,8 +1560,16 @@ impl Agent {
                 }
             }
             // A client tool's answer is its result too.
-            Event::ToolResult { call_id, content, .. } => {
-                if self.call_in(call_id, &CallState::Running) || self.call_in(call_id, &CallState::Client) {
+            Event::ToolResult { call_id, content, is_error, usage } => {
+                if let Some(u) = usage {
+                    self.usage.prompt_tokens += u.prompt_tokens;
+                    self.usage.completion_tokens += u.completion_tokens;
+                    self.usage.cached_prompt_tokens += u.cached_prompt_tokens;
+                }
+                if *is_error {
+                    self.mark_failed(call_id);
+                }
+                if self.call_in(call_id, &CallState::Running) || self.call_in(call_id, &CallState::Client) || self.is_run(call_id) || self.is_sleeping(call_id) {
                     match self.post_hooks(call_id, content) {
                         Some(chain) => {
                             self.run_hook(&chain, &mut fx);
@@ -1480,7 +1592,7 @@ impl Agent {
                 }
             }
             Event::ToolAborted { call_id } => {
-                if self.call_in(call_id, &CallState::Running) {
+                if self.call_in(call_id, &CallState::Running) || self.is_run(call_id) {
                     self.tool_done(call_id, "[aborted before completion]".into(), &mut fx);
                 }
             }
@@ -1515,6 +1627,21 @@ impl Agent {
                 self.pause = Some(self.pause.map_or(*mode, |m| m.max(*mode)));
                 if *mode == PauseMode::Hard && self.inflight() {
                     fx.push(Effect::AbortInflight);
+                    // Interpreters are aborted with the rest: runs go on on resume.
+                    self.stop_runs();
+                }
+            }
+            Event::ScriptStarted { call_id, code, engine } => {
+                if self.call_in(call_id, &CallState::Running) {
+                    self.set_call(call_id, CallState::Script { code: code.clone(), engine: engine.clone(), vm: true, journal: vec![] });
+                }
+            }
+            Event::ScriptCall { call_id, n, calls } => self.script_call(call_id, *n, calls, &mut fx),
+            Event::ScriptReplayed { call_id, to_engine, .. } => {
+                if let Phase::Tools { calls } = &mut self.phase
+                    && let Some(CallState::Script { engine, .. }) = calls.iter_mut().find(|c| c.call.id == *call_id).map(|c| &mut c.state)
+                {
+                    *engine = to_engine.clone();
                 }
             }
             Event::Resumed => {
@@ -1663,13 +1790,26 @@ impl Agent {
                         }
                         continue;
                     }
+                    // scripting.get_skill: a guide, answered here.
+                    let skills: Vec<ToolCall> = calls
+                        .iter()
+                        .filter(|c| c.call.function.name == crate::scripting::GET_SKILL && c.script.is_none() && matches!(c.state, CallState::Queued { .. }))
+                        .map(|c| c.call.clone())
+                        .collect();
+                    if !skills.is_empty() {
+                        for call in skills {
+                            let result = self.skill_call(&call);
+                            self.finish_call(&call.id, result);
+                        }
+                        continue;
+                    }
                     // pre_tool hooks judge a call before it may start.
                     let judged: Vec<(String, ToolCall)> = {
                         let Phase::Tools { calls } = &self.phase else { unreachable!() };
                         calls
                             .iter()
-                            .filter(|c| c.state == CallState::Queued { retry: false } && c.call.function.name != WAIT_FOR)
-                            .filter_map(|c| match translate(&self.spec, &self.loaded, &c.call) {
+                            .filter(|c| c.state == CallState::Queued { retry: false } && c.call.function.name != WAIT_FOR && !crate::scripting::internal(&c.call.function.name))
+                            .filter_map(|c| match translate(&self.spec, &self.loaded, &c.call, c.script.is_some()) {
                                 Dispatch::Run(run) => Some((c.call.id.clone(), run)),
                                 _ => None,
                             })
@@ -1696,7 +1836,7 @@ impl Agent {
                     let Phase::Tools { calls } = &mut self.phase else { unreachable!() };
                     for c in calls.iter_mut() {
                         // What actually runs: call_tool becomes the tool it names.
-                        let run = match translate(&self.spec, &loaded, &c.call) {
+                        let run = match translate(&self.spec, &loaded, &c.call, c.script.is_some()) {
                             Dispatch::Run(call) => call,
                             Dispatch::Load(_) if matches!(c.state, CallState::Queued { .. }) => {
                                 loads.push(c.call.clone());
@@ -1721,6 +1861,11 @@ impl Agent {
                             CallState::Cleared | CallState::Approved => {
                                 c.state = CallState::Running;
                                 fx.push(Effect::CallTool { call: run, retry: false });
+                            }
+                            CallState::Queued { .. } if c.call.function.name == crate::scripting::SLEEP => {
+                                let until = serde_json::from_str::<Value>(&c.call.function.arguments).ok().and_then(|a| a["until"].as_u64()).unwrap_or(0);
+                                c.state = CallState::Sleeping { until };
+                                fx.push(Effect::Sleep { call_id: c.call.id.clone(), until });
                             }
                             CallState::Queued { retry } if c.call.function.name == WAIT_FOR => {
                                 match Self::wait_ids(&self.children, &c.call) {
@@ -1748,7 +1893,7 @@ impl Agent {
                         self.finish_call(&id, e);
                     }
                     for call in loads {
-                        let Dispatch::Load(name) = translate(&self.spec, &loaded, &call) else {
+                        let Dispatch::Load(name) = translate(&self.spec, &loaded, &call, false) else {
                             unreachable!("judged against the same snapshot")
                         };
                         self.load(std::slice::from_ref(&name));
@@ -1759,6 +1904,16 @@ impl Agent {
                         self.finish_call(&call.id, result);
                     }
                     self.finish_waits();
+                    if let Phase::Tools { calls } = &mut self.phase {
+                        for c in calls.iter_mut() {
+                            if let CallState::Script { vm: vm @ false, journal, .. } = &mut c.state
+                                && journal.last().is_none_or(Suspension::answered)
+                            {
+                                *vm = true;
+                                fx.push(Effect::ResumeScript { call_id: c.call.id.clone() });
+                            }
+                        }
+                    }
                     let Phase::Tools { calls } = &self.phase else { unreachable!() };
                     if !calls.iter().all(|c| c.state == CallState::Done) {
                         return;
@@ -1767,6 +1922,94 @@ impl Agent {
                 }
                 Phase::Failed { .. } | Phase::Cancelled => return,
             }
+        }
+    }
+
+    /// A script run that's waiting for its interpreter or its calls.
+    fn is_run(&self, call_id: &str) -> bool {
+        matches!(&self.phase, Phase::Tools { calls } if calls.iter().any(|c| c.call.id == call_id && matches!(c.state, CallState::Script { .. })))
+    }
+
+    fn is_sleeping(&self, call_id: &str) -> bool {
+        matches!(&self.phase, Phase::Tools { calls } if calls.iter().any(|c| c.call.id == call_id && matches!(c.state, CallState::Sleeping { .. })))
+    }
+
+    fn mark_failed(&mut self, call_id: &str) {
+        if let Phase::Tools { calls } = &mut self.phase
+            && let Some(c) = calls.iter_mut().find(|c| c.call.id == call_id)
+        {
+            c.failed = true;
+        }
+    }
+
+    /// No interpreter runs any script now (a hard pause, a recovery):
+    /// `advance` resumes them.
+    fn stop_runs(&mut self) {
+        if let Phase::Tools { calls } = &mut self.phase {
+            for c in calls.iter_mut() {
+                if let CallState::Script { vm, .. } = &mut c.state {
+                    *vm = false;
+                }
+            }
+        }
+    }
+
+    /// A script's run, by its call (for the node: its code and journal).
+    pub fn script_run(&self, call_id: &str) -> Option<(&str, &str, &[Suspension])> {
+        let Phase::Tools { calls } = &self.phase else { return None };
+        calls.iter().find(|c| c.call.id == call_id).and_then(|c| match &c.state {
+            CallState::Script { code, engine, journal, .. } => Some((code.as_str(), engine.as_str(), journal.as_slice())),
+            _ => None,
+        })
+    }
+
+    /// A script called the host: each call becomes one of this step's, or
+    /// is answered at once when it can't be made.
+    fn script_call(&mut self, call_id: &str, n: usize, items: &[ScriptCallItem], fx: &mut Vec<Effect>) {
+        let max = self.spec.scripting.as_ref().map_or(crate::scripting::Limits::default().max_calls, |l| l.max_calls) as usize;
+        let refusal = |name: &str| -> Option<String> {
+            if crate::scripting::internal(name) {
+                return None;
+            }
+            if name.starts_with("scripting.") || name == LOAD_TOOLS || name == CALL_TOOL {
+                return Some(format!("error: {name} can't be called from a script"));
+            }
+            (!self.spec.tools.iter().any(|t| t.name == name)).then(|| format!("error: there's no tool {name:?}"))
+        };
+        let names: Vec<String> = items.iter().map(|i| self.canonical(&i.name)).collect();
+        let refusals: Vec<Option<String>> = names.iter().map(|n| refusal(n)).collect();
+        let Phase::Tools { calls } = &mut self.phase else { return };
+        let Some(CallState::Script { vm, journal, .. }) = calls.iter_mut().find(|c| c.call.id == call_id).map(|c| &mut c.state) else { return };
+        // Stale (a proposal from before a recovery): the run is somewhere else.
+        if !*vm || n != journal.len() {
+            return;
+        }
+        *vm = false;
+        let made: usize = journal.iter().map(|s| s.calls.len()).sum();
+        let mut results: Vec<Option<ScriptResult>> = vec![None; items.len()];
+        let mut fresh = vec![];
+        for (k, (item, name)) in items.iter().zip(&names).enumerate() {
+            let id = if items.len() == 1 { format!("{call_id}/{n}") } else { format!("{call_id}/{n}.{k}") };
+            if let Some(e) = &refusals[k] {
+                results[k] = Some(ScriptResult { content: e.clone(), is_error: true });
+            } else if made + k >= max {
+                results[k] = Some(ScriptResult { content: format!("error: the script made its {max} calls (max_calls)"), is_error: true });
+            } else {
+                let call = ToolCall { id, kind: "function".into(), function: crate::chat::FunctionCall { name: name.clone(), arguments: item.input.to_string() } };
+                fresh.push(PendingCall { call, state: CallState::Queued { retry: false }, script: Some(ScriptRef { call: call_id.to_string(), n, k }), failed: false });
+            }
+        }
+        journal.push(Suspension { calls: items.to_vec(), results });
+        calls.extend(fresh);
+        self.advance(fx);
+    }
+
+    fn skill_call(&self, call: &ToolCall) -> String {
+        let name = serde_json::from_str::<Value>(&call.function.arguments).ok().and_then(|a| a["name"].as_str().map(String::from)).unwrap_or_default();
+        let tools: Vec<ToolDef> = self.spec.tools.clone();
+        match crate::scripting::guide(&name, &tools, &self.spec.client_tools) {
+            Some(g) => g,
+            None => format!("error: no guide {name:?} (there are: {})", crate::scripting::GUIDES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")),
         }
     }
 
@@ -1785,6 +2028,19 @@ impl Agent {
     /// Marks a call done and records its result in the transcript.
     fn finish_call(&mut self, call_id: &str, content: String) {
         self.set_call(call_id, CallState::Done);
+        if let Phase::Tools { calls } = &mut self.phase
+            && let Some(c) = calls.iter().find(|c| c.call.id == call_id)
+            && let Some(r) = c.script.clone()
+        {
+            // A script's call: its answer goes back to the run.
+            let is_error = c.failed || content.starts_with("error: ");
+            if let Some(CallState::Script { journal, .. }) = calls.iter_mut().find(|o| o.call.id == r.call).map(|o| &mut o.state)
+                && let Some(slot) = journal.get_mut(r.n).and_then(|s| s.results.get_mut(r.k))
+            {
+                *slot = Some(ScriptResult { content, is_error });
+            }
+            return;
+        }
         let message = match self.spec.grep_results {
             // Searching results isn't cut again (they're paged).
             Some(over) if content.chars().count() > over && !self.is_search(call_id) && !self.never_cut(call_id) => cut_result(call_id, content, over),
@@ -1951,7 +2207,9 @@ enum Dispatch {
 
 /// Resolves `call_tool` (and direct calls of lazy tools) to what runs. Pure:
 /// replicas resolve the same calls the same way.
-fn translate(spec: &Spec, loaded: &BTreeSet<String>, call: &ToolCall) -> Dispatch {
+/// A script's call (`inner`) may use a lazy tool without loading it: the
+/// script has its declaration, the conversation needn't.
+fn translate(spec: &Spec, loaded: &BTreeSet<String>, call: &ToolCall, inner: bool) -> Dispatch {
     let canonical = |n: &str| -> String {
         if spec.tools.iter().any(|t| t.name == n) {
             return n.to_string();
@@ -1961,7 +2219,7 @@ fn translate(spec: &Spec, loaded: &BTreeSet<String>, call: &ToolCall) -> Dispatc
     let lazy_or_run = |name: String, arguments: String, id: &str| {
         // The reason is the hooks' and the transcript's, never the tool's.
         let arguments = if spec.call_reasons { without_reason(arguments) } else { arguments };
-        if spec.lazy.contains(&name) && !loaded.contains(&name) {
+        if !inner && spec.lazy.contains(&name) && !loaded.contains(&name) {
             Dispatch::Load(name)
         } else {
             Dispatch::Run(ToolCall { id: id.to_string(), kind: call.kind.clone(), function: crate::chat::FunctionCall { name, arguments } })
