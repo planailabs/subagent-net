@@ -16,6 +16,9 @@ patches applied in order. The patches are the source; the tree is generated.
 | 0008 | arrays and objects are references (aliases, arguments and `this` share them; `===` is identity); snapshots keep the sharing and cycles; every walk of a value copes with sharing and cycles |
 | 0009 | closures capture variables, not copies (cells shared with the declaring frame, kept by snapshots; each loop iteration's `let`/`const` its own; globals read live); a script's own bindings shadow built-ins everywhere; `max_allocations` counts allocations, not pushes; destructuring in `for … of`, nested patterns and parameter defaults; `null`/`undefined` join as `""` |
 | 0010 | `let`/`const`/classes scoped to their block (new bindings per entry, closures keep theirs; block functions hoisted in their block, named in the function's scope); `Set` and `Map` (SameValueZero keys, insertion order, references kept by snapshots, cycle-safe in every walk); spread in a call's arguments; nested object patterns and `...rest`; `Object.fromEntries`; `Array.from` maps |
+| 0011 | `??` leaves one value on the stack, so it works inside expressions |
+| 0012 | a constructor's frame is marked as one (snapshots keep it): only it gives back its `this`, and only `super(…)` passes that down; a method called in a constructor no longer becomes the instance, and a method that returns nothing returns `undefined`, not its receiver |
+| 0013 | a function declared in a block is the block's, as in strict mode: hoisted to the top of its block, gone after it (or the outer binding again); top-level declarations stay function-scoped |
 
 Each patch builds and passes the tests that exist at it
 (`tests/subnet_patches.rs` grows with them).

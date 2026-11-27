@@ -136,16 +136,18 @@ const LANGUAGE: &str = "\
 
 Scripts are TypeScript, run by a small interpreter (types are stripped, not checked).
 
-There: `let`/`const`, functions (also nested), arrow functions, closures, classes with `extends`, \
-`super` and `instanceof`, `async`/`await`, generators, destructuring, spread, optional chaining, `??`, \
+There: `let`/`const` (block-scoped, as are functions declared in a block), functions (also nested), \
+arrow functions, closures, classes with `extends`, `super` and `instanceof`, `async`/`await`, generators, \
+destructuring (nested, with defaults and `...rest`), spread (in arrays, objects and calls), optional \
+chaining, `??`, `Set`, `Map`, `Object.fromEntries`, \
 template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
 String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
 `isNaN`, `isFinite`, `Error` (and `TypeError`), `console.log`.
 
-Not there: `var`, `import`/`require`, `eval`, `Date` (use `now()`, unix ms; `Math.random()` is \
-`random()`, logged), timers (use `sleep`), `Set`, `Map`, `Symbol`, `WeakMap`, `Object.fromEntries`, \
-`Promise.race`, decorators, spread in a call's arguments (`f(...xs)`: pass the array, or loop), nested \
-object patterns (`{ a: { b } }`), and **regular expressions**: a regex literal is an error. Use
+`Date` is there, in UTC, on the logged clock (`now()`, unix ms); `Math.random()` is `random()`, logged.
+
+Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `Symbol`, `WeakMap`, `Promise.race`, decorators, and \
+**regular expressions**: a regex literal is an error. Use
 
 - `re.test(pattern, text, flags?)` → boolean
 - `re.match(pattern, text, flags?)` → the first match's groups (`[whole, …groups]`) or `null`
@@ -361,8 +363,12 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
            \x20 replace: (pattern, text, replacement, flags) => __re(\"replace\", pattern, text, replacement, flags),\n\
            \x20 split: (pattern, text, flags) => __re(\"split\", pattern, text, null, flags),\n\
            };\n";
+    js += DATE;
     js
 }
+
+/// `Date`, on the logged clock (`now()`), in UTC.
+const DATE: &str = include_str!("scripting_date.js");
 
 /// Tools a script can call that match a query, best first (at most
 /// `max`): each word of it found in a tool's name counts 3, in its

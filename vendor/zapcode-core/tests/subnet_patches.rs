@@ -607,8 +607,8 @@ fn let_and_const_are_scoped_to_their_block() {
 
 #[test]
 fn function_declarations_in_blocks_are_the_functions() {
-    // Hoisted to the top of their block, named in the function's scope.
-    assert_eq!(int("let r; { r = g(); function g() { return 5; } } r + g()"), 10);
+    // Hoisted to the top of their block (and, since 0013, the block's only).
+    assert_eq!(text("let r; { r = g(); function g() { return 5; } } r + typeof g"), "5undefined");
     // And they see the block's bindings.
     assert_eq!(int("let h; { const k = 6; function f() { return k; } h = f; } h()"), 6);
 }
@@ -771,4 +771,138 @@ fn nullish_coalescing_inside_expressions() {
     assert_eq!(format!("{v:?}"), "Array([Int(5), Int(9), Int(2), Int(10), Int(3)])");
     let v = eval_ts("function f(a, b) { return a + (b ?? 10); } [f(1), f(1, 2)]").unwrap();
     assert_eq!(format!("{v:?}"), "Array([Int(11), Int(3)])");
+}
+
+// ── 0012: constructors survive a suspension ──────────────────────────────
+
+fn text_ext(code: &str) -> String {
+    match run_ext(code).0 {
+        Value::String(s) => s.to_string(),
+        other => panic!("not a string: {other:?}"),
+    }
+}
+
+#[test]
+fn a_method_called_in_a_constructor_keeps_the_instance() {
+    // `re.test` (an arrow, then a method) on another object, suspending inside.
+    for test in ["(p, s) => ext(p)", "function (p, s) { return ext(p); }"] {
+        let code = format!(
+            "const re = {{ k: 1, test: {test} }}; \
+             class K {{ constructor() {{ this.v = re.test('a', 'a'); this.w = 2; }} m() {{ return 7; }} }} \
+             const k = new K(); JSON.stringify([Object.keys(k), k.m(), k.v, k.w, k instanceof K, Object.keys(re)])"
+        );
+        assert_eq!(text_ext(&code), r#"[["m","v","w"],7,"a",2,true,["k","test"]]"#, "{test}");
+    }
+    // Without a suspension too.
+    let v = eval_ts("const re = { test: (p) => p }; class K { constructor() { this.v = re.test('a'); } m() { return 7; } } const k = new K(); JSON.stringify([Object.keys(k), k.m(), k.v])").unwrap();
+    assert_eq!(format!("{v:?}"), r#"String("[[\"m\",\"v\"],7,\"a\"]")"#);
+}
+
+#[test]
+fn a_function_constructor_keeps_the_instance() {
+    let code = "const re = { test: (p) => ext(p) }; \
+        function F(n) { this.n = n; this.v = re.test(n); } F.prototype.m = function () { return this.n + this.v; }; \
+        const f = new F(4); JSON.stringify([Object.keys(f), f.m(), f.n, f.v])";
+    assert_eq!(text_ext(code), r#"[["m","n","v"],44,4,40]"#);
+}
+
+#[test]
+fn a_suspension_directly_in_a_constructor() {
+    let code = "class K { constructor() { this.a = ext(1); this.b = ext(2); } sum() { return this.a + this.b; } } \
+        const k = new K(); JSON.stringify([k.sum(), k.a, k.b, Object.keys(k)])";
+    let (v, calls) = run_ext(code);
+    assert_eq!((format!("{v:?}"), calls), (r#"String("[30,10,20,[\"sum\",\"a\",\"b\"]]")"#.to_string(), 2));
+}
+
+#[test]
+fn a_suspension_in_a_super_chain() {
+    let code = "const o = { get: (n) => ext(n) }; \
+        class A { constructor(n) { this.a = o.get(n); } ma() { return 'a' + this.a; } } \
+        class B extends A { constructor(n) { super(n); this.b = o.get(n + 1); } mb() { return 'b' + this.b; } } \
+        class C extends B { constructor() { super(1); this.c = ext(3); } } \
+        const c = new C(); JSON.stringify([c.ma(), c.mb(), c.c, c instanceof A, c instanceof C, Object.keys(c).sort()])";
+    assert_eq!(text_ext(code), r#"["a10","b20",30,true,true,["a","b","c","ma","mb"]]"#);
+}
+
+#[test]
+fn a_suspension_in_a_method_called_on_this_from_a_constructor() {
+    let code = "const re = { test: (p) => ext(p) }; \
+        class K { constructor() { this.n = 0; this.init(2); this.after = this.n; } \
+          init(x) { this.n = re.test(x) + this.helper(); } helper() { return ext(1); } m() { return this.n; } } \
+        const k = new K(); JSON.stringify([k.m(), k.after, Object.keys(k)])";
+    assert_eq!(text_ext(code), r#"[30,30,["m","helper","init","n","after"]]"#);
+}
+
+#[test]
+fn new_inside_a_constructor_and_return_values() {
+    // A `new` inside a constructor leaves the outer instance alone.
+    let code = "class In { constructor() { this.x = ext(1); } } \
+        class Out { constructor() { this.inner = new In(); this.y = ext(2); } } \
+        const o = new Out(); JSON.stringify([o.inner.x, o.y, Object.keys(o)])";
+    assert_eq!(text_ext(code), r#"[10,20,["inner","y"]]"#);
+    // A method that returns nothing returns undefined, not its receiver;
+    // a constructor returning a primitive still gives the instance, one
+    // returning an object gives that object.
+    let v = eval_ts("const o = { f() { this.z = 1; } }; class P { constructor() { this.p = 1; return 5; } } \
+        class Q { constructor() { return { q: 1 }; } } JSON.stringify([o.f() === undefined, o.z, new P().p, new Q().q])").unwrap();
+    assert_eq!(format!("{v:?}"), r#"String("[true,1,1,1]")"#);
+}
+
+// ── 0013: block-level functions are block-scoped ─────────────────────────
+
+#[test]
+fn a_block_function_is_hoisted_in_its_block() {
+    // Callable before its declaration, and it sees the block's bindings.
+    assert_eq!(int("let r = 0; { r = f(); const k = 4; function f() { return 1; } r += g(); function g() { return k * 10; } } r"), 41);
+    assert_eq!(int("function outer() { if (true) { const k = 3; return twice(); function twice() { return k * 2; } } } outer()"), 6);
+    // Recursion and mutual calls inside the block.
+    assert_eq!(int("let r; { r = even(10); function even(n) { return n === 0 ? 1 : odd(n - 1); } function odd(n) { return n === 0 ? 0 : even(n - 1); } } r"), 1);
+}
+
+#[test]
+fn a_block_function_is_gone_after_its_block() {
+    let blocks = [
+        "{ function f() { return 1; } }",
+        "if (true) { function f() { return 1; } }",
+        "if (false) {} else { function f() { return 1; } }",
+        "for (let i = 0; i < 1; i++) { function f() { return 1; } }",
+        "for (const x of [1]) { function f() { return x; } }",
+        "let i = 0; while (i++ < 1) { function f() { return 1; } }",
+        "try { function f() { return 1; } } catch (e) {}",
+        "try { throw 1; } catch (e) { function f() { return 1; } }",
+        "try {} finally { function f() { return 1; } }",
+        "switch (1) { case 1: function f() { return 1; } }",
+    ];
+    for b in blocks {
+        // Not defined after the block (at the top level and inside a function) ...
+        assert_eq!(text(&format!("{b} typeof f")), "undefined", "{b}");
+        let e = eval_ts(&format!("{b} f()")).unwrap_err();
+        assert!(e.to_string().contains("not defined") || e.to_string().contains("not a function"), "{b}: {e}");
+        assert_eq!(text(&format!("function h() {{ {b} return typeof f; }} h()")), "undefined", "{b}");
+        // ... or the outer binding of the name again.
+        assert_eq!(int(&format!("const f = () => 7; {b} f()")), 7, "{b}");
+        assert_eq!(int(&format!("function f() {{ return 8; }} {b} f()")), 8, "{b}");
+        assert_eq!(int(&format!("function h() {{ let f = () => 9; {b} return f(); }} h()")), 9, "{b}");
+    }
+    // Inside the block it is the block's, shadowing the outer one.
+    assert_eq!(int("function f() { return 1; } let r = 0; { function f() { return 2; } r = f(); } r * 10 + f()"), 21);
+}
+
+#[test]
+fn top_level_functions_stay_function_scoped_and_hoisted() {
+    assert_eq!(int("const r = f(); function f() { return 5; } r"), 5);
+    assert_eq!(int("function o() { const r = g(); if (true) { var v = g(); } function g() { return 2; } return r + v; } o()"), 4);
+    // A block function's closure keeps its block's bindings, per iteration.
+    assert_eq!(ints(&eval_ts("const fs = []; for (let i = 0; i < 3; i++) { function f() { return i; } fs.push(f); } fs.map(f => f())").unwrap()), [0, 1, 2]);
+}
+
+#[test]
+fn a_block_function_survives_a_suspension() {
+    let code = "let r = []; \
+        for (const n of [1, 2]) { r.push(f(n)); const k = ext(n); r.push(f(k)); function f(x) { return x + ext(100); } } \
+        if (true) { const m = ext(3); function g() { return m; } r.push(g()); } \
+        r.push(typeof f, typeof g); JSON.stringify(r)";
+    let (v, calls) = run_ext(code);
+    assert_eq!(format!("{v:?}"), r#"String("[1001,1010,1002,1020,30,\"undefined\",\"undefined\"]")"#);
+    assert_eq!(calls, 7);
 }

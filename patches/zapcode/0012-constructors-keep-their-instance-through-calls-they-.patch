@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subnet <subnet@localhost>
+Date: Fri, 27 Nov 2026 20:25:34 +0100
+Subject: [PATCH 12/13] constructors keep their instance through calls they
+ make
+
+A frame's `this` was the only sign of a constructor, but a method call
+has one too. So when any frame with a `this` returned, the VM treated it
+as a constructor: it handed its `this` to the frame below as that
+frame's `this` (meant for `super(...)`), and it returned that `this` in
+place of `undefined`. A constructor calling a method on another object,
+as `this.v = re.test(s)` does, therefore had its instance replaced by
+`re`: `new` gave back `re` with `v` added, and the class's methods were
+missing. A method that returned nothing returned its receiver.
+
+Frames now record whether they run a constructor, by `new` or by
+`super(...)`, and snapshots keep it. Only those give back their `this`
+(or the object they return instead), and only a `super(...)` call hands
+its result to the frame below. Every other frame returns what it
+returns.
+---
+ crates/zapcode-core/src/vm/mod.rs           | 93 ++++++++++++++-------
+ crates/zapcode-core/tests/subnet_patches.rs | 75 +++++++++++++++++
+ 2 files changed, 136 insertions(+), 32 deletions(-)
+
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index da149fc..b47c096 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -44,6 +44,17 @@ pub(crate) enum ReceiverSource {
+     },
+ }
+ 
++/// (subnet patch) What a frame was called for: a constructor's frame (by
++/// `new` or by `super(…)`) gives back its `this`; any other frame gives back
++/// what it returns, whatever its `this`.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub(crate) enum Construct {
++    #[default]
++    No,
++    New,
++    Super,
++}
++
+ /// A call frame in the VM stack.
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+ pub(crate) struct CallFrame {
+@@ -66,6 +77,10 @@ pub(crate) struct CallFrame {
+     /// (subnet patch) The running closure's captured variables.
+     #[serde(default)]
+     pub(crate) upvalues: Vec<CellRef>,
++    /// (subnet patch) Whether this frame runs a constructor. A frame's `this`
++    /// alone does not say: a method call has one too.
++    #[serde(default)]
++    pub(crate) construct: Construct,
+ }
+ 
+ impl CallFrame {
+@@ -80,6 +95,7 @@ impl CallFrame {
+             home_class: None,
+             cells: Vec::new(),
+             upvalues: Vec::new(),
++            construct: Construct::No,
+         }
+     }
+ 
+@@ -785,11 +801,10 @@ impl Vm {
+                     // Return from function
+                     let frame = self.pop_call_frame().unwrap();
+                     // If this was a constructor, return `this`
+-                    if let Some(this_val) = frame.this_value {
+-                        self.stack.truncate(frame.stack_base);
+-                        self.push(this_val)?;
+-                    } else {
+-                        self.push(Value::Undefined)?;
++                    self.stack.truncate(frame.stack_base);
++                    match frame.this_value {
++                        Some(this_val) if frame.construct != Construct::No => self.push(this_val)?,
++                        _ => self.push(Value::Undefined)?,
+                     }
+                     // Check if a continuation callback just completed
+                     self.process_continuation()?;
+@@ -1498,11 +1513,10 @@ impl Vm {
+             if frame.ip >= instructions.len() {
+                 if self.frames.len() > target_frame_depth + 1 {
+                     let frame = self.pop_call_frame().unwrap();
+-                    if let Some(this_val) = frame.this_value {
+-                        self.stack.truncate(frame.stack_base);
+-                        self.push(this_val)?;
+-                    } else {
+-                        self.push(Value::Undefined)?;
++                    self.stack.truncate(frame.stack_base);
++                    match frame.this_value {
++                        Some(this_val) if frame.construct != Construct::No => self.push(this_val)?,
++                        _ => self.push(Value::Undefined)?,
+                     }
+                     continue;
+                 }
+@@ -2436,30 +2450,40 @@ impl Vm {
+ 
+                 let frame = self.pop_call_frame().unwrap();
+ 
+-                // If this was a constructor frame (has this_value), return the
+-                // updated `this` instead of the explicit return value (unless
+-                // the constructor explicitly returns an object).
+-                let actual_return = if let Some(ref this_val) = frame.this_value {
+-                    // Also propagate this back to parent frame (for super() calls)
+-                    if let Some(parent) = self.frames.last_mut() {
+-                        if parent.this_value.is_some() {
+-                            parent.this_value = Some(this_val.clone());
++                // Write back the mutated `this` to the original variable
++                // that the method receiver came from. This ensures that
++                // value-type semantics work correctly for method calls
++                // that mutate `this` properties (e.g., this.count += 1).
++                if let (Some(this_val), Some(source)) = (&frame.this_value, &frame.receiver_source) {
++                    self.write_back(source, this_val.clone())?;
++                }
++                // (subnet patch) A constructor's frame gives back its `this`,
++                // unless it returns an object of its own; any other frame
++                // gives back what it returns. Only a `super(…)` call hands its
++                // result to the frame below as that frame's `this` (the
++                // instance is a reference, so that only matters when the
++                // parent's constructor returned another object). Before, every
++                // frame with a `this` did both, so a method called in a
++                // constructor (`this.v = re.test(s)`) made its receiver the
++                // instance being built, and a method that returned nothing
++                // returned its receiver.
++                let actual_return = match (&frame.this_value, frame.construct) {
++                    (Some(this_val), Construct::New | Construct::Super) => {
++                        let result = if matches!(return_val, Value::Object(_) | Value::Array(_) | Value::Map(_) | Value::Function(_)) {
++                            return_val
++                        } else {
++                            this_val.clone()
++                        };
++                        if frame.construct == Construct::Super {
++                            if let Some(parent) = self.frames.last_mut() {
++                                if parent.this_value.is_some() {
++                                    parent.this_value = Some(result.clone());
++                                }
++                            }
+                         }
++                        result
+                     }
+-                    // Write back the mutated `this` to the original variable
+-                    // that the method receiver came from. This ensures that
+-                    // value-type semantics work correctly for method calls
+-                    // that mutate `this` properties (e.g., this.count += 1).
+-                    if let Some(source) = frame.receiver_source.clone() {
+-                        self.write_back(&source, this_val.clone())?;
+-                    }
+-                    if matches!(return_val, Value::Undefined) {
+-                        this_val.clone()
+-                    } else {
+-                        return_val
+-                    }
+-                } else {
+-                    return_val
++                    _ => return_val,
+                 };
+ 
+                 self.stack.truncate(frame.stack_base);
+@@ -2986,6 +3010,7 @@ impl Vm {
+                                 self.push_call_frame(&closure, &args, Some(instance_val))?;
+                                 if let Some(f) = self.frames.last_mut() {
+                                     f.home_class = owner.map(Box::new);
++                                    f.construct = Construct::New;
+                                 }
+                                 self.last_receiver = None;
+                             } else {
+@@ -3023,6 +3048,9 @@ impl Vm {
+                         }
+                         self.last_receiver_source = None;
+                         self.push_call_frame(closure, &args, Some(Value::object(instance)))?;
++                        if let Some(f) = self.frames.last_mut() {
++                            f.construct = Construct::New;
++                        }
+                         self.last_receiver = None;
+                     }
+                     _ => {
+@@ -3082,6 +3110,7 @@ impl Vm {
+                     self.push_call_frame(&closure, &args, Some(this_val))?;
+                     if let Some(f) = self.frames.last_mut() {
+                         f.home_class = owner.map(Box::new);
++                        f.construct = Construct::Super;
+                     }
+                     self.last_receiver = None;
+                 } else {
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index adbe67b..9d6984e 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -772,3 +772,78 @@ fn nullish_coalescing_inside_expressions() {
+     let v = eval_ts("function f(a, b) { return a + (b ?? 10); } [f(1), f(1, 2)]").unwrap();
+     assert_eq!(format!("{v:?}"), "Array([Int(11), Int(3)])");
+ }
++
++// ── 0012: constructors survive a suspension ──────────────────────────────
++
++fn text_ext(code: &str) -> String {
++    match run_ext(code).0 {
++        Value::String(s) => s.to_string(),
++        other => panic!("not a string: {other:?}"),
++    }
++}
++
++#[test]
++fn a_method_called_in_a_constructor_keeps_the_instance() {
++    // `re.test` (an arrow, then a method) on another object, suspending inside.
++    for test in ["(p, s) => ext(p)", "function (p, s) { return ext(p); }"] {
++        let code = format!(
++            "const re = {{ k: 1, test: {test} }}; \
++             class K {{ constructor() {{ this.v = re.test('a', 'a'); this.w = 2; }} m() {{ return 7; }} }} \
++             const k = new K(); JSON.stringify([Object.keys(k), k.m(), k.v, k.w, k instanceof K, Object.keys(re)])"
++        );
++        assert_eq!(text_ext(&code), r#"[["m","v","w"],7,"a",2,true,["k","test"]]"#, "{test}");
++    }
++    // Without a suspension too.
++    let v = eval_ts("const re = { test: (p) => p }; class K { constructor() { this.v = re.test('a'); } m() { return 7; } } const k = new K(); JSON.stringify([Object.keys(k), k.m(), k.v])").unwrap();
++    assert_eq!(format!("{v:?}"), r#"String("[[\"m\",\"v\"],7,\"a\"]")"#);
++}
++
++#[test]
++fn a_function_constructor_keeps_the_instance() {
++    let code = "const re = { test: (p) => ext(p) }; \
++        function F(n) { this.n = n; this.v = re.test(n); } F.prototype.m = function () { return this.n + this.v; }; \
++        const f = new F(4); JSON.stringify([Object.keys(f), f.m(), f.n, f.v])";
++    assert_eq!(text_ext(code), r#"[["m","n","v"],44,4,40]"#);
++}
++
++#[test]
++fn a_suspension_directly_in_a_constructor() {
++    let code = "class K { constructor() { this.a = ext(1); this.b = ext(2); } sum() { return this.a + this.b; } } \
++        const k = new K(); JSON.stringify([k.sum(), k.a, k.b, Object.keys(k)])";
++    let (v, calls) = run_ext(code);
++    assert_eq!((format!("{v:?}"), calls), (r#"String("[30,10,20,[\"sum\",\"a\",\"b\"]]")"#.to_string(), 2));
++}
++
++#[test]
++fn a_suspension_in_a_super_chain() {
++    let code = "const o = { get: (n) => ext(n) }; \
++        class A { constructor(n) { this.a = o.get(n); } ma() { return 'a' + this.a; } } \
++        class B extends A { constructor(n) { super(n); this.b = o.get(n + 1); } mb() { return 'b' + this.b; } } \
++        class C extends B { constructor() { super(1); this.c = ext(3); } } \
++        const c = new C(); JSON.stringify([c.ma(), c.mb(), c.c, c instanceof A, c instanceof C, Object.keys(c).sort()])";
++    assert_eq!(text_ext(code), r#"["a10","b20",30,true,true,["a","b","c","ma","mb"]]"#);
++}
++
++#[test]
++fn a_suspension_in_a_method_called_on_this_from_a_constructor() {
++    let code = "const re = { test: (p) => ext(p) }; \
++        class K { constructor() { this.n = 0; this.init(2); this.after = this.n; } \
++          init(x) { this.n = re.test(x) + this.helper(); } helper() { return ext(1); } m() { return this.n; } } \
++        const k = new K(); JSON.stringify([k.m(), k.after, Object.keys(k)])";
++    assert_eq!(text_ext(code), r#"[30,30,["m","helper","init","n","after"]]"#);
++}
++
++#[test]
++fn new_inside_a_constructor_and_return_values() {
++    // A `new` inside a constructor leaves the outer instance alone.
++    let code = "class In { constructor() { this.x = ext(1); } } \
++        class Out { constructor() { this.inner = new In(); this.y = ext(2); } } \
++        const o = new Out(); JSON.stringify([o.inner.x, o.y, Object.keys(o)])";
++    assert_eq!(text_ext(code), r#"[10,20,["inner","y"]]"#);
++    // A method that returns nothing returns undefined, not its receiver;
++    // a constructor returning a primitive still gives the instance, one
++    // returning an object gives that object.
++    let v = eval_ts("const o = { f() { this.z = 1; } }; class P { constructor() { this.p = 1; return 5; } } \
++        class Q { constructor() { return { q: 1 }; } } JSON.stringify([o.f() === undefined, o.z, new P().p, new Q().q])").unwrap();
++    assert_eq!(format!("{v:?}"), r#"String("[true,1,1,1]")"#);
++}

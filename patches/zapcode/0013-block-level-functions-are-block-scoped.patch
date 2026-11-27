@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subnet <subnet@localhost>
+Date: Fri, 27 Nov 2026 20:28:41 +0100
+Subject: [PATCH 13/13] block-level functions are block-scoped
+
+A function declared inside a block (an if or else branch, a loop body, a
+bare block, try, catch or finally, a switch's cases) was made at the top
+of its block but named in the enclosing function's scope, as sloppy-mode
+JavaScript has it: after the block the name was still that function, and
+it replaced an outer binding of the same name for the rest of the function.
+
+Such a declaration is now the block's, as in strict-mode JavaScript: its
+name gets a slot in the block's scope (a new one each time the block is
+entered, like let and const), it is still made first in the block, so it
+can be called before its declaration and sees the block's bindings, and
+after the block the name is undefined again or means the outer binding.
+Function declarations at a function's or the program's top level stay
+function-scoped and hoisted.
+---
+ crates/zapcode-core/src/compiler/mod.rs     | 17 ++++--
+ crates/zapcode-core/tests/subnet_patches.rs | 63 ++++++++++++++++++++-
+ 2 files changed, 74 insertions(+), 6 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 56728d2..fe63473 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -181,12 +181,18 @@ impl Compiler {
+     }
+ 
+     /// (subnet patch) Open a block for `stmts`: its scope, and its function
+-    /// declarations made (hoisted to the top of the block; their names are
+-    /// the function's, as in sloppy-mode JavaScript).
++    /// declarations made (hoisted to the top of the block). As in strict-mode
++    /// JavaScript, a function declared in a block is the block's: after it,
++    /// its name is undefined or means an outer binding again.
+     fn open_block(&mut self, stmts: &[&Statement]) -> Result<()> {
+         let mut names = Vec::new();
+         for s in stmts {
+             lexical_names(s, &mut names);
++            if let Statement::FunctionDecl { func_index, .. } = s {
++                if let Some(name) = self.defs.get(*func_index).and_then(|f| f.name.clone()) {
++                    names.push(name);
++                }
++            }
+         }
+         self.open_scope(names);
+         for s in stmts {
+@@ -1510,9 +1516,12 @@ fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out:
+                 }
+             }
+         }
++        // (subnet patch) A function declared in a block is the block's.
+         Statement::FunctionDecl { func_index, .. } => {
+-            if let Some(name) = defs.get(*func_index).and_then(|f| f.name.clone()) {
+-                out.push(name);
++            if top {
++                if let Some(name) = defs.get(*func_index).and_then(|f| f.name.clone()) {
++                    out.push(name);
++                }
+             }
+         }
+         Statement::ClassDecl { name, .. } => {
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 9d6984e..0ba75e3 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -607,8 +607,8 @@ fn let_and_const_are_scoped_to_their_block() {
+ 
+ #[test]
+ fn function_declarations_in_blocks_are_the_functions() {
+-    // Hoisted to the top of their block, named in the function's scope.
+-    assert_eq!(int("let r; { r = g(); function g() { return 5; } } r + g()"), 10);
++    // Hoisted to the top of their block (and, since 0013, the block's only).
++    assert_eq!(text("let r; { r = g(); function g() { return 5; } } r + typeof g"), "5undefined");
+     // And they see the block's bindings.
+     assert_eq!(int("let h; { const k = 6; function f() { return k; } h = f; } h()"), 6);
+ }
+@@ -847,3 +847,62 @@ fn new_inside_a_constructor_and_return_values() {
+         class Q { constructor() { return { q: 1 }; } } JSON.stringify([o.f() === undefined, o.z, new P().p, new Q().q])").unwrap();
+     assert_eq!(format!("{v:?}"), r#"String("[true,1,1,1]")"#);
+ }
++
++// ── 0013: block-level functions are block-scoped ─────────────────────────
++
++#[test]
++fn a_block_function_is_hoisted_in_its_block() {
++    // Callable before its declaration, and it sees the block's bindings.
++    assert_eq!(int("let r = 0; { r = f(); const k = 4; function f() { return 1; } r += g(); function g() { return k * 10; } } r"), 41);
++    assert_eq!(int("function outer() { if (true) { const k = 3; return twice(); function twice() { return k * 2; } } } outer()"), 6);
++    // Recursion and mutual calls inside the block.
++    assert_eq!(int("let r; { r = even(10); function even(n) { return n === 0 ? 1 : odd(n - 1); } function odd(n) { return n === 0 ? 0 : even(n - 1); } } r"), 1);
++}
++
++#[test]
++fn a_block_function_is_gone_after_its_block() {
++    let blocks = [
++        "{ function f() { return 1; } }",
++        "if (true) { function f() { return 1; } }",
++        "if (false) {} else { function f() { return 1; } }",
++        "for (let i = 0; i < 1; i++) { function f() { return 1; } }",
++        "for (const x of [1]) { function f() { return x; } }",
++        "let i = 0; while (i++ < 1) { function f() { return 1; } }",
++        "try { function f() { return 1; } } catch (e) {}",
++        "try { throw 1; } catch (e) { function f() { return 1; } }",
++        "try {} finally { function f() { return 1; } }",
++        "switch (1) { case 1: function f() { return 1; } }",
++    ];
++    for b in blocks {
++        // Not defined after the block (at the top level and inside a function) ...
++        assert_eq!(text(&format!("{b} typeof f")), "undefined", "{b}");
++        let e = eval_ts(&format!("{b} f()")).unwrap_err();
++        assert!(e.to_string().contains("not defined") || e.to_string().contains("not a function"), "{b}: {e}");
++        assert_eq!(text(&format!("function h() {{ {b} return typeof f; }} h()")), "undefined", "{b}");
++        // ... or the outer binding of the name again.
++        assert_eq!(int(&format!("const f = () => 7; {b} f()")), 7, "{b}");
++        assert_eq!(int(&format!("function f() {{ return 8; }} {b} f()")), 8, "{b}");
++        assert_eq!(int(&format!("function h() {{ let f = () => 9; {b} return f(); }} h()")), 9, "{b}");
++    }
++    // Inside the block it is the block's, shadowing the outer one.
++    assert_eq!(int("function f() { return 1; } let r = 0; { function f() { return 2; } r = f(); } r * 10 + f()"), 21);
++}
++
++#[test]
++fn top_level_functions_stay_function_scoped_and_hoisted() {
++    assert_eq!(int("const r = f(); function f() { return 5; } r"), 5);
++    assert_eq!(int("function o() { const r = g(); if (true) { var v = g(); } function g() { return 2; } return r + v; } o()"), 4);
++    // A block function's closure keeps its block's bindings, per iteration.
++    assert_eq!(ints(&eval_ts("const fs = []; for (let i = 0; i < 3; i++) { function f() { return i; } fs.push(f); } fs.map(f => f())").unwrap()), [0, 1, 2]);
++}
++
++#[test]
++fn a_block_function_survives_a_suspension() {
++    let code = "let r = []; \
++        for (const n of [1, 2]) { r.push(f(n)); const k = ext(n); r.push(f(k)); function f(x) { return x + ext(100); } } \
++        if (true) { const m = ext(3); function g() { return m; } r.push(g()); } \
++        r.push(typeof f, typeof g); JSON.stringify(r)";
++    let (v, calls) = run_ext(code);
++    assert_eq!(format!("{v:?}"), r#"String("[1001,1010,1002,1020,30,\"undefined\",\"undefined\"]")"#);
++    assert_eq!(calls, 7);
++}

@@ -199,3 +199,33 @@ fn math_random_is_the_logged_random() {
     assert_eq!(journal.len(), 1);
     assert_eq!(done_value(&step), &json!([0.25, 2, 3]));
 }
+
+#[test]
+fn dates_are_utc_on_the_logged_clock() {
+    let code = r#"
+        const d = new Date();
+        const x = new Date("2024-02-29T13:45:30.250Z");
+        const off = new Date("2024-03-01T01:00:00+02:00");
+        const u = new Date(Date.UTC(1999, 11, 31, 23, 59, 59, 999));
+        return [
+            d.getTime(), d.toISOString(),
+            x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate(), x.getUTCDay(), x.getUTCHours(), x.getUTCMinutes(), x.getUTCSeconds(), x.getUTCMilliseconds(),
+            off.toISOString(), u.toISOString(), new Date(0).toISOString(), new Date(-86400000).toISOString(),
+            Date.parse("nope"), new Date(x.getTime() + 86400000).toISOString().slice(0, 10), x.toJSON(),
+        ];
+    "#;
+    let (step, journal) = run_all(&prog(code), |name, _| {
+        assert_eq!(name, "__now");
+        ("1700000000000".into(), false)
+    });
+    assert_eq!(journal.len(), 1, "one clock read, logged");
+    assert_eq!(
+        done_value(&step),
+        &json!([
+            1700000000000i64, "2023-11-14T22:13:20.000Z",
+            2024, 1, 29, 4, 13, 45, 30, 250,
+            "2024-02-29T23:00:00.000Z", "1999-12-31T23:59:59.999Z", "1970-01-01T00:00:00.000Z", "1969-12-31T00:00:00.000Z",
+            null, "2024-03-01", "2024-02-29T13:45:30.250Z"
+        ])
+    );
+}

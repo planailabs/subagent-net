@@ -181,12 +181,18 @@ impl Compiler {
     }
 
     /// (subnet patch) Open a block for `stmts`: its scope, and its function
-    /// declarations made (hoisted to the top of the block; their names are
-    /// the function's, as in sloppy-mode JavaScript).
+    /// declarations made (hoisted to the top of the block). As in strict-mode
+    /// JavaScript, a function declared in a block is the block's: after it,
+    /// its name is undefined or means an outer binding again.
     fn open_block(&mut self, stmts: &[&Statement]) -> Result<()> {
         let mut names = Vec::new();
         for s in stmts {
             lexical_names(s, &mut names);
+            if let Statement::FunctionDecl { func_index, .. } = s {
+                if let Some(name) = self.defs.get(*func_index).and_then(|f| f.name.clone()) {
+                    names.push(name);
+                }
+            }
         }
         self.open_scope(names);
         for s in stmts {
@@ -1510,9 +1516,12 @@ fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out: 
                 }
             }
         }
+        // (subnet patch) A function declared in a block is the block's.
         Statement::FunctionDecl { func_index, .. } => {
-            if let Some(name) = defs.get(*func_index).and_then(|f| f.name.clone()) {
-                out.push(name);
+            if top {
+                if let Some(name) = defs.get(*func_index).and_then(|f| f.name.clone()) {
+                    out.push(name);
+                }
             }
         }
         Statement::ClassDecl { name, .. } => {

@@ -44,6 +44,17 @@ pub(crate) enum ReceiverSource {
     },
 }
 
+/// (subnet patch) What a frame was called for: a constructor's frame (by
+/// `new` or by `super(…)`) gives back its `this`; any other frame gives back
+/// what it returns, whatever its `this`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Construct {
+    #[default]
+    No,
+    New,
+    Super,
+}
+
 /// A call frame in the VM stack.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CallFrame {
@@ -66,6 +77,10 @@ pub(crate) struct CallFrame {
     /// (subnet patch) The running closure's captured variables.
     #[serde(default)]
     pub(crate) upvalues: Vec<CellRef>,
+    /// (subnet patch) Whether this frame runs a constructor. A frame's `this`
+    /// alone does not say: a method call has one too.
+    #[serde(default)]
+    pub(crate) construct: Construct,
 }
 
 impl CallFrame {
@@ -80,6 +95,7 @@ impl CallFrame {
             home_class: None,
             cells: Vec::new(),
             upvalues: Vec::new(),
+            construct: Construct::No,
         }
     }
 
@@ -785,11 +801,10 @@ impl Vm {
                     // Return from function
                     let frame = self.pop_call_frame().unwrap();
                     // If this was a constructor, return `this`
-                    if let Some(this_val) = frame.this_value {
-                        self.stack.truncate(frame.stack_base);
-                        self.push(this_val)?;
-                    } else {
-                        self.push(Value::Undefined)?;
+                    self.stack.truncate(frame.stack_base);
+                    match frame.this_value {
+                        Some(this_val) if frame.construct != Construct::No => self.push(this_val)?,
+                        _ => self.push(Value::Undefined)?,
                     }
                     // Check if a continuation callback just completed
                     self.process_continuation()?;
@@ -1498,11 +1513,10 @@ impl Vm {
             if frame.ip >= instructions.len() {
                 if self.frames.len() > target_frame_depth + 1 {
                     let frame = self.pop_call_frame().unwrap();
-                    if let Some(this_val) = frame.this_value {
-                        self.stack.truncate(frame.stack_base);
-                        self.push(this_val)?;
-                    } else {
-                        self.push(Value::Undefined)?;
+                    self.stack.truncate(frame.stack_base);
+                    match frame.this_value {
+                        Some(this_val) if frame.construct != Construct::No => self.push(this_val)?,
+                        _ => self.push(Value::Undefined)?,
                     }
                     continue;
                 }
@@ -2436,30 +2450,40 @@ impl Vm {
 
                 let frame = self.pop_call_frame().unwrap();
 
-                // If this was a constructor frame (has this_value), return the
-                // updated `this` instead of the explicit return value (unless
-                // the constructor explicitly returns an object).
-                let actual_return = if let Some(ref this_val) = frame.this_value {
-                    // Also propagate this back to parent frame (for super() calls)
-                    if let Some(parent) = self.frames.last_mut() {
-                        if parent.this_value.is_some() {
-                            parent.this_value = Some(this_val.clone());
+                // Write back the mutated `this` to the original variable
+                // that the method receiver came from. This ensures that
+                // value-type semantics work correctly for method calls
+                // that mutate `this` properties (e.g., this.count += 1).
+                if let (Some(this_val), Some(source)) = (&frame.this_value, &frame.receiver_source) {
+                    self.write_back(source, this_val.clone())?;
+                }
+                // (subnet patch) A constructor's frame gives back its `this`,
+                // unless it returns an object of its own; any other frame
+                // gives back what it returns. Only a `super(…)` call hands its
+                // result to the frame below as that frame's `this` (the
+                // instance is a reference, so that only matters when the
+                // parent's constructor returned another object). Before, every
+                // frame with a `this` did both, so a method called in a
+                // constructor (`this.v = re.test(s)`) made its receiver the
+                // instance being built, and a method that returned nothing
+                // returned its receiver.
+                let actual_return = match (&frame.this_value, frame.construct) {
+                    (Some(this_val), Construct::New | Construct::Super) => {
+                        let result = if matches!(return_val, Value::Object(_) | Value::Array(_) | Value::Map(_) | Value::Function(_)) {
+                            return_val
+                        } else {
+                            this_val.clone()
+                        };
+                        if frame.construct == Construct::Super {
+                            if let Some(parent) = self.frames.last_mut() {
+                                if parent.this_value.is_some() {
+                                    parent.this_value = Some(result.clone());
+                                }
+                            }
                         }
+                        result
                     }
-                    // Write back the mutated `this` to the original variable
-                    // that the method receiver came from. This ensures that
-                    // value-type semantics work correctly for method calls
-                    // that mutate `this` properties (e.g., this.count += 1).
-                    if let Some(source) = frame.receiver_source.clone() {
-                        self.write_back(&source, this_val.clone())?;
-                    }
-                    if matches!(return_val, Value::Undefined) {
-                        this_val.clone()
-                    } else {
-                        return_val
-                    }
-                } else {
-                    return_val
+                    _ => return_val,
                 };
 
                 self.stack.truncate(frame.stack_base);
@@ -2986,6 +3010,7 @@ impl Vm {
                                 self.push_call_frame(&closure, &args, Some(instance_val))?;
                                 if let Some(f) = self.frames.last_mut() {
                                     f.home_class = owner.map(Box::new);
+                                    f.construct = Construct::New;
                                 }
                                 self.last_receiver = None;
                             } else {
@@ -3023,6 +3048,9 @@ impl Vm {
                         }
                         self.last_receiver_source = None;
                         self.push_call_frame(closure, &args, Some(Value::object(instance)))?;
+                        if let Some(f) = self.frames.last_mut() {
+                            f.construct = Construct::New;
+                        }
                         self.last_receiver = None;
                     }
                     _ => {
@@ -3082,6 +3110,7 @@ impl Vm {
                     self.push_call_frame(&closure, &args, Some(this_val))?;
                     if let Some(f) = self.frames.last_mut() {
                         f.home_class = owner.map(Box::new);
+                        f.construct = Construct::Super;
                     }
                     self.last_receiver = None;
                 } else {
