@@ -482,7 +482,7 @@ Its tools are eager (never behind `load_tools`). `scripting` and its block are p
 
 ### The engine
 
-Scripts run on [zapcode](https://github.com/TheUncharted/zapcode): a TypeScript subset interpreter in Rust (oxc parses it and strips the types; a bytecode VM runs it). It is vendored in `vendor/zapcode-core`, generated from upstream at one revision plus the patches in `patches/zapcode/` (`scripts/zapcode`): James Tippett's hardening branch, then our fixes for what agents' scripts hit (method receivers across their arguments, thrown values, class chains, `JSON.stringify`, nested functions, arrays and objects as references).
+Scripts run on [zapcode](https://github.com/TheUncharted/zapcode): a TypeScript subset interpreter in Rust (oxc parses it and strips the types; a bytecode VM runs it). It is vendored in `vendor/zapcode-core`, generated from upstream at one revision plus the patches in `patches/zapcode/` (`scripts/zapcode`): James Tippett's hardening branch, then our fixes for what agents' scripts hit (method receivers across their arguments, thrown values, class chains, `JSON.stringify`, nested functions, arrays and objects as references, closures capturing variables (shared cells, per-iteration loop bindings) with a script's own `console`/`JSON`/`Error`… shadowing the built-ins, an allocation cap that counts allocations, destructuring in `for … of` and parameters).
 
 - **Sandbox:** it has no ambient I/O: no filesystem, network, environment, clock, timers, `import`, `eval` or `globalThis`. The only way out is an external function, and calling one **suspends** the VM. A suspended VM is a snapshot (its program, stack, frames and globals, serialised to bytes) that resumes with the call's result, in any process.
 - **Limits:** `memory_mb` and `cpu_ms` map onto zapcode's per-segment limits (a segment is the run between two calls). `max_calls` is counted by the state machine: a call past it throws inside the script.
@@ -562,6 +562,8 @@ async function main(msg, ctx) {
 }
 ```
 
+- **The code:** `file("x.ts")` (its text as it is), or a heredoc. Cluster files don't evaluate HCL templates, so a template literal's `${x}` stays as written.
+- **No model needed:** `credential` and `model` are only for `ctx.think`; any other type must have them.
 - **Turns:** each turn is one run of `main(msg, ctx)` (`msg`: `{from, content}`), and its return value is the turn's answer (`null`: none). Messages that arrive during a run are queued for the next turn.
 - **`ctx.think(prompt)`:** a model call with the type's model, without tools (an inner call, `__think`). Its answer and usage are logged, never asked for again. It's refused if the type has no `model`.
 - **Tools:** the mixture's tools, as for `scripting.run`. A script type implies `scripting`.
@@ -753,7 +755,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 
 ## Status
 
-Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`: events, call states, `get_skill`, guides, declarations and prelude; the `scripting` MCP type and block in mixtures, its tools in specs, `scripting.search` and `sleep`'s timers at the hub):
+Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`; the driver in `crates/script` with replay and its checks; the node's script host; `scripting.run`, `get_skill`, `search`, `sleep`, `ctx.think`; script agent types; the `run_script`, `script_skill` and `search_tools` ops. Not yet: script hooks and routes, and scripts in the web UI, the TUI and `subnet watch`):
 
 - **Agents:** core state machine (pause modes, recovery, approval, children, budgets, parallel tools, compaction), approval requests and client tools' calls as logged events, client tools (`client_tool`, `answer`), vision (images from tools, converted and attached for models that see; blob arguments), tenants and per-tenant MCP servers, snapshots, forks (with tree), upgrades onto a type's new version (residents automatically), internal and external executors.
 - **Hub:** sequencer, placement with dormancy and eviction, epoch fencing, reports, mailboxes, residents, MCP routing with mixture ACLs, blob store, active-standby HA with term fencing; Postgres and SQLite stores.

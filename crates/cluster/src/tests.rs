@@ -389,3 +389,16 @@ fn scripting_is_a_built_in_mcp_a_mixture_opts_into() {
     assert!(err(&mix("  mcp = [\"scripting\"]\n  scripting {\n    max_calls = 0\n  }\n")).contains("above 0"));
     assert!(err("mcp \"scripting\" {\n  command = [\"x\"]\n  nodes = [\"n1\"]\n}\n").contains("built in"));
 }
+
+#[test]
+fn a_script_type_needs_no_model_and_other_types_do() {
+    let c = parse("node \"n1\" {}\nagent \"s\" {\n  nodes = [\"n1\"]\n  script = \"async function main(msg, ctx) { return 1; }\"\n}\n").unwrap();
+    assert!(c.agents["s"].script.is_some());
+    let e = parse("node \"n1\" {}\nagent \"m\" {\n  nodes = [\"n1\"]\n}\n").unwrap_err().to_string();
+    assert!(e.contains("needs a model"), "{e}");
+    let e = parse("node \"n1\" {}\nagent \"s\" {\n  nodes = [\"n1\"]\n  script = \"return 1\"\n}\n").unwrap_err().to_string();
+    assert!(e.contains("main(msg, ctx)"), "{e}");
+    // The code is part of the type: other code, another version.
+    let other = parse("node \"n1\" {}\nagent \"s\" {\n  nodes = [\"n1\"]\n  script = \"async function main(msg, ctx) { return 2; }\"\n}\n").unwrap();
+    assert_ne!(c.agent_id("s"), other.agent_id("s"));
+}

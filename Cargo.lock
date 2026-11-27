@@ -4813,6 +4813,7 @@ dependencies = [
  "subnet-core",
  "subnet-llm",
  "subnet-ops",
+ "subnet-script",
  "subnet-switchboard",
  "thiserror 2.0.21",
  "tokio",
@@ -4880,6 +4881,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "subnet-script"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde_json",
+ "sha2 0.11.0",
+ "subnet-core",
+ "zapcode-core",
 ]
 
 [[package]]

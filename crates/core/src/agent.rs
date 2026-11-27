@@ -185,6 +185,10 @@ pub struct Spec {
     /// runs have these limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scripting: Option<crate::scripting::Limits>,
+    /// A script agent: its turns run this code (`main(msg, ctx)`) instead
+    /// of a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 impl Spec {
@@ -210,6 +214,7 @@ impl Spec {
             call_reasons: false,
             client_tools: vec![],
             scripting: None,
+            script: None,
         }
     }
 }
@@ -661,6 +666,12 @@ pub struct Agent {
     /// Model calls retried in a row after network errors.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub llm_retries: u32,
+    /// A script agent's turns so far (their runs are `turn<n>`).
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    pub turns: u64,
+    /// The run of the script agent's turn under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 /// Network errors in a row a model call is retried after before the agent fails.
@@ -704,6 +715,8 @@ impl Agent {
             model_hooked: false,
             llm_retries: 0,
             announced: BTreeSet::new(),
+            turns: 0,
+            turn: None,
         }
     }
 
@@ -1760,6 +1773,11 @@ impl Agent {
                 }
                 Phase::Hooking { .. } => return,
                 Phase::Thinking { running: true } => return,
+                Phase::Thinking { running: false } if self.spec.script.is_some() => {
+                    if !self.script_turn(fx) {
+                        return;
+                    }
+                }
                 Phase::Thinking { running: false } => {
                     self.inject_pending();
                     if self.remaining_tokens() == Some(0) {
@@ -1808,7 +1826,7 @@ impl Agent {
                         let Phase::Tools { calls } = &self.phase else { unreachable!() };
                         calls
                             .iter()
-                            .filter(|c| c.state == CallState::Queued { retry: false } && c.call.function.name != WAIT_FOR && !crate::scripting::internal(&c.call.function.name))
+                            .filter(|c| c.state == CallState::Queued { retry: false } && c.call.function.name != WAIT_FOR && c.call.function.name != crate::scripting::TURN && !crate::scripting::internal(&c.call.function.name))
                             .filter_map(|c| match translate(&self.spec, &self.loaded, &c.call, c.script.is_some()) {
                                 Dispatch::Run(run) => Some((c.call.id.clone(), run)),
                                 _ => None,
@@ -1954,6 +1972,12 @@ impl Agent {
         }
     }
 
+    /// A call of the current step, as it was made.
+    pub fn pending_call(&self, call_id: &str) -> Option<&ToolCall> {
+        let Phase::Tools { calls } = &self.phase else { return None };
+        calls.iter().find(|c| c.call.id == call_id).map(|c| &c.call)
+    }
+
     /// Its scripts' sleeps: (call, until in unix ms).
     pub fn sleeps(&self) -> Vec<(String, u64)> {
         let Phase::Tools { calls } = &self.phase else { return vec![] };
@@ -1973,6 +1997,62 @@ impl Agent {
             CallState::Script { code, engine, journal, .. } => Some((code.as_str(), engine.as_str(), journal.as_slice())),
             _ => None,
         })
+    }
+
+    /// A script agent's turn, in place of a model call: the turn that ended
+    /// (its run's value is the answer), or the next one for the next
+    /// message. False when there's nothing more to do now.
+    fn script_turn(&mut self, fx: &mut Vec<Effect>) -> bool {
+        if let Some(id) = self.turn.take() {
+            let result = self.messages.iter().rev().find(|m| m.tool_call_id.as_deref() == Some(id.as_str())).and_then(|m| m.content.clone()).unwrap_or_default();
+            let answer = match serde_json::from_str::<Value>(&result) {
+                Ok(v) => match &v["value"] {
+                    Value::Null => String::new(),
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                },
+                // A failed run: its error is the answer.
+                Err(_) => result,
+            };
+            self.notes.clear();
+            self.turn_end(answer, fx);
+            return true;
+        }
+        // The next message (or child report) is the turn's.
+        let q = match self.inbox.pop_front() {
+            Some(q) => q,
+            None => match self.children.iter_mut().find(|(_, r)| !r.is_empty()) {
+                Some((id, r)) => {
+                    let rep = r.remove(0);
+                    Queued { from: Addr::Agent(*id), content: rep.content, reply: true }
+                }
+                None => {
+                    self.phase = Phase::Idle;
+                    return false;
+                }
+            },
+        };
+        if self.remaining_tokens() == Some(0) {
+            let used = self.spec.budget.used(&self.usage) + self.reserved;
+            self.fail(format!("token budget exhausted ({used} used or reserved for children)"), fx);
+            return false;
+        }
+        if !q.reply {
+            self.reply_to.insert(q.from.clone());
+        }
+        self.messages.push(Message::user(match &q.from {
+            Addr::User(_) if !q.reply => q.content.clone(),
+            other => format!("[{} from {other}]\n{}", if q.reply { "reply" } else { "message" }, q.content),
+        }));
+        let id = format!("turn{}", self.turns);
+        self.turns += 1;
+        let args = json!({"from": q.from.to_string(), "content": q.content});
+        let call = ToolCall { id: id.clone(), kind: "function".into(), function: crate::chat::FunctionCall { name: crate::scripting::TURN.into(), arguments: args.to_string() } };
+        self.messages.push(Message { tool_calls: vec![call.clone()], ..Message::assistant(String::new()) });
+        self.turn = Some(id);
+        self.announced.clear();
+        self.phase = Phase::Tools { calls: vec![PendingCall { call, state: CallState::Queued { retry: false }, script: None, failed: false }] };
+        true
     }
 
     /// A script called the host: each call becomes one of this step's, or

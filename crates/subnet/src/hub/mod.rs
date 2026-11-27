@@ -10,6 +10,7 @@ mod hooks;
 pub mod http;
 pub mod relay;
 pub mod router;
+mod scripts;
 mod watch;
 pub mod switchboard;
 
@@ -202,6 +203,10 @@ fn node_event(e: &Event) -> bool {
             | Event::ToolAborted { .. }
             | Event::Compacted { .. }
             | Event::CompactFailed { .. }
+            // Its script runs: their interpreter is the node's.
+            | Event::ScriptStarted { .. }
+            | Event::ScriptCall { .. }
+            | Event::ScriptReplayed { .. }
     )
 }
 
@@ -960,13 +965,9 @@ impl Hub {
         Ok(AgentDiff { a, b, a_ty: spec_a.ty.clone(), b_ty: spec_b.ty.clone(), a_len: wa, b_len: wb, spec_changed, steps_a, steps_b, diff: d })
     }
 
-    /// An agent searching its own whole conversation (summarised parts too):
-    /// the messages matching `pattern` (a case-insensitive regex), oldest
-    /// first, `HISTORY_PAGE` a page, each cut to the part around the match.
     /// `scripting.search`: the caller's tools that match `query`, as
     /// declarations; by similarity when the router has an embedder, else by keywords.
     pub async fn search_tools(&self, caller: &Addr, query: &str) -> Result<Value, HubError> {
-        const MAX: usize = 10;
         let Addr::Agent(id) = caller else { return bad("only an agent searches its tools") };
         let spec = {
             let st = self.st.lock().await;
@@ -975,6 +976,12 @@ impl Hub {
                 None => return no_agent(*id),
             }
         };
+        self.search_spec(&spec, query).await
+    }
+
+    /// The tools of `spec` a script can call that match `query`.
+    pub(crate) async fn search_spec(&self, spec: &Spec, query: &str) -> Result<Value, HubError> {
+        const MAX: usize = 10;
         let callable: Vec<ToolDef> = spec.tools.iter().filter(|t| t.name.contains('.') && !t.name.starts_with("scripting.") && !spec.client_tools.contains(&t.name)).cloned().collect();
         let router = self.router.read().unwrap().clone();
         let picked: Vec<&ToolDef> = match router.similar(callable.clone(), query.to_string()).await {
@@ -985,6 +992,9 @@ impl Hub {
         Ok(serde_json::json!({"matches": names, "declarations": subnet_core::scripting::declarations_of(&picked, &spec.client_tools)}))
     }
 
+    /// An agent searching its own whole conversation (summarised parts too):
+    /// the messages matching `pattern` (a case-insensitive regex), oldest
+    /// first, `HISTORY_PAGE` a page, each cut to the part around the match.
     pub async fn search_history(&self, caller: &Addr, pattern: &str, page: u32) -> Result<Value, HubError> {
         const HISTORY_PAGE: usize = 20;
         const AROUND: usize = 200;
@@ -1275,7 +1285,7 @@ impl Hub {
             // Its client tools stay what its type made them.
             tools.extend(spec.tools.iter().filter(|t| spec.client_tools.contains(&t.name)).cloned());
             let (mut idempotent, mut lazy) = (vec![], vec![]);
-            if spec.scripting.is_some() {
+            if spec.tools.iter().any(|t| t.name == subnet_core::scripting::RUN) {
                 tools.extend(subnet_core::scripting::tools());
                 idempotent.push(subnet_core::scripting::SEARCH.to_string());
             }
@@ -1481,8 +1491,9 @@ impl Hub {
         let mut mcp = std::collections::BTreeMap::new();
         let mut idempotent = vec![];
         let mut lazy = vec![];
-        let scripting = mcps.iter().any(|m| m == subnet_core::scripting::MCP).then(|| mixture.as_ref().and_then(|x| c.mixtures[x].scripting.clone()).unwrap_or_default());
-        if scripting.is_some() {
+        // A script type's turns are scripts: they have the limits too.
+        let scripting = (mcps.iter().any(|m| m == subnet_core::scripting::MCP) || def.script.is_some()).then(|| mixture.as_ref().and_then(|x| c.mixtures[x].scripting.clone()).unwrap_or_default());
+        if mcps.iter().any(|m| m == subnet_core::scripting::MCP) {
             tools.extend(subnet_core::scripting::tools());
             idempotent.extend([subnet_core::scripting::SEARCH.to_string()]);
         }
@@ -1548,7 +1559,7 @@ impl Hub {
             None => tenant,
         };
         let hooks = def.hooks.iter().filter_map(|h| c.hooks.get(h).map(|d| d.spec(h))).collect();
-        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting };
+        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting, script: def.script.clone() };
         Ok((spec, reserved))
     }
 
@@ -1558,6 +1569,12 @@ impl Hub {
             _ => None,
         };
         let (spec, reserved) = self.spec_for(st, name, parent, tenant)?;
+        self.spawn_spec(st, caller, spec, reserved, prompt).await
+    }
+
+    /// Creates an agent of `spec` with its first message.
+    async fn spawn_spec(&self, st: &mut State, caller: &Addr, spec: Spec, reserved: u64, prompt: String) -> Result<Spawned, HubError> {
+        let parent = spec.parent;
         let ty = spec.ty.clone();
         let id = Uuid::new_v4();
         self.db.create_agent(id, &spec).await?;

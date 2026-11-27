@@ -6,6 +6,7 @@
 pub mod external;
 pub mod mcp;
 pub mod relay;
+pub mod script;
 pub mod senses;
 pub mod vision;
 pub mod ws;
@@ -45,6 +46,8 @@ pub struct AgentRt {
     pub id: String,
     pub system: String,
     pub brain: Brain,
+    /// Its type has a model (a script type may have none: no `ctx.think`).
+    pub thinks: bool,
 }
 
 impl AgentRt {
@@ -55,6 +58,7 @@ impl AgentRt {
                 id: a.id.clone(),
                 system: a.def.system_prompt.clone(),
                 brain: Brain::External(Arc::new(ext)),
+                thinks: true,
             });
         }
         let key = match &a.def.credential.env {
@@ -68,7 +72,7 @@ impl AgentRt {
             prefill: a.def.prefill,
             params: a.def.params.clone(),
         };
-        Ok(Self { id: a.id.clone(), system: a.def.system_prompt.clone(), brain: Brain::Llm(Client::new(cfg, key)) })
+        Ok(Self { id: a.id.clone(), system: a.def.system_prompt.clone(), brain: Brain::Llm(Client::new(cfg, key)), thinks: !a.def.model.is_empty() })
     }
 
     /// Streams the next assistant message.
@@ -424,6 +428,8 @@ struct Runner {
     inflight: CancellationToken,
     /// Effects from replay are held until the log is caught up.
     startup: Vec<Effect>,
+    /// Its script runs' interpreters.
+    scripts: Arc<script::Live>,
 }
 
 impl Runner {
@@ -453,7 +459,7 @@ impl Runner {
         let mut a = start.fold(prefix);
         let startup = a.apply(last);
         let inflight = life.child_token();
-        Self { id, epoch, a, seq: base + events.len() as u64, rt, mcps, tenants, link, life, inflight, startup }
+        Self { id, epoch, a, seq: base + events.len() as u64, rt, mcps, tenants, link, life, inflight, startup, scripts: Arc::default() }
     }
 
     async fn run(mut self, mut commits: mpsc::UnboundedReceiver<(u64, Event)>) {
@@ -475,6 +481,7 @@ impl Runner {
                     self.seq = seq;
                     let fx = self.a.apply(&event);
                     self.exec(fx);
+                    self.scripts.retain(&self.a);
                 }
             }
         }
@@ -501,6 +508,48 @@ impl Runner {
                     let abort = self.inflight.child_token();
                     tokio::spawn(compact_call(self.rt.clone(), upto, msgs, self.proposer(), abort));
                 }
+                Effect::CallTool { call, .. } if matches!(call.function.name.as_str(), subnet_core::scripting::RUN | subnet_core::scripting::TURN) => {
+                    let p = self.proposer();
+                    let Some(run) = script::Run::of(&self.a, &call.id) else {
+                        let content = format!("error: {} needs its code", call.function.name);
+                        p.propose(vec![Event::ToolResult { call_id: call.id, content, is_error: true, usage: None }]);
+                        continue;
+                    };
+                    let out = self.link.out.clone();
+                    self.scripts.start(run, move |evs| p.propose(evs), move |m| {
+                        let _ = out.send(m);
+                    });
+                }
+                Effect::CallTool { call, .. } if call.function.name == subnet_core::scripting::THINK => {
+                    let msgs = script::think_messages(&self.rt.system, &call);
+                    tokio::spawn(think_call(self.rt.clone(), call.id, msgs, self.proposer(), self.inflight.child_token()));
+                }
+                Effect::CallTool { call, .. } if subnet_core::scripting::internal(&call.function.name) => {
+                    let ev = match script::internal_answer(&call.function.name) {
+                        Some(content) => Event::ToolResult { call_id: call.id, content, is_error: false, usage: None },
+                        None => Event::ToolResult { call_id: call.id, content: format!("error: no host call {}", call.function.name), is_error: true, usage: None },
+                    };
+                    self.proposer().propose(vec![ev]);
+                }
+                Effect::ResumeScript { call_id } => {
+                    let p = self.proposer();
+                    let Some(run) = script::Run::of(&self.a, &call_id) else { continue };
+                    let (live, link, agent, epoch) = (self.scripts.clone(), self.link.clone(), self.id, self.epoch);
+                    tokio::spawn(async move {
+                        // Started with other code than its type has now: on with its own.
+                        let run = match run.started.clone().filter(|r| *r != run.code_ref()) {
+                            None => run,
+                            Some(r) => match link.request(agent, epoch, Op::BlobRaw { reference: r.clone() }).await.ok().and_then(|v| crate::hub::blobs::decode_b64(v["base64"].as_str()?).ok()).and_then(|b| String::from_utf8(b).ok()) {
+                                Some(code) => run.with_code(code),
+                                None => {
+                                    let content = format!("error: the run's code ({r}) is gone");
+                                    return p.propose(vec![Event::ToolResult { call_id, content, is_error: true, usage: None }]);
+                                }
+                            },
+                        };
+                        live.resume(run, move |evs| p.propose(evs));
+                    });
+                }
                 Effect::CallTool { call, retry } => {
                     let t = ToolTask {
                         spec: self.a.spec.clone(),
@@ -524,10 +573,6 @@ impl Runner {
                 }
                 // The hub routes reports, runs hooks and times sleeps from its own replica.
                 Effect::Report { .. } | Effect::RunHook { .. } | Effect::Sleep { .. } => {}
-                // ponytail: no script host on nodes yet (mixtures can't list `scripting` yet either).
-                Effect::ResumeScript { call_id } => {
-                    tracing::error!(agent = %self.id, %call_id, "this node can't run scripts yet");
-                }
                 // Nothing runs a client tool: whoever drives the agent answers.
                 Effect::AskClient { call } => {
                     tracing::info!(agent = %self.id, tool = %call.function.name, "waiting for the client's answer");
@@ -639,6 +684,40 @@ async fn llm_call(
             _ = flush.tick() => p.propose(take_delta(&mut buf).into_iter().collect()),
         }
     }
+}
+
+/// A script's `ctx.think`: one model call without tools, its answer the
+/// call's result (with its usage, which the budget counts).
+async fn think_call(rt: Arc<AgentRt>, call_id: String, msgs: Result<Vec<Message>, String>, p: Proposer, abort: CancellationToken) {
+    let fail = |e: String| Event::ToolResult { call_id: call_id.clone(), content: format!("error: {e}"), is_error: true, usage: None };
+    let msgs = match msgs {
+        Ok(m) => m,
+        Err(e) => return p.propose(vec![fail(e)]),
+    };
+    let Brain::Llm(c) = &rt.brain else {
+        return p.propose(vec![fail("this agent type's executor can't think for a script".into())]);
+    };
+    if !rt.thinks {
+        return p.propose(vec![fail("this agent type has no model to think with".into())]);
+    }
+    let answer = async {
+        let mut s = c.stream(&msgs, &[]).await.map_err(|e| e.to_string())?;
+        let (mut text, mut usage) = (String::new(), None);
+        while let Some(d) = s.next().await {
+            let d = d.map_err(|e| e.to_string())?;
+            text.push_str(d.content.as_deref().unwrap_or_default());
+            usage = d.usage.or(usage);
+        }
+        Ok::<_, String>((text, usage))
+    };
+    let ev = tokio::select! {
+        r = answer => match r {
+            Ok((content, usage)) => Event::ToolResult { call_id: call_id.clone(), content, is_error: false, usage },
+            Err(e) => fail(e),
+        },
+        _ = abort.cancelled() => Event::ToolAborted { call_id: call_id.clone() },
+    };
+    p.propose(vec![ev]);
 }
 
 /// Writes a compaction's summary: one model call without tools. A failure

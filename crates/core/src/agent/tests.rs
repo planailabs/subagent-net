@@ -1779,3 +1779,62 @@ fn get_skill_is_answered_in_place() {
     h.done();
     assert!(h.a.messages.last().unwrap().content.clone().unwrap().contains("no guide"));
 }
+
+// ── script agents ────────────────────────────────────────────────────────
+
+fn script_agent() -> H {
+    let mut s = scripting_spec();
+    s.script = Some("async function main(msg, ctx) { return msg.content; }".into());
+    H::new(s)
+}
+
+fn turn_effect(fx: &[Effect]) -> ToolCall {
+    let call = tool_effect(fx);
+    assert_eq!(call.function.name, crate::scripting::TURN);
+    call
+}
+
+#[test]
+fn a_script_agents_turn_is_a_run_and_its_value_the_answer() {
+    let mut h = script_agent();
+    let call = turn_effect(&h.user("hello"));
+    assert_eq!(call.id, "turn0");
+    assert_eq!(serde_json::from_str::<Value>(&call.function.arguments).unwrap(), json!({"from": "user:root", "content": "hello"}));
+    h.ev(Event::ScriptStarted { call_id: "turn0".into(), code: "blob:aa".into(), engine: "z1".into() });
+    // A message during the turn waits for the next one.
+    assert!(h.user("second").is_empty());
+    let fx = h.ev(Event::ScriptCall { call_id: "turn0".into(), n: 0, calls: vec![ScriptCallItem { name: "web.search".into(), input: json!({}) }] });
+    assert_eq!(tool_effect(&fx).id, "turn0/0");
+    assert!(resume_effect_for(&h.result("turn0/0", "hits"), "turn0"));
+    let fx = h.result("turn0", r#"{"value":"done: hello","console":""}"#);
+    assert!(fx.contains(&report(vec![Addr::root()], Status::Idle, "done: hello")), "{fx:?}");
+    // On to the next message.
+    assert!(matches!(&fx[1..], [Effect::CallTool { call, .. }] if call.id == "turn1" && call.function.name == crate::scripting::TURN), "{fx:?}");
+    h.crash();
+}
+
+fn resume_effect_for(fx: &[Effect], id: &str) -> bool {
+    fx.contains(&Effect::ResumeScript { call_id: id.into() })
+}
+
+#[test]
+fn a_failed_turn_answers_with_its_error_and_a_null_with_nothing() {
+    let mut h = script_agent();
+    h.user("x");
+    let fx = h.ev(Event::ToolResult { call_id: "turn0".into(), content: "error: ToolError: gone".into(), is_error: true, usage: None });
+    assert!(fx.contains(&report(vec![Addr::root()], Status::Idle, "error: ToolError: gone")), "{fx:?}");
+    h.user("y");
+    let fx = h.result("turn1", r#"{"value":null,"console":""}"#);
+    assert!(fx.contains(&report(vec![Addr::root()], Status::Idle, "")), "{fx:?}");
+    assert_eq!(h.a.phase, Phase::Idle);
+}
+
+#[test]
+fn a_script_agents_turn_survives_a_crash() {
+    let mut h = script_agent();
+    h.user("x");
+    let fx = h.crash();
+    assert!(matches!(&fx[..], [Effect::CallTool { call, retry: true }] if call.id == "turn0"), "{fx:?}");
+    h.ev(Event::ScriptStarted { call_id: "turn0".into(), code: "blob:aa".into(), engine: "z1".into() });
+    assert!(resume_effect_for(&h.crash(), "turn0"));
+}

@@ -13,6 +13,9 @@ pub const MCP: &str = "scripting";
 pub const RUN: &str = "scripting.run";
 pub const GET_SKILL: &str = "scripting.get_skill";
 pub const SEARCH: &str = "scripting.search";
+/// A script agent's turn: a run of its type's `main(msg, ctx)` (never
+/// offered to a model).
+pub const TURN: &str = "scripting.turn";
 
 /// Calls a script makes that aren't tools: logged like any inner call, but
 /// never judged by hooks or `approve`. The node answers `now`, `random` and
@@ -305,8 +308,10 @@ pub fn declarations(tools: &[ToolDef], client: &[String]) -> String {
 }
 
 /// The JavaScript every script runs after: the host API, built on the one
-/// external function `__call(name, args)`, which answers
-/// `{ok: true, value}` or `{ok: false, kind, error, by?, tool?}`.
+/// external function `__call(name, argsJson)`, which answers JSON text of
+/// `{ok: true, value}` or `{ok: false, kind, error, by?, tool?}`
+/// ([`host_answer`]). Only text crosses: arguments go as JSON, answers come
+/// back as JSON. `console.*` is collected in `__logs`.
 pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     let mut js = String::from(
         "class Error { constructor(message) { this.name = \"Error\"; this.message = message; } }\n\
@@ -314,21 +319,25 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          class ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } }\n\
          class Denied extends Error { constructor(message, by) { super(message); this.name = \"Denied\"; this.by = by; } }\n\
          function __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\n\
-         function __c(name, args) { return __u(__call(name, args)); }\n",
+         function __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\n\
+         const __logs = [];\n\
+         function __line(xs) { return xs.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \"); }\n\
+         const console = { log: (...xs) => { __logs.push(__line(xs)); }, info: (...xs) => { __logs.push(__line(xs)); }, warn: (...xs) => { __logs.push(__line(xs)); }, error: (...xs) => { __logs.push(__line(xs)); } };\n",
     );
     js += "const tools = {\n";
     for (server, ts) in by_server(tools, client) {
         let methods: Vec<String> = ts.iter().map(|(tool, t)| format!("{}: (args) => __c({}, args)", prop(tool), serde_json::to_string(&t.name).unwrap())).collect();
         js += &format!("  {}: {{ {} }},\n", prop(server), methods.join(", "));
     }
-    js += "  parallel: (calls) => __call(\"__parallel\", calls).map((r) => __u(r)),\n};\n";
+    js += "  parallel: (calls) => JSON.parse(__call(\"__parallel\", JSON.stringify(calls))).map((r) => __u(r)),\n};\n";
     let mut objects: Vec<(&str, Vec<String>)> = vec![];
     for (obj, m, params, b, args) in BUILTINS {
         if !tools.iter().any(|t| t.name == *b) {
             continue;
         }
         let names: Vec<&str> = params.split(", ").filter(|p| !p.is_empty()).map(|p| p.split(':').next().unwrap().trim_end_matches('?')).collect();
-        let f = format!("{m}: ({}) => __c(\"{b}\", {args})", names.join(", "));
+        // Built-ins answer JSON.
+        let f = format!("{m}: ({}) => JSON.parse(__c(\"{b}\", {args}))", names.join(", "));
         match objects.iter_mut().find(|(o, _)| o == obj) {
             Some((_, v)) => v.push(f),
             None => objects.push((obj, vec![f])),

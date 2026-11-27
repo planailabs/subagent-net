@@ -12,6 +12,7 @@ subnet-llm = { path = "crates/llm" }
 subnet-ops = { path = "crates/ops" }
 subnet-cluster = { path = "crates/cluster" }
 subnet-switchboard = { path = "crates/switchboard" }
+subnet-script = { path = "crates/script" }
 # A TypeScript subset interpreter whose VM suspends at host calls, vendored
 # with local fixes: generated from patches/zapcode/ (scripts/zapcode).
 zapcode-core = { path = "vendor/zapcode-core" }

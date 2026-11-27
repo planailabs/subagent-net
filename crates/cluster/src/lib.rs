@@ -165,7 +165,7 @@ fn default_capacity() -> u32 {
     16
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
     /// Env var on the node holding the API key.
@@ -223,7 +223,10 @@ impl GrepResults {
 pub struct AgentDef {
     #[serde(default)]
     pub description: String,
+    /// Its model's endpoint (a script type without `ctx.think` needs none).
+    #[serde(default)]
     pub credential: Credential,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub params: Map<String, Value>,
@@ -283,6 +286,11 @@ pub struct AgentDef {
     /// (`client_tool "name" { … }`): a call waits for `answer`.
     #[serde(default, rename = "client_tool", skip_serializing_if = "IndexMap::is_empty")]
     pub client_tools: IndexMap<String, ClientToolDef>,
+    /// A script type: its turns run this TypeScript (which defines
+    /// `main(msg, ctx)`) instead of its model; the model is only for
+    /// `ctx.think`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 /// `client_tool "name" { description, input_schema }` in an agent block:
@@ -909,6 +917,15 @@ impl Cluster {
         }
         for (name, a) in &self.agents {
             let ctx = format!("agent {name:?}");
+            if a.script.is_none() && (a.model.is_empty() || a.credential.base_url.is_empty()) {
+                return invalid(format!("{ctx}: needs a model and a credential's base_url (only a script type can do without)"));
+            }
+            if a.script.as_deref().is_some_and(|s| !s.contains("main")) {
+                return invalid(format!("{ctx}: a script defines main(msg, ctx)"));
+            }
+            if a.script.is_some() && a.executor.is_external() {
+                return invalid(format!("{ctx}: a script type has no executor"));
+            }
             if let Some(h) = a.hooks.iter().find(|h| !self.hooks.contains_key(*h)) {
                 return invalid(format!("{ctx}: unknown hook {h:?}"));
             }

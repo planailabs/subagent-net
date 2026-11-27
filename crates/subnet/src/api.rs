@@ -169,6 +169,49 @@ pub struct Spawned {
     pub ty: String,
 }
 
+/// `run_script`'s answer: its agent, and its result once it's done.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptRunResult {
+    /// The script agent (follow it with watch_agent when it isn't done).
+    pub agent: AgentId,
+    pub done: bool,
+    /// What the code returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    /// What it logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<String>,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RunScriptArgs {
+    /// A mixture that lists scripting: whose tools, hooks and approvals the run has.
+    pub mixture: String,
+    /// TypeScript: the body of an async function (await and return work at its top level).
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// How long to wait for the result (default 30000, at most 120000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptSkillArgs {
+    pub mixture: String,
+    /// overview, tools, durability or language.
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchToolsArgs {
+    pub mixture: String,
+    pub query: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Done {
     pub ok: bool,
@@ -585,6 +628,9 @@ op!(ListAgents, "list_agents", Viewer, Some((Method::Get, "/v1/agents")), NoArgs
 op!(GetAgent, "transcript", Viewer, Some((Method::Get, "/v1/agents/{id}")), TranscriptArgs, Transcript, "An agent's transcript, partial output, queued inbox and state; with full, the whole conversation as it happened, compacted parts included.");
 op!(WatchAgent, "watch_agent", Viewer, Some((Method::Get, "/v1/agents/{id}/watch")), WatchArgs, Watch, "Follow an agent live: what's new in its transcript after a cursor (waiting for it if nothing is), its streamed partial and state, and the next cursor.");
 op!(Spawn, "spawn", Operator, Some((Method::Post, "/v1/agents")), SpawnArgs, Spawned, "Spawn an agent with a task. Its answer arrives in your inbox.");
+op!(RunScript, "run_script", Operator, Some((Method::Post, "/v1/scripts")), RunScriptArgs, ScriptRunResult, "Run TypeScript that calls a mixture's tools (one listing scripting), as a short-lived script agent: its hooks and approvals judge each call. Waits up to wait_ms for the result; a run still waiting (an approval, a sleep, a client tool) is followed by its agent.");
+op!(ScriptSkill, "script_skill", Viewer, None, ScriptSkillArgs, String, "A guide to scripting for a mixture's agents: overview, tools (the TypeScript declarations of its tools), durability or language.");
+op!(SearchTools, "search_tools", Viewer, None, SearchToolsArgs, serde_json::Value, "Search a mixture's tools a script can call; their TypeScript declarations.");
 op!(Send, "send", Operator, Some((Method::Post, "/v1/messages")), SendArgs, Done, "Send a message to an agent (it answers into your inbox), a user or a client.");
 op!(WaitInbox, "wait_inbox", Viewer, Some((Method::Get, "/v1/inbox")), InboxArgs, Vec<Mail>, "Take the messages addressed to you, waiting for some if there are none.");
 op!(Pause, "pause", Operator, Some((Method::Post, "/v1/agents/{id}/pause")), PauseArgs, Done, "Pause an agent: safe (finish turn), quick (finish in-flight call) or hard (abort, keep partial output).");
@@ -627,6 +673,9 @@ pub fn metas() -> Vec<OpMeta> {
         OpMeta::of::<WatchAgent>(),
         OpMeta::of::<Spawn>(),
         OpMeta::of::<Send>(),
+        OpMeta::of::<RunScript>(),
+        OpMeta::of::<ScriptSkill>(),
+        OpMeta::of::<SearchTools>(),
         OpMeta::of::<WaitInbox>(),
         OpMeta::of::<Pause>(),
         OpMeta::of::<Resume>(),
@@ -689,6 +738,21 @@ pub fn registry(hub: Arc<Hub>) -> Registry<Principal> {
     r.add::<Spawn, _, _>(move |c, a| {
         let h = h.clone();
         async move { Ok(h.spawn_for(&c.addr, &a.ty, a.prompt, a.tenant).await?) }
+    });
+    let h = hub.clone();
+    r.add::<RunScript, _, _>(move |c, a| {
+        let h = h.clone();
+        async move { Ok(h.run_script(&c.addr, &a.mixture, &a.code, a.tenant, a.wait_ms).await?) }
+    });
+    let h = hub.clone();
+    r.add::<ScriptSkill, _, _>(move |_, a| {
+        let h = h.clone();
+        async move { Ok(h.script_skill(&a.mixture, &a.name).await?) }
+    });
+    let h = hub.clone();
+    r.add::<SearchTools, _, _>(move |_, a| {
+        let h = h.clone();
+        async move { Ok(h.search_mixture_tools(&a.mixture, &a.query).await?) }
     });
     let h = hub.clone();
     r.add::<Send, _, _>(move |c, a| {

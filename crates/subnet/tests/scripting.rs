@@ -1,0 +1,112 @@
+//! scripting.run end to end: hub, node and a scripted LLM, in-process.
+
+mod common;
+
+use common::llm::{last_tool_result, text, tool_call};
+use common::net::{Net, agent, nodes};
+use serde_json::{Value, json};
+use subnet_core::addr::Addr;
+use subnet_core::proto::Op;
+
+const CODER: &str = "You write scripts.";
+
+fn cluster(extra: &str) -> String {
+    format!(
+        "{}{}mixture \"coder\" {{\n  agent = \"worker\"\n  mcp = [\"scripting\"]\n}}\n",
+        nodes(&["s"]),
+        agent("worker", CODER, "{llm}", &["s"], extra),
+    )
+}
+
+/// The model runs `code`, then answers with the run's result.
+fn script_then_echo(n: &Net, code: &str) {
+    let code = code.to_string();
+    n.llm.push(CODER, move |_| tool_call("c1", "scripting.run", json!({ "code": code })));
+    n.llm.push(CODER, |body| text(&[&last_tool_result(body)]));
+}
+
+#[tokio::test]
+async fn a_script_calls_tools_and_the_model_gets_what_it_returns() {
+    let n = Net::new(&cluster("")).await;
+    n.node("s").await;
+    script_then_echo(&n, r#"
+        const types = await agent.types();
+        console.log("types:", types.length);
+        return { names: types.map((t) => t.name) };
+    "#);
+    let id = n.spawn("coder", "list the types").await;
+    let m = n.mail().await;
+    let out: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
+    let mut names: Vec<String> = serde_json::from_value(out["value"]["names"].clone()).unwrap();
+    names.sort();
+    assert_eq!(names, ["coder", "worker"], "{out}");
+    assert_eq!(out["console"], "types: 2");
+    // The model was offered the scripting tools, and saw only the run's result.
+    let req = &n.llm.requests()[0];
+    let names: Vec<&str> = req["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"scripting__run") && names.contains(&"scripting__get_skill"), "{names:?}");
+    let t = n.t(id).await;
+    let tool_msgs = t["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+    assert_eq!(tool_msgs, 1);
+}
+
+#[tokio::test]
+async fn a_scripts_call_waits_for_approval_like_any() {
+    let n = Net::new(&cluster("  approve = [\"list_agents\"]")).await;
+    n.node("s").await;
+    script_then_echo(&n, "const a = await agent.list(); return a.length;");
+    let id = n.spawn("coder", "count agents").await;
+    let t = n.until(id, "approval", |t| t["awaiting_approval"].is_object()).await;
+    assert_eq!(t["awaiting_approval"]["id"], "c1/0");
+    assert_eq!(t["awaiting_approval"]["function"]["name"], "list_agents");
+    n.hub.op(&Addr::root(), Op::Approve { id, call_id: "c1/0".into(), approved: true, reason: None }).await.unwrap();
+    let m = n.mail().await;
+    let out: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
+    assert_eq!(out["value"], 1);
+}
+
+#[tokio::test]
+async fn a_failing_script_is_the_calls_error() {
+    let n = Net::new(&cluster("")).await;
+    n.node("s").await;
+    script_then_echo(&n, "throw new Error('no luck');");
+    n.spawn("coder", "fail").await;
+    let m = n.mail().await;
+    assert!(m["content"].as_str().unwrap().contains("Error: no luck"), "{m}");
+}
+
+#[tokio::test]
+async fn a_script_type_answers_each_message_with_its_main() {
+    let script = r#"  script = <<-TS
+    async function main(msg, ctx) {
+      const types = await agent.types();
+      return `${msg.content}: ${types.length} types`;
+    }
+  TS"#;
+    let cluster = format!("{}{}agent \"watcher\" {{\n  nodes = [\"s\"]\n{script}\n}}\n", nodes(&["s"]), agent("worker", CODER, "{llm}", &["s"], ""));
+    let n = Net::new(&cluster).await;
+    n.node("s").await;
+    let id = n.spawn("watcher", "hello").await;
+    assert_eq!(n.mail().await["content"], "hello: 2 types");
+    n.hub.op(&Addr::root(), Op::Send { to: Addr::Agent(id), content: "again".into() }).await.unwrap();
+    assert_eq!(n.mail().await["content"], "again: 2 types");
+    assert!(n.llm.requests().is_empty(), "no model was asked");
+}
+
+#[tokio::test]
+async fn run_script_runs_code_for_a_caller_outside_the_cluster() {
+    let n = Net::new(&cluster("  approve = [\"list_agents\"]")).await;
+    n.node("s").await;
+    let r = n.hub.run_script(&Addr::root(), "coder", "const t = await agent.types(); console.log('hi'); return t.length;", None, Some(20_000)).await.unwrap();
+    assert!(r.done, "{r:?}");
+    assert_eq!((r.value, r.console.as_deref(), r.error), (Some(json!(2)), Some("hi"), None));
+    // One that waits for a person comes back unfinished, with its agent to follow.
+    let r = n.hub.run_script(&Addr::root(), "coder", "return (await agent.list()).length;", None, Some(300)).await.unwrap();
+    assert!(!r.done);
+    let t = n.until(r.agent, "approval", |t| t["awaiting_approval"].is_object()).await;
+    assert_eq!(t["awaiting_approval"]["function"]["name"], "list_agents");
+    // Only mixtures that list scripting.
+    let e = n.hub.run_script(&Addr::root(), "worker", "return 1;", None, None).await.unwrap_err();
+    assert!(e.to_string().contains("doesn't list scripting"), "{e}");
+    assert!(n.hub.script_skill("coder", "tools").await.unwrap().contains("declare const agent"));
+}
