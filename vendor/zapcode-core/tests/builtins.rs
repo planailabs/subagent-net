@@ -123,6 +123,7 @@ fn test_string_split() {
     let result = eval_ts("\"a,b,c\".split(\",\")").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::String("a".into()));
             assert_eq!(arr[1], Value::String("b".into()));
@@ -175,6 +176,7 @@ fn test_array_slice() {
     let result = eval_ts("[1, 2, 3, 4, 5].slice(1, 4)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(2));
         }
@@ -196,6 +198,7 @@ fn test_array_reverse() {
     let result = eval_ts("[1, 2, 3].reverse()").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr[0], Value::Int(3));
             assert_eq!(arr[1], Value::Int(2));
             assert_eq!(arr[2], Value::Int(1));
@@ -225,6 +228,7 @@ fn test_object_keys() {
     let result = eval_ts("Object.keys({a: 1, b: 2, c: 3})").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::String("a".into()));
         }
@@ -237,6 +241,7 @@ fn test_object_values() {
     let result = eval_ts("Object.values({a: 1, b: 2})").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 2);
             assert_eq!(arr[0], Value::Int(1));
         }
@@ -305,6 +310,7 @@ fn test_array_splice() {
     let result = eval_ts("[1, 2, 3, 4, 5].splice(1, 2)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 2);
             assert_eq!(arr[0], Value::Int(2));
             assert_eq!(arr[1], Value::Int(3));
@@ -318,6 +324,7 @@ fn test_array_splice_with_insert() {
     let result = eval_ts("[1, 2, 3].splice(1, 1, 10, 20)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 1);
             assert_eq!(arr[0], Value::Int(2));
         }
@@ -332,6 +339,7 @@ fn test_array_map() {
     let result = eval_ts("[1, 2, 3].map((x) => x * 2)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(2));
             assert_eq!(arr[1], Value::Int(4));
@@ -346,6 +354,7 @@ fn test_array_map_with_index() {
     let result = eval_ts("[10, 20, 30].map((x, i) => i)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr[0], Value::Int(0));
             assert_eq!(arr[1], Value::Int(1));
             assert_eq!(arr[2], Value::Int(2));
@@ -359,6 +368,7 @@ fn test_array_filter() {
     let result = eval_ts("[1, 2, 3, 4, 5].filter((x) => x > 3)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 2);
             assert_eq!(arr[0], Value::Int(4));
             assert_eq!(arr[1], Value::Int(5));
@@ -460,6 +470,7 @@ fn test_array_sort_default() {
     let result = eval_ts(r#"["banana", "apple", "cherry"].sort()"#).unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr[0], Value::String("apple".into()));
             assert_eq!(arr[1], Value::String("banana".into()));
             assert_eq!(arr[2], Value::String("cherry".into()));
@@ -473,6 +484,7 @@ fn test_array_sort_with_comparator() {
     let result = eval_ts("[3, 1, 4, 1, 5].sort((a, b) => a - b)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr[0], Value::Int(1));
             assert_eq!(arr[1], Value::Int(1));
             assert_eq!(arr[2], Value::Int(3));
@@ -488,6 +500,7 @@ fn test_array_sort_descending() {
     let result = eval_ts("[3, 1, 4, 1, 5].sort((a, b) => b - a)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr[0], Value::Int(5));
             assert_eq!(arr[1], Value::Int(4));
             assert_eq!(arr[2], Value::Int(3));
@@ -503,6 +516,7 @@ fn test_array_flat_map() {
     let result = eval_ts("[1, 2, 3].flatMap((x) => [x, x * 2])").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 6);
             assert_eq!(arr[0], Value::Int(1));
             assert_eq!(arr[1], Value::Int(2));
@@ -520,6 +534,7 @@ fn test_array_flat_map_non_array() {
     let result = eval_ts("[1, 2, 3].flatMap((x) => x * 2)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(2));
             assert_eq!(arr[1], Value::Int(4));
@@ -540,6 +555,7 @@ fn test_array_map_with_closure() {
     .unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr[0], Value::Int(10));
             assert_eq!(arr[1], Value::Int(20));
             assert_eq!(arr[2], Value::Int(30));
@@ -553,6 +569,7 @@ fn test_array_chained_methods() {
     let result = eval_ts("[1, 2, 3, 4, 5].filter((x) => x % 2 === 0).map((x) => x * 10)").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 2);
             assert_eq!(arr[0], Value::Int(20));
             assert_eq!(arr[1], Value::Int(40));

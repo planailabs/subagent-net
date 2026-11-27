@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::compiler::CompiledProgram;
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::ResourceLimits;
-use crate::value::Value;
+use crate::value::{Collector, Value};
 use crate::vm::{CallFrame, Continuation, ReceiverSource, TryInfo, Vm, VmState};
 
 /// Internal serializable representation of VM state at a suspension point.
@@ -40,6 +40,14 @@ pub struct ZapcodeSnapshot {
     data: Vec<u8>,
 }
 
+/// The payload decodes. What it built is freed again, cycles included.
+fn decoded_ok(snapshot: &ZapcodeSnapshot) -> Result<()> {
+    let collector = Collector::start();
+    let r = snapshot.decode_payload().map(drop);
+    collector.finish(std::iter::empty());
+    r
+}
+
 impl ZapcodeSnapshot {
     /// Capture the current VM state as a snapshot.
     pub(crate) fn capture(vm: &Vm) -> Result<Self> {
@@ -67,7 +75,9 @@ impl ZapcodeSnapshot {
             receivers: vm.receivers.clone(),
         };
 
-        let data = postcard::to_allocvec(&snapshot)
+        // (subnet patch) Arrays and objects are written once each, by id, so
+        // two references to one array are still one array after a resume.
+        let data = crate::value::encode_graph(&snapshot)
             .map_err(|e| ZapcodeError::SnapshotError(format!("capture failed: {}", e)))?;
 
         Ok(Self { data })
@@ -88,18 +98,26 @@ impl ZapcodeSnapshot {
     pub fn load(bytes: &[u8]) -> Result<Self> {
         let snapshot: Self = postcard::from_bytes(bytes)
             .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))?;
-        snapshot.decode_payload()?;
+        decoded_ok(&snapshot)?;
         Ok(snapshot)
     }
 
     fn decode_payload(&self) -> Result<VmSnapshot> {
-        postcard::from_bytes(&self.data)
+        crate::value::decode_graph(&self.data)
             .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))
     }
 
     /// Resume execution with a return value from the external function.
     /// Returns a `VmState` which may be `Complete` or another `Suspended`.
     pub fn resume(self, return_value: Value) -> Result<VmState> {
+        // (subnet patch) Containers the host cannot reach afterwards are
+        // emptied when the run stops, so cycles among them are freed.
+        let collector = Collector::start();
+        let state = self.resume_inner(return_value.clone());
+        crate::vm::finish_segment(collector, state, [&return_value])
+    }
+
+    fn resume_inner(self, return_value: Value) -> Result<VmState> {
         let vm_snap: VmSnapshot = self.decode_payload()?;
 
         let user_globals: HashMap<String, Value> = vm_snap.globals.into_iter().collect();

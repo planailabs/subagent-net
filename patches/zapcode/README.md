@@ -13,6 +13,7 @@ patches applied in order. The patches are the source; the tree is generated.
 | 0005 | `super()` and `instanceof` follow the real class chain |
 | 0006 | `JSON.stringify` as JavaScript has it; the VM's own keys hidden |
 | 0007 | functions and classes declared inside functions work |
+| 0008 | arrays and objects are references (aliases, arguments and `this` share them; `===` is identity); snapshots keep the sharing and cycles; every walk of a value copes with sharing and cycles |
 
 Each patch builds and passes the tests that exist at it
 (`tests/subnet_patches.rs` grows with them).

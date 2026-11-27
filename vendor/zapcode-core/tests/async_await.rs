@@ -254,6 +254,7 @@ fn test_promise_all_resolved() {
     .unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(1));
             assert_eq!(arr[1], Value::Int(2));
@@ -274,6 +275,7 @@ fn test_promise_all_with_plain_values() {
     .unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(1));
             assert_eq!(arr[1], Value::Int(2));
@@ -477,6 +479,7 @@ fn test_promise_resolve_creates_object() {
     // Should be a promise object (not unwrapped)
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("__promise__"), Some(&Value::Bool(true)));
             assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
             assert_eq!(map.get("value"), Some(&Value::Int(42)));
@@ -709,6 +712,7 @@ fn test_sequential_external_calls_in_loop() {
     let final_state = snap3.resume(Value::String("cloudy".into())).unwrap();
     match final_state {
         VmState::Complete(Value::Array(arr)) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::String("rainy".into()));
             assert_eq!(arr[1], Value::String("sunny".into()));
@@ -780,6 +784,7 @@ fn test_array_map_async_callback_with_external() {
     let final_state = snap3.resume(Value::String("data_c".into())).unwrap();
     match final_state {
         VmState::Complete(Value::Array(arr)) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::String("data_a".into()));
             assert_eq!(arr[1], Value::String("data_b".into()));
@@ -804,6 +809,7 @@ fn test_array_map_async_empty() {
     let state = start_with_externals(code, vec!["fetchData"], Vec::new());
     match state {
         VmState::Complete(Value::Array(arr)) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 0);
         }
         other => panic!("expected empty array, got {:?}", other),
@@ -823,7 +829,8 @@ fn test_array_map_sync_still_works() {
     .unwrap();
     match result {
         Value::Array(arr) => {
-            assert_eq!(arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
+            let arr = arr.borrow();
+            assert_eq!(*arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
         }
         other => panic!("expected array, got {:?}", other),
     }
@@ -857,6 +864,7 @@ fn test_array_map_async_single_element() {
     let final_state = snap.resume(Value::String("result".into())).unwrap();
     match final_state {
         VmState::Complete(Value::Array(arr)) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 1);
             assert_eq!(arr[0], Value::String("result".into()));
         }
@@ -998,17 +1006,19 @@ fn test_callback_result_user_object_not_unwrapped() {
     };
 
     // Return a user object that looks like a promise but lacks __promise__
-    let user_obj = Value::Object(indexmap::indexmap! {
+    let user_obj = Value::object(indexmap::indexmap! {
         "status".into() => Value::String("resolved".into()),
         "value".into() => Value::Int(42),
     });
     let final_state = snap.resume(user_obj).unwrap();
     match final_state {
         VmState::Complete(Value::Array(arr)) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 1);
             // The user object should be preserved as-is, not unwrapped to 42
             match &arr[0] {
                 Value::Object(map) => {
+                    let map = map.borrow();
                     assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
                     assert_eq!(map.get("value"), Some(&Value::Int(42)));
                     // Must NOT have been unwrapped — it's still an object, not Int(42)
@@ -1059,6 +1069,7 @@ fn test_for_of_sync_push() {
     .unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
         }
         other => panic!("expected array, got {:?}", other),

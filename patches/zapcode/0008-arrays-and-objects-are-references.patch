@@ -1,0 +1,3482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 07:45:23 +0100
+Subject: [PATCH 8/8] arrays and objects are references
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Arrays and objects were plain values, copied on every assignment and
+argument pass, and a write-back of method receivers faked mutation for the
+direct cases only: an alias (`const b = a; b.push(1)`), an array passed to
+a function, `o.list` read into a variable, a loop variable over rows, all
+changed a copy. `===` on two arrays was always false.
+
+They are now shared references (Arc<RwLock<…>>, so values stay Send),
+with `Value::array`/`Value::object` to make them. Copies are made where
+JavaScript makes them (spread, slice, map, filter, concat, Array.from,
+Object.assign into {}, JSON.parse); push, sort, reverse, fill, splice,
+property and index assignment change the container itself, and `===` is
+identity. `Object.assign` changes its target and `f().x = 1` assigns. The
+write-back is left for functions, whose own properties are still values.
+
+Sharing and cycles are handled everywhere values are walked:
+
+- snapshots number the containers and write each one once, so aliasing
+  and cycles survive dump/load/resume, and nothing recurses through them;
+- dropping is iterative, so a long chain built by mutation can't overflow;
+- memory accounting and the depth check walk each container once (a DAG
+  costs its size, not its expansion), and a cycle doesn't count as depth;
+- String(), join, console.log and Debug stop at a cycle and are capped;
+  JSON.stringify throws on a cycle, refuses past the depth limit and caps
+  its output;
+- what the host gets (the result, a call's arguments) must be a tree no
+  deeper than the limit and no bigger than the memory limit written out:
+  a cycle or a 2^40-element DAG is an error, not a hang in the host;
+- containers a run leaves unreachable to the host are emptied when it
+  stops, so cycles among them are freed rather than leaked.
+---
+ crates/zapcode-core/src/compiler/mod.rs     |   18 +-
+ crates/zapcode-core/src/sandbox.rs          |   13 +-
+ crates/zapcode-core/src/snapshot.rs         |   26 +-
+ crates/zapcode-core/src/value.rs            | 1132 ++++++++++++++++---
+ crates/zapcode-core/src/vm/builtins.rs      |  216 ++--
+ crates/zapcode-core/src/vm/mod.rs           |  366 +++---
+ crates/zapcode-core/tests/async_await.rs    |   15 +-
+ crates/zapcode-core/tests/builtins.rs       |   17 +
+ crates/zapcode-core/tests/classes.rs        |    2 +
+ crates/zapcode-core/tests/generators.rs     |    9 +
+ crates/zapcode-core/tests/integration.rs    |    3 +-
+ crates/zapcode-core/tests/objects_arrays.rs |    8 +
+ crates/zapcode-core/tests/snapshot.rs       |    2 +-
+ crates/zapcode-core/tests/subnet_patches.rs |  267 ++++-
+ 14 files changed, 1710 insertions(+), 384 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 64246b1..4532094 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -1169,6 +1169,20 @@ impl Compiler {
+         Ok(())
+     }
+ 
++    /// (subnet patch) Store a member assignment's object back where it came
++    /// from. Arrays and objects are references, so this only matters for
++    /// functions (value-typed); an object that came from anywhere else
++    /// (`f().x = 1`) has already been changed in place.
++    fn compile_store_parent(&mut self, object: &Expr) -> Result<()> {
++        match object {
++            Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. } => self.compile_store(object),
++            _ => {
++                self.emit(Instruction::Pop);
++                Ok(())
++            }
++        }
++    }
++
+     fn compile_store(&mut self, target: &Expr) -> Result<()> {
+         match target {
+             Expr::Ident(name) if name == "this" => {
+@@ -1187,7 +1201,7 @@ impl Compiler {
+                 self.compile_expr(object)?;
+                 self.emit(Instruction::SetProperty(property.clone()));
+                 // SetProperty pushes the modified object back — store it to the parent
+-                self.compile_store(object)?;
++                self.compile_store_parent(object)?;
+             }
+             Expr::ComputedMember {
+                 object, property, ..
+@@ -1196,7 +1210,7 @@ impl Compiler {
+                 self.compile_expr(property)?;
+                 self.emit(Instruction::SetIndex);
+                 // SetIndex pushes the modified object back — store it to the parent
+-                self.compile_store(object)?;
++                self.compile_store_parent(object)?;
+             }
+             _ => {
+                 return Err(ZapcodeError::CompileError(
+diff --git a/crates/zapcode-core/src/sandbox.rs b/crates/zapcode-core/src/sandbox.rs
+index 33f8925..ba6aec2 100644
+--- a/crates/zapcode-core/src/sandbox.rs
++++ b/crates/zapcode-core/src/sandbox.rs
+@@ -2,12 +2,13 @@ use serde::{Deserialize, Serialize};
+ 
+ /// Maximum nesting depth of a runtime [`Value`](crate::Value).
+ ///
+-/// Every traversal of a `Value` — clone, drop, `Display`, `JSON.stringify`,
+-/// postcard serialization, and any host-binding encoder — recurses once per
+-/// level on the **native** stack. A native stack overflow is an uncatchable
+-/// signal that aborts the whole process, so the depth is capped at
+-/// construction: a value deeper than this can never exist, which makes every
+-/// one of those traversals bounded at once.
++/// A native stack overflow is an uncatchable signal that aborts the whole
++/// process, so no traversal of a `Value` may recurse without bound.
++/// Construction is capped at this depth (building `a = [a]` in a loop fails
++/// here), and (subnet patch) since arrays and objects are references and a
++/// mutation can deepen a value or close a cycle after the fact, every walk of
++/// one is iterative or stops at this depth, dropping is iterative, and what
++/// is handed to the host is checked to nest no deeper than this.
+ ///
+ /// Calibrated against the smallest stack this engine ships on: a BEAM dirty-CPU
+ /// scheduler thread aborts around depth 800, so 64 leaves an order of magnitude
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index 55e9f89..b0a7532 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
+ use crate::compiler::CompiledProgram;
+ use crate::error::{Result, ZapcodeError};
+ use crate::sandbox::ResourceLimits;
+-use crate::value::Value;
++use crate::value::{Collector, Value};
+ use crate::vm::{CallFrame, Continuation, ReceiverSource, TryInfo, Vm, VmState};
+ 
+ /// Internal serializable representation of VM state at a suspension point.
+@@ -40,6 +40,14 @@ pub struct ZapcodeSnapshot {
+     data: Vec<u8>,
+ }
+ 
++/// The payload decodes. What it built is freed again, cycles included.
++fn decoded_ok(snapshot: &ZapcodeSnapshot) -> Result<()> {
++    let collector = Collector::start();
++    let r = snapshot.decode_payload().map(drop);
++    collector.finish(std::iter::empty());
++    r
++}
++
+ impl ZapcodeSnapshot {
+     /// Capture the current VM state as a snapshot.
+     pub(crate) fn capture(vm: &Vm) -> Result<Self> {
+@@ -67,7 +75,9 @@ impl ZapcodeSnapshot {
+             receivers: vm.receivers.clone(),
+         };
+ 
+-        let data = postcard::to_allocvec(&snapshot)
++        // (subnet patch) Arrays and objects are written once each, by id, so
++        // two references to one array are still one array after a resume.
++        let data = crate::value::encode_graph(&snapshot)
+             .map_err(|e| ZapcodeError::SnapshotError(format!("capture failed: {}", e)))?;
+ 
+         Ok(Self { data })
+@@ -88,18 +98,26 @@ impl ZapcodeSnapshot {
+     pub fn load(bytes: &[u8]) -> Result<Self> {
+         let snapshot: Self = postcard::from_bytes(bytes)
+             .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))?;
+-        snapshot.decode_payload()?;
++        decoded_ok(&snapshot)?;
+         Ok(snapshot)
+     }
+ 
+     fn decode_payload(&self) -> Result<VmSnapshot> {
+-        postcard::from_bytes(&self.data)
++        crate::value::decode_graph(&self.data)
+             .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))
+     }
+ 
+     /// Resume execution with a return value from the external function.
+     /// Returns a `VmState` which may be `Complete` or another `Suspended`.
+     pub fn resume(self, return_value: Value) -> Result<VmState> {
++        // (subnet patch) Containers the host cannot reach afterwards are
++        // emptied when the run stops, so cycles among them are freed.
++        let collector = Collector::start();
++        let state = self.resume_inner(return_value.clone());
++        crate::vm::finish_segment(collector, state, [&return_value])
++    }
++
++    fn resume_inner(self, return_value: Value) -> Result<VmState> {
+         let vm_snap: VmSnapshot = self.decode_payload()?;
+ 
+         let user_globals: HashMap<String, Value> = vm_snap.globals.into_iter().collect();
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index d144284..324361e 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -1,7 +1,15 @@
+ use indexmap::IndexMap;
+-use serde::{Deserialize, Serialize};
++use serde::de::DeserializeOwned;
++use serde::{Deserialize, Deserializer, Serialize, Serializer};
++use std::cell::RefCell;
++use std::collections::{HashMap, HashSet};
+ use std::fmt;
+-use std::sync::Arc;
++use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, Weak};
++
++use crate::sandbox::{MAX_STRING_BYTES, MAX_VALUE_DEPTH};
++
++/// An object's own properties, in insertion order.
++pub type ObjectMap = IndexMap<Arc<str>, Value>;
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub enum Value {
+@@ -11,8 +19,11 @@ pub enum Value {
+     Int(i64),
+     Float(f64),
+     String(Arc<str>),
+-    Array(Vec<Value>),
+-    Object(IndexMap<Arc<str>, Value>),
++    /// (subnet patch) A reference to an array: cloning the `Value` shares the
++    /// array, as JavaScript does. Copies are made explicitly (spread, `slice`, …).
++    Array(ArrayRef),
++    /// (subnet patch) A reference to an object, shared like `Array`.
++    Object(ObjectRef),
+     /// Internal, transient marker produced by the `Spread` instruction and
+     /// consumed by `CreateArray`/`CreateObject`. Never surfaces to user code.
+     /// Serializable because it can be live on the operand stack across a
+@@ -51,7 +62,8 @@ pub struct Closure {
+     pub func_id: FunctionId,
+     pub captured: Vec<(String, Value)>,
+     /// Own properties assigned to the function object (e.g. `F.prototype`,
+-    /// `f.meta = …`). Value-typed like arrays/objects; written back on mutation.
++    /// `f.meta = …`). Value-typed (unlike arrays and objects); written back on
++    /// mutation.
+     #[serde(default)]
+     pub properties: IndexMap<Arc<str>, Value>,
+ }
+@@ -79,7 +91,907 @@ pub struct SuspendedFrame {
+     pub stack: Vec<Value>,
+ }
+ 
++// ── Shared containers ────────────────────────────────────────────────────
++//
++// (subnet patch) Arrays and objects are references. A `Shared<T>` is an
++// `Arc<RwLock<T>>`: the VM is single-threaded, but values cross threads
++// (hosts run it on worker threads), so `Value` stays `Send + Sync`. Borrows
++// never block: a conflicting borrow is a VM bug and panics, as a `RefCell`
++// would.
++//
++// Sharing makes the value graph a DAG, and mutation can close cycles
++// (`a.push(a)`). Everything that walks values copes with both: walks are
++// iterative or depth-capped and remember what they have seen, dropping is
++// iterative, snapshots number the containers, and what leaves the VM is
++// checked to be a tree of bounded depth and size (`check_escaping`).
++
++/// What a shared container holds.
++pub trait Contents: Default + Serialize + DeserializeOwned + Send + Sync + 'static {
++    #[doc(hidden)]
++    fn drain_values(&mut self, out: &mut Vec<Value>);
++    #[doc(hidden)]
++    fn wrap(shared: Shared<Self>) -> Container;
++    #[doc(hidden)]
++    fn unwrap(container: &Container) -> Option<Shared<Self>>;
++    #[doc(hidden)]
++    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer;
++}
++
++impl Contents for Vec<Value> {
++    fn drain_values(&mut self, out: &mut Vec<Value>) {
++        out.append(self);
++    }
++    fn wrap(shared: Shared<Self>) -> Container {
++        Container::Array(shared)
++    }
++    fn unwrap(container: &Container) -> Option<Shared<Self>> {
++        match container {
++            Container::Array(a) => Some(a.clone()),
++            Container::Object(_) => None,
++        }
++    }
++    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
++        WeakContainer::Array(weak)
++    }
++}
++
++impl Contents for ObjectMap {
++    fn drain_values(&mut self, out: &mut Vec<Value>) {
++        out.extend(self.drain(..).map(|(_, v)| v));
++    }
++    fn wrap(shared: Shared<Self>) -> Container {
++        Container::Object(shared)
++    }
++    fn unwrap(container: &Container) -> Option<Shared<Self>> {
++        match container {
++            Container::Object(o) => Some(o.clone()),
++            Container::Array(_) => None,
++        }
++    }
++    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
++        WeakContainer::Object(weak)
++    }
++}
++
++#[doc(hidden)]
++pub struct Slot<T: Contents> {
++    data: RwLock<T>,
++}
++
++impl<T: Contents> Drop for Slot<T> {
++    /// Iterative, so dropping a long chain (`cur.next = n; cur = n` a million
++    /// times) cannot overflow the native stack.
++    fn drop(&mut self) {
++        let data = self.data.get_mut().unwrap_or_else(PoisonError::into_inner);
++        let mut pending = Vec::new();
++        data.drain_values(&mut pending);
++        drop_values(pending);
++    }
++}
++
++fn drop_values(mut pending: Vec<Value>) {
++    while let Some(v) = pending.pop() {
++        match v {
++            // The last reference: empty it here, so its own drop has nothing
++            // to recurse into. (`try_unwrap`, not `get_mut`: the collector's
++            // weak references must not make this recursive.)
++            Value::Array(a) => {
++                if let Ok(mut slot) = Arc::try_unwrap(a.0) {
++                    slot.data
++                        .get_mut()
++                        .unwrap_or_else(PoisonError::into_inner)
++                        .drain_values(&mut pending);
++                }
++            }
++            Value::Object(o) => {
++                if let Ok(mut slot) = Arc::try_unwrap(o.0) {
++                    slot.data
++                        .get_mut()
++                        .unwrap_or_else(PoisonError::into_inner)
++                        .drain_values(&mut pending);
++                }
++            }
++            Value::Spread(inner) => pending.push(*inner),
++            Value::Function(c) => {
++                pending.extend(c.captured.into_iter().map(|(_, v)| v));
++                pending.extend(c.properties.into_iter().map(|(_, v)| v));
++            }
++            Value::Generator(g) => {
++                pending.extend(g.captured.into_iter().map(|(_, v)| v));
++                if let Some(frame) = g.suspended {
++                    pending.extend(frame.locals);
++                    pending.extend(frame.stack);
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++/// A reference to a shared array or object.
++pub struct Shared<T: Contents>(Arc<Slot<T>>);
++
++/// A reference to an array.
++pub type ArrayRef = Shared<Vec<Value>>;
++/// A reference to an object.
++pub type ObjectRef = Shared<ObjectMap>;
++
++impl<T: Contents> Clone for Shared<T> {
++    fn clone(&self) -> Self {
++        Shared(self.0.clone())
++    }
++}
++
++impl<T: Contents> Default for Shared<T> {
++    fn default() -> Self {
++        Self::new(T::default())
++    }
++}
++
++impl<T: Contents> Shared<T> {
++    pub fn new(data: T) -> Self {
++        let shared = Shared(Arc::new(Slot {
++            data: RwLock::new(data),
++        }));
++        register(&shared);
++        shared
++    }
++
++    /// Read the contents. Panics if they are being changed at the same time,
++    /// which would be a bug in the VM.
++    pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
++        match self.0.data.try_read() {
++            Ok(g) => g,
++            Err(TryLockError::Poisoned(p)) => p.into_inner(),
++            Err(TryLockError::WouldBlock) => panic!("zapcode: a container was read while being changed"),
++        }
++    }
++
++    /// Change the contents. Panics if they are borrowed at the same time.
++    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
++        match self.0.data.try_write() {
++            Ok(g) => g,
++            Err(TryLockError::Poisoned(p)) => p.into_inner(),
++            Err(TryLockError::WouldBlock) => panic!("zapcode: a container was changed while borrowed"),
++        }
++    }
++
++    /// The same container (JavaScript identity).
++    pub fn ptr_eq(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.0, &other.0)
++    }
++
++    /// The container's identity as a number.
++    pub fn addr(&self) -> usize {
++        Arc::as_ptr(&self.0) as *const u8 as usize
++    }
++
++    /// How many references to this container exist.
++    pub fn references(&self) -> usize {
++        Arc::strong_count(&self.0)
++    }
++
++    /// Take the contents out, leaving it empty.
++    pub fn take(&self) -> T {
++        std::mem::take(&mut *self.borrow_mut())
++    }
++
++    /// Replace the contents, returning the old ones.
++    pub fn replace(&self, data: T) -> T {
++        std::mem::replace(&mut *self.borrow_mut(), data)
++    }
++}
++
++impl ArrayRef {
++    pub fn len(&self) -> usize {
++        self.borrow().len()
++    }
++    pub fn is_empty(&self) -> bool {
++        self.borrow().is_empty()
++    }
++    /// The element at `i` (a reference to it, if it is a container).
++    pub fn get(&self, i: usize) -> Option<Value> {
++        self.borrow().get(i).cloned()
++    }
++    /// A shallow copy of the elements.
++    pub fn to_vec(&self) -> Vec<Value> {
++        self.borrow().clone()
++    }
++    pub fn push(&self, v: Value) {
++        self.borrow_mut().push(v);
++    }
++}
++
++impl ObjectRef {
++    pub fn len(&self) -> usize {
++        self.borrow().len()
++    }
++    pub fn is_empty(&self) -> bool {
++        self.borrow().is_empty()
++    }
++    pub fn get(&self, key: &str) -> Option<Value> {
++        self.borrow().get(key).cloned()
++    }
++    pub fn contains_key(&self, key: &str) -> bool {
++        self.borrow().contains_key(key)
++    }
++    pub fn insert(&self, key: Arc<str>, v: Value) -> Option<Value> {
++        self.borrow_mut().insert(key, v)
++    }
++    /// A shallow copy of the properties.
++    pub fn to_map(&self) -> ObjectMap {
++        self.borrow().clone()
++    }
++}
++
++impl From<Vec<Value>> for ArrayRef {
++    fn from(v: Vec<Value>) -> Self {
++        Shared::new(v)
++    }
++}
++
++impl FromIterator<Value> for ArrayRef {
++    fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
++        Shared::new(iter.into_iter().collect())
++    }
++}
++
++impl FromIterator<(Arc<str>, Value)> for ObjectRef {
++    fn from_iter<I: IntoIterator<Item = (Arc<str>, Value)>>(iter: I) -> Self {
++        Shared::new(iter.into_iter().collect())
++    }
++}
++
++impl From<ObjectMap> for ObjectRef {
++    fn from(m: ObjectMap) -> Self {
++        Shared::new(m)
++    }
++}
++
++#[doc(hidden)]
++#[derive(Clone)]
++pub enum Container {
++    Array(ArrayRef),
++    Object(ObjectRef),
++}
++
++impl Container {
++    fn addr(&self) -> usize {
++        match self {
++            Container::Array(a) => a.addr(),
++            Container::Object(o) => o.addr(),
++        }
++    }
++    fn clear(&self) {
++        // Take the contents out first and drop them after the borrow ends:
++        // dropping can cascade into other containers.
++        match self {
++            Container::Array(a) => drop(a.take()),
++            Container::Object(o) => drop(o.take()),
++        }
++    }
++}
++
++// ── Debug: bounded, cycle-safe ───────────────────────────────────────────
++
++/// How many containers one `{:?}` prints before eliding the rest: a shared
++/// DAG expands exponentially when printed as a tree.
++const DEBUG_BUDGET: usize = 10_000;
++
++thread_local! {
++    static DEBUG_STATE: RefCell<(Vec<usize>, usize)> = const { RefCell::new((Vec::new(), 0)) };
++}
++
++fn debug_container(
++    addr: usize,
++    f: &mut fmt::Formatter<'_>,
++    body: impl FnOnce(&mut fmt::Formatter<'_>) -> fmt::Result,
++) -> fmt::Result {
++    let verdict = DEBUG_STATE.with(|s| {
++        let mut s = s.borrow_mut();
++        if s.0.is_empty() {
++            s.1 = 0;
++        }
++        s.1 += 1;
++        if s.0.contains(&addr) {
++            Some("[Circular]")
++        } else if s.0.len() >= MAX_VALUE_DEPTH || s.1 > DEBUG_BUDGET {
++            Some("[…]")
++        } else {
++            s.0.push(addr);
++            None
++        }
++    });
++    if let Some(text) = verdict {
++        return f.write_str(text);
++    }
++    let r = body(f);
++    DEBUG_STATE.with(|s| s.borrow_mut().0.pop());
++    r
++}
++
++impl fmt::Debug for ArrayRef {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        debug_container(self.addr(), f, |f| f.debug_list().entries(self.borrow().iter()).finish())
++    }
++}
++
++impl fmt::Debug for ObjectRef {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        debug_container(self.addr(), f, |f| f.debug_map().entries(self.borrow().iter()).finish())
++    }
++}
++
++// ── Serialisation: containers by id inside a snapshot ────────────────────
++//
++// Inside `encode_graph`/`decode_graph` a container serialises as its number;
++// each container's contents are written once, separately. That keeps sharing
++// (two references stay one array) and cycles, and no walk recurses through
++// containers. Outside them (a host serialising a `Value` itself) contents are
++// written in place, which fails cleanly past `MAX_VALUE_DEPTH` (or on a cycle).
++
++enum GraphCtx {
++    Encode {
++        ids: HashMap<usize, u32>,
++        queue: Vec<Container>,
++    },
++    Decode {
++        table: Vec<Container>,
++    },
++}
++
++thread_local! {
++    static GRAPH: RefCell<Option<GraphCtx>> = const { RefCell::new(None) };
++    static INLINE_DEPTH: RefCell<usize> = const { RefCell::new(0) };
++}
++
++struct GraphGuard;
++
++impl GraphGuard {
++    fn set(ctx: GraphCtx) -> Self {
++        GRAPH.with(|g| *g.borrow_mut() = Some(ctx));
++        GraphGuard
++    }
++}
++
++impl Drop for GraphGuard {
++    fn drop(&mut self) {
++        let ctx = GRAPH.with(|g| g.borrow_mut().take());
++        drop(ctx);
++    }
++}
++
++struct InlineGuard;
++
++impl InlineGuard {
++    fn enter() -> Option<Self> {
++        INLINE_DEPTH.with(|d| {
++            let mut d = d.borrow_mut();
++            if *d >= MAX_VALUE_DEPTH {
++                None
++            } else {
++                *d += 1;
++                Some(InlineGuard)
++            }
++        })
++    }
++}
++
++impl Drop for InlineGuard {
++    fn drop(&mut self) {
++        INLINE_DEPTH.with(|d| *d.borrow_mut() -= 1);
++    }
++}
++
++impl<T: Contents> Serialize for Shared<T> {
++    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
++        let id = GRAPH.with(|g| match g.borrow_mut().as_mut() {
++            Some(GraphCtx::Encode { ids, queue }) => Some(*ids.entry(self.addr()).or_insert_with(|| {
++                queue.push(T::wrap(self.clone()));
++                (queue.len() - 1) as u32
++            })),
++            _ => None,
++        });
++        match id {
++            Some(id) => s.serialize_u32(id),
++            None => {
++                let Some(_guard) = InlineGuard::enter() else {
++                    return Err(serde::ser::Error::custom(format!(
++                        "value nests deeper than {MAX_VALUE_DEPTH} levels (or is circular)"
++                    )));
++                };
++                self.borrow().serialize(s)
++            }
++        }
++    }
++}
++
++impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
++    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
++        let decoding = GRAPH.with(|g| matches!(*g.borrow(), Some(GraphCtx::Decode { .. })));
++        if decoding {
++            let id = u32::deserialize(d)?;
++            GRAPH
++                .with(|g| match g.borrow().as_ref() {
++                    Some(GraphCtx::Decode { table }) => table.get(id as usize).and_then(T::unwrap),
++                    _ => None,
++                })
++                .ok_or_else(|| serde::de::Error::custom(format!("no container {id} of that kind")))
++        } else {
++            let Some(_guard) = InlineGuard::enter() else {
++                return Err(serde::de::Error::custom(format!("value nests deeper than {MAX_VALUE_DEPTH} levels")));
++            };
++            Ok(Shared::new(T::deserialize(d)?))
++        }
++    }
++}
++
++#[derive(Serialize, Deserialize)]
++struct GraphBytes {
++    /// 0 = array, 1 = object, per container id.
++    kinds: Vec<u8>,
++    /// Each container's contents, by id.
++    entries: Vec<Vec<u8>>,
++    body: Vec<u8>,
++}
++
++/// Serialise `body` with every array and object written once, by id.
++pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8>, String> {
++    let _guard = GraphGuard::set(GraphCtx::Encode {
++        ids: HashMap::new(),
++        queue: Vec::new(),
++    });
++    let body = postcard::to_allocvec(body).map_err(|e| e.to_string())?;
++    let mut kinds = Vec::new();
++    let mut entries = Vec::new();
++    loop {
++        let next = GRAPH.with(|g| match g.borrow().as_ref() {
++            Some(GraphCtx::Encode { queue, .. }) => queue.get(kinds.len()).cloned(),
++            _ => None,
++        });
++        let Some(c) = next else { break };
++        let bytes = match &c {
++            Container::Array(a) => {
++                kinds.push(0);
++                postcard::to_allocvec(&*a.borrow())
++            }
++            Container::Object(o) => {
++                kinds.push(1);
++                postcard::to_allocvec(&*o.borrow())
++            }
++        }
++        .map_err(|e| e.to_string())?;
++        entries.push(bytes);
++    }
++    postcard::to_allocvec(&GraphBytes { kinds, entries, body }).map_err(|e| e.to_string())
++}
++
++/// The inverse of `encode_graph`: containers are made first (empty), so
++/// references between them, cycles included, resolve to the same container.
++pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<B, String> {
++    let g: GraphBytes = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++    if g.kinds.len() != g.entries.len() {
++        return Err("container table is inconsistent".into());
++    }
++    let mut table = Vec::with_capacity(g.kinds.len());
++    for k in &g.kinds {
++        table.push(match k {
++            0 => Container::Array(Shared::default()),
++            1 => Container::Object(Shared::default()),
++            _ => return Err(format!("unknown container kind {k}")),
++        });
++    }
++    let result = {
++        let _guard = GraphGuard::set(GraphCtx::Decode { table: table.clone() });
++        (|| {
++            for (c, bytes) in table.iter().zip(&g.entries) {
++                match c {
++                    Container::Array(a) => {
++                        let v: Vec<Value> = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++                        a.replace(v);
++                    }
++                    Container::Object(o) => {
++                        let m: ObjectMap = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++                        o.replace(m);
++                    }
++                }
++            }
++            postcard::from_bytes::<B>(&g.body).map_err(|e| e.to_string())
++        })()
++    };
++    if result.is_err() {
++        // A half-built graph can hold cycles: break them so nothing leaks.
++        for c in &table {
++            c.clear();
++        }
++    }
++    result
++}
++
++// ── Cycle collection at the end of a run ─────────────────────────────────
++//
++// Reference counting cannot free a cycle. Every container made while a VM
++// runs is noted (weakly); when the run stops, the ones the host cannot reach
++// (through the result, the call's arguments, a thrown value or its own
++// inputs) are emptied, which frees any cycles among them. The VM's own state
++// is in the snapshot's bytes by then.
++
++#[doc(hidden)]
++pub enum WeakContainer {
++    Array(Weak<Slot<Vec<Value>>>),
++    Object(Weak<Slot<ObjectMap>>),
++}
++
++impl WeakContainer {
++    fn upgrade(&self) -> Option<Container> {
++        match self {
++            WeakContainer::Array(w) => w.upgrade().map(|s| Container::Array(Shared(s))),
++            WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
++        }
++    }
++    fn alive(&self) -> bool {
++        match self {
++            WeakContainer::Array(w) => w.strong_count() > 0,
++            WeakContainer::Object(w) => w.strong_count() > 0,
++        }
++    }
++}
++
++thread_local! {
++    static REGISTRY: RefCell<Option<Vec<WeakContainer>>> = const { RefCell::new(None) };
++}
++
++fn register<T: Contents>(shared: &Shared<T>) {
++    REGISTRY.with(|r| {
++        if let Ok(mut r) = r.try_borrow_mut() {
++            if let Some(list) = r.as_mut() {
++                list.push(T::wrap_weak(Arc::downgrade(&shared.0)));
++            }
++        }
++    });
++}
++
++/// Notes the containers made from now until `finish`.
++pub(crate) struct Collector {
++    outer: Option<Vec<WeakContainer>>,
++}
++
++impl Collector {
++    pub(crate) fn start() -> Self {
++        let outer = REGISTRY.with(|r| r.borrow_mut().replace(Vec::new()));
++        Collector { outer }
++    }
++
++    /// Forget the containers that are gone already (keeps the list small).
++    pub(crate) fn prune() {
++        REGISTRY.with(|r| {
++            if let Some(list) = r.borrow_mut().as_mut() {
++                list.retain(WeakContainer::alive);
++            }
++        });
++    }
++
++    /// Empty every container made since `start` that `roots` cannot reach.
++    pub(crate) fn finish<'a>(mut self, roots: impl IntoIterator<Item = &'a Value>) {
++        let list = self.take_list();
++        let reachable = reachable_containers(roots);
++        let doomed: Vec<Container> = list
++            .iter()
++            .filter_map(WeakContainer::upgrade)
++            .filter(|c| !reachable.contains(&c.addr()))
++            .collect();
++        drop(list);
++        for c in &doomed {
++            c.clear();
++        }
++    }
++
++    fn take_list(&mut self) -> Vec<WeakContainer> {
++        let outer = self.outer.take();
++        REGISTRY.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default()
++    }
++}
++
++impl Drop for Collector {
++    fn drop(&mut self) {
++        // Not finished (a panic): just stop noting.
++        let outer = self.outer.take();
++        REGISTRY.with(|r| {
++            if let Ok(mut r) = r.try_borrow_mut() {
++                *r = outer;
++            }
++        });
++    }
++}
++
++/// Every container reachable from `roots`, by address.
++fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashSet<usize> {
++    let mut seen = HashSet::new();
++    let mut stack: Vec<Value> = roots.into_iter().cloned().collect();
++    while let Some(v) = stack.pop() {
++        match &v {
++            Value::Array(a) => {
++                if seen.insert(a.addr()) {
++                    stack.extend(a.borrow().iter().cloned());
++                }
++            }
++            Value::Object(o) => {
++                if seen.insert(o.addr()) {
++                    stack.extend(o.borrow().values().cloned());
++                }
++            }
++            _ => inline_children(&v, &mut |c| stack.push(c.clone())),
++        }
++    }
++    seen
++}
++
++/// The values held directly by a non-container composite.
++fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
++    match v {
++        Value::Spread(inner) => f(inner),
++        Value::Function(c) => {
++            c.captured.iter().for_each(|(_, v)| f(v));
++            c.properties.values().for_each(|v| f(v));
++        }
++        Value::Generator(g) => {
++            g.captured.iter().for_each(|(_, v)| f(v));
++            if let Some(frame) = &g.suspended {
++                frame.locals.iter().for_each(|v| f(v));
++                frame.stack.iter().for_each(|v| f(v));
++            }
++        }
++        _ => {}
++    }
++}
++
++// ── Measuring ────────────────────────────────────────────────────────────
++
++/// What a walk over a value graph found.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct Measure {
++    /// Retained bytes, counting each container and string once.
++    pub size: usize,
++    /// Value slots in the graph written out as a tree (shared parts repeated).
++    pub expanded: usize,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum WalkError {
++    TooDeep,
++    Circular,
++    Aborted,
++}
++
++enum Node {
++    Array(ArrayRef),
++    Object(ObjectRef),
++    Inline(Vec<Value>),
++}
++
++struct Frame {
++    node: Node,
++    addr: Option<usize>,
++    next: usize,
++    level: usize,
++    height: usize,
++    expanded: usize,
++}
++
++impl Frame {
++    fn child(&self, i: usize) -> Option<Value> {
++        match &self.node {
++            Node::Array(a) => a.borrow().get(i).cloned(),
++            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| v.clone()),
++            Node::Inline(v) => v.get(i).cloned(),
++        }
++    }
++}
++
++struct Walker<'f> {
++    seen_strings: Option<HashSet<usize>>,
++    memo: HashMap<usize, (usize, usize)>,
++    active: HashSet<usize>,
++    size: usize,
++    nodes: usize,
++    stack: Vec<Frame>,
++    max_depth: usize,
++    reject_cycles: bool,
++    should_continue: &'f dyn Fn() -> bool,
++}
++
++impl Walker<'_> {
++    /// Enter `v` at `level`: `Some((height, expanded))` if it is done at once,
++    /// `None` if a frame was pushed for it.
++    fn enter(&mut self, v: &Value, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
++        self.nodes += 1;
++        if self.nodes.is_multiple_of(65_536) && !(self.should_continue)() {
++            return Err(WalkError::Aborted);
++        }
++        let vsize = std::mem::size_of::<Value>();
++        self.size = self.size.saturating_add(vsize);
++        let (node, addr) = match v {
++            Value::String(s) => {
++                if first_sight(&mut self.seen_strings, s) {
++                    self.size = self.size.saturating_add(s.len());
++                }
++                return Ok(Some((0, 1)));
++            }
++            Value::Array(a) => {
++                let addr = a.addr();
++                if let Some(m) = self.memo.get(&addr) {
++                    return Ok(Some(*m));
++                }
++                if self.active.contains(&addr) {
++                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
++                }
++                let items = a.borrow();
++                self.size = self.size.saturating_add(items.capacity().saturating_mul(vsize));
++                let empty = items.is_empty();
++                drop(items);
++                if empty {
++                    self.memo.insert(addr, (0, 1));
++                    return Ok(Some((0, 1)));
++                }
++                (Node::Array(a.clone()), Some(addr))
++            }
++            Value::Object(o) => {
++                let addr = o.addr();
++                if let Some(m) = self.memo.get(&addr) {
++                    return Ok(Some(*m));
++                }
++                if self.active.contains(&addr) {
++                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
++                }
++                let map = o.borrow();
++                self.size = self
++                    .size
++                    .saturating_add(map.len().saturating_mul(vsize + std::mem::size_of::<Arc<str>>()));
++                for k in map.keys() {
++                    if first_sight(&mut self.seen_strings, k) {
++                        self.size = self.size.saturating_add(k.len());
++                    }
++                }
++                let empty = map.is_empty();
++                drop(map);
++                if empty {
++                    self.memo.insert(addr, (0, 1));
++                    return Ok(Some((0, 1)));
++                }
++                (Node::Object(o.clone()), Some(addr))
++            }
++            Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
++                match v {
++                    Value::Function(c) => {
++                        for (name, _) in &c.captured {
++                            self.size = self.size.saturating_add(name.len());
++                        }
++                        for k in c.properties.keys() {
++                            self.size = self.size.saturating_add(k.len());
++                        }
++                    }
++                    Value::Generator(g) => {
++                        for (name, _) in &g.captured {
++                            self.size = self.size.saturating_add(name.len());
++                        }
++                    }
++                    _ => {}
++                }
++                let mut children = Vec::new();
++                inline_children(v, &mut |c| children.push(c.clone()));
++                if children.is_empty() {
++                    return Ok(Some((0, 1)));
++                }
++                (Node::Inline(children), None)
++            }
++            _ => return Ok(Some((0, 1))),
++        };
++        if level >= self.max_depth {
++            return Err(WalkError::TooDeep);
++        }
++        if let Some(addr) = addr {
++            self.active.insert(addr);
++        }
++        self.stack.push(Frame {
++            node,
++            addr,
++            next: 0,
++            level,
++            height: 0,
++            expanded: 0,
++        });
++        Ok(None)
++    }
++
++    /// Add a finished child's height and expansion to the frame on top.
++    fn add_to_top(&mut self, h: usize, e: usize) -> std::result::Result<(), WalkError> {
++        let top = self.stack.last_mut().expect("frame");
++        if top.level.saturating_add(1).saturating_add(h) > self.max_depth {
++            return Err(WalkError::TooDeep);
++        }
++        top.height = top.height.max(h + 1);
++        top.expanded = top.expanded.saturating_add(e);
++        Ok(())
++    }
++}
++
++/// Walk everything reachable from `roots`, iteratively.
++///
++/// Depth is the height of the walk's tree: a back edge (a cycle) adds
++/// nothing, unless `reject_cycles`, when it fails the walk. A container
++/// reached again is not walked again, so a DAG costs its size, not its
++/// expansion; `expanded` is computed from the memo.
++pub(crate) fn measure<'a>(
++    roots: impl IntoIterator<Item = &'a Value>,
++    max_depth: usize,
++    reject_cycles: bool,
++    should_continue: &dyn Fn() -> bool,
++) -> std::result::Result<Measure, WalkError> {
++    let mut w = Walker {
++        seen_strings: None,
++        memo: HashMap::new(),
++        active: HashSet::new(),
++        size: 0,
++        nodes: 0,
++        stack: Vec::new(),
++        max_depth,
++        reject_cycles,
++        should_continue,
++    };
++    let mut expanded_total: usize = 0;
++
++    for root in roots {
++        if let Some((h, e)) = w.enter(root, 0)? {
++            if h > max_depth {
++                return Err(WalkError::TooDeep);
++            }
++            expanded_total = expanded_total.saturating_add(e);
++            continue;
++        }
++        while let Some(top) = w.stack.last_mut() {
++            let i = top.next;
++            top.next += 1;
++            let level = top.level + 1;
++            match top.child(i) {
++                Some(child) => {
++                    if let Some((h, e)) = w.enter(&child, level)? {
++                        w.add_to_top(h, e)?;
++                    }
++                }
++                None => {
++                    let f = w.stack.pop().expect("frame");
++                    let (h, e) = (f.height, f.expanded.saturating_add(1));
++                    if let Some(addr) = f.addr {
++                        w.active.remove(&addr);
++                        w.memo.insert(addr, (h, e));
++                    }
++                    if w.stack.is_empty() {
++                        expanded_total = expanded_total.saturating_add(e);
++                    } else {
++                        w.add_to_top(h, e)?;
++                    }
++                }
++            }
++        }
++    }
++
++    Ok(Measure {
++        size: w.size,
++        expanded: expanded_total,
++    })
++}
++
+ impl Value {
++    /// (subnet patch) A new array holding `items`.
++    pub fn array(items: Vec<Value>) -> Value {
++        Value::Array(Shared::new(items))
++    }
++
++    /// (subnet patch) A new object holding `map`.
++    pub fn object(map: ObjectMap) -> Value {
++        Value::Object(Shared::new(map))
++    }
++
+     pub fn type_name(&self) -> &'static str {
+         match self {
+             Value::Undefined => "undefined",
+@@ -124,43 +1036,64 @@ impl Value {
+         }
+     }
+ 
++    /// The value as JavaScript's `String(v)` has it.
++    ///
++    /// (subnet patch) Bounded: an array that contains itself writes the inner
++    /// occurrence as `""` (as JavaScript does), nesting past `MAX_VALUE_DEPTH`
++    /// is cut off, and output stops a little past `MAX_STRING_BYTES` (a shared
++    /// DAG expands exponentially) — callers that build strings check that
++    /// length and fail.
+     pub fn to_js_string(&self) -> String {
++        let mut out = String::new();
++        self.write_js(&mut out, &mut Vec::new());
++        out
++    }
++
++    fn write_js(&self, out: &mut String, active: &mut Vec<usize>) {
++        if out.len() > MAX_STRING_BYTES {
++            return;
++        }
+         match self {
+-            Value::Undefined => "undefined".to_string(),
+-            Value::Null => "null".to_string(),
+-            Value::Bool(b) => b.to_string(),
+-            Value::Int(n) => n.to_string(),
++            Value::Undefined => out.push_str("undefined"),
++            Value::Null => out.push_str("null"),
++            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
++            Value::Int(n) => out.push_str(&n.to_string()),
+             Value::Float(n) => {
+                 if n.is_infinite() {
+-                    if *n > 0.0 {
+-                        "Infinity".to_string()
+-                    } else {
+-                        "-Infinity".to_string()
+-                    }
++                    out.push_str(if *n > 0.0 { "Infinity" } else { "-Infinity" })
+                 } else if n.is_nan() {
+-                    "NaN".to_string()
++                    out.push_str("NaN")
+                 } else {
+-                    // Remove trailing ".0" for whole numbers
+-                    n.to_string()
++                    out.push_str(&n.to_string())
+                 }
+             }
+-            Value::String(s) => s.to_string(),
++            Value::String(s) => out.push_str(s),
+             Value::Array(arr) => {
+-                let items: Vec<String> = arr.iter().map(|v| v.to_js_string()).collect();
+-                items.join(",")
++                if active.contains(&arr.addr()) || active.len() >= MAX_VALUE_DEPTH {
++                    return;
++                }
++                active.push(arr.addr());
++                let items = arr.borrow();
++                for (i, v) in items.iter().enumerate() {
++                    if i > 0 {
++                        out.push(',');
++                    }
++                    v.write_js(out, active);
++                    if out.len() > MAX_STRING_BYTES {
++                        break;
++                    }
++                }
++                drop(items);
++                active.pop();
+             }
+-            Value::Object(_) => "[object Object]".to_string(),
+-            Value::Function(_) | Value::BuiltinMethod { .. } => "function".to_string(),
+-            Value::Generator(_) => "[object Generator]".to_string(),
+-            Value::Spread(_) => "[object Spread]".to_string(),
++            Value::Object(_) => out.push_str("[object Object]"),
++            Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
++            Value::Generator(_) => out.push_str("[object Generator]"),
++            Value::Spread(_) => out.push_str("[object Spread]"),
+         }
+     }
+ 
+     /// True if this value nests deeper than `max` levels.
+-    ///
+-    /// Iterative on purpose: this is the guard that keeps every *recursive*
+-    /// traversal of a `Value` (clone, drop, `Display`, `JSON.stringify`,
+-    /// postcard, host encoders) bounded, so it must not itself recurse.
+     pub fn exceeds_depth(&self, max: usize) -> bool {
+         self.depth_checked_size(max).is_none()
+     }
+@@ -168,72 +1101,13 @@ impl Value {
+     /// Measure this value's retained bytes while checking its nesting depth,
+     /// returning `None` if it nests deeper than `max`.
+     ///
+-    /// One walk rather than two: admitting a value to the VM needs both
+-    /// answers, and this runs on every composite push.
++    /// (subnet patch) Iterative, and each container is walked once however
++    /// often it is shared. A cycle does not count as depth.
+     pub fn depth_checked_size(&self, max: usize) -> Option<usize> {
+-        use std::collections::HashSet;
+-
+-        let mut seen_strings: Option<HashSet<usize>> = None;
+-        let mut total: usize = 0;
+-        let mut stack: Vec<(&Value, usize)> = vec![(self, 0)];
+-
+-        while let Some((v, depth)) = stack.pop() {
+-            if depth > max {
+-                return None;
+-            }
+-            total = total.saturating_add(std::mem::size_of::<Value>());
+-            let child = depth + 1;
+-            match v {
+-                Value::String(s) => {
+-                    if first_sight(&mut seen_strings, s) {
+-                        total = total.saturating_add(s.len());
+-                    }
+-                }
+-                Value::Array(items) => {
+-                    total = total.saturating_add(items.capacity() * std::mem::size_of::<Value>());
+-                    stack.extend(items.iter().map(|c| (c, child)));
+-                }
+-                Value::Object(map) => {
+-                    total = total.saturating_add(
+-                        map.len()
+-                            * (std::mem::size_of::<Value>() + std::mem::size_of::<Arc<str>>()),
+-                    );
+-                    for (k, val) in map {
+-                        if first_sight(&mut seen_strings, k) {
+-                            total = total.saturating_add(k.len());
+-                        }
+-                        stack.push((val, child));
+-                    }
+-                }
+-                Value::Spread(inner) => stack.push((inner.as_ref(), child)),
+-                Value::Function(closure) => {
+-                    for (name, val) in &closure.captured {
+-                        total = total.saturating_add(name.len());
+-                        stack.push((val, child));
+-                    }
+-                    for (k, val) in &closure.properties {
+-                        total = total.saturating_add(k.len());
+-                        stack.push((val, child));
+-                    }
+-                }
+-                Value::Generator(gen_obj) => {
+-                    for (name, val) in &gen_obj.captured {
+-                        total = total.saturating_add(name.len());
+-                        stack.push((val, child));
+-                    }
+-                    if let Some(frame) = &gen_obj.suspended {
+-                        stack.extend(frame.locals.iter().map(|c| (c, child)));
+-                        stack.extend(frame.stack.iter().map(|c| (c, child)));
+-                    }
+-                }
+-                _ => {}
+-            }
+-        }
+-
+-        Some(total)
++        measure(std::iter::once(self), max, false, &|| true).ok().map(|m| m.size)
+     }
+ 
+-    /// Strict equality (===)
++    /// Strict equality (===): identity for arrays and objects.
+     pub fn strict_eq(&self, other: &Value) -> bool {
+         match (self, other) {
+             (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+@@ -243,10 +1117,12 @@ impl Value {
+             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
+             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+             (Value::String(a), Value::String(b)) => a == b,
+-            // Reference equality for arrays/objects
++            (Value::Array(a), Value::Array(b)) => a.ptr_eq(b),
++            (Value::Object(a), Value::Object(b)) => a.ptr_eq(b),
+             _ => false,
+         }
+     }
++
+ }
+ 
+ impl fmt::Display for Value {
+@@ -256,6 +1132,7 @@ impl fmt::Display for Value {
+ }
+ 
+ impl PartialEq for Value {
++    /// JavaScript's `===`: arrays and objects are equal only to themselves.
+     fn eq(&self, other: &Self) -> bool {
+         self.strict_eq(other)
+     }
+@@ -263,11 +1140,9 @@ impl PartialEq for Value {
+ 
+ /// Measures how many bytes of heap the given values retain between them.
+ ///
+-/// Deduplicates strings by `Arc` identity: assigning one string to a thousand
+-/// array slots shares a single buffer, and charging for it a thousand times
+-/// would fail a run that is nowhere near the memory limit. Arrays and objects
+-/// are value-typed (deep-copied on assignment), so they are never shared and
+-/// need no such bookkeeping.
++/// Deduplicates strings by `Arc` identity and (subnet patch) arrays and
++/// objects by reference: a container shared a thousand times, or part of a
++/// cycle, is counted once.
+ ///
+ /// The result is an estimate — it counts the payload of every live container
+ /// and string, not allocator overhead.
+@@ -279,72 +1154,13 @@ pub fn retained_size<'a, I>(roots: I, should_continue: &dyn Fn() -> bool) -> Opt
+ where
+     I: IntoIterator<Item = &'a Value>,
+ {
+-    use std::collections::HashSet;
+-
+-    let mut seen_strings: Option<HashSet<usize>> = None;
+-    let mut total: usize = 0;
+-    let mut stack: Vec<&Value> = roots.into_iter().collect();
+-    let mut nodes: usize = 0;
+-
+-    while let Some(v) = stack.pop() {
+-        nodes += 1;
+-        if nodes.is_multiple_of(65_536) && !should_continue() {
+-            return None;
+-        }
+-        total = total.saturating_add(std::mem::size_of::<Value>());
+-        match v {
+-            Value::String(s) => {
+-                if first_sight(&mut seen_strings, s) {
+-                    total = total.saturating_add(s.len());
+-                }
+-            }
+-            Value::Array(items) => {
+-                total = total.saturating_add(items.capacity() * std::mem::size_of::<Value>());
+-                stack.extend(items.iter());
+-            }
+-            Value::Object(map) => {
+-                total = total.saturating_add(
+-                    map.len() * (std::mem::size_of::<Value>() + std::mem::size_of::<Arc<str>>()),
+-                );
+-                for (k, val) in map {
+-                    if first_sight(&mut seen_strings, k) {
+-                        total = total.saturating_add(k.len());
+-                    }
+-                    stack.push(val);
+-                }
+-            }
+-            Value::Spread(inner) => stack.push(inner.as_ref()),
+-            Value::Function(closure) => {
+-                for (name, val) in &closure.captured {
+-                    total = total.saturating_add(name.len());
+-                    stack.push(val);
+-                }
+-                for (k, val) in &closure.properties {
+-                    total = total.saturating_add(k.len());
+-                    stack.push(val);
+-                }
+-            }
+-            Value::Generator(gen_obj) => {
+-                for (name, val) in &gen_obj.captured {
+-                    total = total.saturating_add(name.len());
+-                    stack.push(val);
+-                }
+-                if let Some(frame) = &gen_obj.suspended {
+-                    stack.extend(frame.locals.iter());
+-                    stack.extend(frame.stack.iter());
+-                }
+-            }
+-            _ => {}
+-        }
+-    }
+-
+-    Some(total)
++    measure(roots, usize::MAX, false, should_continue).ok().map(|m| m.size)
+ }
+ 
+ /// True the first time this exact `Arc<str>` buffer is seen. The set is only
+ /// allocated once a value actually contains a string, so the common case of
+ /// measuring a small numeric value allocates nothing.
+-fn first_sight(seen: &mut Option<std::collections::HashSet<usize>>, s: &Arc<str>) -> bool {
++fn first_sight(seen: &mut Option<HashSet<usize>>, s: &Arc<str>) -> bool {
+     seen.get_or_insert_with(Default::default)
+         .insert(Arc::as_ptr(s) as *const u8 as usize)
+ }
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 23f9cad..2d7e3f2 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -10,11 +10,11 @@ use crate::value::Value;
+ /// Register built-in global objects and functions.
+ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     // Register known globals as empty objects — method calls are intercepted by the VM
+-    globals.insert("console".to_string(), Value::Object(IndexMap::new()));
+-    globals.insert("JSON".to_string(), Value::Object(IndexMap::new()));
+-    globals.insert("Object".to_string(), Value::Object(IndexMap::new()));
+-    globals.insert("Array".to_string(), Value::Object(IndexMap::new()));
+-    globals.insert("Promise".to_string(), Value::Object(IndexMap::new()));
++    globals.insert("console".to_string(), Value::object(IndexMap::new()));
++    globals.insert("JSON".to_string(), Value::object(IndexMap::new()));
++    globals.insert("Object".to_string(), Value::object(IndexMap::new()));
++    globals.insert("Array".to_string(), Value::object(IndexMap::new()));
++    globals.insert("Promise".to_string(), Value::object(IndexMap::new()));
+ 
+     // Math gets its constants as real properties
+     let mut math = IndexMap::new();
+@@ -29,7 +29,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+         Arc::from("SQRT1_2"),
+         Value::Float(1.0 / std::f64::consts::SQRT_2),
+     );
+-    globals.insert("Math".to_string(), Value::Object(math));
++    globals.insert("Math".to_string(), Value::object(math));
+ }
+ 
+ /// Execute a built-in method call. Returns Some(value) if handled, None if not a builtin.
+@@ -48,7 +48,7 @@ pub fn call_builtin(
+ ) -> Result<Option<Value>> {
+     match object {
+         Value::String(s) => call_string_method(s, method, args, tracker, limits),
+-        Value::Array(arr) => call_array_method(arr, method, args),
++        Value::Array(arr) => call_array_method(&arr.to_vec(), method, args),
+         _ => Ok(None),
+     }
+ }
+@@ -65,7 +65,7 @@ pub fn call_global_method(
+     match global_name {
+         "console" => call_console_method(method, args, stdout),
+         "Math" => call_math_method(method, args),
+-        "JSON" => call_json_method(method, args),
++        "JSON" => call_json_method(method, args, tracker, limits),
+         "Object" => call_object_method(method, args),
+         "Array" => call_array_static_method(method, args, tracker, limits),
+         "Promise" => call_promise_method(method, args),
+@@ -222,11 +222,16 @@ fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+ 
+ // ── JSON ─────────────────────────────────────────────────────────────
+ 
+-fn call_json_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
++fn call_json_method(
++    method: &str,
++    args: &[Value],
++    tracker: &ResourceTracker,
++    limits: &ResourceLimits,
++) -> Result<Option<Value>> {
+     match method {
+         "stringify" => {
+             let val = args.first().unwrap_or(&Value::Undefined);
+-            let json = value_to_json(val);
++            let json = value_to_json(val, tracker, limits)?;
+             Ok(Some(Value::String(Arc::from(json.as_str()))))
+         }
+         "parse" => {
+@@ -276,37 +281,88 @@ fn json_quote(s: &str) -> String {
+ /// for what it leaves out (undefined, functions), which an object drops and
+ /// an array writes as `null`. (subnet patch: escapes strings and keys, and
+ /// never writes `undefined` inside a document.)
+-fn json_of(val: &Value) -> Option<String> {
+-    Some(match val {
+-        Value::Undefined | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => return None,
+-        Value::Null => "null".to_string(),
+-        Value::Bool(b) => b.to_string(),
+-        Value::Int(n) => n.to_string(),
++///
++/// (subnet patch) Writes into `out` and returns `false` for what it leaves
++/// out. A circular structure is a TypeError, as in JavaScript; nesting past
++/// `MAX_VALUE_DEPTH` is refused; and output is capped as it is written (a
++/// shared DAG expands exponentially).
++fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -> Result<bool> {
++    if out.len() > cap {
++        return Err(ZapcodeError::AllocationLimitExceeded);
++    }
++    match val {
++        Value::Undefined | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => return Ok(false),
++        Value::Null => out.push_str("null"),
++        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
++        Value::Int(n) => out.push_str(&n.to_string()),
+         Value::Float(n) => {
+             if n.is_nan() || n.is_infinite() {
+-                "null".to_string()
++                out.push_str("null")
+             } else {
+-                n.to_string()
++                out.push_str(&n.to_string())
+             }
+         }
+-        Value::String(s) => json_quote(s),
++        Value::String(s) => out.push_str(&json_quote(s)),
+         Value::Array(arr) => {
+-            let items: Vec<String> = arr.iter().map(|v| json_of(v).unwrap_or_else(|| "null".to_string())).collect();
+-            format!("[{}]", items.join(","))
++            enter_json(arr.addr(), active)?;
++            out.push('[');
++            for (i, v) in arr.to_vec().iter().enumerate() {
++                if i > 0 {
++                    out.push(',');
++                }
++                if !json_of(v, out, active, cap)? {
++                    out.push_str("null");
++                }
++            }
++            out.push(']');
++            active.pop();
+         }
+         Value::Object(map) => {
+-            let pairs: Vec<String> = map
+-                .iter()
+-                .filter(|(k, _)| !is_internal_key(k))
+-                .filter_map(|(k, v)| json_of(v).map(|j| format!("{}:{}", json_quote(k), j)))
+-                .collect();
+-            format!("{{{}}}", pairs.join(","))
++            enter_json(map.addr(), active)?;
++            out.push('{');
++            let mut first = true;
++            for (k, v) in map.to_map().iter().filter(|(k, _)| !is_internal_key(k)) {
++                let mark = out.len();
++                if !first {
++                    out.push(',');
++                }
++                out.push_str(&json_quote(k));
++                out.push(':');
++                if json_of(v, out, active, cap)? {
++                    first = false;
++                } else {
++                    out.truncate(mark);
++                }
++            }
++            out.push('}');
++            active.pop();
+         }
+-    })
++    }
++    Ok(true)
++}
++
++fn enter_json(addr: usize, active: &mut Vec<usize>) -> Result<()> {
++    if active.contains(&addr) {
++        return Err(ZapcodeError::TypeError("Converting circular structure to JSON".to_string()));
++    }
++    if active.len() >= MAX_VALUE_DEPTH {
++        return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
++    }
++    active.push(addr);
++    Ok(())
+ }
+ 
+-fn value_to_json(val: &Value) -> String {
+-    json_of(val).unwrap_or_else(|| "undefined".to_string())
++fn value_to_json(val: &Value, tracker: &ResourceTracker, limits: &ResourceLimits) -> Result<String> {
++    let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
++    let mut out = String::new();
++    if !json_of(val, &mut out, &mut Vec::new(), cap)? {
++        return Ok("undefined".to_string());
++    }
++    if out.len() > cap {
++        return Err(ZapcodeError::AllocationLimitExceeded);
++    }
++    tracker.check_alloc_request(out.len(), limits)?;
++    Ok(out)
+ }
+ 
+ /// Maximum nesting depth for JSON parsing. Kept equal to the runtime value
+@@ -360,19 +416,19 @@ fn json_to_value_depth(s: &str, depth: usize) -> Result<Value> {
+ fn parse_json_array(s: &str, depth: usize) -> Result<Value> {
+     let inner = &s[1..s.len() - 1].trim();
+     if inner.is_empty() {
+-        return Ok(Value::Array(Vec::new()));
++        return Ok(Value::array(Vec::new()));
+     }
+     let mut items = Vec::new();
+     for part in split_json_top_level(inner) {
+         items.push(json_to_value_depth(part.trim(), depth + 1)?);
+     }
+-    Ok(Value::Array(items))
++    Ok(Value::array(items))
+ }
+ 
+ fn parse_json_object(s: &str, depth: usize) -> Result<Value> {
+     let inner = &s[1..s.len() - 1].trim();
+     if inner.is_empty() {
+-        return Ok(Value::Object(IndexMap::new()));
++        return Ok(Value::object(IndexMap::new()));
+     }
+     let mut map = IndexMap::new();
+     for part in split_json_top_level(inner) {
+@@ -388,7 +444,7 @@ fn parse_json_object(s: &str, depth: usize) -> Result<Value> {
+             map.insert(Arc::from(key), json_to_value_depth(val, depth + 1)?);
+         }
+     }
+-    Ok(Value::Object(map))
++    Ok(Value::object(map))
+ }
+ 
+ /// Count consecutive backslashes preceding position `i` in `bytes`.
+@@ -605,7 +661,7 @@ fn call_string_method(
+                     .map(|p| Value::String(Arc::from(p)))
+                     .collect()
+             };
+-            Value::Array(parts)
++            Value::array(parts)
+         }
+         "replace" => {
+             let search = arg_str(args, 0);
+@@ -723,35 +779,35 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+                 len as usize
+             };
+             if start >= end {
+-                Value::Array(Vec::new())
++                Value::array(Vec::new())
+             } else {
+-                Value::Array(arr[start..end.min(arr.len())].to_vec())
++                Value::array(arr[start..end.min(arr.len())].to_vec())
+             }
+         }
+         "concat" => {
+             let mut result = arr.to_vec();
+             for arg in args {
+                 match arg {
+-                    Value::Array(other) => result.extend_from_slice(other),
++                    Value::Array(other) => result.extend(other.to_vec()),
+                     other => result.push(other.clone()),
+                 }
+             }
+-            Value::Array(result)
++            Value::array(result)
+         }
+         "reverse" => {
+             let mut result = arr.to_vec();
+             result.reverse();
+-            Value::Array(result)
++            Value::array(result)
+         }
+         "flat" => {
+             let mut result = Vec::new();
+             for item in arr {
+                 match item {
+-                    Value::Array(inner) => result.extend_from_slice(inner),
++                    Value::Array(inner) => result.extend(inner.to_vec()),
+                     other => result.push(other.clone()),
+                 }
+             }
+-            Value::Array(result)
++            Value::array(result)
+         }
+         "at" => {
+             let idx = arg_int(args, 0);
+@@ -780,7 +836,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+             for item in result.iter_mut().take(end.min(len)).skip(start) {
+                 *item = fill_val.clone();
+             }
+-            Value::Array(result)
++            Value::array(result)
+         }
+         "push" => {
+             let new_len = (arr.len() + args.len()) as i64;
+@@ -806,7 +862,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+                 arr.len() - start
+             };
+             let deleted: Vec<Value> = arr[start..start + delete_count].to_vec();
+-            Value::Array(deleted)
++            Value::array(deleted)
+         }
+         "every" | "some" | "map" | "filter" | "reduce" | "forEach" | "find" | "findIndex"
+         | "sort" | "flatMap" => {
+@@ -949,8 +1005,7 @@ fn parse_float(args: &[Value]) -> Value {
+ }
+ 
+ /// True for array methods that mutate the receiver in place. These are dispatched
+-/// through [`call_array_mutator`] so the mutation is written back to the source
+-/// variable (arrays are value-typed on the VM stack).
++/// through [`call_array_mutator`] on the array itself.
+ pub(crate) fn is_mutating_array_method(method: &str) -> bool {
+     matches!(
+         method,
+@@ -958,13 +1013,20 @@ pub(crate) fn is_mutating_array_method(method: &str) -> bool {
+     )
+ }
+ 
++/// What an in-place array method returns.
++pub(crate) enum MutatorResult {
++    Value(Value),
++    /// The array itself (`reverse`, `fill`).
++    This,
++}
++
+ /// Apply an in-place array mutation, returning the method's JS result value.
+-/// The caller is responsible for writing `arr` back to the receiver variable.
++/// (subnet patch) `arr` is the array itself (borrowed), not a copy.
+ pub(crate) fn call_array_mutator(
+     arr: &mut Vec<Value>,
+     method: &str,
+     args: &[Value],
+-) -> Option<Value> {
++) -> Option<MutatorResult> {
+     let result = match method {
+         "push" => {
+             arr.extend(args.iter().cloned());
+@@ -986,7 +1048,7 @@ pub(crate) fn call_array_mutator(
+         }
+         "reverse" => {
+             arr.reverse();
+-            Value::Array(arr.clone())
++            return Some(MutatorResult::This);
+         }
+         "fill" => {
+             let len = arr.len();
+@@ -1004,7 +1066,7 @@ pub(crate) fn call_array_mutator(
+             for item in arr.iter_mut().take(end.min(len)).skip(start) {
+                 *item = fill_val.clone();
+             }
+-            Value::Array(arr.clone())
++            return Some(MutatorResult::This);
+         }
+         "splice" => {
+             let len = arr.len() as i64;
+@@ -1021,11 +1083,11 @@ pub(crate) fn call_array_mutator(
+             };
+             let inserts = args.iter().skip(2).cloned();
+             let deleted: Vec<Value> = arr.splice(start..start + delete_count, inserts).collect();
+-            Value::Array(deleted)
++            Value::array(deleted)
+         }
+         _ => return None,
+     };
+-    Some(result)
++    Some(MutatorResult::Value(result))
+ }
+ 
+ // ── Object static methods ────────────────────────────────────────────
+@@ -1036,20 +1098,20 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             let obj = args.first().unwrap_or(&Value::Undefined);
+             match obj {
+                 Value::Object(map) => {
+-                    let keys: Vec<Value> = map.keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
+-                    Ok(Some(Value::Array(keys)))
++                    let keys: Vec<Value> = map.borrow().keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
++                    Ok(Some(Value::array(keys)))
+                 }
+-                _ => Ok(Some(Value::Array(Vec::new()))),
++                _ => Ok(Some(Value::array(Vec::new()))),
+             }
+         }
+         "values" => {
+             let obj = args.first().unwrap_or(&Value::Undefined);
+             match obj {
+                 Value::Object(map) => {
+-                    let values: Vec<Value> = map.iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
+-                    Ok(Some(Value::Array(values)))
++                    let values: Vec<Value> = map.borrow().iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
++                    Ok(Some(Value::array(values)))
+                 }
+-                _ => Ok(Some(Value::Array(Vec::new()))),
++                _ => Ok(Some(Value::array(Vec::new()))),
+             }
+         }
+         "entries" => {
+@@ -1057,24 +1119,26 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             match obj {
+                 Value::Object(map) => {
+                     let entries: Vec<Value> = map
++                        .borrow()
+                         .iter()
+                         .filter(|(k, _)| !is_internal_key(k))
+-                        .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
++                        .map(|(k, v)| Value::array(vec![Value::String(k.clone()), v.clone()]))
+                         .collect();
+-                    Ok(Some(Value::Array(entries)))
++                    Ok(Some(Value::array(entries)))
+                 }
+-                _ => Ok(Some(Value::Array(Vec::new()))),
++                _ => Ok(Some(Value::array(Vec::new()))),
+             }
+         }
+         "assign" => {
+-            let mut target = match args.first() {
++            // (subnet patch) Into the target itself, which is returned.
++            let target = match args.first() {
+                 Some(Value::Object(map)) => map.clone(),
+-                _ => IndexMap::new(),
++                _ => IndexMap::new().into(),
+             };
+             for src in args.iter().skip(1) {
+                 if let Value::Object(map) = src {
+-                    for (k, v) in map {
+-                        target.insert(k.clone(), v.clone());
++                    for (k, v) in map.to_map() {
++                        target.insert(k, v);
+                     }
+                 }
+             }
+@@ -1102,7 +1166,7 @@ fn call_array_static_method(
+         "from" => {
+             let val = args.first().unwrap_or(&Value::Undefined);
+             match val {
+-                Value::Array(arr) => Ok(Some(Value::Array(arr.clone()))),
++                Value::Array(arr) => Ok(Some(Value::array(arr.to_vec()))),
+                 Value::String(s) => {
+                     // As `split`: size the element Vec before building it.
+                     let chars = s.chars().count();
+@@ -1114,12 +1178,12 @@ fn call_array_static_method(
+                         .chars()
+                         .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+                         .collect();
+-                    Ok(Some(Value::Array(chars)))
++                    Ok(Some(Value::array(chars)))
+                 }
+-                _ => Ok(Some(Value::Array(Vec::new()))),
++                _ => Ok(Some(Value::array(Vec::new()))),
+             }
+         }
+-        "of" => Ok(Some(Value::Array(args.to_vec()))),
++        "of" => Ok(Some(Value::array(args.to_vec()))),
+         _ => Ok(None),
+     }
+ }
+@@ -1138,7 +1202,7 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             obj.insert(Arc::from("__promise__"), Value::Bool(true));
+             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+             obj.insert(Arc::from("value"), val);
+-            Ok(Some(Value::Object(obj)))
++            Ok(Some(Value::object(obj)))
+         }
+         "reject" => {
+             let reason = args.first().cloned().unwrap_or(Value::Undefined);
+@@ -1146,13 +1210,13 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             obj.insert(Arc::from("__promise__"), Value::Bool(true));
+             obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
+             obj.insert(Arc::from("reason"), reason);
+-            Ok(Some(Value::Object(obj)))
++            Ok(Some(Value::object(obj)))
+         }
+         "all" => {
+             // Basic Promise.all: takes an array of resolved promises and returns
+             // a resolved promise with an array of their values.
+             let arr = match args.first() {
+-                Some(Value::Array(arr)) => arr.clone(),
++                Some(Value::Array(arr)) => arr.to_vec(),
+                 _ => Vec::new(),
+             };
+             let mut results = Vec::with_capacity(arr.len());
+@@ -1165,7 +1229,7 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+                                 return Ok(Some(item.clone()));
+                             }
+                         }
+-                        results.push(map.get("value").cloned().unwrap_or(Value::Undefined));
++                        results.push(map.get("value").unwrap_or(Value::Undefined));
+                     }
+                 } else {
+                     results.push(item.clone());
+@@ -1174,8 +1238,8 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             let mut obj = IndexMap::new();
+             obj.insert(Arc::from("__promise__"), Value::Bool(true));
+             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+-            obj.insert(Arc::from("value"), Value::Array(results));
+-            Ok(Some(Value::Object(obj)))
++            obj.insert(Arc::from("value"), Value::array(results));
++            Ok(Some(Value::object(obj)))
+         }
+         _ => Ok(None),
+     }
+@@ -1200,7 +1264,7 @@ pub fn make_resolved_promise(val: Value) -> Value {
+     obj.insert(Arc::from("__promise__"), Value::Bool(true));
+     obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+     obj.insert(Arc::from("value"), val);
+-    Value::Object(obj)
++    Value::object(obj)
+ }
+ 
+ // ── Helpers ──────────────────────────────────────────────────────────
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 16bd60f..fc6068b 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -11,7 +11,7 @@ use crate::sandbox::{
+ };
+ use crate::snapshot::ZapcodeSnapshot;
+ use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
+-use crate::value::{Closure, FunctionId, GeneratorObject, SuspendedFrame, Value};
++use crate::value::{Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
+ 
+ mod builtins;
+ 
+@@ -230,7 +230,36 @@ impl Vm {
+     /// the external function should already be pushed onto the stack.
+     pub(crate) fn resume_execution(&mut self) -> Result<VmState> {
+         self.tracker.start();
+-        self.execute()
++        let state = self.execute();
++        self.check_escaping(state)
++    }
++
++    /// (subnet patch) What the host gets — the result, or a call's arguments —
++    /// must be a tree it can walk: no cycles, no deeper than
++    /// `MAX_VALUE_DEPTH`, and no bigger than the memory limit once shared
++    /// parts are written out (a DAG of 30 levels expands a billion-fold).
++    /// Inside the VM sharing and cycles are fine; this is the one place
++    /// values leave it.
++    fn check_escaping(&self, state: Result<VmState>) -> Result<VmState> {
++        let state = state?;
++        let roots: Vec<&Value> = match &state {
++            VmState::Complete(v) => vec![v],
++            VmState::Suspended { args, .. } => args.iter().collect(),
++        };
++        match crate::value::measure(roots, MAX_VALUE_DEPTH, true, &|| true) {
++            Ok(m) => {
++                let bytes = m.expanded.saturating_mul(std::mem::size_of::<Value>());
++                if bytes > self.limits.memory_limit_bytes {
++                    return Err(ZapcodeError::MemoryLimitExceeded(format!(
++                        "the value handed to the host is {} bytes written out, over the {} byte limit",
++                        bytes, self.limits.memory_limit_bytes
++                    )));
++                }
++                Ok(state)
++            }
++            // A circular value nests without end.
++            Err(_) => Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH)),
++        }
+     }
+ 
+     /// Push a value that already exists in the VM — a variable being loaded, an
+@@ -249,11 +278,11 @@ impl Vm {
+     /// Push a value that was just *constructed*: enforce the nesting cap and
+     /// charge its size towards the memory limit.
+     ///
+-    /// This is the one gate values enter through, so it is what upholds the
+-    /// invariant that nothing reachable from the VM nests deeper than
+-    /// `MAX_VALUE_DEPTH`. That invariant is what keeps every recursive walk of a
+-    /// `Value` bounded — clone, `Display`, `JSON.stringify`, postcard, the host
+-    /// encoders, and `Drop`, which is uncatchable and fires on error paths.
++    /// This is the gate constructed values enter through: it refuses a value
++    /// built deeper than `MAX_VALUE_DEPTH`. (subnet patch) Arrays and objects
++    /// are references, so a later mutation can still deepen what this
++    /// admitted, or close a cycle; the walks of values are therefore iterative
++    /// or depth-capped themselves, and `check_escaping` holds the host's side.
+     ///
+     /// Depth only ever grows by placing a value inside a container, so every
+     /// site that builds an array, an object, a closure, a generator, a spread
+@@ -354,6 +383,7 @@ impl Vm {
+                 }
+             }
+         };
++        Collector::prune();
+         self.tracker.record_audit(live, &self.limits)
+     }
+ 
+@@ -410,8 +440,8 @@ impl Vm {
+                 .and_then(|f| f.locals.get(*slot))
+                 .cloned(),
+             ReceiverSource::Property { base, key } => match self.read_source(base)? {
+-                Value::Object(map) => map.get(key.as_str()).cloned(),
+-                Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i).cloned()),
++                Value::Object(map) => map.get(key.as_str()),
++                Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i)),
+                 _ => None,
+             },
+         }
+@@ -425,6 +455,13 @@ impl Vm {
+     /// variable costs nothing, which keeps the common `arr.push(x)` path as
+     /// cheap as it was.
+     fn write_back(&mut self, source: &ReceiverSource, value: Value) -> Result<()> {
++        // (subnet patch) Arrays and objects are references: a mutation is
++        // already where it belongs, and writing the receiver back would only
++        // clobber a variable reassigned meanwhile. Functions are still
++        // value-typed.
++        if matches!(value, Value::Array(_) | Value::Object(_)) {
++            return Ok(());
++        }
+         let hops = Self::source_path_depth(source);
+         if hops > 0 {
+             let budget = MAX_VALUE_DEPTH.saturating_sub(hops);
+@@ -437,8 +474,8 @@ impl Vm {
+     }
+ 
+     /// Write a value back to the variable a method receiver was loaded from.
+-    /// Used to give value-typed arrays/objects reference-like mutation semantics
+-    /// for in-place methods (e.g. `arr.push(x)`) and `this` mutation.
++    /// (subnet patch) Only functions still need this (their own properties
++    /// are value-typed); arrays and objects are references.
+     ///
+     /// The caller is responsible for having admitted whatever is new about
+     /// `value` — see `admit_inserted`.
+@@ -460,16 +497,18 @@ impl Vm {
+                 // that back one level up. The recursion is as deep as the
+                 // member chain that produced the path, which the syntax guard
+                 // already bounds.
++                // (subnet patch) The parent is a reference: change it in place.
+                 match self.read_source(base) {
+-                    Some(Value::Object(mut map)) => {
++                    Some(Value::Object(map)) => {
+                         map.insert(Arc::from(key.as_str()), value);
+-                        self.write_back_unchecked(base, Value::Object(map));
+                     }
+-                    Some(Value::Array(mut arr)) => {
++                    Some(Value::Array(arr)) => {
+                         if let Ok(i) = key.parse::<usize>() {
+-                            if i < arr.len() {
+-                                arr[i] = value;
+-                                self.write_back_unchecked(base, Value::Array(arr));
++                            let mut items = arr.borrow_mut();
++                            if i < items.len() {
++                                let old = std::mem::replace(&mut items[i], value);
++                                drop(items);
++                                drop(old);
+                             }
+                         }
+                     }
+@@ -590,7 +629,7 @@ impl Vm {
+                 }
+                 ParamPattern::Rest(_) => {
+                     let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
+-                    locals.push(Value::Array(rest));
++                    locals.push(Value::array(rest));
+                 }
+                 ParamPattern::DefaultValue { .. } => {
+                     let val = args.get(i).cloned().unwrap_or(Value::Undefined);
+@@ -604,10 +643,7 @@ impl Vm {
+                     let arg = args.get(i).cloned().unwrap_or(Value::Undefined);
+                     for field in fields {
+                         let val = match &arg {
+-                            Value::Object(map) => map
+-                                .get(field.key.as_str())
+-                                .cloned()
+-                                .unwrap_or(Value::Undefined),
++                            Value::Object(map) => map.get(field.key.as_str()).unwrap_or(Value::Undefined),
+                             _ => Value::Undefined,
+                         };
+                         locals.push(val);
+@@ -620,7 +656,7 @@ impl Vm {
+                         // unsupported nested patterns declare nothing) — stay aligned.
+                         if let Some(ParamPattern::Ident(_)) = elem {
+                             let val = match &arg {
+-                                Value::Array(a) => a.get(j).cloned().unwrap_or(Value::Undefined),
++                                Value::Array(a) => a.get(j).unwrap_or(Value::Undefined),
+                                 _ => Value::Undefined,
+                             };
+                             locals.push(val);
+@@ -687,7 +723,8 @@ impl Vm {
+             home_class: None,
+         });
+ 
+-        self.execute()
++        let state = self.execute();
++        self.check_escaping(state)
+     }
+ 
+     fn execute(&mut self) -> Result<VmState> {
+@@ -795,17 +832,17 @@ impl Vm {
+         // Unwrap internal promise values: async callbacks return
+         // {__promise__: true, status: "resolved", value: X} or {status: "rejected", ...}.
+         // Only unwrap objects with the __promise__ marker to avoid mangling user objects.
+-        let callback_result = if let Value::Object(ref map) = callback_result {
++        let callback_result = if let Value::Object(map) = callback_result.clone() {
+             if !matches!(map.get("__promise__"), Some(Value::Bool(true))) {
+                 // Not an internal promise — leave untouched
+                 callback_result
+             } else {
+                 match map.get("status") {
+                     Some(Value::String(s)) if s.as_ref() == "resolved" => {
+-                        map.get("value").cloned().unwrap_or(Value::Undefined)
++                        map.get("value").unwrap_or(Value::Undefined)
+                     }
+                     Some(Value::String(s)) if s.as_ref() == "rejected" => {
+-                        let reason = map.get("reason").cloned().unwrap_or(Value::Undefined);
++                        let reason = map.get("reason").unwrap_or(Value::Undefined);
+                         // Clean up the continuation before returning error
+                         self.continuations.pop();
+                         return Err(ZapcodeError::RuntimeError(format!(
+@@ -856,7 +893,7 @@ impl Vm {
+                     Ok(true)
+                 } else {
+                     // All done — push final array, no clone needed
+-                    self.push_new(Value::Array(results))?;
++                    self.push_new(Value::array(results))?;
+                     Ok(true)
+                 }
+             }
+@@ -1015,7 +1052,7 @@ impl Vm {
+         arr: Vec<Value>,
+     ) -> Result<Option<Value>> {
+         if arr.is_empty() {
+-            return Ok(Some(Value::Array(Vec::new())));
++            return Ok(Some(Value::array(Vec::new())));
+         }
+ 
+         // Validate callback type BEFORE pushing continuation
+@@ -1104,7 +1141,7 @@ impl Vm {
+                 for (i, item) in arr.iter().enumerate() {
+                     result.push(self.call_element_callback(&callback, item, i)?);
+                 }
+-                Ok(Some(Value::Array(result)))
++                Ok(Some(Value::array(result)))
+             }
+             "filter" | "find" | "findIndex" | "every" | "some" | "reduce" | "sort" | "flatMap" => {
+                 // Async callbacks are not supported for these methods
+@@ -1122,7 +1159,7 @@ impl Vm {
+                                 result.push(item.clone());
+                             }
+                         }
+-                        Ok(Some(Value::Array(result)))
++                        Ok(Some(Value::array(result)))
+                     }
+                     "find" => {
+                         for (i, item) in arr.iter().enumerate() {
+@@ -1199,17 +1236,17 @@ impl Vm {
+                         } else {
+                             result.sort_by_key(|a| a.to_js_string());
+                         }
+-                        Ok(Some(Value::Array(result)))
++                        Ok(Some(Value::array(result)))
+                     }
+                     "flatMap" => {
+                         let mut result = Vec::new();
+                         for (i, item) in arr.iter().enumerate() {
+                             match self.call_element_callback(&callback, item, i)? {
+-                                Value::Array(inner) => result.extend(inner),
++                                Value::Array(inner) => result.extend(inner.to_vec()),
+                                 other => result.push(other),
+                             }
+                         }
+-                        Ok(Some(Value::Array(result)))
++                        Ok(Some(Value::array(result)))
+                     }
+                     _ => unreachable!(),
+                 }
+@@ -1244,8 +1281,8 @@ impl Vm {
+                 Some(Value::String(s)) => s.to_string(),
+                 _ => "pending".to_string(),
+             };
+-            let value = map.get("value").cloned().unwrap_or(Value::Undefined);
+-            let reason = map.get("reason").cloned().unwrap_or(Value::Undefined);
++            let value = map.get("value").unwrap_or(Value::Undefined);
++            let reason = map.get("reason").unwrap_or(Value::Undefined);
+             (status, value, reason)
+         } else {
+             return Ok(None);
+@@ -1360,7 +1397,7 @@ impl Vm {
+                                 .iter()
+                                 .find(|(n, _)| n == name)
+                                 .map(|(_, v)| v.clone())
+-                                .unwrap_or(Value::Array(Vec::new()));
++                                .unwrap_or_else(|| Value::array(Vec::new()));
+                             locals.push(val);
+                         }
+                         _ => {
+@@ -1572,7 +1609,7 @@ impl Vm {
+         let mut obj = IndexMap::new();
+         obj.insert(Arc::from("value"), value);
+         obj.insert(Arc::from("done"), Value::Bool(done));
+-        Value::Object(obj)
++        Value::object(obj)
+     }
+ 
+     fn dispatch(&mut self, instr: Instruction) -> Result<Option<VmState>> {
+@@ -1844,7 +1881,8 @@ impl Vm {
+                     match v {
+                         // A spread element flattens its source into the array.
+                         Value::Spread(inner) => match *inner {
+-                            Value::Array(items) => arr.extend(items),
++                            // A copy: the new array shares the elements, not the source.
++                            Value::Array(items) => arr.extend(items.to_vec()),
+                             Value::String(s) => arr.extend(
+                                 s.chars()
+                                     .map(|c| Value::String(Arc::from(c.to_string().as_str()))),
+@@ -1859,7 +1897,7 @@ impl Vm {
+                         other => arr.push(other),
+                     }
+                 }
+-                self.push_new(Value::Array(arr))?;
++                self.push_new(Value::array(arr))?;
+             }
+             Instruction::CreateObject(count) => {
+                 self.tracker.track_allocation(&self.limits)?;
+@@ -1897,12 +1935,12 @@ impl Vm {
+                         // key overrides an earlier one (keeping its position).
+                         Entry::Spread(src) => match src {
+                             Value::Object(map) => {
+-                                for (k, v) in map {
++                                for (k, v) in map.to_map() {
+                                     obj.insert(k, v);
+                                 }
+                             }
+                             Value::Array(items) => {
+-                                for (i, v) in items.into_iter().enumerate() {
++                                for (i, v) in items.to_vec().into_iter().enumerate() {
+                                     obj.insert(Arc::from(i.to_string().as_str()), v);
+                                 }
+                             }
+@@ -1919,7 +1957,7 @@ impl Vm {
+                         },
+                     }
+                 }
+-                self.push_new(Value::Object(obj))?;
++                self.push_new(Value::object(obj))?;
+             }
+             Instruction::GetProperty(name) => {
+                 let obj = self.pop()?;
+@@ -1956,10 +1994,14 @@ impl Vm {
+                 let obj_val = self.pop()?;
+                 let value = self.pop()?;
+                 match obj_val {
+-                    Value::Object(mut obj) => {
+-                        obj.insert(Arc::from(name.as_str()), value);
+-                        // Push modified object back so compile_store can store it
+-                        self.push_new(Value::Object(obj))?;
++                    Value::Object(obj) => {
++                        // (subnet patch) In place: only the new value is admitted.
++                        self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
++                        let old = obj.insert(Arc::from(name.as_str()), value);
++                        drop(old);
++                        // Push the object back so compile_store can store it
++                        // (the same reference: a no-op for the parent).
++                        self.push(Value::Object(obj))?;
+                     }
+                     // Functions are objects: own properties (incl. `prototype`)
+                     // are stored on the closure and written back to the variable.
+@@ -1982,18 +2024,18 @@ impl Vm {
+                 let obj_slot = self.stack.len();
+                 let inherited_source = self.take_load_source(obj_slot);
+                 let result = match (&obj, &index) {
+-                    (Value::Array(arr), Value::Int(i)) => {
+-                        arr.get(*i as usize).cloned().unwrap_or(Value::Undefined)
++                    (Value::Array(arr), Value::Int(i)) if *i >= 0 => {
++                        arr.get(*i as usize).unwrap_or(Value::Undefined)
+                     }
+-                    (Value::Array(arr), Value::Float(f)) => {
+-                        arr.get(*f as usize).cloned().unwrap_or(Value::Undefined)
++                    (Value::Array(arr), Value::Float(f)) if *f >= 0.0 => {
++                        arr.get(*f as usize).unwrap_or(Value::Undefined)
+                     }
+                     (Value::Object(map), Value::String(key)) => {
+-                        map.get(key.as_ref()).cloned().unwrap_or(Value::Undefined)
++                        map.get(key.as_ref()).unwrap_or(Value::Undefined)
+                     }
+                     (Value::Object(map), _) => {
+                         let key: Arc<str> = Arc::from(index.to_js_string().as_str());
+-                        map.get(key.as_ref()).cloned().unwrap_or(Value::Undefined)
++                        map.get(key.as_ref()).unwrap_or(Value::Undefined)
+                     }
+                     (Value::String(s), Value::Int(i)) => s
+                         .chars()
+@@ -2023,9 +2065,13 @@ impl Vm {
+             }
+             Instruction::SetIndex => {
+                 let index = self.pop()?;
+-                let mut obj = self.pop()?;
++                let obj = self.pop()?;
+                 let value = self.pop()?;
+-                match &mut obj {
++                // (subnet patch) In place: only the new value is admitted.
++                if matches!(obj, Value::Array(_) | Value::Object(_)) {
++                    self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
++                }
++                match &obj {
+                     Value::Array(arr) => {
+                         let idx = match &index {
+                             Value::Int(i) if *i >= 0 => *i as usize,
+@@ -2038,27 +2084,32 @@ impl Vm {
+                                 return Ok(None);
+                             }
+                         };
++                        let mut items = arr.borrow_mut();
+                         // Cap maximum sparse array growth to prevent memory exhaustion
+-                        if idx > arr.len() + 1024 {
++                        if idx > items.len() + 1024 {
+                             return Err(ZapcodeError::RuntimeError(format!(
+                                 "array index {} too far beyond length {}",
+                                 idx,
+-                                arr.len()
++                                items.len()
+                             )));
+                         }
+-                        while arr.len() <= idx {
+-                            arr.push(Value::Undefined);
++                        while items.len() <= idx {
++                            items.push(Value::Undefined);
+                         }
+-                        arr[idx] = value;
++                        let old = std::mem::replace(&mut items[idx], value);
++                        drop(items);
++                        drop(old);
+                     }
+                     Value::Object(map) => {
+                         let key: Arc<str> = Arc::from(index.to_js_string().as_str());
+-                        map.insert(key, value);
++                        let old = map.insert(key, value);
++                        drop(old);
+                     }
+                     _ => {}
+                 }
+-                // Push modified object back so compile_store can store it to the variable
+-                self.push_new(obj)?;
++                // Push the object back so compile_store can store it to the
++                // variable (the same reference).
++                self.push(obj)?;
+             }
+             Instruction::Spread => {
+                 // Wrap the top value in a transient marker that CreateArray /
+@@ -2095,7 +2146,7 @@ impl Vm {
+                             (instance.get("__class__"), class_obj.get("__class_name__"))
+                         {
+                             inst_class == class_name
+-                                || matches!(instance.get("__ancestors__"), Some(Value::Array(a)) if a.contains(class_name))
++                                || matches!(instance.get("__ancestors__"), Some(Value::Array(a)) if a.borrow().contains(&class_name))
+                         } else {
+                             false
+                         }
+@@ -2164,8 +2215,8 @@ impl Vm {
+                                         ));
+                                     }
+                                     ParamPattern::Rest(name) => {
+-                                        let rest: Vec<Value> = args[i..].to_vec();
+-                                        captured.push((name.clone(), Value::Array(rest)));
++                                        let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
++                                        captured.push((name.clone(), Value::array(rest)));
+                                     }
+                                     _ => {}
+                                 }
+@@ -2201,21 +2252,24 @@ impl Vm {
+                         let stdout_before = self.stdout.len();
+                         let result = match object_name.as_ref() {
+                             "__array__" if builtins::is_mutating_array_method(&method_name) => {
+-                                // Owned in-place mutation, then write the result
+-                                // back to the receiver variable (arrays are
+-                                // value-typed on the stack).
+-                                if let Some(Value::Array(mut arr)) = receiver {
++                                // (subnet patch) In place: the array is a
++                                // reference, so every alias sees the change.
++                                if let Some(Value::Array(arr)) = receiver {
+                                     // Only the arguments are new: the array
+                                     // itself was admitted when it was built, so
+                                     // checking the whole thing on every `push`
+                                     // would make building an array quadratic.
+                                     self.admit_inserted(&args, &method_name, arr.len())?;
+-                                    let ret =
+-                                        builtins::call_array_mutator(&mut arr, &method_name, &args);
+-                                    if let Some(source) = self.last_receiver_source.take() {
+-                                        self.write_back(&source, Value::Array(arr))?;
+-                                    }
+-                                    ret
++                                    self.last_receiver_source = None;
++                                    let ret = {
++                                        let mut items = arr.borrow_mut();
++                                        builtins::call_array_mutator(&mut items, &method_name, &args)
++                                    };
++                                    // `reverse` and `fill` return the array itself.
++                                    ret.map(|r| match r {
++                                        builtins::MutatorResult::Value(v) => v,
++                                        builtins::MutatorResult::This => Value::Array(arr.clone()),
++                                    })
+                                 } else {
+                                     None
+                                 }
+@@ -2227,10 +2281,17 @@ impl Vm {
+                                         "map" | "filter" | "forEach" | "find" | "findIndex"
+                                         | "every" | "some" | "reduce" | "sort" | "flatMap" => {
+                                             match self.execute_array_callback_method(
+-                                                arr.clone(),
++                                                arr.to_vec(),
+                                                 &method_name,
+                                                 args,
+                                             )? {
++                                                // (subnet patch) `sort` sorts the
++                                                // array itself and returns it.
++                                                Some(Value::Array(sorted)) if method_name.as_ref() == "sort" => {
++                                                    let old = arr.replace(sorted.take());
++                                                    drop(old);
++                                                    Some(Value::Array(arr.clone()))
++                                                }
+                                                 Some(val) => Some(val),
+                                                 None => {
+                                                     // Continuation started — the main execute()
+@@ -2241,7 +2302,7 @@ impl Vm {
+                                             }
+                                         }
+                                         _ => builtins::call_builtin(
+-                                            &Value::Array(arr.clone()),
++                                            &Value::array(arr.to_vec()),
+                                             &method_name,
+                                             &args,
+                                             &mut self.stdout,
+@@ -2457,20 +2518,22 @@ impl Vm {
+                 let val = self.pop()?;
+                 match val {
+                     Value::Array(arr) => {
+-                        // Push an iterator object: [array, index]
+-                        let iter_obj = Value::Array(vec![Value::Array(arr), Value::Int(0)]);
+-                        self.push_new(iter_obj)?;
++                        // Push an iterator object: [array, index]. It holds
++                        // the array by reference and deepens nothing the
++                        // guest can reach, so it is not re-measured.
++                        let iter_obj = Value::array(vec![Value::Array(arr), Value::Int(0)]);
++                        self.push(iter_obj)?;
+                     }
+                     Value::String(s) => {
+                         let chars: Vec<Value> = s
+                             .chars()
+                             .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+                             .collect();
+-                        let iter_obj = Value::Array(vec![Value::Array(chars), Value::Int(0)]);
++                        let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
+                         self.push_new(iter_obj)?;
+                     }
+                     Value::Generator(gen_obj) => {
+-                        let iter_obj = Value::Array(vec![
++                        let iter_obj = Value::array(vec![
+                             Value::String(Arc::from("__gen__")),
+                             Value::Int(gen_obj.id as i64),
+                             Value::Bool(false),
+@@ -2487,8 +2550,12 @@ impl Vm {
+             }
+             Instruction::IteratorNext => {
+                 let iter = self.pop()?;
++                let iter_items = match &iter {
++                    Value::Array(a) => Some(a.to_vec()),
++                    _ => None,
++                };
+                 // Check for generator iterator (3-element sentinel)
+-                if let Value::Array(ref items) = iter {
++                if let Some(ref items) = iter_items {
+                     if items.len() == 3 {
+                         if let Value::String(ref s) = items[0] {
+                             if s.as_ref() == "__gen__" {
+@@ -2506,7 +2573,7 @@ impl Vm {
+                                 {
+                                     g
+                                 } else {
+-                                    self.push(Value::Array(vec![
++                                    self.push(Value::array(vec![
+                                         Value::String(Arc::from("__gen__")),
+                                         Value::Int(gen_id as i64),
+                                         Value::Bool(true),
+@@ -2519,9 +2586,8 @@ impl Vm {
+                                     let done = obj
+                                         .get("done")
+                                         .is_some_and(|v| matches!(v, Value::Bool(true)));
+-                                    let value =
+-                                        obj.get("value").cloned().unwrap_or(Value::Undefined);
+-                                    self.push(Value::Array(vec![
++                                    let value = obj.get("value").unwrap_or(Value::Undefined);
++                                    self.push(Value::array(vec![
+                                         Value::String(Arc::from("__gen__")),
+                                         Value::Int(gen_id as i64),
+                                         Value::Bool(done),
+@@ -2536,8 +2602,8 @@ impl Vm {
+                         }
+                     }
+                 }
+-                match iter {
+-                    Value::Array(ref items) if items.len() == 2 => {
++                match iter_items {
++                    Some(ref items) if items.len() == 2 => {
+                         let arr = match &items[0] {
+                             Value::Array(a) => a,
+                             _ => return Err(ZapcodeError::RuntimeError("invalid iterator".into())),
+@@ -2546,20 +2612,20 @@ impl Vm {
+                             Value::Int(i) => *i as usize,
+                             _ => return Err(ZapcodeError::RuntimeError("invalid iterator".into())),
+                         };
+-                        if idx < arr.len() {
+-                            let value = arr[idx].clone();
+-                            // Update iterator
+-                            let new_iter =
+-                                Value::Array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
+-                            // Push updated iterator back, then the value
+-                            self.push_new(new_iter)?;
+-                            self.push(value)?;
+-                        } else {
+-                            // Done — increment index past the end so IteratorDone sees idx > len
+-                            let new_iter =
+-                                Value::Array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
+-                            self.push_new(new_iter)?;
+-                            self.push(Value::Undefined)?;
++                        // (subnet patch) The array is live, as in JavaScript;
++                        // the iterator is internal and not re-measured.
++                        let new_iter = Value::array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
++                        match arr.get(idx) {
++                            Some(value) => {
++                                // Push updated iterator back, then the value
++                                self.push(new_iter)?;
++                                self.push(value)?;
++                            }
++                            None => {
++                                // Done — increment index past the end so IteratorDone sees idx > len
++                                self.push(new_iter)?;
++                                self.push(Value::Undefined)?;
++                            }
+                         }
+                     }
+                     _ => {
+@@ -2569,9 +2635,12 @@ impl Vm {
+             }
+             Instruction::IteratorDone => {
+                 let value = self.pop()?;
+-                let iter = self.peek()?;
++                let iter_items = match self.peek()? {
++                    Value::Array(a) => Some(a.to_vec()),
++                    _ => None,
++                };
+                 // Check for generator iterator first
+-                if let Value::Array(items) = iter {
++                if let Some(items) = &iter_items {
+                     if items.len() == 3 {
+                         if let Value::String(ref s) = items[0] {
+                             if s.as_ref() == "__gen__" {
+@@ -2585,9 +2654,8 @@ impl Vm {
+                         }
+                     }
+                 }
+-                let iter = self.peek()?;
+-                match iter {
+-                    Value::Array(items) if items.len() == 2 => {
++                match &iter_items {
++                    Some(items) if items.len() == 2 => {
+                         let arr = match &items[0] {
+                             Value::Array(a) => a,
+                             _ => {
+@@ -2715,7 +2783,7 @@ impl Vm {
+                 match arr {
+                     Value::Array(items) => {
+                         for i in 0..count {
+-                            self.push(items.get(i).cloned().unwrap_or(Value::Undefined))?;
++                            self.push(items.get(i).unwrap_or(Value::Undefined))?;
+                         }
+                     }
+                     _ => {
+@@ -2747,14 +2815,14 @@ impl Vm {
+                 let val = self.pop()?;
+                 if builtins::is_promise(&val) {
+                     if let Value::Object(map) = &val {
+-                        let status = map.get("status").cloned().unwrap_or(Value::Undefined);
++                        let status = map.get("status").unwrap_or(Value::Undefined);
+                         match status {
+                             Value::String(s) if s.as_ref() == "resolved" => {
+-                                let inner = map.get("value").cloned().unwrap_or(Value::Undefined);
++                                let inner = map.get("value").unwrap_or(Value::Undefined);
+                                 self.push(inner)?;
+                             }
+                             Value::String(s) if s.as_ref() == "rejected" => {
+-                                let reason = map.get("reason").cloned().unwrap_or(Value::Undefined);
++                                let reason = map.get("reason").unwrap_or(Value::Undefined);
+                                 return Err(ZapcodeError::RuntimeError(format!(
+                                     "Unhandled promise rejection: {}",
+                                     reason.to_js_string()
+@@ -2814,9 +2882,9 @@ impl Vm {
+ 
+                 // If super class, copy its prototype methods to ours (inheritance)
+                 if let Some(Value::Object(ref sc)) = super_class {
+-                    if let Some(Value::Object(super_proto)) = sc.get("__prototype__").cloned() {
++                    if let Some(Value::Object(super_proto)) = sc.get("__prototype__") {
+                         // Super prototype methods go first, then our own (which override)
+-                        let mut merged = super_proto;
++                        let mut merged = super_proto.to_map();
+                         for (k, v) in prototype {
+                             merged.insert(k, v);
+                         }
+@@ -2831,7 +2899,7 @@ impl Vm {
+                     Value::String(Arc::from(name.as_str())),
+                 );
+                 class_obj.insert(Arc::from("__constructor__"), constructor);
+-                class_obj.insert(Arc::from("__prototype__"), Value::Object(prototype));
++                class_obj.insert(Arc::from("__prototype__"), Value::object(prototype));
+ 
+                 // Store super class reference for super() calls
+                 if let Some(sc) = super_class {
+@@ -2843,7 +2911,7 @@ impl Vm {
+                     class_obj.insert(k, v);
+                 }
+ 
+-                self.push_new(Value::Object(class_obj))?;
++                self.push_new(Value::object(class_obj))?;
+             }
+ 
+             Instruction::Construct(arg_count) => {
+@@ -2862,7 +2930,7 @@ impl Vm {
+ 
+                         // Copy prototype methods onto the instance
+                         if let Some(Value::Object(proto)) = class_obj.get("__prototype__") {
+-                            for (k, v) in proto {
++                            for (k, v) in proto.borrow().iter() {
+                                 instance.insert(k.clone(), v.clone());
+                             }
+                         }
+@@ -2876,21 +2944,25 @@ impl Vm {
+                         let mut ancestors = Vec::new();
+                         let mut up = class_obj.get("__super__");
+                         while let Some(Value::Object(sc)) = up {
++                            // Bounded: `__super__` is a plain property.
++                            if ancestors.len() > MAX_VALUE_DEPTH {
++                                break;
++                            }
+                             if let Some(n) = sc.get("__class_name__") {
+-                                ancestors.push(n.clone());
++                                ancestors.push(n);
+                             }
+                             up = sc.get("__super__");
+                         }
+                         if !ancestors.is_empty() {
+-                            instance.insert(Arc::from("__ancestors__"), Value::Array(ancestors));
++                            instance.insert(Arc::from("__ancestors__"), Value::array(ancestors));
+                         }
+ 
+-                        let instance_val = Value::Object(instance);
++                        let instance_val = Value::object(instance);
+ 
+                         // Call the constructor with `this` bound to the instance.
+                         // (subnet patch) A class without one runs its nearest
+                         // ancestor's, as an implicit constructor would.
+-                        let (ctor, owner) = own_or_inherited_constructor(&class_obj);
++                        let (ctor, owner) = own_or_inherited_constructor(class_obj);
+                         if let Some(ctor) = ctor {
+                             if let Value::Function(closure) = ctor {
+                                 // Clear receiver source — constructors should not
+@@ -2918,7 +2990,7 @@ impl Vm {
+                         // mutated `this`.
+                         let mut instance = IndexMap::new();
+                         if let Some(Value::Object(proto)) = closure.properties.get("prototype") {
+-                            for (k, v) in proto {
++                            for (k, v) in proto.borrow().iter() {
+                                 instance.insert(k.clone(), v.clone());
+                             }
+                         }
+@@ -2929,7 +3001,7 @@ impl Vm {
+                             );
+                         }
+                         self.last_receiver_source = None;
+-                        self.push_call_frame(closure, &args, Some(Value::Object(instance)))?;
++                        self.push_call_frame(closure, &args, Some(Value::object(instance)))?;
+                         self.last_receiver = None;
+                     }
+                     _ => {
+@@ -2980,7 +3052,7 @@ impl Vm {
+                 // running (not any class found among the globals), and the
+                 // constructor it has or inherits.
+                 let parent = self.frames.iter().rev().find_map(|f| f.home_class.as_deref()).and_then(|c| match c {
+-                    Value::Object(c) => c.get("__super__").cloned(),
++                    Value::Object(c) => c.get("__super__"),
+                     _ => None,
+                 });
+                 let (super_ctor, owner) = match &parent {
+@@ -3019,7 +3091,7 @@ impl Vm {
+                 // Check if property exists as a real value on the object
+                 if let Some(val) = map.get(name) {
+                     if !matches!(val, Value::Undefined) {
+-                        return Ok(val.clone());
++                        return Ok(val);
+                     }
+                 }
+                 // Check if this is a promise instance — expose .then/.catch/.finally
+@@ -3049,7 +3121,7 @@ impl Vm {
+                 }),
+                 _ => {
+                     if let Ok(idx) = name.parse::<usize>() {
+-                        Ok(arr.get(idx).cloned().unwrap_or(Value::Undefined))
++                        Ok(arr.get(idx).unwrap_or(Value::Undefined))
+                     } else {
+                         Ok(Value::Undefined)
+                     }
+@@ -3077,7 +3149,7 @@ impl Vm {
+                 match name {
+                     // `prototype` auto-exists as an object; a subsequent write
+                     // (`F.prototype.m = …`) is persisted back via SetProperty.
+-                    "prototype" => Ok(Value::Object(IndexMap::new())),
++                    "prototype" => Ok(Value::object(IndexMap::new())),
+                     "name" => {
+                         let n = self.program.functions[closure.func_id.0]
+                             .name
+@@ -3234,13 +3306,19 @@ impl ZapcodeRun {
+ 
+         // Execute
+         let execute_span = SpanBuilder::new("execute");
++        // (subnet patch) Containers the host cannot reach afterwards are
++        // emptied when the run stops, so cycles among them are freed.
++        let collector = Collector::start();
+         let mut vm = Vm::new(compiled, self.limits.clone(), ext_set);
+ 
++        let host_inputs: Vec<Value> = input_values.iter().map(|(_, v)| v.clone()).collect();
+         for (name, value) in input_values {
+             vm.globals.insert(name, value);
+         }
+ 
+-        let state = match vm.run() {
++        let state = vm.run();
++        let state = finish_segment(collector, state, &host_inputs);
++        let state = match state {
+             Ok(s) => {
+                 let status = match &s {
+                     VmState::Complete(_) => TraceStatus::Ok,
+@@ -3306,6 +3384,26 @@ impl ZapcodeRun {
+     }
+ }
+ 
++/// (subnet patch) The end of a run (to a result, an error or a suspension):
++/// empty the containers it made that the host cannot reach.
++pub(crate) fn finish_segment<'a>(
++    collector: Collector,
++    state: Result<VmState>,
++    host_roots: impl IntoIterator<Item = &'a Value>,
++) -> Result<VmState> {
++    {
++        let mut roots: Vec<&Value> = host_roots.into_iter().collect();
++        match &state {
++            Ok(VmState::Complete(v)) => roots.push(v),
++            Ok(VmState::Suspended { args, .. }) => roots.extend(args.iter()),
++            Err(ZapcodeError::Thrown(v)) => roots.push(v),
++            Err(_) => {}
++        }
++        collector.finish(roots);
++    }
++    state
++}
++
+ /// Result of running a Zapcode program.
+ pub struct RunResult {
+     pub state: VmState,
+@@ -3345,15 +3443,17 @@ pub fn eval_ts_with_output(source: &str) -> Result<(Value, String)> {
+ 
+ /// (subnet patch) A class's constructor, or its nearest ancestor's, and the
+ /// class it belongs to.
+-fn own_or_inherited_constructor(class_obj: &IndexMap<Arc<str>, Value>) -> (Option<Value>, Option<Value>) {
++fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option<Value>) {
+     let mut cur = class_obj.clone();
+-    loop {
++    // Bounded: a class's parent chain could be made circular by assignment.
++    for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
+         if let Some(c @ Value::Function(_)) = cur.get("__constructor__") {
+-            return (Some(c.clone()), Some(Value::Object(cur)));
++            return (Some(c), Some(Value::Object(cur)));
+         }
+         match cur.get("__super__") {
+-            Some(Value::Object(p)) => cur = p.clone(),
++            Some(Value::Object(p)) => cur = p,
+             _ => return (None, None),
+         }
+     }
++    (None, None)
+ }
+diff --git a/crates/zapcode-core/tests/async_await.rs b/crates/zapcode-core/tests/async_await.rs
+index eaf0bd0..09eed1a 100644
+--- a/crates/zapcode-core/tests/async_await.rs
++++ b/crates/zapcode-core/tests/async_await.rs
+@@ -254,6 +254,7 @@ fn test_promise_all_resolved() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(1));
+             assert_eq!(arr[1], Value::Int(2));
+@@ -274,6 +275,7 @@ fn test_promise_all_with_plain_values() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(1));
+             assert_eq!(arr[1], Value::Int(2));
+@@ -477,6 +479,7 @@ fn test_promise_resolve_creates_object() {
+     // Should be a promise object (not unwrapped)
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("__promise__"), Some(&Value::Bool(true)));
+             assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
+             assert_eq!(map.get("value"), Some(&Value::Int(42)));
+@@ -709,6 +712,7 @@ fn test_sequential_external_calls_in_loop() {
+     let final_state = snap3.resume(Value::String("cloudy".into())).unwrap();
+     match final_state {
+         VmState::Complete(Value::Array(arr)) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::String("rainy".into()));
+             assert_eq!(arr[1], Value::String("sunny".into()));
+@@ -780,6 +784,7 @@ fn test_array_map_async_callback_with_external() {
+     let final_state = snap3.resume(Value::String("data_c".into())).unwrap();
+     match final_state {
+         VmState::Complete(Value::Array(arr)) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::String("data_a".into()));
+             assert_eq!(arr[1], Value::String("data_b".into()));
+@@ -804,6 +809,7 @@ fn test_array_map_async_empty() {
+     let state = start_with_externals(code, vec!["fetchData"], Vec::new());
+     match state {
+         VmState::Complete(Value::Array(arr)) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 0);
+         }
+         other => panic!("expected empty array, got {:?}", other),
+@@ -823,7 +829,8 @@ fn test_array_map_sync_still_works() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
+-            assert_eq!(arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
++            let arr = arr.borrow();
++            assert_eq!(*arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
+         }
+         other => panic!("expected array, got {:?}", other),
+     }
+@@ -857,6 +864,7 @@ fn test_array_map_async_single_element() {
+     let final_state = snap.resume(Value::String("result".into())).unwrap();
+     match final_state {
+         VmState::Complete(Value::Array(arr)) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 1);
+             assert_eq!(arr[0], Value::String("result".into()));
+         }
+@@ -998,17 +1006,19 @@ fn test_callback_result_user_object_not_unwrapped() {
+     };
+ 
+     // Return a user object that looks like a promise but lacks __promise__
+-    let user_obj = Value::Object(indexmap::indexmap! {
++    let user_obj = Value::object(indexmap::indexmap! {
+         "status".into() => Value::String("resolved".into()),
+         "value".into() => Value::Int(42),
+     });
+     let final_state = snap.resume(user_obj).unwrap();
+     match final_state {
+         VmState::Complete(Value::Array(arr)) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 1);
+             // The user object should be preserved as-is, not unwrapped to 42
+             match &arr[0] {
+                 Value::Object(map) => {
++                    let map = map.borrow();
+                     assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
+                     assert_eq!(map.get("value"), Some(&Value::Int(42)));
+                     // Must NOT have been unwrapped — it's still an object, not Int(42)
+@@ -1059,6 +1069,7 @@ fn test_for_of_sync_push() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+         }
+         other => panic!("expected array, got {:?}", other),
+diff --git a/crates/zapcode-core/tests/builtins.rs b/crates/zapcode-core/tests/builtins.rs
+index 2651c70..3e0de28 100644
+--- a/crates/zapcode-core/tests/builtins.rs
++++ b/crates/zapcode-core/tests/builtins.rs
+@@ -123,6 +123,7 @@ fn test_string_split() {
+     let result = eval_ts("\"a,b,c\".split(\",\")").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::String("a".into()));
+             assert_eq!(arr[1], Value::String("b".into()));
+@@ -175,6 +176,7 @@ fn test_array_slice() {
+     let result = eval_ts("[1, 2, 3, 4, 5].slice(1, 4)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(2));
+         }
+@@ -196,6 +198,7 @@ fn test_array_reverse() {
+     let result = eval_ts("[1, 2, 3].reverse()").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr[0], Value::Int(3));
+             assert_eq!(arr[1], Value::Int(2));
+             assert_eq!(arr[2], Value::Int(1));
+@@ -225,6 +228,7 @@ fn test_object_keys() {
+     let result = eval_ts("Object.keys({a: 1, b: 2, c: 3})").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::String("a".into()));
+         }
+@@ -237,6 +241,7 @@ fn test_object_values() {
+     let result = eval_ts("Object.values({a: 1, b: 2})").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 2);
+             assert_eq!(arr[0], Value::Int(1));
+         }
+@@ -305,6 +310,7 @@ fn test_array_splice() {
+     let result = eval_ts("[1, 2, 3, 4, 5].splice(1, 2)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 2);
+             assert_eq!(arr[0], Value::Int(2));
+             assert_eq!(arr[1], Value::Int(3));
+@@ -318,6 +324,7 @@ fn test_array_splice_with_insert() {
+     let result = eval_ts("[1, 2, 3].splice(1, 1, 10, 20)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 1);
+             assert_eq!(arr[0], Value::Int(2));
+         }
+@@ -332,6 +339,7 @@ fn test_array_map() {
+     let result = eval_ts("[1, 2, 3].map((x) => x * 2)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(2));
+             assert_eq!(arr[1], Value::Int(4));
+@@ -346,6 +354,7 @@ fn test_array_map_with_index() {
+     let result = eval_ts("[10, 20, 30].map((x, i) => i)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr[0], Value::Int(0));
+             assert_eq!(arr[1], Value::Int(1));
+             assert_eq!(arr[2], Value::Int(2));
+@@ -359,6 +368,7 @@ fn test_array_filter() {
+     let result = eval_ts("[1, 2, 3, 4, 5].filter((x) => x > 3)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 2);
+             assert_eq!(arr[0], Value::Int(4));
+             assert_eq!(arr[1], Value::Int(5));
+@@ -460,6 +470,7 @@ fn test_array_sort_default() {
+     let result = eval_ts(r#"["banana", "apple", "cherry"].sort()"#).unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr[0], Value::String("apple".into()));
+             assert_eq!(arr[1], Value::String("banana".into()));
+             assert_eq!(arr[2], Value::String("cherry".into()));
+@@ -473,6 +484,7 @@ fn test_array_sort_with_comparator() {
+     let result = eval_ts("[3, 1, 4, 1, 5].sort((a, b) => a - b)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr[0], Value::Int(1));
+             assert_eq!(arr[1], Value::Int(1));
+             assert_eq!(arr[2], Value::Int(3));
+@@ -488,6 +500,7 @@ fn test_array_sort_descending() {
+     let result = eval_ts("[3, 1, 4, 1, 5].sort((a, b) => b - a)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr[0], Value::Int(5));
+             assert_eq!(arr[1], Value::Int(4));
+             assert_eq!(arr[2], Value::Int(3));
+@@ -503,6 +516,7 @@ fn test_array_flat_map() {
+     let result = eval_ts("[1, 2, 3].flatMap((x) => [x, x * 2])").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 6);
+             assert_eq!(arr[0], Value::Int(1));
+             assert_eq!(arr[1], Value::Int(2));
+@@ -520,6 +534,7 @@ fn test_array_flat_map_non_array() {
+     let result = eval_ts("[1, 2, 3].flatMap((x) => x * 2)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(2));
+             assert_eq!(arr[1], Value::Int(4));
+@@ -540,6 +555,7 @@ fn test_array_map_with_closure() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr[0], Value::Int(10));
+             assert_eq!(arr[1], Value::Int(20));
+             assert_eq!(arr[2], Value::Int(30));
+@@ -553,6 +569,7 @@ fn test_array_chained_methods() {
+     let result = eval_ts("[1, 2, 3, 4, 5].filter((x) => x % 2 === 0).map((x) => x * 10)").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 2);
+             assert_eq!(arr[0], Value::Int(20));
+             assert_eq!(arr[1], Value::Int(40));
+diff --git a/crates/zapcode-core/tests/classes.rs b/crates/zapcode-core/tests/classes.rs
+index 1ca8057..6e4929e 100644
+--- a/crates/zapcode-core/tests/classes.rs
++++ b/crates/zapcode-core/tests/classes.rs
+@@ -325,6 +325,7 @@ fn test_method_this_mutation_persists() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(11));
+             assert_eq!(arr[1], Value::Int(12));
+@@ -388,6 +389,7 @@ fn test_method_this_mutation_multiple_instances() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 2);
+             assert_eq!(arr[0], Value::Int(2));
+             assert_eq!(arr[1], Value::Int(101));
+diff --git a/crates/zapcode-core/tests/generators.rs b/crates/zapcode-core/tests/generators.rs
+index dcb9f2a..7215385 100644
+--- a/crates/zapcode-core/tests/generators.rs
++++ b/crates/zapcode-core/tests/generators.rs
+@@ -73,6 +73,7 @@ fn test_basic_generator_yield() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Int(1));
+             assert_eq!(items[1], Value::Bool(false));
+             assert_eq!(items[2], Value::Int(2));
+@@ -103,6 +104,7 @@ fn test_generator_with_return() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Int(1));
+             assert_eq!(items[1], Value::Bool(false));
+             assert_eq!(items[2], Value::Int(42));
+@@ -133,6 +135,7 @@ fn test_generator_with_args() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Int(0));
+             assert_eq!(items[1], Value::Bool(false));
+             assert_eq!(items[2], Value::Int(1));
+@@ -166,6 +169,7 @@ fn test_generator_receive_values() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Int(0));
+             assert_eq!(items[1], Value::Int(10));
+             assert_eq!(items[2], Value::Int(30));
+@@ -191,6 +195,7 @@ fn test_generator_done_state() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Undefined);
+             assert_eq!(items[1], Value::Bool(true));
+             assert_eq!(items[2], Value::Undefined);
+@@ -236,6 +241,7 @@ fn test_generator_with_for_loop() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Int(3));
+             assert_eq!(items[1], Value::Int(2));
+             assert_eq!(items[2], Value::Int(1));
+@@ -261,6 +267,7 @@ fn test_generator_yield_undefined() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Undefined);
+             assert_eq!(items[1], Value::Bool(false));
+             assert_eq!(items[2], Value::Undefined);
+@@ -297,6 +304,7 @@ fn test_generator_with_while_loop() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items.len(), 7);
+             assert_eq!(items[0], Value::Int(0));
+             assert_eq!(items[1], Value::Int(1));
+@@ -332,6 +340,7 @@ fn test_multiple_generator_instances() {
+     );
+     match val {
+         Value::Array(items) => {
++            let items = items.borrow();
+             assert_eq!(items[0], Value::Int(0));
+             assert_eq!(items[1], Value::Int(1));
+             assert_eq!(items[2], Value::Int(0));
+diff --git a/crates/zapcode-core/tests/integration.rs b/crates/zapcode-core/tests/integration.rs
+index 0bfa73e..b3e4b3b 100644
+--- a/crates/zapcode-core/tests/integration.rs
++++ b/crates/zapcode-core/tests/integration.rs
+@@ -45,7 +45,8 @@ fn test_map_implementation() {
+     .unwrap();
+     match result {
+         Value::Array(arr) => {
+-            assert_eq!(arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
++            let arr = arr.borrow();
++            assert_eq!(*arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
+         }
+         other => panic!("expected array, got {:?}", other),
+     }
+diff --git a/crates/zapcode-core/tests/objects_arrays.rs b/crates/zapcode-core/tests/objects_arrays.rs
+index ab7914b..057f039 100644
+--- a/crates/zapcode-core/tests/objects_arrays.rs
++++ b/crates/zapcode-core/tests/objects_arrays.rs
+@@ -6,6 +6,7 @@ fn test_array_literal() {
+     let result = eval_ts("[1, 2, 3]").unwrap();
+     match result {
+         Value::Array(arr) => {
++            let arr = arr.borrow();
+             assert_eq!(arr.len(), 3);
+             assert_eq!(arr[0], Value::Int(1));
+             assert_eq!(arr[1], Value::Int(2));
+@@ -76,6 +77,7 @@ fn test_trailing_object_shorthand() {
+     let result = eval_ts("const a = 1\nconst b = 2\n{ a, b }").unwrap();
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("a"), Some(&Value::Int(1)));
+             assert_eq!(map.get("b"), Some(&Value::Int(2)));
+         }
+@@ -88,6 +90,7 @@ fn test_trailing_object_key_value() {
+     let result = eval_ts("const x = 10\n{ value: x }").unwrap();
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("value"), Some(&Value::Int(10)));
+         }
+         other => panic!("expected object, got {:?}", other),
+@@ -99,6 +102,7 @@ fn test_trailing_object_mixed() {
+     let result = eval_ts("const name = \"hello\"\nconst age = 30\n{ name, years: age }").unwrap();
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("name"), Some(&Value::String("hello".into())));
+             assert_eq!(map.get("years"), Some(&Value::Int(30)));
+         }
+@@ -111,6 +115,7 @@ fn test_trailing_object_with_parens_still_works() {
+     let result = eval_ts("const a = 1;\n({ a })").unwrap();
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("a"), Some(&Value::Int(1)));
+         }
+         other => panic!("expected object, got {:?}", other),
+@@ -150,6 +155,7 @@ fn test_trailing_object_single_prop() {
+     let result = eval_ts("const x = 42\n{ value: x }").unwrap();
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("value"), Some(&Value::Int(42)));
+         }
+         other => panic!("expected object, got {:?}", other),
+@@ -161,6 +167,7 @@ fn test_trailing_object_after_semicolon() {
+     let result = eval_ts("const a = 1; const b = 2;\n{ a, b }").unwrap();
+     match result {
+         Value::Object(map) => {
++            let map = map.borrow();
+             assert_eq!(map.get("a"), Some(&Value::Int(1)));
+             assert_eq!(map.get("b"), Some(&Value::Int(2)));
+         }
+@@ -276,6 +283,7 @@ fn test_pop_shift_unshift() {
+             .unwrap();
+     match r {
+         Value::Array(v) => {
++            let v = v.borrow();
+             assert_eq!(v[0], Value::Int(2));
+             assert_eq!(v[1], Value::String("1".into()));
+         }
+diff --git a/crates/zapcode-core/tests/snapshot.rs b/crates/zapcode-core/tests/snapshot.rs
+index cad7a5a..5f0eed8 100644
+--- a/crates/zapcode-core/tests/snapshot.rs
++++ b/crates/zapcode-core/tests/snapshot.rs
+@@ -370,7 +370,7 @@ fn test_snapshot_multi_await_with_let_and_console() {
+         _ => panic!("expected third suspension"),
+     };
+ 
+-    let flights = Value::Array(vec![Value::Object(
++    let flights = Value::array(vec![Value::Object(
+         vec![
+             ("airline".into(), Value::String("BA".into())),
+             ("price".into(), Value::Int(450)),
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 068bd9c..a654ef3 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -27,7 +27,7 @@ fn run_ext(code: &str) -> (Value, usize) {
+ 
+ fn ints(v: &Value) -> Vec<i64> {
+     match v {
+-        Value::Array(a) => a.iter().map(|x| if let Value::Int(n) = x { *n } else { panic!("{x:?}") }).collect(),
++        Value::Array(a) => a.borrow().iter().map(|x| if let Value::Int(n) = x { *n } else { panic!("{x:?}") }).collect(),
+         other => panic!("not an array: {other:?}"),
+     }
+ }
+@@ -154,3 +154,268 @@ fn classes_inside_functions_have_parents_too() {
+     let v = eval_ts("function make() { class A { constructor() { this.a = 1; } } class B extends A { constructor() { super(); this.b = 2; } } return new B(); } const o = make(); [o.a, o.b]").unwrap();
+     assert_eq!(ints(&v), [1, 2]);
+ }
++
++// ── 0008: arrays and objects are references ──────────────────────────────
++
++fn int(code: &str) -> i64 {
++    match eval_ts(code).unwrap() {
++        Value::Int(n) => n,
++        other => panic!("not an int: {other:?}"),
++    }
++}
++
++fn text(code: &str) -> String {
++    match eval_ts(code).unwrap() {
++        Value::String(s) => s.to_string(),
++        other => panic!("not a string: {other:?}"),
++    }
++}
++
++/// Runs `code` with `limits` on a small stack, with no externals.
++fn run_small(code: &str, limits: ResourceLimits) -> Result<Value, zapcode_core::ZapcodeError> {
++    let code = code.to_string();
++    std::thread::Builder::new()
++        .stack_size(1 << 20)
++        .spawn(move || ZapcodeRun::new(code, vec![], vec![], limits)?.run_simple())
++        .unwrap()
++        .join()
++        .expect("no panic, no abort")
++}
++
++fn roomy() -> ResourceLimits {
++    ResourceLimits { max_allocations: 10_000_000, time_limit_ms: 20_000, ..ResourceLimits::default() }
++}
++
++#[test]
++fn an_alias_sees_a_push() {
++    assert_eq!(ints(&eval_ts("const a = []; const b = a; b.push(1); a").unwrap()), [1]);
++}
++
++#[test]
++fn a_function_changes_the_array_it_is_given() {
++    assert_eq!(ints(&eval_ts("function add(xs) { xs.push(1); } const a = []; add(a); add(a); a").unwrap()), [1, 1]);
++}
++
++#[test]
++fn a_property_read_out_is_the_same_array() {
++    assert_eq!(int("const o = { list: [] }; const l = o.list; l.push(1); o.list.length"), 1);
++}
++
++#[test]
++fn an_alias_sees_a_property_set() {
++    assert_eq!(int("const p = {}; const q = p; q.x = 1; p.x"), 1);
++}
++
++#[test]
++fn a_loop_variable_changes_the_rows() {
++    assert_eq!(
++        text("const rows = [{ id: 1 }, { id: 2 }]; for (const r of rows) r.done = true; JSON.stringify(rows)"),
++        r#"[{"id":1,"done":true},{"id":2,"done":true}]"#
++    );
++}
++
++#[test]
++fn a_function_changes_the_object_it_is_given() {
++    assert_eq!(int("function mark(o) { o.n = (o.n || 0) + 1; o.tags.push('x'); } const o = { tags: [] }; mark(o); mark(o); o.n * 10 + o.tags.length"), 22);
++}
++
++#[test]
++fn methods_change_this_through_any_alias() {
++    let code = "class Box { constructor() { this.items = []; this.n = 0; } add(x) { this.items.push(x); this.n += 1; } } \
++                const b = new Box(); const c = b; c.add(1); b.add(2); const all = [b]; for (const x of all) x.add(3); \
++                b.n * 10 + c.items.length";
++    assert_eq!(int(code), 33);
++}
++
++#[test]
++fn sort_and_reverse_change_the_array_itself() {
++    assert_eq!(ints(&eval_ts("const a = [3, 1, 2]; const b = a; b.sort(); a").unwrap()), [1, 2, 3]);
++    assert_eq!(ints(&eval_ts("const a = [3, 1, 2]; const b = a; b.sort((x, y) => y - x); a").unwrap()), [3, 2, 1]);
++    assert_eq!(ints(&eval_ts("const a = [1, 2, 3]; const b = a; b.reverse(); a").unwrap()), [3, 2, 1]);
++    assert_eq!(int("const a = [2, 1]; (a.sort() === a && a.reverse() === a) ? 1 : 0"), 1);
++}
++
++#[test]
++fn strict_equality_is_identity() {
++    assert_eq!(
++        ints(&eval_ts("const a = []; const b = a; const o = {}; [a === b, [] === [], o === o, {} === {}, [a].includes(a), [[]].includes([])].map(x => x ? 1 : 0)").unwrap()),
++        [1, 0, 1, 0, 1, 0]
++    );
++}
++
++#[test]
++fn copies_are_new_containers() {
++    let code = "const a = [1]; const o = { k: 1 }; \
++                const copies = [[...a], a.slice(), a.map(x => x), a.filter(x => true), a.concat([]), Array.from(a)]; \
++                for (const c of copies) c.push(9); \
++                const oc = [{ ...o }, Object.assign({}, o), JSON.parse(JSON.stringify(o))]; \
++                for (const c of oc) c.k = 9; \
++                a.length * 10 + o.k";
++    assert_eq!(int(code), 11);
++}
++
++#[test]
++fn copies_share_their_elements() {
++    assert_eq!(int("const rows = [{ id: 1 }]; rows.filter(r => r.id === 1)[0].done = 5; [...rows][0].done + rows.slice()[0].done"), 10);
++}
++
++#[test]
++fn object_assign_changes_its_target() {
++    assert_eq!(int("const t = { a: 1 }; const r = Object.assign(t, { b: 2 }); (r === t ? 100 : 0) + t.a + t.b"), 103);
++}
++
++#[test]
++fn closures_see_the_arrays_they_captured() {
++    assert_eq!(int("const xs = []; const add = (x) => xs.push(x); add(1); add(2); xs.length"), 2);
++}
++
++#[test]
++fn an_object_returned_by_a_call_can_be_assigned_to() {
++    assert_eq!(int("const o = {}; function f() { return o; } f().x = 4; f()['y'] = 5; o.x + o.y"), 9);
++}
++
++#[test]
++fn aliasing_survives_a_suspension() {
++    let (v, calls) = run_ext(
++        "const a = []; const b = a; const o = { a, rows: [{ n: 0 }] }; const r = o.rows[0]; \
++         b.push(ext(1)); a.push(ext(2)); r.n = ext(3); \
++         [a.length, b.length, o.a.length, a === b ? 1 : 0, o.a === a ? 1 : 0, o.rows[0].n]",
++    );
++    assert_eq!((ints(&v), calls), (vec![2, 2, 2, 1, 1, 30], 3));
++}
++
++#[test]
++fn methods_on_an_alias_survive_a_suspension() {
++    let (v, _) = run_ext("class C { constructor() { this.n = 0; } inc() { this.n += ext(1); } } const c = new C(); const d = c; d.inc(); c.inc(); c.n");
++    assert_eq!(v, Value::Int(20));
++}
++
++#[test]
++fn a_cycle_survives_a_suspension() {
++    let (v, calls) = run_ext(
++        "const a = [1]; a.push(a); const o = { n: 1 }; o.self = o; const k = ext(1); \
++         [a.length, a[1] === a ? 1 : 0, o.self.self === o ? 1 : 0, a[1][1][1][0] + k]",
++    );
++    assert_eq!((ints(&v), calls), (vec![2, 1, 1, 11], 1));
++}
++
++#[test]
++fn a_cycle_prints_and_stringifies_without_hanging() {
++    assert_eq!(text("const a = [1]; a.push(a); String(a) + '|' + a.join('-')"), "1,|1-1,");
++    assert_eq!(text("const o = {}; o.self = o; '' + o"), "[object Object]");
++    let e = text("const o = {}; o.self = o; let r = ''; try { JSON.stringify(o); } catch (e) { r = e; } r");
++    assert!(e.contains("circular"), "{e}");
++    let (_, out) = zapcode_core::vm::eval_ts_with_output("const a = [1]; a.push([a]); console.log(a); 0").unwrap();
++    assert_eq!(out, "1,\n");
++}
++
++#[test]
++fn a_tree_with_parent_links_keeps_working() {
++    let code = "const root = { name: 'r', children: [] }; \
++                for (const n of ['a', 'b', 'c']) { const c = { name: n, parent: root, children: [] }; root.children.push(c); c.children.push({ parent: c }); } \
++                const leaf = root.children[2].children[0]; \
++                [leaf.parent.parent.children.length, root.children.map(c => c.parent === root ? 1 : 0).reduce((x, y) => x + y, 0)]";
++    assert_eq!(ints(&eval_ts(code).unwrap()), [3, 3]);
++}
++
++#[test]
++fn a_cycle_handed_to_the_host_is_a_clean_error() {
++    let e = eval_ts("const a = []; a.push(a); a").unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn a_cycle_formats_in_rust_without_hanging() {
++    let a = zapcode_core::value::ArrayRef::default();
++    a.push(Value::Int(1));
++    a.push(Value::Array(a.clone()));
++    let v = Value::Array(a.clone());
++    assert_eq!(format!("{v:?}"), "Array([Int(1), Array([Circular])])");
++    assert_eq!(v.to_js_string(), "1,");
++    assert!(zapcode_core::value::retained_size([&v], &|| true).is_some());
++    assert!(!v.exceeds_depth(3));
++    assert_eq!(v, v.clone());
++    a.take(); // break the cycle
++}
++
++#[test]
++fn a_shared_dag_is_measured_by_its_size_not_its_expansion() {
++    // 3 * 2^40 elements written out; 41 arrays in memory.
++    let code = "let a = [1, 2, 3]; for (let i = 0; i < 40; i++) { a = [a, a]; } let n = 0; let x = a; while (Array.isArray(x)) { x = x[1]; n++; } n";
++    let limits = ResourceLimits { memory_limit_bytes: 1 << 20, ..ResourceLimits::default() };
++    assert_eq!(run_small(code, limits).unwrap(), Value::Int(41));
++}
++
++#[test]
++fn a_shared_dag_cannot_be_written_out_whole() {
++    let dag = "let a = ['x']; for (let i = 0; i < 40; i++) { a = [a, a]; } ";
++    let limits = ResourceLimits { memory_limit_bytes: 1 << 20, ..ResourceLimits::default() };
++    for tail in ["JSON.stringify(a).length", "String(a).length"] {
++        let e = run_small(&format!("{dag}{tail}"), limits.clone()).unwrap_err();
++        assert!(matches!(e, zapcode_core::ZapcodeError::AllocationLimitExceeded | zapcode_core::ZapcodeError::MemoryLimitExceeded(_)), "{tail}: {e}");
++    }
++    // Nor handed to the host, which would write it out.
++    let e = run_small(&format!("{dag}a"), limits).unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn sharing_one_array_many_times_is_charged_once() {
++    let code = "const s = []; for (let i = 0; i < 1000; i++) s.push(i); const rows = []; for (let i = 0; i < 2000; i++) rows.push({ s }); rows.length";
++    // Written out, it is two million slots (over 100 MB).
++    let limits = ResourceLimits { memory_limit_bytes: 4 << 20, ..roomy() };
++    assert_eq!(run_small(code, limits).unwrap(), Value::Int(2000));
++}
++
++#[test]
++fn a_long_chain_made_by_mutation_is_dropped_and_refused_safely() {
++    let chain = "const head = {}; let cur = head; for (let i = 0; i < 100000; i++) { const n = {}; cur.next = n; cur = n; } ";
++    assert_eq!(run_small(&format!("{chain}1"), roomy()).unwrap(), Value::Int(1));
++    let e = run_small(&format!("{chain}head"), roomy()).unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::NestingLimitExceeded(_)), "{e}");
++    let e = run_small(&format!("{chain}JSON.stringify(head)"), roomy()).unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::NestingLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn a_long_chain_snapshots_without_recursing() {
++    let code = "const head = {}; let cur = head; for (let i = 0; i < 50000; i++) { const n = {}; cur.next = n; cur = n; } \
++                const k = ext(1); let len = 0; let x = head; while (x.next) { x = x.next; len++; } len + k";
++    let code = code.to_string();
++    let v = std::thread::Builder::new()
++        .stack_size(1 << 20)
++        .spawn(move || {
++            let runner = ZapcodeRun::new(code, vec![], vec!["ext".into()], roomy()).unwrap();
++            match runner.start(vec![]).unwrap() {
++                VmState::Suspended { snapshot, .. } => {
++                    let snapshot = ZapcodeSnapshot::load(&snapshot.dump().unwrap()).unwrap();
++                    match snapshot.resume(Value::Int(10)).unwrap() {
++                        VmState::Complete(v) => v,
++                        other => panic!("{other:?}"),
++                    }
++                }
++                other => panic!("{other:?}"),
++            }
++        })
++        .unwrap()
++        .join()
++        .expect("no overflow");
++    assert_eq!(v, Value::Int(50010));
++}
++
++#[test]
++fn cycles_left_behind_are_freed_and_host_values_kept() {
++    let h = zapcode_core::value::ArrayRef::default();
++    let cfg = zapcode_core::value::ObjectRef::default();
++    let code = "const c = { h, cfg }; c.self = c; cfg.list = [1, 2]; cfg.me = cfg; 0";
++    let runner = ZapcodeRun::new(code.into(), vec!["h".into(), "cfg".into()], vec![], ResourceLimits::default()).unwrap();
++    runner.run(vec![("h".into(), Value::Array(h.clone())), ("cfg".into(), Value::Object(cfg.clone()))]).unwrap();
++    // The cycle through `c` was emptied, so it no longer holds `h`.
++    assert_eq!(h.references(), 1);
++    // What the script put into the host's own object stays.
++    match cfg.get("list") {
++        Some(Value::Array(l)) => assert_eq!(l.len(), 2),
++        other => panic!("{other:?}"),
++    }
++    cfg.take(); // break the host's cycle
++}

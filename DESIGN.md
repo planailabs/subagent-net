@@ -482,7 +482,7 @@ Its tools are eager (never behind `load_tools`). `scripting` and its block are p
 
 ### The engine
 
-Scripts run on [zapcode](https://github.com/TheUncharted/zapcode): a TypeScript subset interpreter in Rust (oxc parses it and strips the types; a bytecode VM runs it). It is vendored in `vendor/zapcode-core`, generated from upstream at one revision plus the patches in `patches/zapcode/` (`scripts/zapcode`): James Tippett's hardening branch, then our fixes for what agents' scripts hit (method receivers across their arguments, thrown values, class chains, `JSON.stringify`, nested functions).
+Scripts run on [zapcode](https://github.com/TheUncharted/zapcode): a TypeScript subset interpreter in Rust (oxc parses it and strips the types; a bytecode VM runs it). It is vendored in `vendor/zapcode-core`, generated from upstream at one revision plus the patches in `patches/zapcode/` (`scripts/zapcode`): James Tippett's hardening branch, then our fixes for what agents' scripts hit (method receivers across their arguments, thrown values, class chains, `JSON.stringify`, nested functions, arrays and objects as references).
 
 - **Sandbox:** it has no ambient I/O: no filesystem, network, environment, clock, timers, `import`, `eval` or `globalThis`. The only way out is an external function, and calling one **suspends** the VM. A suspended VM is a snapshot (its program, stack, frames and globals, serialised to bytes) that resumes with the call's result, in any process.
 - **Limits:** `memory_mb` and `cpu_ms` map onto zapcode's per-segment limits (a segment is the run between two calls). `max_calls` is counted by the state machine: a call past it throws inside the script.

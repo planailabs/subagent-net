@@ -45,7 +45,8 @@ fn test_map_implementation() {
     .unwrap();
     match result {
         Value::Array(arr) => {
-            assert_eq!(arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
+            let arr = arr.borrow();
+            assert_eq!(*arr, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
         }
         other => panic!("expected array, got {:?}", other),
     }

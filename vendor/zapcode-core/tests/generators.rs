@@ -73,6 +73,7 @@ fn test_basic_generator_yield() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Int(1));
             assert_eq!(items[1], Value::Bool(false));
             assert_eq!(items[2], Value::Int(2));
@@ -103,6 +104,7 @@ fn test_generator_with_return() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Int(1));
             assert_eq!(items[1], Value::Bool(false));
             assert_eq!(items[2], Value::Int(42));
@@ -133,6 +135,7 @@ fn test_generator_with_args() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Int(0));
             assert_eq!(items[1], Value::Bool(false));
             assert_eq!(items[2], Value::Int(1));
@@ -166,6 +169,7 @@ fn test_generator_receive_values() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Int(0));
             assert_eq!(items[1], Value::Int(10));
             assert_eq!(items[2], Value::Int(30));
@@ -191,6 +195,7 @@ fn test_generator_done_state() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Undefined);
             assert_eq!(items[1], Value::Bool(true));
             assert_eq!(items[2], Value::Undefined);
@@ -236,6 +241,7 @@ fn test_generator_with_for_loop() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Int(3));
             assert_eq!(items[1], Value::Int(2));
             assert_eq!(items[2], Value::Int(1));
@@ -261,6 +267,7 @@ fn test_generator_yield_undefined() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Undefined);
             assert_eq!(items[1], Value::Bool(false));
             assert_eq!(items[2], Value::Undefined);
@@ -297,6 +304,7 @@ fn test_generator_with_while_loop() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items.len(), 7);
             assert_eq!(items[0], Value::Int(0));
             assert_eq!(items[1], Value::Int(1));
@@ -332,6 +340,7 @@ fn test_multiple_generator_instances() {
     );
     match val {
         Value::Array(items) => {
+            let items = items.borrow();
             assert_eq!(items[0], Value::Int(0));
             assert_eq!(items[1], Value::Int(1));
             assert_eq!(items[2], Value::Int(0));

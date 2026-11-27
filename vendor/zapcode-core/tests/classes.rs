@@ -325,6 +325,7 @@ fn test_method_this_mutation_persists() {
     .unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(11));
             assert_eq!(arr[1], Value::Int(12));
@@ -388,6 +389,7 @@ fn test_method_this_mutation_multiple_instances() {
     .unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 2);
             assert_eq!(arr[0], Value::Int(2));
             assert_eq!(arr[1], Value::Int(101));

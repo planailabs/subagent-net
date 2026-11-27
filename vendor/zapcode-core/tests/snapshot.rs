@@ -370,7 +370,7 @@ fn test_snapshot_multi_await_with_let_and_console() {
         _ => panic!("expected third suspension"),
     };
 
-    let flights = Value::Array(vec![Value::Object(
+    let flights = Value::array(vec![Value::Object(
         vec![
             ("airline".into(), Value::String("BA".into())),
             ("price".into(), Value::Int(450)),

@@ -6,6 +6,7 @@ fn test_array_literal() {
     let result = eval_ts("[1, 2, 3]").unwrap();
     match result {
         Value::Array(arr) => {
+            let arr = arr.borrow();
             assert_eq!(arr.len(), 3);
             assert_eq!(arr[0], Value::Int(1));
             assert_eq!(arr[1], Value::Int(2));
@@ -76,6 +77,7 @@ fn test_trailing_object_shorthand() {
     let result = eval_ts("const a = 1\nconst b = 2\n{ a, b }").unwrap();
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("a"), Some(&Value::Int(1)));
             assert_eq!(map.get("b"), Some(&Value::Int(2)));
         }
@@ -88,6 +90,7 @@ fn test_trailing_object_key_value() {
     let result = eval_ts("const x = 10\n{ value: x }").unwrap();
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("value"), Some(&Value::Int(10)));
         }
         other => panic!("expected object, got {:?}", other),
@@ -99,6 +102,7 @@ fn test_trailing_object_mixed() {
     let result = eval_ts("const name = \"hello\"\nconst age = 30\n{ name, years: age }").unwrap();
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("name"), Some(&Value::String("hello".into())));
             assert_eq!(map.get("years"), Some(&Value::Int(30)));
         }
@@ -111,6 +115,7 @@ fn test_trailing_object_with_parens_still_works() {
     let result = eval_ts("const a = 1;\n({ a })").unwrap();
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("a"), Some(&Value::Int(1)));
         }
         other => panic!("expected object, got {:?}", other),
@@ -150,6 +155,7 @@ fn test_trailing_object_single_prop() {
     let result = eval_ts("const x = 42\n{ value: x }").unwrap();
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("value"), Some(&Value::Int(42)));
         }
         other => panic!("expected object, got {:?}", other),
@@ -161,6 +167,7 @@ fn test_trailing_object_after_semicolon() {
     let result = eval_ts("const a = 1; const b = 2;\n{ a, b }").unwrap();
     match result {
         Value::Object(map) => {
+            let map = map.borrow();
             assert_eq!(map.get("a"), Some(&Value::Int(1)));
             assert_eq!(map.get("b"), Some(&Value::Int(2)));
         }
@@ -276,6 +283,7 @@ fn test_pop_shift_unshift() {
             .unwrap();
     match r {
         Value::Array(v) => {
+            let v = v.borrow();
             assert_eq!(v[0], Value::Int(2));
             assert_eq!(v[1], Value::String("1".into()));
         }

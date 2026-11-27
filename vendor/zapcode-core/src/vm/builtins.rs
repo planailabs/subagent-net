@@ -10,11 +10,11 @@ use crate::value::Value;
 /// Register built-in global objects and functions.
 pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // Register known globals as empty objects — method calls are intercepted by the VM
-    globals.insert("console".to_string(), Value::Object(IndexMap::new()));
-    globals.insert("JSON".to_string(), Value::Object(IndexMap::new()));
-    globals.insert("Object".to_string(), Value::Object(IndexMap::new()));
-    globals.insert("Array".to_string(), Value::Object(IndexMap::new()));
-    globals.insert("Promise".to_string(), Value::Object(IndexMap::new()));
+    globals.insert("console".to_string(), Value::object(IndexMap::new()));
+    globals.insert("JSON".to_string(), Value::object(IndexMap::new()));
+    globals.insert("Object".to_string(), Value::object(IndexMap::new()));
+    globals.insert("Array".to_string(), Value::object(IndexMap::new()));
+    globals.insert("Promise".to_string(), Value::object(IndexMap::new()));
 
     // Math gets its constants as real properties
     let mut math = IndexMap::new();
@@ -29,7 +29,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         Arc::from("SQRT1_2"),
         Value::Float(1.0 / std::f64::consts::SQRT_2),
     );
-    globals.insert("Math".to_string(), Value::Object(math));
+    globals.insert("Math".to_string(), Value::object(math));
 }
 
 /// Execute a built-in method call. Returns Some(value) if handled, None if not a builtin.
@@ -48,7 +48,7 @@ pub fn call_builtin(
 ) -> Result<Option<Value>> {
     match object {
         Value::String(s) => call_string_method(s, method, args, tracker, limits),
-        Value::Array(arr) => call_array_method(arr, method, args),
+        Value::Array(arr) => call_array_method(&arr.to_vec(), method, args),
         _ => Ok(None),
     }
 }
@@ -65,7 +65,7 @@ pub fn call_global_method(
     match global_name {
         "console" => call_console_method(method, args, stdout),
         "Math" => call_math_method(method, args),
-        "JSON" => call_json_method(method, args),
+        "JSON" => call_json_method(method, args, tracker, limits),
         "Object" => call_object_method(method, args),
         "Array" => call_array_static_method(method, args, tracker, limits),
         "Promise" => call_promise_method(method, args),
@@ -222,11 +222,16 @@ fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
 
 // ── JSON ─────────────────────────────────────────────────────────────
 
-fn call_json_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+fn call_json_method(
+    method: &str,
+    args: &[Value],
+    tracker: &ResourceTracker,
+    limits: &ResourceLimits,
+) -> Result<Option<Value>> {
     match method {
         "stringify" => {
             let val = args.first().unwrap_or(&Value::Undefined);
-            let json = value_to_json(val);
+            let json = value_to_json(val, tracker, limits)?;
             Ok(Some(Value::String(Arc::from(json.as_str()))))
         }
         "parse" => {
@@ -276,37 +281,88 @@ fn json_quote(s: &str) -> String {
 /// for what it leaves out (undefined, functions), which an object drops and
 /// an array writes as `null`. (subnet patch: escapes strings and keys, and
 /// never writes `undefined` inside a document.)
-fn json_of(val: &Value) -> Option<String> {
-    Some(match val {
-        Value::Undefined | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => return None,
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int(n) => n.to_string(),
+///
+/// (subnet patch) Writes into `out` and returns `false` for what it leaves
+/// out. A circular structure is a TypeError, as in JavaScript; nesting past
+/// `MAX_VALUE_DEPTH` is refused; and output is capped as it is written (a
+/// shared DAG expands exponentially).
+fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize) -> Result<bool> {
+    if out.len() > cap {
+        return Err(ZapcodeError::AllocationLimitExceeded);
+    }
+    match val {
+        Value::Undefined | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => return Ok(false),
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(n) => out.push_str(&n.to_string()),
         Value::Float(n) => {
             if n.is_nan() || n.is_infinite() {
-                "null".to_string()
+                out.push_str("null")
             } else {
-                n.to_string()
+                out.push_str(&n.to_string())
             }
         }
-        Value::String(s) => json_quote(s),
+        Value::String(s) => out.push_str(&json_quote(s)),
         Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(|v| json_of(v).unwrap_or_else(|| "null".to_string())).collect();
-            format!("[{}]", items.join(","))
+            enter_json(arr.addr(), active)?;
+            out.push('[');
+            for (i, v) in arr.to_vec().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !json_of(v, out, active, cap)? {
+                    out.push_str("null");
+                }
+            }
+            out.push(']');
+            active.pop();
         }
         Value::Object(map) => {
-            let pairs: Vec<String> = map
-                .iter()
-                .filter(|(k, _)| !is_internal_key(k))
-                .filter_map(|(k, v)| json_of(v).map(|j| format!("{}:{}", json_quote(k), j)))
-                .collect();
-            format!("{{{}}}", pairs.join(","))
+            enter_json(map.addr(), active)?;
+            out.push('{');
+            let mut first = true;
+            for (k, v) in map.to_map().iter().filter(|(k, _)| !is_internal_key(k)) {
+                let mark = out.len();
+                if !first {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(k));
+                out.push(':');
+                if json_of(v, out, active, cap)? {
+                    first = false;
+                } else {
+                    out.truncate(mark);
+                }
+            }
+            out.push('}');
+            active.pop();
         }
-    })
+    }
+    Ok(true)
 }
 
-fn value_to_json(val: &Value) -> String {
-    json_of(val).unwrap_or_else(|| "undefined".to_string())
+fn enter_json(addr: usize, active: &mut Vec<usize>) -> Result<()> {
+    if active.contains(&addr) {
+        return Err(ZapcodeError::TypeError("Converting circular structure to JSON".to_string()));
+    }
+    if active.len() >= MAX_VALUE_DEPTH {
+        return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
+    }
+    active.push(addr);
+    Ok(())
+}
+
+fn value_to_json(val: &Value, tracker: &ResourceTracker, limits: &ResourceLimits) -> Result<String> {
+    let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
+    let mut out = String::new();
+    if !json_of(val, &mut out, &mut Vec::new(), cap)? {
+        return Ok("undefined".to_string());
+    }
+    if out.len() > cap {
+        return Err(ZapcodeError::AllocationLimitExceeded);
+    }
+    tracker.check_alloc_request(out.len(), limits)?;
+    Ok(out)
 }
 
 /// Maximum nesting depth for JSON parsing. Kept equal to the runtime value
@@ -360,19 +416,19 @@ fn json_to_value_depth(s: &str, depth: usize) -> Result<Value> {
 fn parse_json_array(s: &str, depth: usize) -> Result<Value> {
     let inner = &s[1..s.len() - 1].trim();
     if inner.is_empty() {
-        return Ok(Value::Array(Vec::new()));
+        return Ok(Value::array(Vec::new()));
     }
     let mut items = Vec::new();
     for part in split_json_top_level(inner) {
         items.push(json_to_value_depth(part.trim(), depth + 1)?);
     }
-    Ok(Value::Array(items))
+    Ok(Value::array(items))
 }
 
 fn parse_json_object(s: &str, depth: usize) -> Result<Value> {
     let inner = &s[1..s.len() - 1].trim();
     if inner.is_empty() {
-        return Ok(Value::Object(IndexMap::new()));
+        return Ok(Value::object(IndexMap::new()));
     }
     let mut map = IndexMap::new();
     for part in split_json_top_level(inner) {
@@ -388,7 +444,7 @@ fn parse_json_object(s: &str, depth: usize) -> Result<Value> {
             map.insert(Arc::from(key), json_to_value_depth(val, depth + 1)?);
         }
     }
-    Ok(Value::Object(map))
+    Ok(Value::object(map))
 }
 
 /// Count consecutive backslashes preceding position `i` in `bytes`.
@@ -605,7 +661,7 @@ fn call_string_method(
                     .map(|p| Value::String(Arc::from(p)))
                     .collect()
             };
-            Value::Array(parts)
+            Value::array(parts)
         }
         "replace" => {
             let search = arg_str(args, 0);
@@ -723,35 +779,35 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
                 len as usize
             };
             if start >= end {
-                Value::Array(Vec::new())
+                Value::array(Vec::new())
             } else {
-                Value::Array(arr[start..end.min(arr.len())].to_vec())
+                Value::array(arr[start..end.min(arr.len())].to_vec())
             }
         }
         "concat" => {
             let mut result = arr.to_vec();
             for arg in args {
                 match arg {
-                    Value::Array(other) => result.extend_from_slice(other),
+                    Value::Array(other) => result.extend(other.to_vec()),
                     other => result.push(other.clone()),
                 }
             }
-            Value::Array(result)
+            Value::array(result)
         }
         "reverse" => {
             let mut result = arr.to_vec();
             result.reverse();
-            Value::Array(result)
+            Value::array(result)
         }
         "flat" => {
             let mut result = Vec::new();
             for item in arr {
                 match item {
-                    Value::Array(inner) => result.extend_from_slice(inner),
+                    Value::Array(inner) => result.extend(inner.to_vec()),
                     other => result.push(other.clone()),
                 }
             }
-            Value::Array(result)
+            Value::array(result)
         }
         "at" => {
             let idx = arg_int(args, 0);
@@ -780,7 +836,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             for item in result.iter_mut().take(end.min(len)).skip(start) {
                 *item = fill_val.clone();
             }
-            Value::Array(result)
+            Value::array(result)
         }
         "push" => {
             let new_len = (arr.len() + args.len()) as i64;
@@ -806,7 +862,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
                 arr.len() - start
             };
             let deleted: Vec<Value> = arr[start..start + delete_count].to_vec();
-            Value::Array(deleted)
+            Value::array(deleted)
         }
         "every" | "some" | "map" | "filter" | "reduce" | "forEach" | "find" | "findIndex"
         | "sort" | "flatMap" => {
@@ -949,8 +1005,7 @@ fn parse_float(args: &[Value]) -> Value {
 }
 
 /// True for array methods that mutate the receiver in place. These are dispatched
-/// through [`call_array_mutator`] so the mutation is written back to the source
-/// variable (arrays are value-typed on the VM stack).
+/// through [`call_array_mutator`] on the array itself.
 pub(crate) fn is_mutating_array_method(method: &str) -> bool {
     matches!(
         method,
@@ -958,13 +1013,20 @@ pub(crate) fn is_mutating_array_method(method: &str) -> bool {
     )
 }
 
+/// What an in-place array method returns.
+pub(crate) enum MutatorResult {
+    Value(Value),
+    /// The array itself (`reverse`, `fill`).
+    This,
+}
+
 /// Apply an in-place array mutation, returning the method's JS result value.
-/// The caller is responsible for writing `arr` back to the receiver variable.
+/// (subnet patch) `arr` is the array itself (borrowed), not a copy.
 pub(crate) fn call_array_mutator(
     arr: &mut Vec<Value>,
     method: &str,
     args: &[Value],
-) -> Option<Value> {
+) -> Option<MutatorResult> {
     let result = match method {
         "push" => {
             arr.extend(args.iter().cloned());
@@ -986,7 +1048,7 @@ pub(crate) fn call_array_mutator(
         }
         "reverse" => {
             arr.reverse();
-            Value::Array(arr.clone())
+            return Some(MutatorResult::This);
         }
         "fill" => {
             let len = arr.len();
@@ -1004,7 +1066,7 @@ pub(crate) fn call_array_mutator(
             for item in arr.iter_mut().take(end.min(len)).skip(start) {
                 *item = fill_val.clone();
             }
-            Value::Array(arr.clone())
+            return Some(MutatorResult::This);
         }
         "splice" => {
             let len = arr.len() as i64;
@@ -1021,11 +1083,11 @@ pub(crate) fn call_array_mutator(
             };
             let inserts = args.iter().skip(2).cloned();
             let deleted: Vec<Value> = arr.splice(start..start + delete_count, inserts).collect();
-            Value::Array(deleted)
+            Value::array(deleted)
         }
         _ => return None,
     };
-    Some(result)
+    Some(MutatorResult::Value(result))
 }
 
 // ── Object static methods ────────────────────────────────────────────
@@ -1036,20 +1098,20 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             let obj = args.first().unwrap_or(&Value::Undefined);
             match obj {
                 Value::Object(map) => {
-                    let keys: Vec<Value> = map.keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
-                    Ok(Some(Value::Array(keys)))
+                    let keys: Vec<Value> = map.borrow().keys().filter(|k| !is_internal_key(k)).map(|k| Value::String(k.clone())).collect();
+                    Ok(Some(Value::array(keys)))
                 }
-                _ => Ok(Some(Value::Array(Vec::new()))),
+                _ => Ok(Some(Value::array(Vec::new()))),
             }
         }
         "values" => {
             let obj = args.first().unwrap_or(&Value::Undefined);
             match obj {
                 Value::Object(map) => {
-                    let values: Vec<Value> = map.iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
-                    Ok(Some(Value::Array(values)))
+                    let values: Vec<Value> = map.borrow().iter().filter(|(k, _)| !is_internal_key(k)).map(|(_, v)| v.clone()).collect();
+                    Ok(Some(Value::array(values)))
                 }
-                _ => Ok(Some(Value::Array(Vec::new()))),
+                _ => Ok(Some(Value::array(Vec::new()))),
             }
         }
         "entries" => {
@@ -1057,24 +1119,26 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             match obj {
                 Value::Object(map) => {
                     let entries: Vec<Value> = map
+                        .borrow()
                         .iter()
                         .filter(|(k, _)| !is_internal_key(k))
-                        .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
+                        .map(|(k, v)| Value::array(vec![Value::String(k.clone()), v.clone()]))
                         .collect();
-                    Ok(Some(Value::Array(entries)))
+                    Ok(Some(Value::array(entries)))
                 }
-                _ => Ok(Some(Value::Array(Vec::new()))),
+                _ => Ok(Some(Value::array(Vec::new()))),
             }
         }
         "assign" => {
-            let mut target = match args.first() {
+            // (subnet patch) Into the target itself, which is returned.
+            let target = match args.first() {
                 Some(Value::Object(map)) => map.clone(),
-                _ => IndexMap::new(),
+                _ => IndexMap::new().into(),
             };
             for src in args.iter().skip(1) {
                 if let Value::Object(map) = src {
-                    for (k, v) in map {
-                        target.insert(k.clone(), v.clone());
+                    for (k, v) in map.to_map() {
+                        target.insert(k, v);
                     }
                 }
             }
@@ -1102,7 +1166,7 @@ fn call_array_static_method(
         "from" => {
             let val = args.first().unwrap_or(&Value::Undefined);
             match val {
-                Value::Array(arr) => Ok(Some(Value::Array(arr.clone()))),
+                Value::Array(arr) => Ok(Some(Value::array(arr.to_vec()))),
                 Value::String(s) => {
                     // As `split`: size the element Vec before building it.
                     let chars = s.chars().count();
@@ -1114,12 +1178,12 @@ fn call_array_static_method(
                         .chars()
                         .map(|c| Value::String(Arc::from(c.to_string().as_str())))
                         .collect();
-                    Ok(Some(Value::Array(chars)))
+                    Ok(Some(Value::array(chars)))
                 }
-                _ => Ok(Some(Value::Array(Vec::new()))),
+                _ => Ok(Some(Value::array(Vec::new()))),
             }
         }
-        "of" => Ok(Some(Value::Array(args.to_vec()))),
+        "of" => Ok(Some(Value::array(args.to_vec()))),
         _ => Ok(None),
     }
 }
@@ -1138,7 +1202,7 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             obj.insert(Arc::from("__promise__"), Value::Bool(true));
             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
             obj.insert(Arc::from("value"), val);
-            Ok(Some(Value::Object(obj)))
+            Ok(Some(Value::object(obj)))
         }
         "reject" => {
             let reason = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1146,13 +1210,13 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             obj.insert(Arc::from("__promise__"), Value::Bool(true));
             obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
             obj.insert(Arc::from("reason"), reason);
-            Ok(Some(Value::Object(obj)))
+            Ok(Some(Value::object(obj)))
         }
         "all" => {
             // Basic Promise.all: takes an array of resolved promises and returns
             // a resolved promise with an array of their values.
             let arr = match args.first() {
-                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::Array(arr)) => arr.to_vec(),
                 _ => Vec::new(),
             };
             let mut results = Vec::with_capacity(arr.len());
@@ -1165,7 +1229,7 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
                                 return Ok(Some(item.clone()));
                             }
                         }
-                        results.push(map.get("value").cloned().unwrap_or(Value::Undefined));
+                        results.push(map.get("value").unwrap_or(Value::Undefined));
                     }
                 } else {
                     results.push(item.clone());
@@ -1174,8 +1238,8 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             let mut obj = IndexMap::new();
             obj.insert(Arc::from("__promise__"), Value::Bool(true));
             obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
-            obj.insert(Arc::from("value"), Value::Array(results));
-            Ok(Some(Value::Object(obj)))
+            obj.insert(Arc::from("value"), Value::array(results));
+            Ok(Some(Value::object(obj)))
         }
         _ => Ok(None),
     }
@@ -1200,7 +1264,7 @@ pub fn make_resolved_promise(val: Value) -> Value {
     obj.insert(Arc::from("__promise__"), Value::Bool(true));
     obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
     obj.insert(Arc::from("value"), val);
-    Value::Object(obj)
+    Value::object(obj)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────

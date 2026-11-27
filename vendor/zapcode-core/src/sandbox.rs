@@ -2,12 +2,13 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum nesting depth of a runtime [`Value`](crate::Value).
 ///
-/// Every traversal of a `Value` — clone, drop, `Display`, `JSON.stringify`,
-/// postcard serialization, and any host-binding encoder — recurses once per
-/// level on the **native** stack. A native stack overflow is an uncatchable
-/// signal that aborts the whole process, so the depth is capped at
-/// construction: a value deeper than this can never exist, which makes every
-/// one of those traversals bounded at once.
+/// A native stack overflow is an uncatchable signal that aborts the whole
+/// process, so no traversal of a `Value` may recurse without bound.
+/// Construction is capped at this depth (building `a = [a]` in a loop fails
+/// here), and (subnet patch) since arrays and objects are references and a
+/// mutation can deepen a value or close a cycle after the fact, every walk of
+/// one is iterative or stops at this depth, dropping is iterative, and what
+/// is handed to the host is checked to nest no deeper than this.
 ///
 /// Calibrated against the smallest stack this engine ships on: a BEAM dirty-CPU
 /// scheduler thread aborts around depth 800, so 64 leaves an order of magnitude

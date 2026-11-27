@@ -1169,6 +1169,20 @@ impl Compiler {
         Ok(())
     }
 
+    /// (subnet patch) Store a member assignment's object back where it came
+    /// from. Arrays and objects are references, so this only matters for
+    /// functions (value-typed); an object that came from anywhere else
+    /// (`f().x = 1`) has already been changed in place.
+    fn compile_store_parent(&mut self, object: &Expr) -> Result<()> {
+        match object {
+            Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. } => self.compile_store(object),
+            _ => {
+                self.emit(Instruction::Pop);
+                Ok(())
+            }
+        }
+    }
+
     fn compile_store(&mut self, target: &Expr) -> Result<()> {
         match target {
             Expr::Ident(name) if name == "this" => {
@@ -1187,7 +1201,7 @@ impl Compiler {
                 self.compile_expr(object)?;
                 self.emit(Instruction::SetProperty(property.clone()));
                 // SetProperty pushes the modified object back — store it to the parent
-                self.compile_store(object)?;
+                self.compile_store_parent(object)?;
             }
             Expr::ComputedMember {
                 object, property, ..
@@ -1196,7 +1210,7 @@ impl Compiler {
                 self.compile_expr(property)?;
                 self.emit(Instruction::SetIndex);
                 // SetIndex pushes the modified object back — store it to the parent
-                self.compile_store(object)?;
+                self.compile_store_parent(object)?;
             }
             _ => {
                 return Err(ZapcodeError::CompileError(

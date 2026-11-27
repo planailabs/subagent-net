@@ -11,7 +11,7 @@ use crate::sandbox::{
 };
 use crate::snapshot::ZapcodeSnapshot;
 use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
-use crate::value::{Closure, FunctionId, GeneratorObject, SuspendedFrame, Value};
+use crate::value::{Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
 
 mod builtins;
 
@@ -230,7 +230,36 @@ impl Vm {
     /// the external function should already be pushed onto the stack.
     pub(crate) fn resume_execution(&mut self) -> Result<VmState> {
         self.tracker.start();
-        self.execute()
+        let state = self.execute();
+        self.check_escaping(state)
+    }
+
+    /// (subnet patch) What the host gets — the result, or a call's arguments —
+    /// must be a tree it can walk: no cycles, no deeper than
+    /// `MAX_VALUE_DEPTH`, and no bigger than the memory limit once shared
+    /// parts are written out (a DAG of 30 levels expands a billion-fold).
+    /// Inside the VM sharing and cycles are fine; this is the one place
+    /// values leave it.
+    fn check_escaping(&self, state: Result<VmState>) -> Result<VmState> {
+        let state = state?;
+        let roots: Vec<&Value> = match &state {
+            VmState::Complete(v) => vec![v],
+            VmState::Suspended { args, .. } => args.iter().collect(),
+        };
+        match crate::value::measure(roots, MAX_VALUE_DEPTH, true, &|| true) {
+            Ok(m) => {
+                let bytes = m.expanded.saturating_mul(std::mem::size_of::<Value>());
+                if bytes > self.limits.memory_limit_bytes {
+                    return Err(ZapcodeError::MemoryLimitExceeded(format!(
+                        "the value handed to the host is {} bytes written out, over the {} byte limit",
+                        bytes, self.limits.memory_limit_bytes
+                    )));
+                }
+                Ok(state)
+            }
+            // A circular value nests without end.
+            Err(_) => Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH)),
+        }
     }
 
     /// Push a value that already exists in the VM — a variable being loaded, an
@@ -249,11 +278,11 @@ impl Vm {
     /// Push a value that was just *constructed*: enforce the nesting cap and
     /// charge its size towards the memory limit.
     ///
-    /// This is the one gate values enter through, so it is what upholds the
-    /// invariant that nothing reachable from the VM nests deeper than
-    /// `MAX_VALUE_DEPTH`. That invariant is what keeps every recursive walk of a
-    /// `Value` bounded — clone, `Display`, `JSON.stringify`, postcard, the host
-    /// encoders, and `Drop`, which is uncatchable and fires on error paths.
+    /// This is the gate constructed values enter through: it refuses a value
+    /// built deeper than `MAX_VALUE_DEPTH`. (subnet patch) Arrays and objects
+    /// are references, so a later mutation can still deepen what this
+    /// admitted, or close a cycle; the walks of values are therefore iterative
+    /// or depth-capped themselves, and `check_escaping` holds the host's side.
     ///
     /// Depth only ever grows by placing a value inside a container, so every
     /// site that builds an array, an object, a closure, a generator, a spread
@@ -354,6 +383,7 @@ impl Vm {
                 }
             }
         };
+        Collector::prune();
         self.tracker.record_audit(live, &self.limits)
     }
 
@@ -410,8 +440,8 @@ impl Vm {
                 .and_then(|f| f.locals.get(*slot))
                 .cloned(),
             ReceiverSource::Property { base, key } => match self.read_source(base)? {
-                Value::Object(map) => map.get(key.as_str()).cloned(),
-                Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i).cloned()),
+                Value::Object(map) => map.get(key.as_str()),
+                Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i)),
                 _ => None,
             },
         }
@@ -425,6 +455,13 @@ impl Vm {
     /// variable costs nothing, which keeps the common `arr.push(x)` path as
     /// cheap as it was.
     fn write_back(&mut self, source: &ReceiverSource, value: Value) -> Result<()> {
+        // (subnet patch) Arrays and objects are references: a mutation is
+        // already where it belongs, and writing the receiver back would only
+        // clobber a variable reassigned meanwhile. Functions are still
+        // value-typed.
+        if matches!(value, Value::Array(_) | Value::Object(_)) {
+            return Ok(());
+        }
         let hops = Self::source_path_depth(source);
         if hops > 0 {
             let budget = MAX_VALUE_DEPTH.saturating_sub(hops);
@@ -437,8 +474,8 @@ impl Vm {
     }
 
     /// Write a value back to the variable a method receiver was loaded from.
-    /// Used to give value-typed arrays/objects reference-like mutation semantics
-    /// for in-place methods (e.g. `arr.push(x)`) and `this` mutation.
+    /// (subnet patch) Only functions still need this (their own properties
+    /// are value-typed); arrays and objects are references.
     ///
     /// The caller is responsible for having admitted whatever is new about
     /// `value` — see `admit_inserted`.
@@ -460,16 +497,18 @@ impl Vm {
                 // that back one level up. The recursion is as deep as the
                 // member chain that produced the path, which the syntax guard
                 // already bounds.
+                // (subnet patch) The parent is a reference: change it in place.
                 match self.read_source(base) {
-                    Some(Value::Object(mut map)) => {
+                    Some(Value::Object(map)) => {
                         map.insert(Arc::from(key.as_str()), value);
-                        self.write_back_unchecked(base, Value::Object(map));
                     }
-                    Some(Value::Array(mut arr)) => {
+                    Some(Value::Array(arr)) => {
                         if let Ok(i) = key.parse::<usize>() {
-                            if i < arr.len() {
-                                arr[i] = value;
-                                self.write_back_unchecked(base, Value::Array(arr));
+                            let mut items = arr.borrow_mut();
+                            if i < items.len() {
+                                let old = std::mem::replace(&mut items[i], value);
+                                drop(items);
+                                drop(old);
                             }
                         }
                     }
@@ -590,7 +629,7 @@ impl Vm {
                 }
                 ParamPattern::Rest(_) => {
                     let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
-                    locals.push(Value::Array(rest));
+                    locals.push(Value::array(rest));
                 }
                 ParamPattern::DefaultValue { .. } => {
                     let val = args.get(i).cloned().unwrap_or(Value::Undefined);
@@ -604,10 +643,7 @@ impl Vm {
                     let arg = args.get(i).cloned().unwrap_or(Value::Undefined);
                     for field in fields {
                         let val = match &arg {
-                            Value::Object(map) => map
-                                .get(field.key.as_str())
-                                .cloned()
-                                .unwrap_or(Value::Undefined),
+                            Value::Object(map) => map.get(field.key.as_str()).unwrap_or(Value::Undefined),
                             _ => Value::Undefined,
                         };
                         locals.push(val);
@@ -620,7 +656,7 @@ impl Vm {
                         // unsupported nested patterns declare nothing) — stay aligned.
                         if let Some(ParamPattern::Ident(_)) = elem {
                             let val = match &arg {
-                                Value::Array(a) => a.get(j).cloned().unwrap_or(Value::Undefined),
+                                Value::Array(a) => a.get(j).unwrap_or(Value::Undefined),
                                 _ => Value::Undefined,
                             };
                             locals.push(val);
@@ -687,7 +723,8 @@ impl Vm {
             home_class: None,
         });
 
-        self.execute()
+        let state = self.execute();
+        self.check_escaping(state)
     }
 
     fn execute(&mut self) -> Result<VmState> {
@@ -795,17 +832,17 @@ impl Vm {
         // Unwrap internal promise values: async callbacks return
         // {__promise__: true, status: "resolved", value: X} or {status: "rejected", ...}.
         // Only unwrap objects with the __promise__ marker to avoid mangling user objects.
-        let callback_result = if let Value::Object(ref map) = callback_result {
+        let callback_result = if let Value::Object(map) = callback_result.clone() {
             if !matches!(map.get("__promise__"), Some(Value::Bool(true))) {
                 // Not an internal promise — leave untouched
                 callback_result
             } else {
                 match map.get("status") {
                     Some(Value::String(s)) if s.as_ref() == "resolved" => {
-                        map.get("value").cloned().unwrap_or(Value::Undefined)
+                        map.get("value").unwrap_or(Value::Undefined)
                     }
                     Some(Value::String(s)) if s.as_ref() == "rejected" => {
-                        let reason = map.get("reason").cloned().unwrap_or(Value::Undefined);
+                        let reason = map.get("reason").unwrap_or(Value::Undefined);
                         // Clean up the continuation before returning error
                         self.continuations.pop();
                         return Err(ZapcodeError::RuntimeError(format!(
@@ -856,7 +893,7 @@ impl Vm {
                     Ok(true)
                 } else {
                     // All done — push final array, no clone needed
-                    self.push_new(Value::Array(results))?;
+                    self.push_new(Value::array(results))?;
                     Ok(true)
                 }
             }
@@ -1015,7 +1052,7 @@ impl Vm {
         arr: Vec<Value>,
     ) -> Result<Option<Value>> {
         if arr.is_empty() {
-            return Ok(Some(Value::Array(Vec::new())));
+            return Ok(Some(Value::array(Vec::new())));
         }
 
         // Validate callback type BEFORE pushing continuation
@@ -1104,7 +1141,7 @@ impl Vm {
                 for (i, item) in arr.iter().enumerate() {
                     result.push(self.call_element_callback(&callback, item, i)?);
                 }
-                Ok(Some(Value::Array(result)))
+                Ok(Some(Value::array(result)))
             }
             "filter" | "find" | "findIndex" | "every" | "some" | "reduce" | "sort" | "flatMap" => {
                 // Async callbacks are not supported for these methods
@@ -1122,7 +1159,7 @@ impl Vm {
                                 result.push(item.clone());
                             }
                         }
-                        Ok(Some(Value::Array(result)))
+                        Ok(Some(Value::array(result)))
                     }
                     "find" => {
                         for (i, item) in arr.iter().enumerate() {
@@ -1199,17 +1236,17 @@ impl Vm {
                         } else {
                             result.sort_by_key(|a| a.to_js_string());
                         }
-                        Ok(Some(Value::Array(result)))
+                        Ok(Some(Value::array(result)))
                     }
                     "flatMap" => {
                         let mut result = Vec::new();
                         for (i, item) in arr.iter().enumerate() {
                             match self.call_element_callback(&callback, item, i)? {
-                                Value::Array(inner) => result.extend(inner),
+                                Value::Array(inner) => result.extend(inner.to_vec()),
                                 other => result.push(other),
                             }
                         }
-                        Ok(Some(Value::Array(result)))
+                        Ok(Some(Value::array(result)))
                     }
                     _ => unreachable!(),
                 }
@@ -1244,8 +1281,8 @@ impl Vm {
                 Some(Value::String(s)) => s.to_string(),
                 _ => "pending".to_string(),
             };
-            let value = map.get("value").cloned().unwrap_or(Value::Undefined);
-            let reason = map.get("reason").cloned().unwrap_or(Value::Undefined);
+            let value = map.get("value").unwrap_or(Value::Undefined);
+            let reason = map.get("reason").unwrap_or(Value::Undefined);
             (status, value, reason)
         } else {
             return Ok(None);
@@ -1360,7 +1397,7 @@ impl Vm {
                                 .iter()
                                 .find(|(n, _)| n == name)
                                 .map(|(_, v)| v.clone())
-                                .unwrap_or(Value::Array(Vec::new()));
+                                .unwrap_or_else(|| Value::array(Vec::new()));
                             locals.push(val);
                         }
                         _ => {
@@ -1572,7 +1609,7 @@ impl Vm {
         let mut obj = IndexMap::new();
         obj.insert(Arc::from("value"), value);
         obj.insert(Arc::from("done"), Value::Bool(done));
-        Value::Object(obj)
+        Value::object(obj)
     }
 
     fn dispatch(&mut self, instr: Instruction) -> Result<Option<VmState>> {
@@ -1844,7 +1881,8 @@ impl Vm {
                     match v {
                         // A spread element flattens its source into the array.
                         Value::Spread(inner) => match *inner {
-                            Value::Array(items) => arr.extend(items),
+                            // A copy: the new array shares the elements, not the source.
+                            Value::Array(items) => arr.extend(items.to_vec()),
                             Value::String(s) => arr.extend(
                                 s.chars()
                                     .map(|c| Value::String(Arc::from(c.to_string().as_str()))),
@@ -1859,7 +1897,7 @@ impl Vm {
                         other => arr.push(other),
                     }
                 }
-                self.push_new(Value::Array(arr))?;
+                self.push_new(Value::array(arr))?;
             }
             Instruction::CreateObject(count) => {
                 self.tracker.track_allocation(&self.limits)?;
@@ -1897,12 +1935,12 @@ impl Vm {
                         // key overrides an earlier one (keeping its position).
                         Entry::Spread(src) => match src {
                             Value::Object(map) => {
-                                for (k, v) in map {
+                                for (k, v) in map.to_map() {
                                     obj.insert(k, v);
                                 }
                             }
                             Value::Array(items) => {
-                                for (i, v) in items.into_iter().enumerate() {
+                                for (i, v) in items.to_vec().into_iter().enumerate() {
                                     obj.insert(Arc::from(i.to_string().as_str()), v);
                                 }
                             }
@@ -1919,7 +1957,7 @@ impl Vm {
                         },
                     }
                 }
-                self.push_new(Value::Object(obj))?;
+                self.push_new(Value::object(obj))?;
             }
             Instruction::GetProperty(name) => {
                 let obj = self.pop()?;
@@ -1956,10 +1994,14 @@ impl Vm {
                 let obj_val = self.pop()?;
                 let value = self.pop()?;
                 match obj_val {
-                    Value::Object(mut obj) => {
-                        obj.insert(Arc::from(name.as_str()), value);
-                        // Push modified object back so compile_store can store it
-                        self.push_new(Value::Object(obj))?;
+                    Value::Object(obj) => {
+                        // (subnet patch) In place: only the new value is admitted.
+                        self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+                        let old = obj.insert(Arc::from(name.as_str()), value);
+                        drop(old);
+                        // Push the object back so compile_store can store it
+                        // (the same reference: a no-op for the parent).
+                        self.push(Value::Object(obj))?;
                     }
                     // Functions are objects: own properties (incl. `prototype`)
                     // are stored on the closure and written back to the variable.
@@ -1982,18 +2024,18 @@ impl Vm {
                 let obj_slot = self.stack.len();
                 let inherited_source = self.take_load_source(obj_slot);
                 let result = match (&obj, &index) {
-                    (Value::Array(arr), Value::Int(i)) => {
-                        arr.get(*i as usize).cloned().unwrap_or(Value::Undefined)
+                    (Value::Array(arr), Value::Int(i)) if *i >= 0 => {
+                        arr.get(*i as usize).unwrap_or(Value::Undefined)
                     }
-                    (Value::Array(arr), Value::Float(f)) => {
-                        arr.get(*f as usize).cloned().unwrap_or(Value::Undefined)
+                    (Value::Array(arr), Value::Float(f)) if *f >= 0.0 => {
+                        arr.get(*f as usize).unwrap_or(Value::Undefined)
                     }
                     (Value::Object(map), Value::String(key)) => {
-                        map.get(key.as_ref()).cloned().unwrap_or(Value::Undefined)
+                        map.get(key.as_ref()).unwrap_or(Value::Undefined)
                     }
                     (Value::Object(map), _) => {
                         let key: Arc<str> = Arc::from(index.to_js_string().as_str());
-                        map.get(key.as_ref()).cloned().unwrap_or(Value::Undefined)
+                        map.get(key.as_ref()).unwrap_or(Value::Undefined)
                     }
                     (Value::String(s), Value::Int(i)) => s
                         .chars()
@@ -2023,9 +2065,13 @@ impl Vm {
             }
             Instruction::SetIndex => {
                 let index = self.pop()?;
-                let mut obj = self.pop()?;
+                let obj = self.pop()?;
                 let value = self.pop()?;
-                match &mut obj {
+                // (subnet patch) In place: only the new value is admitted.
+                if matches!(obj, Value::Array(_) | Value::Object(_)) {
+                    self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+                }
+                match &obj {
                     Value::Array(arr) => {
                         let idx = match &index {
                             Value::Int(i) if *i >= 0 => *i as usize,
@@ -2038,27 +2084,32 @@ impl Vm {
                                 return Ok(None);
                             }
                         };
+                        let mut items = arr.borrow_mut();
                         // Cap maximum sparse array growth to prevent memory exhaustion
-                        if idx > arr.len() + 1024 {
+                        if idx > items.len() + 1024 {
                             return Err(ZapcodeError::RuntimeError(format!(
                                 "array index {} too far beyond length {}",
                                 idx,
-                                arr.len()
+                                items.len()
                             )));
                         }
-                        while arr.len() <= idx {
-                            arr.push(Value::Undefined);
+                        while items.len() <= idx {
+                            items.push(Value::Undefined);
                         }
-                        arr[idx] = value;
+                        let old = std::mem::replace(&mut items[idx], value);
+                        drop(items);
+                        drop(old);
                     }
                     Value::Object(map) => {
                         let key: Arc<str> = Arc::from(index.to_js_string().as_str());
-                        map.insert(key, value);
+                        let old = map.insert(key, value);
+                        drop(old);
                     }
                     _ => {}
                 }
-                // Push modified object back so compile_store can store it to the variable
-                self.push_new(obj)?;
+                // Push the object back so compile_store can store it to the
+                // variable (the same reference).
+                self.push(obj)?;
             }
             Instruction::Spread => {
                 // Wrap the top value in a transient marker that CreateArray /
@@ -2095,7 +2146,7 @@ impl Vm {
                             (instance.get("__class__"), class_obj.get("__class_name__"))
                         {
                             inst_class == class_name
-                                || matches!(instance.get("__ancestors__"), Some(Value::Array(a)) if a.contains(class_name))
+                                || matches!(instance.get("__ancestors__"), Some(Value::Array(a)) if a.borrow().contains(&class_name))
                         } else {
                             false
                         }
@@ -2164,8 +2215,8 @@ impl Vm {
                                         ));
                                     }
                                     ParamPattern::Rest(name) => {
-                                        let rest: Vec<Value> = args[i..].to_vec();
-                                        captured.push((name.clone(), Value::Array(rest)));
+                                        let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
+                                        captured.push((name.clone(), Value::array(rest)));
                                     }
                                     _ => {}
                                 }
@@ -2201,21 +2252,24 @@ impl Vm {
                         let stdout_before = self.stdout.len();
                         let result = match object_name.as_ref() {
                             "__array__" if builtins::is_mutating_array_method(&method_name) => {
-                                // Owned in-place mutation, then write the result
-                                // back to the receiver variable (arrays are
-                                // value-typed on the stack).
-                                if let Some(Value::Array(mut arr)) = receiver {
+                                // (subnet patch) In place: the array is a
+                                // reference, so every alias sees the change.
+                                if let Some(Value::Array(arr)) = receiver {
                                     // Only the arguments are new: the array
                                     // itself was admitted when it was built, so
                                     // checking the whole thing on every `push`
                                     // would make building an array quadratic.
                                     self.admit_inserted(&args, &method_name, arr.len())?;
-                                    let ret =
-                                        builtins::call_array_mutator(&mut arr, &method_name, &args);
-                                    if let Some(source) = self.last_receiver_source.take() {
-                                        self.write_back(&source, Value::Array(arr))?;
-                                    }
-                                    ret
+                                    self.last_receiver_source = None;
+                                    let ret = {
+                                        let mut items = arr.borrow_mut();
+                                        builtins::call_array_mutator(&mut items, &method_name, &args)
+                                    };
+                                    // `reverse` and `fill` return the array itself.
+                                    ret.map(|r| match r {
+                                        builtins::MutatorResult::Value(v) => v,
+                                        builtins::MutatorResult::This => Value::Array(arr.clone()),
+                                    })
                                 } else {
                                     None
                                 }
@@ -2227,10 +2281,17 @@ impl Vm {
                                         "map" | "filter" | "forEach" | "find" | "findIndex"
                                         | "every" | "some" | "reduce" | "sort" | "flatMap" => {
                                             match self.execute_array_callback_method(
-                                                arr.clone(),
+                                                arr.to_vec(),
                                                 &method_name,
                                                 args,
                                             )? {
+                                                // (subnet patch) `sort` sorts the
+                                                // array itself and returns it.
+                                                Some(Value::Array(sorted)) if method_name.as_ref() == "sort" => {
+                                                    let old = arr.replace(sorted.take());
+                                                    drop(old);
+                                                    Some(Value::Array(arr.clone()))
+                                                }
                                                 Some(val) => Some(val),
                                                 None => {
                                                     // Continuation started — the main execute()
@@ -2241,7 +2302,7 @@ impl Vm {
                                             }
                                         }
                                         _ => builtins::call_builtin(
-                                            &Value::Array(arr.clone()),
+                                            &Value::array(arr.to_vec()),
                                             &method_name,
                                             &args,
                                             &mut self.stdout,
@@ -2457,20 +2518,22 @@ impl Vm {
                 let val = self.pop()?;
                 match val {
                     Value::Array(arr) => {
-                        // Push an iterator object: [array, index]
-                        let iter_obj = Value::Array(vec![Value::Array(arr), Value::Int(0)]);
-                        self.push_new(iter_obj)?;
+                        // Push an iterator object: [array, index]. It holds
+                        // the array by reference and deepens nothing the
+                        // guest can reach, so it is not re-measured.
+                        let iter_obj = Value::array(vec![Value::Array(arr), Value::Int(0)]);
+                        self.push(iter_obj)?;
                     }
                     Value::String(s) => {
                         let chars: Vec<Value> = s
                             .chars()
                             .map(|c| Value::String(Arc::from(c.to_string().as_str())))
                             .collect();
-                        let iter_obj = Value::Array(vec![Value::Array(chars), Value::Int(0)]);
+                        let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
                         self.push_new(iter_obj)?;
                     }
                     Value::Generator(gen_obj) => {
-                        let iter_obj = Value::Array(vec![
+                        let iter_obj = Value::array(vec![
                             Value::String(Arc::from("__gen__")),
                             Value::Int(gen_obj.id as i64),
                             Value::Bool(false),
@@ -2487,8 +2550,12 @@ impl Vm {
             }
             Instruction::IteratorNext => {
                 let iter = self.pop()?;
+                let iter_items = match &iter {
+                    Value::Array(a) => Some(a.to_vec()),
+                    _ => None,
+                };
                 // Check for generator iterator (3-element sentinel)
-                if let Value::Array(ref items) = iter {
+                if let Some(ref items) = iter_items {
                     if items.len() == 3 {
                         if let Value::String(ref s) = items[0] {
                             if s.as_ref() == "__gen__" {
@@ -2506,7 +2573,7 @@ impl Vm {
                                 {
                                     g
                                 } else {
-                                    self.push(Value::Array(vec![
+                                    self.push(Value::array(vec![
                                         Value::String(Arc::from("__gen__")),
                                         Value::Int(gen_id as i64),
                                         Value::Bool(true),
@@ -2519,9 +2586,8 @@ impl Vm {
                                     let done = obj
                                         .get("done")
                                         .is_some_and(|v| matches!(v, Value::Bool(true)));
-                                    let value =
-                                        obj.get("value").cloned().unwrap_or(Value::Undefined);
-                                    self.push(Value::Array(vec![
+                                    let value = obj.get("value").unwrap_or(Value::Undefined);
+                                    self.push(Value::array(vec![
                                         Value::String(Arc::from("__gen__")),
                                         Value::Int(gen_id as i64),
                                         Value::Bool(done),
@@ -2536,8 +2602,8 @@ impl Vm {
                         }
                     }
                 }
-                match iter {
-                    Value::Array(ref items) if items.len() == 2 => {
+                match iter_items {
+                    Some(ref items) if items.len() == 2 => {
                         let arr = match &items[0] {
                             Value::Array(a) => a,
                             _ => return Err(ZapcodeError::RuntimeError("invalid iterator".into())),
@@ -2546,20 +2612,20 @@ impl Vm {
                             Value::Int(i) => *i as usize,
                             _ => return Err(ZapcodeError::RuntimeError("invalid iterator".into())),
                         };
-                        if idx < arr.len() {
-                            let value = arr[idx].clone();
-                            // Update iterator
-                            let new_iter =
-                                Value::Array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
-                            // Push updated iterator back, then the value
-                            self.push_new(new_iter)?;
-                            self.push(value)?;
-                        } else {
-                            // Done — increment index past the end so IteratorDone sees idx > len
-                            let new_iter =
-                                Value::Array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
-                            self.push_new(new_iter)?;
-                            self.push(Value::Undefined)?;
+                        // (subnet patch) The array is live, as in JavaScript;
+                        // the iterator is internal and not re-measured.
+                        let new_iter = Value::array(vec![items[0].clone(), Value::Int((idx + 1) as i64)]);
+                        match arr.get(idx) {
+                            Some(value) => {
+                                // Push updated iterator back, then the value
+                                self.push(new_iter)?;
+                                self.push(value)?;
+                            }
+                            None => {
+                                // Done — increment index past the end so IteratorDone sees idx > len
+                                self.push(new_iter)?;
+                                self.push(Value::Undefined)?;
+                            }
                         }
                     }
                     _ => {
@@ -2569,9 +2635,12 @@ impl Vm {
             }
             Instruction::IteratorDone => {
                 let value = self.pop()?;
-                let iter = self.peek()?;
+                let iter_items = match self.peek()? {
+                    Value::Array(a) => Some(a.to_vec()),
+                    _ => None,
+                };
                 // Check for generator iterator first
-                if let Value::Array(items) = iter {
+                if let Some(items) = &iter_items {
                     if items.len() == 3 {
                         if let Value::String(ref s) = items[0] {
                             if s.as_ref() == "__gen__" {
@@ -2585,9 +2654,8 @@ impl Vm {
                         }
                     }
                 }
-                let iter = self.peek()?;
-                match iter {
-                    Value::Array(items) if items.len() == 2 => {
+                match &iter_items {
+                    Some(items) if items.len() == 2 => {
                         let arr = match &items[0] {
                             Value::Array(a) => a,
                             _ => {
@@ -2715,7 +2783,7 @@ impl Vm {
                 match arr {
                     Value::Array(items) => {
                         for i in 0..count {
-                            self.push(items.get(i).cloned().unwrap_or(Value::Undefined))?;
+                            self.push(items.get(i).unwrap_or(Value::Undefined))?;
                         }
                     }
                     _ => {
@@ -2747,14 +2815,14 @@ impl Vm {
                 let val = self.pop()?;
                 if builtins::is_promise(&val) {
                     if let Value::Object(map) = &val {
-                        let status = map.get("status").cloned().unwrap_or(Value::Undefined);
+                        let status = map.get("status").unwrap_or(Value::Undefined);
                         match status {
                             Value::String(s) if s.as_ref() == "resolved" => {
-                                let inner = map.get("value").cloned().unwrap_or(Value::Undefined);
+                                let inner = map.get("value").unwrap_or(Value::Undefined);
                                 self.push(inner)?;
                             }
                             Value::String(s) if s.as_ref() == "rejected" => {
-                                let reason = map.get("reason").cloned().unwrap_or(Value::Undefined);
+                                let reason = map.get("reason").unwrap_or(Value::Undefined);
                                 return Err(ZapcodeError::RuntimeError(format!(
                                     "Unhandled promise rejection: {}",
                                     reason.to_js_string()
@@ -2814,9 +2882,9 @@ impl Vm {
 
                 // If super class, copy its prototype methods to ours (inheritance)
                 if let Some(Value::Object(ref sc)) = super_class {
-                    if let Some(Value::Object(super_proto)) = sc.get("__prototype__").cloned() {
+                    if let Some(Value::Object(super_proto)) = sc.get("__prototype__") {
                         // Super prototype methods go first, then our own (which override)
-                        let mut merged = super_proto;
+                        let mut merged = super_proto.to_map();
                         for (k, v) in prototype {
                             merged.insert(k, v);
                         }
@@ -2831,7 +2899,7 @@ impl Vm {
                     Value::String(Arc::from(name.as_str())),
                 );
                 class_obj.insert(Arc::from("__constructor__"), constructor);
-                class_obj.insert(Arc::from("__prototype__"), Value::Object(prototype));
+                class_obj.insert(Arc::from("__prototype__"), Value::object(prototype));
 
                 // Store super class reference for super() calls
                 if let Some(sc) = super_class {
@@ -2843,7 +2911,7 @@ impl Vm {
                     class_obj.insert(k, v);
                 }
 
-                self.push_new(Value::Object(class_obj))?;
+                self.push_new(Value::object(class_obj))?;
             }
 
             Instruction::Construct(arg_count) => {
@@ -2862,7 +2930,7 @@ impl Vm {
 
                         // Copy prototype methods onto the instance
                         if let Some(Value::Object(proto)) = class_obj.get("__prototype__") {
-                            for (k, v) in proto {
+                            for (k, v) in proto.borrow().iter() {
                                 instance.insert(k.clone(), v.clone());
                             }
                         }
@@ -2876,21 +2944,25 @@ impl Vm {
                         let mut ancestors = Vec::new();
                         let mut up = class_obj.get("__super__");
                         while let Some(Value::Object(sc)) = up {
+                            // Bounded: `__super__` is a plain property.
+                            if ancestors.len() > MAX_VALUE_DEPTH {
+                                break;
+                            }
                             if let Some(n) = sc.get("__class_name__") {
-                                ancestors.push(n.clone());
+                                ancestors.push(n);
                             }
                             up = sc.get("__super__");
                         }
                         if !ancestors.is_empty() {
-                            instance.insert(Arc::from("__ancestors__"), Value::Array(ancestors));
+                            instance.insert(Arc::from("__ancestors__"), Value::array(ancestors));
                         }
 
-                        let instance_val = Value::Object(instance);
+                        let instance_val = Value::object(instance);
 
                         // Call the constructor with `this` bound to the instance.
                         // (subnet patch) A class without one runs its nearest
                         // ancestor's, as an implicit constructor would.
-                        let (ctor, owner) = own_or_inherited_constructor(&class_obj);
+                        let (ctor, owner) = own_or_inherited_constructor(class_obj);
                         if let Some(ctor) = ctor {
                             if let Value::Function(closure) = ctor {
                                 // Clear receiver source — constructors should not
@@ -2918,7 +2990,7 @@ impl Vm {
                         // mutated `this`.
                         let mut instance = IndexMap::new();
                         if let Some(Value::Object(proto)) = closure.properties.get("prototype") {
-                            for (k, v) in proto {
+                            for (k, v) in proto.borrow().iter() {
                                 instance.insert(k.clone(), v.clone());
                             }
                         }
@@ -2929,7 +3001,7 @@ impl Vm {
                             );
                         }
                         self.last_receiver_source = None;
-                        self.push_call_frame(closure, &args, Some(Value::Object(instance)))?;
+                        self.push_call_frame(closure, &args, Some(Value::object(instance)))?;
                         self.last_receiver = None;
                     }
                     _ => {
@@ -2980,7 +3052,7 @@ impl Vm {
                 // running (not any class found among the globals), and the
                 // constructor it has or inherits.
                 let parent = self.frames.iter().rev().find_map(|f| f.home_class.as_deref()).and_then(|c| match c {
-                    Value::Object(c) => c.get("__super__").cloned(),
+                    Value::Object(c) => c.get("__super__"),
                     _ => None,
                 });
                 let (super_ctor, owner) = match &parent {
@@ -3019,7 +3091,7 @@ impl Vm {
                 // Check if property exists as a real value on the object
                 if let Some(val) = map.get(name) {
                     if !matches!(val, Value::Undefined) {
-                        return Ok(val.clone());
+                        return Ok(val);
                     }
                 }
                 // Check if this is a promise instance — expose .then/.catch/.finally
@@ -3049,7 +3121,7 @@ impl Vm {
                 }),
                 _ => {
                     if let Ok(idx) = name.parse::<usize>() {
-                        Ok(arr.get(idx).cloned().unwrap_or(Value::Undefined))
+                        Ok(arr.get(idx).unwrap_or(Value::Undefined))
                     } else {
                         Ok(Value::Undefined)
                     }
@@ -3077,7 +3149,7 @@ impl Vm {
                 match name {
                     // `prototype` auto-exists as an object; a subsequent write
                     // (`F.prototype.m = …`) is persisted back via SetProperty.
-                    "prototype" => Ok(Value::Object(IndexMap::new())),
+                    "prototype" => Ok(Value::object(IndexMap::new())),
                     "name" => {
                         let n = self.program.functions[closure.func_id.0]
                             .name
@@ -3234,13 +3306,19 @@ impl ZapcodeRun {
 
         // Execute
         let execute_span = SpanBuilder::new("execute");
+        // (subnet patch) Containers the host cannot reach afterwards are
+        // emptied when the run stops, so cycles among them are freed.
+        let collector = Collector::start();
         let mut vm = Vm::new(compiled, self.limits.clone(), ext_set);
 
+        let host_inputs: Vec<Value> = input_values.iter().map(|(_, v)| v.clone()).collect();
         for (name, value) in input_values {
             vm.globals.insert(name, value);
         }
 
-        let state = match vm.run() {
+        let state = vm.run();
+        let state = finish_segment(collector, state, &host_inputs);
+        let state = match state {
             Ok(s) => {
                 let status = match &s {
                     VmState::Complete(_) => TraceStatus::Ok,
@@ -3306,6 +3384,26 @@ impl ZapcodeRun {
     }
 }
 
+/// (subnet patch) The end of a run (to a result, an error or a suspension):
+/// empty the containers it made that the host cannot reach.
+pub(crate) fn finish_segment<'a>(
+    collector: Collector,
+    state: Result<VmState>,
+    host_roots: impl IntoIterator<Item = &'a Value>,
+) -> Result<VmState> {
+    {
+        let mut roots: Vec<&Value> = host_roots.into_iter().collect();
+        match &state {
+            Ok(VmState::Complete(v)) => roots.push(v),
+            Ok(VmState::Suspended { args, .. }) => roots.extend(args.iter()),
+            Err(ZapcodeError::Thrown(v)) => roots.push(v),
+            Err(_) => {}
+        }
+        collector.finish(roots);
+    }
+    state
+}
+
 /// Result of running a Zapcode program.
 pub struct RunResult {
     pub state: VmState,
@@ -3345,15 +3443,17 @@ pub fn eval_ts_with_output(source: &str) -> Result<(Value, String)> {
 
 /// (subnet patch) A class's constructor, or its nearest ancestor's, and the
 /// class it belongs to.
-fn own_or_inherited_constructor(class_obj: &IndexMap<Arc<str>, Value>) -> (Option<Value>, Option<Value>) {
+fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option<Value>) {
     let mut cur = class_obj.clone();
-    loop {
+    // Bounded: a class's parent chain could be made circular by assignment.
+    for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
         if let Some(c @ Value::Function(_)) = cur.get("__constructor__") {
-            return (Some(c.clone()), Some(Value::Object(cur)));
+            return (Some(c), Some(Value::Object(cur)));
         }
         match cur.get("__super__") {
-            Some(Value::Object(p)) => cur = p.clone(),
+            Some(Value::Object(p)) => cur = p,
             _ => return (None, None),
         }
     }
+    (None, None)
 }
