@@ -791,11 +791,11 @@ fn a_method_called_in_a_constructor_keeps_the_instance() {
              class K {{ constructor() {{ this.v = re.test('a', 'a'); this.w = 2; }} m() {{ return 7; }} }} \
              const k = new K(); JSON.stringify([Object.keys(k), k.m(), k.v, k.w, k instanceof K, Object.keys(re)])"
         );
-        assert_eq!(text_ext(&code), r#"[["m","v","w"],7,"a",2,true,["k","test"]]"#, "{test}");
+        assert_eq!(text_ext(&code), r#"[["v","w"],7,"a",2,true,["k","test"]]"#, "{test}");
     }
     // Without a suspension too.
     let v = eval_ts("const re = { test: (p) => p }; class K { constructor() { this.v = re.test('a'); } m() { return 7; } } const k = new K(); JSON.stringify([Object.keys(k), k.m(), k.v])").unwrap();
-    assert_eq!(format!("{v:?}"), r#"String("[[\"m\",\"v\"],7,\"a\"]")"#);
+    assert_eq!(format!("{v:?}"), r#"String("[[\"v\"],7,\"a\"]")"#);
 }
 
 #[test]
@@ -803,7 +803,7 @@ fn a_function_constructor_keeps_the_instance() {
     let code = "const re = { test: (p) => ext(p) }; \
         function F(n) { this.n = n; this.v = re.test(n); } F.prototype.m = function () { return this.n + this.v; }; \
         const f = new F(4); JSON.stringify([Object.keys(f), f.m(), f.n, f.v])";
-    assert_eq!(text_ext(code), r#"[["m","n","v"],44,4,40]"#);
+    assert_eq!(text_ext(code), r#"[["n","v"],44,4,40]"#);
 }
 
 #[test]
@@ -811,7 +811,7 @@ fn a_suspension_directly_in_a_constructor() {
     let code = "class K { constructor() { this.a = ext(1); this.b = ext(2); } sum() { return this.a + this.b; } } \
         const k = new K(); JSON.stringify([k.sum(), k.a, k.b, Object.keys(k)])";
     let (v, calls) = run_ext(code);
-    assert_eq!((format!("{v:?}"), calls), (r#"String("[30,10,20,[\"sum\",\"a\",\"b\"]]")"#.to_string(), 2));
+    assert_eq!((format!("{v:?}"), calls), (r#"String("[30,10,20,[\"a\",\"b\"]]")"#.to_string(), 2));
 }
 
 #[test]
@@ -821,7 +821,7 @@ fn a_suspension_in_a_super_chain() {
         class B extends A { constructor(n) { super(n); this.b = o.get(n + 1); } mb() { return 'b' + this.b; } } \
         class C extends B { constructor() { super(1); this.c = ext(3); } } \
         const c = new C(); JSON.stringify([c.ma(), c.mb(), c.c, c instanceof A, c instanceof C, Object.keys(c).sort()])";
-    assert_eq!(text_ext(code), r#"["a10","b20",30,true,true,["a","b","c","ma","mb"]]"#);
+    assert_eq!(text_ext(code), r#"["a10","b20",30,true,true,["a","b","c"]]"#);
 }
 
 #[test]
@@ -830,7 +830,7 @@ fn a_suspension_in_a_method_called_on_this_from_a_constructor() {
         class K { constructor() { this.n = 0; this.init(2); this.after = this.n; } \
           init(x) { this.n = re.test(x) + this.helper(); } helper() { return ext(1); } m() { return this.n; } } \
         const k = new K(); JSON.stringify([k.m(), k.after, Object.keys(k)])";
-    assert_eq!(text_ext(code), r#"[30,30,["m","helper","init","n","after"]]"#);
+    assert_eq!(text_ext(code), r#"[30,30,["n","after"]]"#);
 }
 
 #[test]
@@ -905,4 +905,103 @@ fn a_block_function_survives_a_suspension() {
     let (v, calls) = run_ext(code);
     assert_eq!(format!("{v:?}"), r#"String("[1001,1010,1002,1020,30,\"undefined\",\"undefined\"]")"#);
     assert_eq!(calls, 7);
+}
+
+// ── 0014: lexical this for arrows, methods on prototypes ─────────────────
+
+#[test]
+fn an_arrow_keeps_the_this_of_where_it_was_made() {
+    // Taken off its instance and called bare.
+    assert_eq!(int("class C { constructor() { this.n = 1; this.f = () => this.n; } } const g = new C().f; g()"), 1);
+    // Made in a method, run by `.map`, stored and called later, nested.
+    assert_eq!(ints(&eval_ts("class C { constructor() { this.k = 10; } m(xs) { return xs.map((x) => x + this.k); } } new C().m([1, 2])").unwrap()), [11, 12]);
+    assert_eq!(
+        ints(&eval_ts("class C { constructor() { this.k = 3; } make() { return () => this.k; } } const f = new C().make(); const o = { k: 99, f }; [f(), o.f(), (() => () => f())()()]").unwrap()),
+        [3, 3, 3]
+    );
+    // It writes to that `this` too.
+    assert_eq!(int("class K { constructor() { this.c = 0; this.inc = () => { this.c++; }; } } const k = new K(); const inc = k.inc; inc(); inc(); k.c"), 2);
+    // Called as a method, an arrow does not get the object as `this`.
+    assert_eq!(int("const o = { f: () => 1 }; o.f()"), 1);
+    assert_eq!(text("const o = { n: 1, f: () => typeof this }; o.f()"), "undefined");
+    // At the top level its `this` is undefined.
+    assert_eq!(text("const f = () => this; typeof f()"), "undefined");
+    // A plain function called bare no longer gets its caller's `this`.
+    assert_eq!(text("class C { m() { function inner() { return typeof this; } return inner(); } } new C().m()"), "undefined");
+    assert_eq!(text("const o = { f() { return [1].map(function () { return typeof this; })[0]; } }; o.f()"), "undefined");
+    // An arrow is not a constructor.
+    assert!(eval_ts("const A = () => 1; new A()").unwrap_err().to_string().contains("not a constructor"));
+}
+
+#[test]
+fn an_arrow_keeps_its_this_across_a_suspension() {
+    let code = "class C { constructor(n) { this.n = n; } make() { return (x) => ext(x) + this.n; } } \
+        const f = new C(2).make(); const a = f(1); const o = { n: 100, f }; const b = o.f(3); \
+        const later = []; for (const x of [1, 2]) later.push(f(x)); \
+        const after = [1, 2].map((x) => this === undefined ? x : 0); JSON.stringify([a, b, later, after])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(format!("{v:?}"), r#"String("[12,32,[12,22],[1,2]]")"#);
+    assert_eq!(calls, 4);
+}
+
+#[test]
+fn instances_own_their_fields_and_inherit_their_methods() {
+    let v = text(
+        "class A { constructor() { this.b = 1; this.a = 2; } m() { return this.a; } static s() { return 's'; } } \
+         class B extends A { constructor() { super(); this.c = 3; } n() { return this.m() + this.c; } } \
+         const x = new B(); \
+         JSON.stringify([Object.keys(x), Object.entries(x), Object.values(x), JSON.stringify(x), Object.keys({ ...x }), \
+           Object.keys(Object.assign({}, x)), x.n(), typeof x['m'], 'm' in x, 'zz' in x, typeof x.m, B.s(), Object.keys(A)])",
+    );
+    assert_eq!(v, r#"[["b","a","c"],[["b",1],["a",2],["c",3]],[1,2,3],"{\"b\":1,\"a\":2,\"c\":3}",["b","a","c"],["b","a","c"],5,"function",true,false,"function","s",["s"]]"#);
+    // A spread copy is a plain object: no methods, no class.
+    assert_eq!(text("class A { m() { return 1; } } const c = { ...new A() }; JSON.stringify([typeof c.m, c instanceof A])"), "[\"undefined\",false]");
+    // Destructuring finds an inherited method.
+    assert_eq!(text("class A { m() { return 1; } } class B extends A {} const { m } = new B(); typeof m"), "function");
+}
+
+#[test]
+fn an_own_property_wins_over_the_prototype_and_the_prototype_is_shared() {
+    let v = text(
+        "class A { who() { return 'A' + this.x; } } class B extends A { who() { return 'B' + this.x; } } \
+         const b = new B(); b.x = 1; const c = new B(); c.x = 2; b.who = () => 'own'; \
+         A.prototype.later = function () { return this.x * 10; }; \
+         JSON.stringify([b.who(), c.who(), b.later(), c.later(), Object.keys(b), Object.keys(A)])",
+    );
+    assert_eq!(v, r#"["own","B2",10,20,["x","who"],[]]"#);
+    // A method that changes `this` changes the instance, through any alias.
+    assert_eq!(int("class K { constructor() { this.n = 0; } inc() { this.n++; return this; } } const k = new K(); const j = k; j.inc().inc(); k.n"), 2);
+}
+
+#[test]
+fn instanceof_follows_the_prototype_chain() {
+    let v = eval_ts(
+        "class A {} class B extends A {} class X {} const b = new B(); \
+         function F(n) { this.n = n; } F.prototype.get = function () { return this.n; }; \
+         function G() { this.x = 1; } const f = new F(3); const g = new G(); \
+         [b instanceof B, b instanceof A, b instanceof X, new A() instanceof B, \
+          f instanceof F, f instanceof G, g instanceof G, g instanceof F, f.get() === 3, \
+          JSON.stringify([Object.keys(f), Object.keys(g)]) === '[[\"n\"],[\"x\"]]', ({}) instanceof A, 5 instanceof F]",
+    )
+    .unwrap();
+    assert_eq!(format!("{v:?}"), format!("{:?}", eval_ts("[true, true, false, false, true, false, true, false, true, true, false, false]").unwrap()));
+}
+
+#[test]
+fn a_prototype_cycle_does_not_hang() {
+    let v = eval_ts("const a = {}; const b = { __proto__: a }; a.__proto__ = b; class C {} [a.x, 'x' in a, a instanceof C, a['y']]").unwrap();
+    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined])");
+}
+
+#[test]
+fn instances_and_their_prototypes_survive_a_suspension() {
+    let code = "class A { constructor(n) { this.n = n; } get2() { return ext(this.n); } } \
+        class B extends A { both() { return this.get2() + 1; } } \
+        const b = new B(2); const r = b.both(); \
+        A.prototype.late = function () { return 'late' + this.n; }; \
+        const b2 = new B(3); const r2 = b2.both(); \
+        JSON.stringify([r, r2, b.late(), b2.late(), Object.keys(b), b instanceof A, b2 instanceof B, new A(1) instanceof B])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(format!("{v:?}"), r#"String("[21,31,\"late2\",\"late3\",[\"n\"],true,true,false]")"#);
+    assert_eq!(calls, 2);
 }

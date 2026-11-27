@@ -273,8 +273,21 @@ fn call_json_method(
 /// (subnet patch) Keys the VM keeps on objects for itself: never listed,
 /// never serialised.
 pub(crate) fn is_internal_key(k: &str) -> bool {
-    matches!(k, "__class__" | "__ancestors__" | BUILTIN_KEY)
+    matches!(
+        k,
+        BUILTIN_KEY | PROTO_KEY | FN_KEY | "__class_name__" | "__constructor__" | "__prototype__" | "__super__"
+    )
 }
+
+/// (subnet patch) Where an object's prototype is kept: an instance's is its
+/// class's (or constructor function's) `prototype`, a class's prototype's is
+/// its parent's, a class's is its parent class. A property an object lacks
+/// is looked up along that chain.
+pub(crate) const PROTO_KEY: &str = "__proto__";
+
+/// (subnet patch) On an instance of a function that has no `prototype`
+/// object: the function's id, for `instanceof`.
+pub(crate) const FN_KEY: &str = "__fn__";
 
 /// A JSON string literal, escaped as JSON requires (control characters too).
 fn json_quote(s: &str) -> String {
@@ -1177,7 +1190,9 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             for src in args.iter().skip(1) {
                 if let Value::Object(map) = src {
                     for (k, v) in map.to_map() {
-                        target.insert(k, v);
+                        if !is_internal_key(&k) {
+                            target.insert(k, v);
+                        }
                     }
                 }
             }

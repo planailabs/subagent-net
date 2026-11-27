@@ -30,6 +30,10 @@ pub struct CompiledFunction {
     /// captures comes from, by the index `LoadUpvalue`/`StoreUpvalue` use.
     #[serde(default)]
     pub captures: Vec<Capture>,
+    /// (subnet patch) An arrow function: its `this` is the one where it was
+    /// made, kept in a cell after its captures, not its caller's receiver.
+    #[serde(default)]
+    pub is_arrow: bool,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -452,6 +456,7 @@ impl Compiler {
             is_async: false,
             is_generator: false,
             captures: vec![],
+            is_arrow: false,
         }));
         self.predeclare(&program.body);
         self.hoist_functions(&program.body)?;
@@ -503,6 +508,7 @@ impl Compiler {
             is_async: func.is_async,
             is_generator: func.is_generator,
             captures: func_compiler.captures,
+            is_arrow: func.is_arrow,
         })
     }
 

@@ -156,7 +156,9 @@ Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `Symbol`, `W
 - `re.split(pattern, text, flags?)` → the parts
 
 (`flags`: `i` for case-insensitive, `m`, `s`.) `Promise.all` works, but runs tool calls one after the \
-other: use `tools.parallel` for calls at once.";
+other: use `tools.parallel` for calls at once. Tool calls in a callback need an `async` one \
+(`xs.map(async (x) => await tools.a.b(x))` with `Promise.all`, or `forEach(async …)`); in a plain callback \
+they're an error, as their promises would be in JavaScript.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
