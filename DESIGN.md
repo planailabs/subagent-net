@@ -496,7 +496,7 @@ Scripts run on [zapcode](https://github.com/TheUncharted/zapcode): a TypeScript 
   | `agent.spawn(type, prompt)`, `agent.send(to, content)`, `agent.wait(ids)` | the built-ins `spawn_agent`, `send_message` and `wait_for` |
   | `mailbox.take(name, max)`, `mailbox.peek(name, max)`, `blob.get(ref)` | the mailbox built-ins (for mailboxes the mixture lists) and `blob_get` |
   | `client.<tool>(args)` | a client tool. The run waits for `answer`. |
-  | `now()`, `random()`, `sleep("10m")` | the time and a random number, both logged, and a durable timer. `Math.random` is hidden: zapcode's always returns 0.5. |
+  | `now()`, `random()`, `sleep("10m")` | the time (unix ms) and a random number, both logged, and a durable timer. `Math.random` is `random()`. There's no `Date`. |
   | `re.test(pattern, text, flags?)`, `re.match`, `re.replace` | regular expressions, run by the node. They're pure, so they aren't logged and a replay runs them again. |
   | `console.log(…)` | added to the result's `console` |
 

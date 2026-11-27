@@ -142,9 +142,10 @@ template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`d
 String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
 `isNaN`, `isFinite`, `Error` (and `TypeError`), `console.log`.
 
-Not there: `var`, `import`/`require`, `eval`, `Date`, `Math.random` (use `now()`, `random()`), timers \
-(use `sleep`), `Symbol`, `WeakMap`, `Promise.race`, decorators, and **regular expressions**: a regex \
-literal is an error. Use
+Not there: `var`, `import`/`require`, `eval`, `Date` (use `now()`, unix ms; `Math.random()` is \
+`random()`, logged), timers (use `sleep`), `Set`, `Map`, `Symbol`, `WeakMap`, `Object.fromEntries`, \
+`Promise.race`, decorators, spread in a call's arguments (`f(...xs)`: use `f.apply` or a loop), nested \
+object patterns (`{ a: { b } }`), and **regular expressions**: a regex literal is an error. Use
 
 - `re.test(pattern, text, flags?)` → boolean
 - `re.match(pattern, text, flags?)` → the first match's groups (`[whole, …groups]`) or `null`
@@ -348,8 +349,9 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     }
     let clients: Vec<String> = tools.iter().filter(|t| client.contains(&t.name)).map(|t| format!("{}: (args) => __c({}, args)", prop(&t.name), serde_json::to_string(&t.name).unwrap())).collect();
     js += &format!("const client = {{ {} }};\n", clients.join(", "));
-    js += "function now() { return __c(\"__now\", {}); }\n\
-           function random() { return __c(\"__random\", {}); }\n\
+    js += "function now() { return Number(__c(\"__now\", {})); }\n\
+           function random() { return Number(__c(\"__random\", {})); }\n\
+           Math.random = () => random();\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\
            const re = {\n\

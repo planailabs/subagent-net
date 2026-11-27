@@ -126,7 +126,7 @@ fn built_ins_and_clients_and_the_clock_are_calls_too() {
     let names: Vec<&str> = journal.iter().map(|s| s.calls[0].name.as_str()).collect();
     assert_eq!(names, ["spawn_agent", "wait_for", "ask", "__now", "__sleep"]);
     assert_eq!(journal[4].calls[0].input, json!({"d": "10m"}));
-    assert_eq!(done_value(&step), &json!(["agent-1", 1, "yes", "1700000000000"]));
+    assert_eq!(done_value(&step), &json!(["agent-1", 1, "yes", 1700000000000i64]));
 }
 
 #[test]
@@ -188,4 +188,14 @@ fn a_script_agent_turn_calls_main_with_its_message() {
     });
     assert_eq!(journal.len(), 1);
     assert_eq!(done_value(&step), &json!({"from": "user:root", "why": "because"}));
+}
+
+#[test]
+fn math_random_is_the_logged_random() {
+    let (step, journal) = run_all(&prog("return [Math.random(), Math.floor(2.7), Math.max(1, 3)];"), |name, _| {
+        assert_eq!(name, "__random");
+        ("0.25".into(), false)
+    });
+    assert_eq!(journal.len(), 1);
+    assert_eq!(done_value(&step), &json!([0.25, 2, 3]));
 }
