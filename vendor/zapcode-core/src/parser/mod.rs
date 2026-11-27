@@ -753,17 +753,7 @@ impl<'a> AstLowerer<'a> {
                 let mut fields = Vec::new();
                 for prop in &obj.properties {
                     let key = property_key_to_string(&prop.key);
-                    let alias = match &prop.value {
-                        ast::BindingPattern::BindingIdentifier(id) => {
-                            let name = id.name.to_string();
-                            if name != key {
-                                Some(name)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
+                    let alias = binding_alias(&prop.value, &key);
                     let default = match &prop.value {
                         ast::BindingPattern::AssignmentPattern(assign) => {
                             Some(self.lower_expr(&assign.right)?)
@@ -786,6 +776,15 @@ impl<'a> AstLowerer<'a> {
                         None => elements.push(None),
                     }
                 }
+                // (subnet patch) `[a, ...rest]`.
+                if let Some(rest) = &arr.rest {
+                    match &rest.argument {
+                        ast::BindingPattern::BindingIdentifier(id) => {
+                            elements.push(Some(AssignTarget::Rest(id.name.to_string())))
+                        }
+                        _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
+                    }
+                }
                 Ok(AssignTarget::ArrayDestructure(elements))
             }
             ast::BindingPattern::AssignmentPattern(assign) => {
@@ -806,22 +805,13 @@ impl<'a> AstLowerer<'a> {
                 let mut fields = Vec::new();
                 for prop in &obj.properties {
                     let key = property_key_to_string(&prop.key);
-                    let alias = match &prop.value {
-                        ast::BindingPattern::BindingIdentifier(id) => {
-                            let name = id.name.to_string();
-                            if name != key {
-                                Some(name)
-                            } else {
-                                None
-                            }
-                        }
+                    let alias = binding_alias(&prop.value, &key);
+                    // (subnet patch) `{ b = 9 }`: its default.
+                    let default = match &prop.value {
+                        ast::BindingPattern::AssignmentPattern(assign) => Some(self.lower_expr(&assign.right)?),
                         _ => None,
                     };
-                    fields.push(DestructureField {
-                        key,
-                        alias,
-                        default: None,
-                    });
+                    fields.push(DestructureField { key, alias, default });
                 }
                 Ok(ParamPattern::ObjectDestructure(fields))
             }
@@ -831,6 +821,13 @@ impl<'a> AstLowerer<'a> {
                     match elem {
                         Some(p) => elems.push(Some(self.lower_binding_pattern_to_param(p)?)),
                         None => elems.push(None),
+                    }
+                }
+                // (subnet patch) `[a, ...rest]`.
+                if let Some(rest) = &arr.rest {
+                    match &rest.argument {
+                        ast::BindingPattern::BindingIdentifier(id) => elems.push(Some(ParamPattern::Rest(id.name.to_string()))),
+                        _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
                     }
                 }
                 Ok(ParamPattern::ArrayDestructure(elems))
@@ -989,7 +986,11 @@ impl<'a> AstLowerer<'a> {
     ) -> Result<Vec<ParamPattern>> {
         let mut result = Vec::new();
         for param in &params.items {
-            let pat = self.lower_binding_pattern_to_param(&param.pattern)?;
+            let mut pat = self.lower_binding_pattern_to_param(&param.pattern)?;
+            // (subnet patch) `(a = 1)`: oxc keeps a parameter's default apart.
+            if let Some(init) = &param.initializer {
+                pat = ParamPattern::DefaultValue { pattern: Box::new(pat), default: self.lower_expr(init)? };
+            }
             result.push(pat);
         }
         if let Some(rest) = &params.rest {
@@ -1679,4 +1680,19 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
         ast::AssignmentOperator::LogicalAnd => AssignOp::AndAssign,
         ast::AssignmentOperator::LogicalOr => AssignOp::OrAssign,
     }
+}
+
+/// (subnet patch) The name a destructured property binds, when it isn't the
+/// key: `{ k: v }` and `{ k: v = 1 }` bind `v`.
+fn binding_alias(value: &ast::BindingPattern<'_>, key: &str) -> Option<String> {
+    let id = match value {
+        ast::BindingPattern::BindingIdentifier(id) => id,
+        ast::BindingPattern::AssignmentPattern(assign) => match &assign.left {
+            ast::BindingPattern::BindingIdentifier(id) => id,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let name = id.name.to_string();
+    (name != key).then_some(name)
 }

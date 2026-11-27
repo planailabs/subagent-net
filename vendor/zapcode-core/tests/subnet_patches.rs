@@ -419,3 +419,165 @@ fn cycles_left_behind_are_freed_and_host_values_kept() {
     }
     cfg.take(); // break the host's cycle
 }
+
+// ── 0009: closures capture variables; scripts' bindings shadow built-ins ──
+
+#[test]
+fn a_closure_assigns_the_variable_it_captured() {
+    assert_eq!(int("let n = 0; const inc = () => { n += 1; }; inc(); inc(); n"), 2);
+    assert_eq!(int("let x = 1; const f = () => x; x = 5; f()"), 5);
+}
+
+#[test]
+fn counters_keep_their_own_count() {
+    assert_eq!(int("function counter() { let c = 0; return () => ++c; } const f = counter(); f(); f()"), 2);
+    let v = eval_ts("function counter() { let c = 0; return () => ++c; } const a = counter(); const b = counter(); a(); a(); b(); [a(), b()]").unwrap();
+    assert_eq!(ints(&v), [3, 2]);
+}
+
+#[test]
+fn closures_in_a_loop_each_see_their_iteration() {
+    let v = eval_ts("const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [0, 1, 2]);
+    let v = eval_ts("const fs = []; for (const x of [4, 5, 6]) { fs.push(() => x); } fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [4, 5, 6]);
+    let v = eval_ts("const fs = []; let i = 0; while (i < 3) { const j = i * 2; fs.push(() => j); i++; } fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [0, 2, 4]);
+    // A `var`, and a `let` outside the loop, is one variable for all.
+    let v = eval_ts("const fs = []; let k = 0; for (; k < 3; k++) fs.push(() => k); fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [3, 3, 3]);
+}
+
+#[test]
+fn nested_closures_share_through_every_level() {
+    let v = eval_ts("function outer() { let n = 1; function mid() { return () => { n *= 10; return n; }; } const f = mid(); f(); return [n, f()]; } outer()").unwrap();
+    assert_eq!(ints(&v), [10, 100]);
+}
+
+#[test]
+fn globals_are_read_live_not_copied() {
+    assert_eq!(int("function setG() { g = 3; } const read = () => g; setG(); read()"), 3);
+    let runner = ZapcodeRun::new("const f = () => limit * 2; f()".into(), vec!["limit".into()], vec![], ResourceLimits::default()).unwrap();
+    match runner.run(vec![("limit".into(), Value::Int(21))]).unwrap().state {
+        VmState::Complete(v) => assert_eq!(v, Value::Int(42)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn functions_are_hoisted_and_call_each_other() {
+    assert_eq!(int("const r = twice(4); function twice(x) { return add(x, x); } function add(a, b) { return a + b; } r"), 8);
+    assert_eq!(int("function even(n) { return n === 0 ? 1 : odd(n - 1); } function odd(n) { return n === 0 ? 0 : even(n - 1); } even(10)"), 1);
+    assert_eq!(int("function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); } fact(5)"), 120);
+}
+
+#[test]
+fn a_closure_shares_its_variable_across_a_suspension() {
+    // Made before the suspension, called after it: still the same `n`.
+    let (v, calls) = run_ext("let n = 0; const inc = () => { n += 1; return n; }; inc(); const a = ext(1); inc(); [n, a, inc()]");
+    assert_eq!((ints(&v), calls), (vec![2, 10, 3], 1));
+    // ... and with the frame of the function that declared it.
+    let (v, _) = run_ext("function mk() { let c = 0; const f = () => ++c; f(); ext(1); f(); return [f(), c]; } mk()");
+    assert_eq!(ints(&v), [3, 3]);
+    // Two closures of one variable stay one variable.
+    let (v, _) = run_ext("function pair() { let x = 0; return [() => ++x, () => x]; } const [inc, get] = pair(); inc(); ext(2); inc(); [get(), ext(3)]");
+    assert_eq!(ints(&v), [2, 30]);
+}
+
+#[test]
+fn a_closure_in_the_variable_it_captures_is_fine() {
+    assert_eq!(int("const o = {}; o.f = () => o; let g = () => g; (o.f() === o && typeof g()().length === 'number') ? 1 : 0"), 1);
+    let (v, _) = run_ext("const o = { n: 1 }; o.f = () => o.n; let g = (n) => n > 0 ? g(n - 1) + 1 : 0; ext(1); o.n = 7; [o.f(), g(3)]");
+    assert_eq!(ints(&v), [7, 3]);
+}
+
+#[test]
+fn captured_values_count_towards_the_memory_limit() {
+    let limits = ResourceLimits { memory_limit_bytes: 2 * 1024 * 1024, ..ResourceLimits::default() };
+    let e = run_small("const keep = []; for (let i = 0; i < 20; i++) { const big = 'x'.repeat(500000) + i; keep.push(() => big); } keep.length", limits).unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_)), "{e}");
+}
+
+#[test]
+fn a_prelude_of_many_objects_of_arrows_is_cheap() {
+    // Each object's arrows call the one before's: made once, they capture
+    // only what they use.
+    let mut code = String::from("const m0 = { f: (a) => a + 1, g: (a) => a * 2 };\n");
+    for i in 1..40 {
+        code += &format!("const m{i} = {{ f: (a) => m{}.f(a) + 1, g: (a) => m{}.g(a), h: () => m{i}.f(0) }};\n", i - 1, i - 1);
+    }
+    code += "[m39.f(0), m39.g(3), m39.h()]";
+    let limits = ResourceLimits { time_limit_ms: 200, ..ResourceLimits::default() };
+    let started = std::time::Instant::now();
+    let v = run_small(&code, limits).unwrap();
+    assert_eq!(ints(&v), [40, 6, 40]);
+    assert!(started.elapsed() < std::time::Duration::from_millis(100), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_scripts_own_globals_shadow_the_built_ins_inside_functions() {
+    let code = r#"
+        const out = [];
+        const console = { log: (x) => out.push("log " + x) };
+        const JSON = { stringify: (x) => "J" };
+        const Math = { max: (a, b) => -1 };
+        const Object = { keys: (o) => ["k"] };
+        const Array = { isArray: (x) => "no" };
+        const Promise = { all: (xs) => "P" };
+        function f() { console.log(1); return [JSON.stringify({}), Math.max(1, 2), Object.keys({})[0], Array.isArray([]), Promise.all([])]; }
+        const g = () => { console.log(2); return f(); };
+        const r = g();
+        console.log(3);
+        out.concat(r).join(",")
+    "#;
+    assert_eq!(text(code), "log 2,log 1,log 3,J,-1,k,no,P");
+    // The built-ins still work where nothing shadows them.
+    assert_eq!(text("function f() { return JSON.stringify({ a: Math.max(1, 2) }); } f()"), r#"{"a":2}"#);
+    // ... and a property no built-in has is undefined, not a method.
+    assert_eq!(text("const o = {}; Math.floor(1.5); typeof o.nope"), "undefined");
+}
+
+#[test]
+fn a_scripts_own_error_class_is_usable() {
+    let code = r#"
+        class Error { constructor(message) { this.name = "Error"; this.message = message; } }
+        class ToolError extends Error { constructor(message) { super(message); this.name = "ToolError"; } }
+        function fail() { throw new ToolError("boom"); }
+        const check = () => { try { fail(); } catch (e) { return [e instanceof Error, e instanceof ToolError, e.message].join(","); } };
+        check() + "," + (new Error("x")).message
+    "#;
+    assert_eq!(text(code), "true,true,boom,x");
+}
+
+#[test]
+fn a_long_loop_does_not_hit_the_allocation_cap() {
+    assert_eq!(int("let s = 0; for (let i = 0; i < 200000; i++) s += i; s"), 19999900000);
+    assert_eq!(int("let n = 0; const xs = [1, 2, 3]; for (let i = 0; i < 100000; i++) { n += xs[i % 3]; } n"), 199999);
+}
+
+#[test]
+fn for_of_destructures() {
+    assert_eq!(text("const o = { a: 1, b: 2 }; let s = ''; for (const [k, v] of Object.entries(o)) { s += k + v; } s"), "a1b2");
+    assert_eq!(text("let s = ''; for (const { a, b } of [{ a: 1, b: 2 }, { a: 3, b: 4 }]) { s += a + '-' + b + ';'; } s"), "1-2;3-4;");
+    assert_eq!(text("let s = ''; for (let [i, x] of ['p', 'q'].entries()) { s += i + x; } s"), "0p1q");
+    assert_eq!(text("let s = ''; for (const { a, b = 9 } of [{ a: 1 }]) { s += a + ',' + b; } s"), "1,9");
+    assert_eq!(text("let s = ''; for (const [a, [b, c]] of [[1, [2, 3]]]) { s += [a, b, c].join(''); } s"), "123");
+    assert_eq!(int("let n = 0; for (const [h, ...t] of [[1, 2, 3]]) { n = h * 100 + t.length; } n"), 102);
+    // Each iteration's binding is its own.
+    let v = eval_ts("const fs = []; for (const [k, v] of Object.entries({ a: 1, b: 2 })) fs.push(() => v); fs.map(f => f())").unwrap();
+    assert_eq!(ints(&v), [1, 2]);
+    // Declarations and parameters take defaults and nest.
+    assert_eq!(int("function f(a = 1, { b, c = 3 } = {}, [d] = [4]) { return a + (b || 0) + c + d; } f() * 100 + f(10, { b: 20 }, [30])"), 863);
+    assert_eq!(text("const { a = 5, b } = { b: 2 }; const [x, [y]] = [1, [2]]; '' + a + b + x + y"), "5212");
+    assert_eq!(ints(&eval_ts("[[1, 2].keys(), [3].values()].flat()").unwrap()), [0, 1, 3]);
+}
+
+#[test]
+fn null_and_undefined_elements_are_empty_strings() {
+    assert_eq!(text("String([null, undefined, 1])"), ",,1");
+    assert_eq!(text("[null].join()"), "");
+    assert_eq!(text("[1, null, 2].join('-')"), "1--2");
+    assert_eq!(text("`${[undefined, 'a']}`"), ",a");
+    // A template of one expression is a string too.
+    assert_eq!(text("const n = 12; `${n}`"), "12");
+}

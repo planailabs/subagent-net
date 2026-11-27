@@ -409,11 +409,11 @@ fn guard_false_positives_stay_runnable() {
     // A ternary whose alternate is a float literal: `?.5` is not chaining.
     assert_eq!(run_on_small_stack("1 ? .5 : 2").unwrap(), Value::Float(0.5));
     // Nested templates and brackets inside strings inside interpolations.
-    // (A template with a lone interpolation evaluates to the value itself —
-    // pre-existing engine semantics; what matters here is that nesting parses.)
+    // (A template is a string, as in JavaScript, also with one lone
+    // interpolation; what matters here is that nesting parses.)
     assert_eq!(
         run_on_small_stack("let a=1; `${`${`${a}`}`}`").unwrap(),
-        Value::Int(1)
+        Value::String("1".into())
     );
     assert_eq!(
         run_on_small_stack("let s = `${'(((('}`; s.length").unwrap(),

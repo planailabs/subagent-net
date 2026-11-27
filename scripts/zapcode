@@ -22,7 +22,10 @@ work=$root/target/zapcode-src
 # Upstream at $REV with the patches applied as commits, in $1.
 patched() {
 	rm -rf "$1"
-	git clone -q "$UPSTREAM" "$1"
+	# No background gc: it would still be writing while a temporary clone is removed.
+	git -c gc.auto=0 -c maintenance.auto=false clone -q "$UPSTREAM" "$1"
+	git -C "$1" config gc.auto 0
+	git -C "$1" config maintenance.auto false
 	git -C "$1" checkout -q -b subnet "$REV"
 	git -C "$1" -c user.name=subnet -c user.email=subnet@localhost am -q --whitespace=nowarn "$patches"/*.patch
 }

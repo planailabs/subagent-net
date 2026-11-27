@@ -9,15 +9,21 @@ use crate::value::Value;
 
 /// Register built-in global objects and functions.
 pub fn register_globals(globals: &mut HashMap<String, Value>) {
-    // Register known globals as empty objects — method calls are intercepted by the VM
-    globals.insert("console".to_string(), Value::object(IndexMap::new()));
-    globals.insert("JSON".to_string(), Value::object(IndexMap::new()));
-    globals.insert("Object".to_string(), Value::object(IndexMap::new()));
-    globals.insert("Array".to_string(), Value::object(IndexMap::new()));
-    globals.insert("Promise".to_string(), Value::object(IndexMap::new()));
+    // Register known globals as objects whose methods the VM intercepts.
+    // (subnet patch) Each carries its name under `BUILTIN_KEY`: that, not
+    // the name it was loaded by, is what makes `x.m` a built-in method, so
+    // a script's own `console` (or a `Math` passed around) is what it is.
+    let builtin = |name: &str| {
+        let mut m = IndexMap::new();
+        m.insert(Arc::from(BUILTIN_KEY), Value::String(Arc::from(name)));
+        m
+    };
+    for name in ["console", "JSON", "Object", "Array", "Promise"] {
+        globals.insert(name.to_string(), Value::object(builtin(name)));
+    }
 
     // Math gets its constants as real properties
-    let mut math = IndexMap::new();
+    let mut math = builtin("Math");
     math.insert(Arc::from("PI"), Value::Float(std::f64::consts::PI));
     math.insert(Arc::from("E"), Value::Float(std::f64::consts::E));
     math.insert(Arc::from("LN2"), Value::Float(std::f64::consts::LN_2));
@@ -30,6 +36,20 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         Value::Float(1.0 / std::f64::consts::SQRT_2),
     );
     globals.insert("Math".to_string(), Value::object(math));
+}
+
+/// (subnet patch) The key a built-in global object keeps its name under.
+pub(crate) const BUILTIN_KEY: &str = "__builtin__";
+
+/// (subnet patch) The name of the built-in global `v` is, if it is one.
+pub(crate) fn builtin_name(v: &Value) -> Option<Arc<str>> {
+    match v {
+        Value::Object(o) => match o.get(BUILTIN_KEY) {
+            Some(Value::String(n)) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Execute a built-in method call. Returns Some(value) if handled, None if not a builtin.
@@ -253,7 +273,7 @@ fn call_json_method(
 /// (subnet patch) Keys the VM keeps on objects for itself: never listed,
 /// never serialised.
 pub(crate) fn is_internal_key(k: &str) -> bool {
-    matches!(k, "__class__" | "__ancestors__")
+    matches!(k, "__class__" | "__ancestors__" | BUILTIN_KEY)
 }
 
 /// A JSON string literal, escaped as JSON requires (control characters too).
@@ -752,13 +772,30 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             let search = args.first().unwrap_or(&Value::Undefined);
             Value::Bool(arr.iter().any(|v| v.strict_eq(search)))
         }
+        // (subnet patch) As arrays rather than iterators: what `for … of`
+        // and spreading take.
+        "entries" => Value::array(
+            arr.iter()
+                .enumerate()
+                .map(|(i, v)| Value::array(vec![Value::Int(i as i64), v.clone()]))
+                .collect(),
+        ),
+        "keys" => Value::array((0..arr.len()).map(|i| Value::Int(i as i64)).collect()),
+        "values" => Value::array(arr.to_vec()),
         "join" => {
             let sep = if args.is_empty() {
                 ",".to_string()
             } else {
                 arg_str(args, 0)
             };
-            let joined: Vec<String> = arr.iter().map(|v| v.to_js_string()).collect();
+            // (subnet patch) null and undefined elements join as "".
+            let joined: Vec<String> = arr
+                .iter()
+                .map(|v| match v {
+                    Value::Null | Value::Undefined => String::new(),
+                    v => v.to_js_string(),
+                })
+                .collect();
             // The join itself is one big native allocation: cap it first.
             let total: usize = joined
                 .iter()

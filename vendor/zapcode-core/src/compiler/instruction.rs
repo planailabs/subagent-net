@@ -14,6 +14,15 @@ pub enum Instruction {
     LoadGlobal(String),
     StoreGlobal(String),
     DeclareLocal(String),
+    /// (subnet patch) Read the closure's captured variable `n` (an index
+    /// into its function's `captures`).
+    LoadUpvalue(usize),
+    /// (subnet patch) Assign the closure's captured variable `n`.
+    StoreUpvalue(usize),
+    /// (subnet patch) A new binding for a local, holding its current value:
+    /// closures made before keep the old one. Each loop iteration's
+    /// `let`/`const` are new bindings in JavaScript.
+    FreshLocal(usize),
 
     // Arithmetic
     Add,

@@ -56,11 +56,16 @@ pub enum Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FunctionId(pub usize);
 
-/// A closure captures the enclosing scope's variables.
+/// A closure captures the enclosing scopes' variables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Closure {
     pub func_id: FunctionId,
-    pub captured: Vec<(String, Value)>,
+    /// (subnet patch) The variables it uses from the functions around it,
+    /// in the order its function's `captures` lists them: each a cell shared
+    /// with the frame that declared the variable (and with every other
+    /// closure of it), so an assignment on either side is seen by both.
+    /// Globals are not captured: a closure reads them live.
+    pub captured: Vec<CellRef>,
     /// Own properties assigned to the function object (e.g. `F.prototype`,
     /// `f.meta = …`). Value-typed (unlike arrays and objects); written back on
     /// mutation.
@@ -75,8 +80,10 @@ pub struct GeneratorObject {
     pub id: u64,
     /// The function this generator was created from.
     pub func_id: FunctionId,
-    /// Captured closure variables.
-    pub captured: Vec<(String, Value)>,
+    /// (subnet patch) The generator function's captured variables.
+    pub captured: Vec<CellRef>,
+    /// (subnet patch) The arguments it was called with, bound on the first `next()`.
+    pub args: Vec<Value>,
     /// Suspended execution state. None = not yet started.
     pub suspended: Option<SuspendedFrame>,
     /// Whether the generator has completed.
@@ -88,6 +95,8 @@ pub struct GeneratorObject {
 pub struct SuspendedFrame {
     pub ip: usize,
     pub locals: Vec<Value>,
+    /// (subnet patch) The frame's locals that closures captured.
+    pub cells: Vec<Option<CellRef>>,
     pub stack: Vec<Value>,
 }
 
@@ -127,7 +136,7 @@ impl Contents for Vec<Value> {
     fn unwrap(container: &Container) -> Option<Shared<Self>> {
         match container {
             Container::Array(a) => Some(a.clone()),
-            Container::Object(_) => None,
+            _ => None,
         }
     }
     fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
@@ -145,11 +154,39 @@ impl Contents for ObjectMap {
     fn unwrap(container: &Container) -> Option<Shared<Self>> {
         match container {
             Container::Object(o) => Some(o.clone()),
-            Container::Array(_) => None,
+            _ => None,
         }
     }
     fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
         WeakContainer::Object(weak)
+    }
+}
+
+/// (subnet patch) What a cell holds: one variable's value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CellData(pub Value);
+
+impl Default for CellData {
+    fn default() -> Self {
+        CellData(Value::Undefined)
+    }
+}
+
+impl Contents for CellData {
+    fn drain_values(&mut self, out: &mut Vec<Value>) {
+        out.push(std::mem::replace(&mut self.0, Value::Undefined));
+    }
+    fn wrap(shared: Shared<Self>) -> Container {
+        Container::Cell(shared)
+    }
+    fn unwrap(container: &Container) -> Option<Shared<Self>> {
+        match container {
+            Container::Cell(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
+        WeakContainer::Cell(weak)
     }
 }
 
@@ -193,13 +230,15 @@ fn drop_values(mut pending: Vec<Value>) {
             }
             Value::Spread(inner) => pending.push(*inner),
             Value::Function(c) => {
-                pending.extend(c.captured.into_iter().map(|(_, v)| v));
+                c.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
                 pending.extend(c.properties.into_iter().map(|(_, v)| v));
             }
             Value::Generator(g) => {
-                pending.extend(g.captured.into_iter().map(|(_, v)| v));
+                g.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
+                pending.extend(g.args);
                 if let Some(frame) = g.suspended {
                     pending.extend(frame.locals);
+                    frame.cells.into_iter().flatten().for_each(|cell| unwrap_cell(cell, &mut pending));
                     pending.extend(frame.stack);
                 }
             }
@@ -208,13 +247,26 @@ fn drop_values(mut pending: Vec<Value>) {
     }
 }
 
-/// A reference to a shared array or object.
+/// The last reference to a cell: its value joins `pending` (see `drop_values`).
+fn unwrap_cell(cell: CellRef, pending: &mut Vec<Value>) {
+    if let Ok(mut slot) = Arc::try_unwrap(cell.0) {
+        slot.data
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain_values(pending);
+    }
+}
+
+/// A reference to a shared array, object or cell.
 pub struct Shared<T: Contents>(Arc<Slot<T>>);
 
 /// A reference to an array.
 pub type ArrayRef = Shared<Vec<Value>>;
 /// A reference to an object.
 pub type ObjectRef = Shared<ObjectMap>;
+/// (subnet patch) A captured variable: a reference to its value, shared by
+/// the frame that declared it and the closures that use it.
+pub type CellRef = Shared<CellData>;
 
 impl<T: Contents> Clone for Shared<T> {
     fn clone(&self) -> Self {
@@ -324,6 +376,19 @@ impl ObjectRef {
     }
 }
 
+impl CellRef {
+    pub fn cell(v: Value) -> Self {
+        Shared::new(CellData(v))
+    }
+    pub fn get(&self) -> Value {
+        self.borrow().0.clone()
+    }
+    pub fn set(&self, v: Value) {
+        let old = std::mem::replace(&mut self.borrow_mut().0, v);
+        drop(old);
+    }
+}
+
 impl From<Vec<Value>> for ArrayRef {
     fn from(v: Vec<Value>) -> Self {
         Shared::new(v)
@@ -353,6 +418,7 @@ impl From<ObjectMap> for ObjectRef {
 pub enum Container {
     Array(ArrayRef),
     Object(ObjectRef),
+    Cell(CellRef),
 }
 
 impl Container {
@@ -360,6 +426,7 @@ impl Container {
         match self {
             Container::Array(a) => a.addr(),
             Container::Object(o) => o.addr(),
+            Container::Cell(c) => c.addr(),
         }
     }
     fn clear(&self) {
@@ -368,6 +435,7 @@ impl Container {
         match self {
             Container::Array(a) => drop(a.take()),
             Container::Object(o) => drop(o.take()),
+            Container::Cell(c) => drop(c.take()),
         }
     }
 }
@@ -419,6 +487,12 @@ impl fmt::Debug for ArrayRef {
 impl fmt::Debug for ObjectRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug_container(self.addr(), f, |f| f.debug_map().entries(self.borrow().iter()).finish())
+    }
+}
+
+impl fmt::Debug for CellRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_container(self.addr(), f, |f| f.debug_tuple("Cell").field(&self.borrow().0).finish())
     }
 }
 
@@ -528,7 +602,7 @@ impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
 
 #[derive(Serialize, Deserialize)]
 struct GraphBytes {
-    /// 0 = array, 1 = object, per container id.
+    /// 0 = array, 1 = object, 2 = cell, per container id.
     kinds: Vec<u8>,
     /// Each container's contents, by id.
     entries: Vec<Vec<u8>>,
@@ -559,6 +633,10 @@ pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8
                 kinds.push(1);
                 postcard::to_allocvec(&*o.borrow())
             }
+            Container::Cell(c) => {
+                kinds.push(2);
+                postcard::to_allocvec(&*c.borrow())
+            }
         }
         .map_err(|e| e.to_string())?;
         entries.push(bytes);
@@ -578,6 +656,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
         table.push(match k {
             0 => Container::Array(Shared::default()),
             1 => Container::Object(Shared::default()),
+            2 => Container::Cell(Shared::default()),
             _ => return Err(format!("unknown container kind {k}")),
         });
     }
@@ -593,6 +672,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
                     Container::Object(o) => {
                         let m: ObjectMap = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
                         o.replace(m);
+                    }
+                    Container::Cell(c) => {
+                        let v: CellData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                        c.replace(v);
                     }
                 }
             }
@@ -620,6 +703,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
 pub enum WeakContainer {
     Array(Weak<Slot<Vec<Value>>>),
     Object(Weak<Slot<ObjectMap>>),
+    Cell(Weak<Slot<CellData>>),
 }
 
 impl WeakContainer {
@@ -627,12 +711,14 @@ impl WeakContainer {
         match self {
             WeakContainer::Array(w) => w.upgrade().map(|s| Container::Array(Shared(s))),
             WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
+            WeakContainer::Cell(w) => w.upgrade().map(|s| Container::Cell(Shared(s))),
         }
     }
     fn alive(&self) -> bool {
         match self {
             WeakContainer::Array(w) => w.strong_count() > 0,
             WeakContainer::Object(w) => w.strong_count() > 0,
+            WeakContainer::Cell(w) => w.strong_count() > 0,
         }
     }
 }
@@ -720,22 +806,44 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
                     stack.extend(o.borrow().values().cloned());
                 }
             }
-            _ => inline_children(&v, &mut |c| stack.push(c.clone())),
+            _ => {
+                inline_children(&v, &mut |c| stack.push(c.clone()));
+                for cell in cells_of(&v) {
+                    if seen.insert(cell.addr()) {
+                        stack.push(cell.get());
+                    }
+                }
+            }
         }
     }
     seen
 }
 
-/// The values held directly by a non-container composite.
+/// (subnet patch) The cells a closure or generator holds.
+fn cells_of(v: &Value) -> Vec<CellRef> {
+    match v {
+        Value::Function(c) => c.captured.clone(),
+        Value::Generator(g) => {
+            let mut cells = g.captured.clone();
+            if let Some(frame) = &g.suspended {
+                cells.extend(frame.cells.iter().flatten().cloned());
+            }
+            cells
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The values held directly by a non-container composite (not through its
+/// cells: see `cells_of`).
 fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
     match v {
         Value::Spread(inner) => f(inner),
         Value::Function(c) => {
-            c.captured.iter().for_each(|(_, v)| f(v));
             c.properties.values().for_each(|v| f(v));
         }
         Value::Generator(g) => {
-            g.captured.iter().for_each(|(_, v)| f(v));
+            g.args.iter().for_each(|v| f(v));
             if let Some(frame) = &g.suspended {
                 frame.locals.iter().for_each(|v| f(v));
                 frame.stack.iter().for_each(|v| f(v));
@@ -766,7 +874,15 @@ pub(crate) enum WalkError {
 enum Node {
     Array(ArrayRef),
     Object(ObjectRef),
-    Inline(Vec<Value>),
+    /// (subnet patch) A captured variable, walked only by `measure(.., cells: true)`.
+    Cell(CellRef),
+    Inline(Vec<Item>),
+}
+
+/// What a walk steps into: a value, or (subnet patch) a cell it holds.
+enum Item {
+    V(Value),
+    C(CellRef),
 }
 
 struct Frame {
@@ -779,11 +895,15 @@ struct Frame {
 }
 
 impl Frame {
-    fn child(&self, i: usize) -> Option<Value> {
+    fn child(&self, i: usize) -> Option<Item> {
         match &self.node {
-            Node::Array(a) => a.borrow().get(i).cloned(),
-            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| v.clone()),
-            Node::Inline(v) => v.get(i).cloned(),
+            Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
+            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| Item::V(v.clone())),
+            Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
+            Node::Inline(v) => v.get(i).map(|item| match item {
+                Item::V(v) => Item::V(v.clone()),
+                Item::C(c) => Item::C(c.clone()),
+            }),
         }
     }
 }
@@ -797,19 +917,34 @@ struct Walker<'f> {
     stack: Vec<Frame>,
     max_depth: usize,
     reject_cycles: bool,
+    /// (subnet patch) Whether to walk into closures' captured variables.
+    cells: bool,
     should_continue: &'f dyn Fn() -> bool,
 }
 
 impl Walker<'_> {
-    /// Enter `v` at `level`: `Some((height, expanded))` if it is done at once,
-    /// `None` if a frame was pushed for it.
-    fn enter(&mut self, v: &Value, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
+    /// Enter `item` at `level`: `Some((height, expanded))` if it is done at
+    /// once, `None` if a frame was pushed for it.
+    fn enter(&mut self, item: &Item, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
         self.nodes += 1;
         if self.nodes.is_multiple_of(65_536) && !(self.should_continue)() {
             return Err(WalkError::Aborted);
         }
         let vsize = std::mem::size_of::<Value>();
         self.size = self.size.saturating_add(vsize);
+        let v = match item {
+            Item::V(v) => v,
+            Item::C(c) => {
+                let addr = c.addr();
+                if let Some(m) = self.memo.get(&addr) {
+                    return Ok(Some(*m));
+                }
+                if self.active.contains(&addr) {
+                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
+                }
+                return self.push_frame(Node::Cell(c.clone()), Some(addr), level);
+            }
+        };
         let (node, addr) = match v {
             Value::String(s) => {
                 if first_sight(&mut self.seen_strings, s) {
@@ -861,24 +996,18 @@ impl Walker<'_> {
                 (Node::Object(o.clone()), Some(addr))
             }
             Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
-                match v {
-                    Value::Function(c) => {
-                        for (name, _) in &c.captured {
-                            self.size = self.size.saturating_add(name.len());
-                        }
-                        for k in c.properties.keys() {
-                            self.size = self.size.saturating_add(k.len());
-                        }
+                if let Value::Function(c) = v {
+                    for k in c.properties.keys() {
+                        self.size = self.size.saturating_add(k.len());
                     }
-                    Value::Generator(g) => {
-                        for (name, _) in &g.captured {
-                            self.size = self.size.saturating_add(name.len());
-                        }
-                    }
-                    _ => {}
                 }
+                let cells = cells_of(v);
+                self.size = self.size.saturating_add(cells.len().saturating_mul(std::mem::size_of::<CellRef>()));
                 let mut children = Vec::new();
-                inline_children(v, &mut |c| children.push(c.clone()));
+                inline_children(v, &mut |c| children.push(Item::V(c.clone())));
+                if self.cells {
+                    children.extend(cells.into_iter().map(Item::C));
+                }
                 if children.is_empty() {
                     return Ok(Some((0, 1)));
                 }
@@ -886,6 +1015,10 @@ impl Walker<'_> {
             }
             _ => return Ok(Some((0, 1))),
         };
+        self.push_frame(node, addr, level)
+    }
+
+    fn push_frame(&mut self, node: Node, addr: Option<usize>, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
         if level >= self.max_depth {
             return Err(WalkError::TooDeep);
         }
@@ -921,10 +1054,17 @@ impl Walker<'_> {
 /// nothing, unless `reject_cycles`, when it fails the walk. A container
 /// reached again is not walked again, so a DAG costs its size, not its
 /// expansion; `expanded` is computed from the memo.
+///
+/// (subnet patch) `cells`: whether closures' captured variables are part of
+/// the walk. Only the live-memory audit wants them: a closure does not nest
+/// what it captured (nothing walks a value through a closure but these walks
+/// and serialisation, which is bounded), and walking them would make making
+/// a closure cost the size of everything it can reach.
 pub(crate) fn measure<'a>(
     roots: impl IntoIterator<Item = &'a Value>,
     max_depth: usize,
     reject_cycles: bool,
+    cells: bool,
     should_continue: &dyn Fn() -> bool,
 ) -> std::result::Result<Measure, WalkError> {
     let mut w = Walker {
@@ -936,12 +1076,13 @@ pub(crate) fn measure<'a>(
         stack: Vec::new(),
         max_depth,
         reject_cycles,
+        cells,
         should_continue,
     };
     let mut expanded_total: usize = 0;
 
     for root in roots {
-        if let Some((h, e)) = w.enter(root, 0)? {
+        if let Some((h, e)) = w.enter(&Item::V(root.clone()), 0)? {
             if h > max_depth {
                 return Err(WalkError::TooDeep);
             }
@@ -1078,7 +1219,10 @@ impl Value {
                     if i > 0 {
                         out.push(',');
                     }
-                    v.write_js(out, active);
+                    // (subnet patch) `String([null, undefined])` is `","`.
+                    if !matches!(v, Value::Null | Value::Undefined) {
+                        v.write_js(out, active);
+                    }
                     if out.len() > MAX_STRING_BYTES {
                         break;
                     }
@@ -1104,7 +1248,7 @@ impl Value {
     /// (subnet patch) Iterative, and each container is walked once however
     /// often it is shared. A cycle does not count as depth.
     pub fn depth_checked_size(&self, max: usize) -> Option<usize> {
-        measure(std::iter::once(self), max, false, &|| true).ok().map(|m| m.size)
+        measure(std::iter::once(self), max, false, false, &|| true).ok().map(|m| m.size)
     }
 
     /// Strict equality (===): identity for arrays and objects.
@@ -1154,7 +1298,7 @@ pub fn retained_size<'a, I>(roots: I, should_continue: &dyn Fn() -> bool) -> Opt
 where
     I: IntoIterator<Item = &'a Value>,
 {
-    measure(roots, usize::MAX, false, should_continue).ok().map(|m| m.size)
+    measure(roots, usize::MAX, false, true, should_continue).ok().map(|m| m.size)
 }
 
 /// True the first time this exact `Arc<str>` buffer is seen. The set is only

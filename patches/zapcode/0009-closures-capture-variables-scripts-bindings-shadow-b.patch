@@ -1,0 +1,2404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Fri, 27 Nov 2026 08:06:56 +0100
+Subject: [PATCH 9/9] closures capture variables; scripts' bindings shadow
+ built-ins
+
+A closure copied every local of every active frame and every global into
+itself, and calling it put those copies back as globals. So each closure
+carried copies of all closures made before it (a prelude of objects of
+arrows ran out of memory), a closure never saw a variable assigned after
+it was made, its own assignments went to a global, and closures made in a
+loop all saw one variable.
+
+Functions are now compiled where they are made, inside the compiler of the
+function around them, and a name that isn't local resolves to that
+function's variable: the closure captures it as a cell, shared with the
+frame that declared it and with every other closure of it. Only what a
+function uses is captured; globals are read live. Each loop iteration's
+let/const (and for-of bindings) are new bindings, so closures made in a
+loop see their own iteration. Cells are containers like arrays and
+objects: snapshots write each once, by id, so a closure made before a
+suspension still shares its variable after the resume; dropping, cycle
+collection and the memory audit cover them. Declared names are hoisted,
+function declarations are made first, and nothing is stored as a global.
+
+Built-in globals are known by a mark on the object, not by the name last
+loaded, so a script's own `console`, `JSON`, `Math`, `Error`, ... is what
+that name means everywhere (and `o.nope` after `Math.x` is undefined, not a
+built-in method). A script's own binding also shadows an external function
+or a global builtin function of the same name.
+
+max_allocations counts what is made (strings, arrays, objects, closures,
+cells), not every push, so an ordinary loop of 200k iterations runs.
+
+Also: for-of destructures (`for (const [k, v] of Object.entries(o))`,
+`for (const { a, b } of rows)`), patterns nest and take defaults, `...rest`
+in array patterns, parameter defaults apply (oxc keeps them apart), arrays
+have entries/keys/values, null and undefined elements join and stringify
+as "", and a template of one expression is a string.
+---
+ .../zapcode-core/src/compiler/instruction.rs  |   9 +
+ crates/zapcode-core/src/compiler/mod.rs       | 575 +++++++++++++-----
+ crates/zapcode-core/src/parser/ir.rs          |   2 +
+ crates/zapcode-core/src/parser/mod.rs         |  68 ++-
+ crates/zapcode-core/src/sandbox.rs            |   7 +-
+ crates/zapcode-core/src/snapshot.rs           |   3 +-
+ crates/zapcode-core/src/value.rs              | 226 +++++--
+ crates/zapcode-core/src/vm/builtins.rs        |  55 +-
+ crates/zapcode-core/src/vm/mod.rs             | 373 ++++++------
+ crates/zapcode-core/tests/error_handling.rs   |   4 +-
+ crates/zapcode-core/tests/hardening.rs        |   6 +-
+ crates/zapcode-core/tests/subnet_patches.rs   | 162 +++++
+ 12 files changed, 1083 insertions(+), 407 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index fffb96c..14f5d08 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -14,6 +14,15 @@ pub enum Instruction {
+     LoadGlobal(String),
+     StoreGlobal(String),
+     DeclareLocal(String),
++    /// (subnet patch) Read the closure's captured variable `n` (an index
++    /// into its function's `captures`).
++    LoadUpvalue(usize),
++    /// (subnet patch) Assign the closure's captured variable `n`.
++    StoreUpvalue(usize),
++    /// (subnet patch) A new binding for a local, holding its current value:
++    /// closures made before keep the old one. Each loop iteration's
++    /// `let`/`const` are new bindings in JavaScript.
++    FreshLocal(usize),
+ 
+     // Arithmetic
+     Add,
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 4532094..f2737c5 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -26,6 +26,18 @@ pub struct CompiledFunction {
+     pub local_names: Vec<String>,
+     pub is_async: bool,
+     pub is_generator: bool,
++    /// (subnet patch) Where each variable a closure of this function
++    /// captures comes from, by the index `LoadUpvalue`/`StoreUpvalue` use.
++    #[serde(default)]
++    pub captures: Vec<Capture>,
++}
++
++/// (subnet patch) Where a captured variable is found when a closure is made:
++/// a local of the function making it, or one of that function's own captures.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum Capture {
++    Local(usize),
++    Upvalue(usize),
+ }
+ 
+ struct Compiler {
+@@ -36,9 +48,15 @@ struct Compiler {
+     /// compilers of nested function bodies: a method compiled inside a
+     /// function gets an index that's valid for the program.
+     functions: Rc<RefCell<Vec<CompiledFunction>>>,
+-    /// (subnet patch) The parser's functions' names, by index, for
+-    /// declarations inside function bodies.
+-    fn_names: Rc<Vec<Option<String>>>,
++    /// (subnet patch) The parser's functions, by index: each is compiled
++    /// where it is made, inside the compiler of the function around it.
++    defs: Rc<Vec<FunctionDef>>,
++    /// (subnet patch) The compiler of the function this one's is inside
++    /// (none for the program): where names that aren't local are looked up.
++    parent: Option<Box<Compiler>>,
++    /// (subnet patch) The variables this function captures, and their names.
++    captures: Vec<Capture>,
++    capture_names: HashMap<String, usize>,
+     loop_stack: Vec<LoopInfo>,
+     try_depth: usize,
+     external_functions: HashSet<String>,
+@@ -73,7 +91,10 @@ impl Compiler {
+             locals: Vec::new(),
+             local_indices: HashMap::new(),
+             functions: Rc::new(RefCell::new(Vec::new())),
+-            fn_names: Rc::new(Vec::new()),
++            defs: Rc::new(Vec::new()),
++            parent: None,
++            captures: Vec::new(),
++            capture_names: HashMap::new(),
+             loop_stack: Vec::new(),
+             try_depth: 0,
+             external_functions,
+@@ -120,10 +141,231 @@ impl Compiler {
+         self.local_indices.get(name).copied()
+     }
+ 
++    /// (subnet patch) A variable of a function around this one: the index
++    /// of this function's capture of it (made on first use, in every
++    /// function in between too).
++    fn resolve_upvalue(&mut self, name: &str) -> Option<usize> {
++        if let Some(&i) = self.capture_names.get(name) {
++            return Some(i);
++        }
++        let parent = self.parent.as_deref_mut()?;
++        let capture = match parent.resolve_local(name) {
++            Some(slot) => Capture::Local(slot),
++            None => Capture::Upvalue(parent.resolve_upvalue(name)?),
++        };
++        let i = self.captures.len();
++        self.captures.push(capture);
++        self.capture_names.insert(name.to_string(), i);
++        Some(i)
++    }
++
++    /// (subnet patch) Whether the script binds `name` itself (here or in a
++    /// function around): then it means that, not a global or a built-in.
++    fn binds(&mut self, name: &str) -> bool {
++        self.resolve_local(name).is_some() || self.resolve_upvalue(name).is_some()
++    }
++
++    fn emit_load(&mut self, name: &str) {
++        if let Some(idx) = self.resolve_local(name) {
++            self.emit(Instruction::LoadLocal(idx));
++        } else if let Some(i) = self.resolve_upvalue(name) {
++            self.emit(Instruction::LoadUpvalue(i));
++        } else {
++            self.emit(Instruction::LoadGlobal(name.to_string()));
++        }
++    }
++
++    fn emit_store(&mut self, name: &str) {
++        if let Some(idx) = self.resolve_local(name) {
++            self.emit(Instruction::StoreLocal(idx));
++        } else if let Some(i) = self.resolve_upvalue(name) {
++            self.emit(Instruction::StoreUpvalue(i));
++        } else {
++            self.emit(Instruction::StoreGlobal(name.to_string()));
++        }
++    }
++
++    /// (subnet patch) Declare every name the statements declare (not inside
++    /// functions they make) before compiling them, as JavaScript hoists
++    /// them: a function made earlier can then capture a variable declared
++    /// later, and refer to a function declared after it.
++    fn predeclare(&mut self, stmts: &[Statement]) {
++        let mut names = Vec::new();
++        for s in stmts {
++            declared_names(s, &self.defs, false, &mut names);
++        }
++        for n in names {
++            self.declare_local(&n);
++        }
++    }
++
++    /// (subnet patch) The slots of the `let`/`const`/class/function names a
++    /// loop body declares: each iteration gets new bindings of them.
++    fn lexical_slots(&mut self, body: &[Statement]) -> Vec<usize> {
++        let mut names = Vec::new();
++        for s in body {
++            declared_names(s, &self.defs, true, &mut names);
++        }
++        let mut slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
++        slots.sort_unstable();
++        slots.dedup();
++        slots
++    }
++
++    fn emit_fresh(&mut self, slots: &[usize]) {
++        for &slot in slots {
++            self.emit(Instruction::FreshLocal(slot));
++        }
++    }
++
++    /// (subnet patch) The function declarations among a body's statements,
++    /// made before its other statements run (hoisted, as in JavaScript).
++    fn hoist_functions(&mut self, body: &[Statement]) -> Result<()> {
++        for s in body {
++            if let Statement::FunctionDecl { func_index, .. } = s {
++                self.compile_function_decl(*func_index)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) Compile the parser's function `func_index` here, where
++    /// it is made, and make it.
++    fn compile_closure(&mut self, func_index: usize) -> Result<()> {
++        let defs = Rc::clone(&self.defs);
++        let def = defs
++            .get(func_index)
++            .ok_or_else(|| ZapcodeError::CompileError(format!("no function {func_index}")))?;
++        let compiled = self.compile_function_def(def)?;
++        self.functions.borrow_mut()[func_index] = compiled;
++        self.emit(Instruction::CreateClosure(func_index));
++        Ok(())
++    }
++
++    fn compile_function_decl(&mut self, func_index: usize) -> Result<()> {
++        self.compile_closure(func_index)?;
++        match self.defs.get(func_index).and_then(|f| f.name.clone()) {
++            Some(name) => {
++                let idx = self.declare_local(&name);
++                self.emit(Instruction::StoreLocal(idx));
++            }
++            None => {
++                self.emit(Instruction::Pop);
++            }
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) If the value on top is `undefined`, replace it with `default`.
++    fn emit_default(&mut self, default: &Expr) -> Result<()> {
++        self.emit(Instruction::Dup);
++        self.emit(Instruction::Push(Constant::Undefined));
++        self.emit(Instruction::StrictEq);
++        let skip = self.emit(Instruction::JumpIfFalse(0));
++        self.emit(Instruction::Pop);
++        self.compile_expr(default)?;
++        let after = self.current_offset();
++        self.patch_jump(skip, after);
++        Ok(())
++    }
++
++    /// (subnet patch) Bind the value on top (consuming it) to a binding
++    /// pattern: `for (const [k, v] of …)`, `for (const { a, b } of …)`.
++    fn compile_pattern_store(&mut self, pat: &ParamPattern) -> Result<()> {
++        match pat {
++            ParamPattern::Ident(name) | ParamPattern::Rest(name) => {
++                let idx = self.declare_local(name);
++                self.emit(Instruction::StoreLocal(idx));
++            }
++            ParamPattern::DefaultValue { pattern, default } => {
++                self.emit_default(default)?;
++                self.compile_pattern_store(pattern)?;
++            }
++            ParamPattern::ObjectDestructure(fields) => {
++                self.compile_fields_store(fields)?;
++            }
++            ParamPattern::ArrayDestructure(elems) => {
++                for (i, elem) in elems.iter().enumerate() {
++                    match elem {
++                        Some(ParamPattern::Rest(name)) => {
++                            self.emit_rest_of(i);
++                            let idx = self.declare_local(name);
++                            self.emit(Instruction::StoreLocal(idx));
++                        }
++                        Some(p) => {
++                            self.emit(Instruction::Dup);
++                            self.emit(Instruction::Push(Constant::Int(i as i64)));
++                            self.emit(Instruction::GetIndex);
++                            self.compile_pattern_store(p)?;
++                        }
++                        None => {}
++                    }
++                }
++                self.emit(Instruction::Pop);
++            }
++        }
++        Ok(())
++    }
++
++    /// `xs.slice(i)` of the value on top, keeping it.
++    fn emit_rest_of(&mut self, i: usize) {
++        self.emit(Instruction::Dup);
++        self.emit(Instruction::GetProperty("slice".to_string()));
++        self.emit(Instruction::SaveReceiver);
++        self.emit(Instruction::Push(Constant::Int(i as i64)));
++        self.emit(Instruction::RestoreReceiver);
++        self.emit(Instruction::Call(1));
++    }
++
++    /// `{ a, b: c, d = 1 }` of the value on top, consuming it.
++    fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
++        for field in fields {
++            self.emit(Instruction::Dup);
++            self.emit(Instruction::GetProperty(field.key.clone()));
++            if let Some(default) = &field.default {
++                self.emit_default(default)?;
++            }
++            let name = field.alias.as_ref().unwrap_or(&field.key);
++            let idx = self.declare_local(name);
++            self.emit(Instruction::StoreLocal(idx));
++        }
++        self.emit(Instruction::Pop);
++        Ok(())
++    }
++
++    /// (subnet patch) As `compile_pattern_store`, for a declaration's pattern.
++    fn compile_target_store(&mut self, target: &AssignTarget) -> Result<()> {
++        match target {
++            AssignTarget::Ident(name) | AssignTarget::Rest(name) => {
++                let idx = self.declare_local(name);
++                self.emit(Instruction::StoreLocal(idx));
++            }
++            AssignTarget::ObjectDestructure(fields) => self.compile_fields_store(fields)?,
++            AssignTarget::ArrayDestructure(elems) => {
++                for (i, elem) in elems.iter().enumerate() {
++                    if let Some(AssignTarget::Rest(name)) = elem {
++                        self.emit_rest_of(i);
++                        let idx = self.declare_local(name);
++                        self.emit(Instruction::StoreLocal(idx));
++                    } else if let Some(t) = elem {
++                        self.emit(Instruction::Dup);
++                        self.emit(Instruction::Push(Constant::Int(i as i64)));
++                        self.emit(Instruction::GetIndex);
++                        self.compile_target_store(t)?;
++                    }
++                }
++                self.emit(Instruction::Pop);
++            }
++        }
++        Ok(())
++    }
++
+     fn compile_program(&mut self, program: &Program) -> Result<()> {
+-        // First pass: compile all function definitions, each into the slot
+-        // its index names (methods of classes inside them go after these).
+-        self.fn_names = Rc::new(program.functions.iter().map(|f| f.name.clone()).collect());
++        // The table of functions, each in the slot its index names (methods
++        // of classes go after these).
++        // (subnet patch) Each is compiled where it is made (see
++        // `compile_closure`), so it knows the variables around it.
++        self.defs = Rc::new(program.functions.clone());
+         self.functions.borrow_mut().extend(program.functions.iter().map(|f| CompiledFunction {
+             name: f.name.clone(),
+             params: vec![],
+@@ -132,16 +374,18 @@ impl Compiler {
+             local_names: vec![],
+             is_async: false,
+             is_generator: false,
++            captures: vec![],
+         }));
+-        for (i, func_def) in program.functions.iter().enumerate() {
+-            let compiled = self.compile_function_def(func_def)?;
+-            self.functions.borrow_mut()[i] = compiled;
+-        }
++        self.predeclare(&program.body);
++        self.hoist_functions(&program.body)?;
+ 
+         // Second pass: compile body
+         // For the last statement, if it's an expression, keep the value on the stack
+         let len = program.body.len();
+         for (i, stmt) in program.body.iter().enumerate() {
++            if matches!(stmt, Statement::FunctionDecl { .. }) {
++                continue; // hoisted
++            }
+             let is_last = i == len - 1;
+             if is_last {
+                 if let Statement::Expression { expr, .. } = stmt {
+@@ -159,57 +403,75 @@ impl Compiler {
+     }
+ 
+     fn compile_function_def(&mut self, func: &FunctionDef) -> Result<CompiledFunction> {
+-        let mut func_compiler = Compiler::new(self.external_functions.clone());
+-        func_compiler.functions = self.functions.clone();
+-        func_compiler.fn_names = self.fn_names.clone();
++        // (subnet patch) The function's compiler takes this one's place, with
++        // this one as its parent, so names it doesn't declare resolve to the
++        // variables of the functions around it.
++        let mut child = Compiler::new(self.external_functions.clone());
++        child.functions = self.functions.clone();
++        child.defs = self.defs.clone();
++        child.depth = self.depth;
++        let parent = std::mem::replace(self, child);
++        self.parent = Some(Box::new(parent));
++        let body = self.compile_function_body(func);
++        let parent = self.parent.take().expect("the parent compiler");
++        let func_compiler = std::mem::replace(self, *parent);
++        body?;
++
++        Ok(CompiledFunction {
++            name: func.name.clone(),
++            params: func.params.clone(),
++            instructions: func_compiler.instructions,
++            local_count: func_compiler.locals.len(),
++            local_names: func_compiler.locals,
++            is_async: func.is_async,
++            is_generator: func.is_generator,
++            captures: func_compiler.captures,
++        })
++    }
+ 
+-        // Set up parameters as locals
+-        for param in &func.params {
++    fn compile_function_body(&mut self, func: &FunctionDef) -> Result<()> {
++        let func_compiler = self;
++        // Parameters are the first locals, one each, as `bind_params` binds
++        // the arguments. (subnet patch) A pattern's own names, and every
++        // default, are bound by code at the top of the body, so they nest
++        // and take defaults as declarations do.
++        let mut prologue: Vec<(usize, &ParamPattern)> = Vec::new();
++        for (i, param) in func.params.iter().enumerate() {
+             match param {
+-                ParamPattern::Ident(name) => {
+-                    func_compiler.declare_local(name);
+-                }
+-                ParamPattern::Rest(name) => {
++                ParamPattern::Ident(name) | ParamPattern::Rest(name) => {
+                     func_compiler.declare_local(name);
+                 }
+-                ParamPattern::DefaultValue { pattern, .. } => {
++                ParamPattern::DefaultValue { pattern, .. } if matches!(pattern.as_ref(), ParamPattern::Ident(_)) => {
+                     if let ParamPattern::Ident(name) = pattern.as_ref() {
+-                        func_compiler.declare_local(name);
++                        let slot = func_compiler.declare_local(name);
++                        prologue.push((slot, param));
+                     }
+                 }
+-                ParamPattern::ObjectDestructure(fields) => {
+-                    for field in fields {
+-                        let name = field.alias.as_ref().unwrap_or(&field.key);
+-                        func_compiler.declare_local(name);
+-                    }
+-                }
+-                ParamPattern::ArrayDestructure(elems) => {
+-                    for elem in elems.iter().flatten() {
+-                        if let ParamPattern::Ident(name) = elem {
+-                            func_compiler.declare_local(name);
+-                        }
+-                    }
++                _ => {
++                    // A slot no name can refer to.
++                    let slot = func_compiler.declare_local(&format!("#param{i}"));
++                    prologue.push((slot, param));
+                 }
+             }
+         }
++        for (slot, param) in prologue {
++            func_compiler.emit(Instruction::LoadLocal(slot));
++            func_compiler.compile_pattern_store(param)?;
++        }
+ 
++        func_compiler.predeclare(&func.body);
++        func_compiler.hoist_functions(&func.body)?;
+         for stmt in &func.body {
++            if matches!(stmt, Statement::FunctionDecl { .. }) {
++                continue; // hoisted
++            }
+             func_compiler.compile_statement(stmt)?;
+         }
+ 
+         // Implicit return undefined
+         func_compiler.emit(Instruction::Push(Constant::Undefined));
+         func_compiler.emit(Instruction::Return);
+-
+-        Ok(CompiledFunction {
+-            name: func.name.clone(),
+-            params: func.params.clone(),
+-            instructions: func_compiler.instructions,
+-            local_count: func_compiler.locals.len(),
+-            local_names: func_compiler.locals,
+-            is_async: func.is_async,
+-            is_generator: func.is_generator,
+-        })
++        Ok(())
+     }
+ 
+     fn enter_level(&mut self) -> Result<()> {
+@@ -292,6 +554,8 @@ impl Compiler {
+                 self.compile_expr(test)?;
+                 let exit_jump = self.emit(Instruction::JumpIfFalse(0));
+ 
++                let fresh = self.lexical_slots(body);
++                self.emit_fresh(&fresh);
+                 for s in body {
+                     self.compile_statement(s)?;
+                 }
+@@ -317,6 +581,8 @@ impl Compiler {
+                     try_depth: self.try_depth,
+                 });
+ 
++                let fresh = self.lexical_slots(body);
++                self.emit_fresh(&fresh);
+                 for s in body {
+                     self.compile_statement(s)?;
+                 }
+@@ -344,6 +610,12 @@ impl Compiler {
+                 if let Some(init) = init {
+                     self.compile_statement(init)?;
+                 }
++                // (subnet patch) `for (let i …)`: each iteration has its own
++                // `i`, its value carried over before the update runs.
++                let header = match init.as_deref() {
++                    Some(init @ Statement::VariableDecl { .. }) => self.lexical_slots(std::slice::from_ref(init)),
++                    _ => Vec::new(),
++                };
+ 
+                 let loop_start = self.current_offset();
+                 self.loop_stack.push(LoopInfo {
+@@ -360,11 +632,14 @@ impl Compiler {
+                     None
+                 };
+ 
++                let fresh = self.lexical_slots(body);
++                self.emit_fresh(&fresh);
+                 for s in body {
+                     self.compile_statement(s)?;
+                 }
+ 
+                 let continue_target = self.current_offset();
++                self.emit_fresh(&header);
+                 if let Some(update) = update {
+                     self.compile_expr(update)?;
+                     self.emit(Instruction::Pop);
+@@ -407,16 +682,19 @@ impl Compiler {
+                 self.emit(Instruction::IteratorDone);
+                 let exit_jump = self.emit(Instruction::JumpIfTrue(0));
+ 
+-                // Bind the value
+-                match binding {
+-                    ForBinding::Ident(name) => {
+-                        let idx = self.declare_local(name);
+-                        self.emit(Instruction::StoreLocal(idx));
+-                    }
+-                    ForBinding::Destructure(_) => {
+-                        self.emit(Instruction::Pop); // TODO: destructure
+-                    }
+-                }
++                // Bind the value: (subnet patch) a new binding each iteration,
++                // destructured if it is a pattern.
++                let pattern = match binding {
++                    ForBinding::Ident(name) => ParamPattern::Ident(name.clone()),
++                    ForBinding::Destructure(p) => p.clone(),
++                };
++                let mut names = Vec::new();
++                param_pattern_names(&pattern, &mut names);
++                let slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
++                self.emit_fresh(&slots);
++                self.compile_pattern_store(&pattern)?;
++                let fresh = self.lexical_slots(body);
++                self.emit_fresh(&fresh);
+ 
+                 for s in body {
+                     self.compile_statement(s)?;
+@@ -514,17 +792,9 @@ impl Compiler {
+                 self.loop_stack.iter_mut().rev().find(|l| !l.is_switch).unwrap().continue_patches.push(idx);
+             }
+             Statement::FunctionDecl { func_index, .. } => {
+-                self.emit(Instruction::CreateClosure(*func_index));
+-                let name = self.fn_names.get(*func_index).cloned().flatten();
+-                if let Some(name) = name {
+-                    // Store as both local and global so recursion works
+-                    self.emit(Instruction::Dup);
+-                    let idx = self.declare_local(&name);
+-                    self.emit(Instruction::StoreLocal(idx));
+-                    self.emit(Instruction::StoreGlobal(name));
+-                } else {
+-                    self.emit(Instruction::Pop);
+-                }
++                // (subnet patch) A local, which the functions that use it
++                // capture (itself included, for recursion); no global.
++                self.compile_function_decl(*func_index)?;
+             }
+             Statement::ClassDecl {
+                 name,
+@@ -541,11 +811,9 @@ impl Compiler {
+                     methods,
+                     static_methods,
+                 )?;
+-                // Store the class as both local and global
+-                self.emit(Instruction::Dup);
++                // (subnet patch) A local, captured where it is used.
+                 let idx = self.declare_local(name);
+                 self.emit(Instruction::StoreLocal(idx));
+-                self.emit(Instruction::StoreGlobal(name.clone()));
+             }
+             Statement::Switch {
+                 discriminant,
+@@ -617,61 +885,14 @@ impl Compiler {
+     }
+ 
+     fn compile_var_declarator(&mut self, decl: &VarDeclarator) -> Result<()> {
+-        match &decl.pattern {
+-            AssignTarget::Ident(name) => {
+-                let idx = self.declare_local(name);
+-                match &decl.init {
+-                    Some(expr) => {
+-                        self.compile_expr(expr)?;
+-                        self.emit(Instruction::StoreLocal(idx));
+-                    }
+-                    None => {
+-                        self.emit(Instruction::Push(Constant::Undefined));
+-                        self.emit(Instruction::StoreLocal(idx));
+-                    }
+-                }
+-            }
+-            AssignTarget::ObjectDestructure(fields) => {
+-                if let Some(expr) = &decl.init {
+-                    self.compile_expr(expr)?;
+-                } else {
+-                    self.emit(Instruction::Push(Constant::Undefined));
+-                }
+-                for field in fields {
+-                    self.emit(Instruction::Dup);
+-                    self.emit(Instruction::GetProperty(field.key.clone()));
+-                    let name = field.alias.as_ref().unwrap_or(&field.key);
+-                    let idx = self.declare_local(name);
+-                    self.emit(Instruction::StoreLocal(idx));
+-                }
+-                self.emit(Instruction::Pop); // pop source object
+-            }
+-            AssignTarget::ArrayDestructure(elems) => {
+-                if let Some(expr) = &decl.init {
+-                    self.compile_expr(expr)?;
+-                } else {
+-                    self.emit(Instruction::Push(Constant::Undefined));
+-                }
+-                for (i, elem) in elems.iter().enumerate() {
+-                    if let Some(target) = elem {
+-                        self.emit(Instruction::Dup);
+-                        self.emit(Instruction::Push(Constant::Int(i as i64)));
+-                        self.emit(Instruction::GetIndex);
+-                        match target {
+-                            AssignTarget::Ident(name) => {
+-                                let idx = self.declare_local(name);
+-                                self.emit(Instruction::StoreLocal(idx));
+-                            }
+-                            _ => {
+-                                self.emit(Instruction::Pop); // TODO: nested destructure
+-                            }
+-                        }
+-                    }
+-                }
+-                self.emit(Instruction::Pop); // pop source array
++        match &decl.init {
++            Some(expr) => self.compile_expr(expr)?,
++            None => {
++                self.emit(Instruction::Push(Constant::Undefined));
+             }
+         }
+-        Ok(())
++        // (subnet patch) Patterns nest and take defaults.
++        self.compile_target_store(&decl.pattern)
+     }
+ 
+     fn compile_expr(&mut self, expr: &Expr) -> Result<()> {
+@@ -716,7 +937,8 @@ impl Compiler {
+                 }
+                 if parts == 0 {
+                     self.emit(Instruction::Push(Constant::String(String::new())));
+-                } else if parts > 1 {
++                } else if parts > 1 || !exprs.is_empty() {
++                    // (subnet patch) `${x}` alone is a string too.
+                     self.emit(Instruction::ConcatStrings(parts));
+                 }
+             }
+@@ -727,10 +949,8 @@ impl Compiler {
+             Expr::Ident(name) => {
+                 if name == "this" {
+                     self.emit(Instruction::LoadThis);
+-                } else if let Some(idx) = self.resolve_local(name) {
+-                    self.emit(Instruction::LoadLocal(idx));
+                 } else {
+-                    self.emit(Instruction::LoadGlobal(name.clone()));
++                    self.emit_load(name);
+                 }
+             }
+             Expr::Array(elements) => {
+@@ -1016,8 +1236,9 @@ impl Compiler {
+                     }
+                 }
+                 // Check if this is a direct call to an external function
++                // (subnet patch) Unless the script binds the name itself.
+                 if let Expr::Ident(name) = callee.as_ref() {
+-                    if self.external_functions.contains(name) {
++                    if self.external_functions.contains(name) && !self.binds(name) {
+                         // Emit args then CallExternal (no callee push needed)
+                         for arg in args {
+                             self.compile_expr(arg)?;
+@@ -1029,7 +1250,7 @@ impl Compiler {
+                 // Direct call to a global builtin function (parseInt, Number, …),
+                 // unless shadowed by a local of the same name.
+                 if let Expr::Ident(name) = callee.as_ref() {
+-                    if self.resolve_local(name).is_none() && is_global_builtin_fn(name) {
++                    if is_global_builtin_fn(name) && !self.binds(name) {
+                         for arg in args {
+                             self.compile_expr(arg)?;
+                         }
+@@ -1060,7 +1281,7 @@ impl Compiler {
+                 self.emit(Instruction::Construct(args.len()));
+             }
+             Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
+-                self.emit(Instruction::CreateClosure(*func_index));
++                self.compile_closure(*func_index)?;
+             }
+             Expr::Await(expr) => {
+                 self.compile_expr(expr)?;
+@@ -1115,11 +1336,7 @@ impl Compiler {
+ 
+         // Push super class if present
+         if let Some(sc) = super_class {
+-            if let Some(idx) = self.resolve_local(sc) {
+-                self.emit(Instruction::LoadLocal(idx));
+-            } else {
+-                self.emit(Instruction::LoadGlobal(sc.to_string()));
+-            }
++            self.emit_load(sc);
+         }
+ 
+         // Push static methods: name, closure pairs
+@@ -1189,11 +1406,7 @@ impl Compiler {
+                 self.emit(Instruction::StoreThis);
+             }
+             Expr::Ident(name) => {
+-                if let Some(idx) = self.resolve_local(name) {
+-                    self.emit(Instruction::StoreLocal(idx));
+-                } else {
+-                    self.emit(Instruction::StoreGlobal(name.clone()));
+-                }
++                self.emit_store(name);
+             }
+             Expr::Member {
+                 object, property, ..
+@@ -1222,6 +1435,92 @@ impl Compiler {
+     }
+ }
+ 
++/// (subnet patch) The names `stmt` declares, not looking inside the
++/// functions it makes; with `lexical`, only block-scoped ones (not `var`).
++fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &mut Vec<String>) {
++    let all = |stmts: &[Statement], out: &mut Vec<String>| {
++        for s in stmts {
++            declared_names(s, defs, lexical, out);
++        }
++    };
++    match stmt {
++        Statement::VariableDecl { kind, declarations, .. } => {
++            if !lexical || !matches!(kind, VarKind::Var) {
++                for d in declarations {
++                    assign_target_names(&d.pattern, out);
++                }
++            }
++        }
++        Statement::FunctionDecl { func_index, .. } => {
++            if let Some(name) = defs.get(*func_index).and_then(|f| f.name.clone()) {
++                out.push(name);
++            }
++        }
++        Statement::ClassDecl { name, .. } => out.push(name.clone()),
++        Statement::If { consequent, alternate, .. } => {
++            all(consequent, out);
++            if let Some(alt) = alternate {
++                all(alt, out);
++            }
++        }
++        Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => all(body, out),
++        Statement::For { init, body, .. } => {
++            if let Some(init) = init {
++                declared_names(init, defs, lexical, out);
++            }
++            all(body, out);
++        }
++        Statement::ForOf { binding, body, .. } => {
++            match binding {
++                ForBinding::Ident(name) => out.push(name.clone()),
++                ForBinding::Destructure(p) => param_pattern_names(p, out),
++            }
++            all(body, out);
++        }
++        Statement::TryCatch { try_body, catch_param, catch_body, finally_body, .. } => {
++            all(try_body, out);
++            if let Some(p) = catch_param {
++                out.push(p.clone());
++            }
++            all(catch_body, out);
++            if let Some(f) = finally_body {
++                all(f, out);
++            }
++        }
++        Statement::Switch { cases, .. } => {
++            for c in cases {
++                all(&c.consequent, out);
++            }
++        }
++        Statement::Expression { .. }
++        | Statement::Return { .. }
++        | Statement::Throw { .. }
++        | Statement::Break { .. }
++        | Statement::Continue { .. } => {}
++    }
++}
++
++fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
++    match t {
++        AssignTarget::Ident(name) | AssignTarget::Rest(name) => out.push(name.clone()),
++        AssignTarget::ObjectDestructure(fields) => {
++            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
++        }
++        AssignTarget::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| assign_target_names(e, out)),
++    }
++}
++
++fn param_pattern_names(p: &ParamPattern, out: &mut Vec<String>) {
++    match p {
++        ParamPattern::Ident(name) | ParamPattern::Rest(name) => out.push(name.clone()),
++        ParamPattern::ObjectDestructure(fields) => {
++            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
++        }
++        ParamPattern::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| param_pattern_names(e, out)),
++        ParamPattern::DefaultValue { pattern, .. } => param_pattern_names(pattern, out),
++    }
++}
++
+ pub fn compile(program: &Program) -> Result<CompiledProgram> {
+     compile_with_externals(program, HashSet::new())
+ }
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index bcafac8..fa504a7 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -184,6 +184,8 @@ pub enum AssignTarget {
+     Ident(String),
+     ObjectDestructure(Vec<DestructureField>),
+     ArrayDestructure(Vec<Option<AssignTarget>>),
++    /// (subnet patch) `...rest`, last in an array pattern.
++    Rest(String),
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index f1a6ac8..65e7c70 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -753,17 +753,7 @@ impl<'a> AstLowerer<'a> {
+                 let mut fields = Vec::new();
+                 for prop in &obj.properties {
+                     let key = property_key_to_string(&prop.key);
+-                    let alias = match &prop.value {
+-                        ast::BindingPattern::BindingIdentifier(id) => {
+-                            let name = id.name.to_string();
+-                            if name != key {
+-                                Some(name)
+-                            } else {
+-                                None
+-                            }
+-                        }
+-                        _ => None,
+-                    };
++                    let alias = binding_alias(&prop.value, &key);
+                     let default = match &prop.value {
+                         ast::BindingPattern::AssignmentPattern(assign) => {
+                             Some(self.lower_expr(&assign.right)?)
+@@ -786,6 +776,15 @@ impl<'a> AstLowerer<'a> {
+                         None => elements.push(None),
+                     }
+                 }
++                // (subnet patch) `[a, ...rest]`.
++                if let Some(rest) = &arr.rest {
++                    match &rest.argument {
++                        ast::BindingPattern::BindingIdentifier(id) => {
++                            elements.push(Some(AssignTarget::Rest(id.name.to_string())))
++                        }
++                        _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
++                    }
++                }
+                 Ok(AssignTarget::ArrayDestructure(elements))
+             }
+             ast::BindingPattern::AssignmentPattern(assign) => {
+@@ -806,22 +805,13 @@ impl<'a> AstLowerer<'a> {
+                 let mut fields = Vec::new();
+                 for prop in &obj.properties {
+                     let key = property_key_to_string(&prop.key);
+-                    let alias = match &prop.value {
+-                        ast::BindingPattern::BindingIdentifier(id) => {
+-                            let name = id.name.to_string();
+-                            if name != key {
+-                                Some(name)
+-                            } else {
+-                                None
+-                            }
+-                        }
++                    let alias = binding_alias(&prop.value, &key);
++                    // (subnet patch) `{ b = 9 }`: its default.
++                    let default = match &prop.value {
++                        ast::BindingPattern::AssignmentPattern(assign) => Some(self.lower_expr(&assign.right)?),
+                         _ => None,
+                     };
+-                    fields.push(DestructureField {
+-                        key,
+-                        alias,
+-                        default: None,
+-                    });
++                    fields.push(DestructureField { key, alias, default });
+                 }
+                 Ok(ParamPattern::ObjectDestructure(fields))
+             }
+@@ -833,6 +823,13 @@ impl<'a> AstLowerer<'a> {
+                         None => elems.push(None),
+                     }
+                 }
++                // (subnet patch) `[a, ...rest]`.
++                if let Some(rest) = &arr.rest {
++                    match &rest.argument {
++                        ast::BindingPattern::BindingIdentifier(id) => elems.push(Some(ParamPattern::Rest(id.name.to_string()))),
++                        _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
++                    }
++                }
+                 Ok(ParamPattern::ArrayDestructure(elems))
+             }
+             ast::BindingPattern::AssignmentPattern(assign) => {
+@@ -989,7 +986,11 @@ impl<'a> AstLowerer<'a> {
+     ) -> Result<Vec<ParamPattern>> {
+         let mut result = Vec::new();
+         for param in &params.items {
+-            let pat = self.lower_binding_pattern_to_param(&param.pattern)?;
++            let mut pat = self.lower_binding_pattern_to_param(&param.pattern)?;
++            // (subnet patch) `(a = 1)`: oxc keeps a parameter's default apart.
++            if let Some(init) = &param.initializer {
++                pat = ParamPattern::DefaultValue { pattern: Box::new(pat), default: self.lower_expr(init)? };
++            }
+             result.push(pat);
+         }
+         if let Some(rest) = &params.rest {
+@@ -1680,3 +1681,18 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
+         ast::AssignmentOperator::LogicalOr => AssignOp::OrAssign,
+     }
+ }
++
++/// (subnet patch) The name a destructured property binds, when it isn't the
++/// key: `{ k: v }` and `{ k: v = 1 }` bind `v`.
++fn binding_alias(value: &ast::BindingPattern<'_>, key: &str) -> Option<String> {
++    let id = match value {
++        ast::BindingPattern::BindingIdentifier(id) => id,
++        ast::BindingPattern::AssignmentPattern(assign) => match &assign.left {
++            ast::BindingPattern::BindingIdentifier(id) => id,
++            _ => return None,
++        },
++        _ => return None,
++    };
++    let name = id.name.to_string();
++    (name != key).then_some(name)
++}
+diff --git a/crates/zapcode-core/src/sandbox.rs b/crates/zapcode-core/src/sandbox.rs
+index ba6aec2..22ba519 100644
+--- a/crates/zapcode-core/src/sandbox.rs
++++ b/crates/zapcode-core/src/sandbox.rs
+@@ -37,10 +37,11 @@ pub const MAX_SYNTAX_DEPTH: usize = 64;
+ ///
+ /// Ordinary (non-callback) guest calls do not recurse natively and remain
+ /// bounded by `max_stack_depth` alone, so this budget only constrains how
+-/// deeply array callbacks may nest inside one another — 16 is far more than
+-/// idiomatic code uses, and costs about 128 KB of native stack in a release
++/// deeply array callbacks may nest inside one another — 12 is far more than
++/// idiomatic code uses (subnet patch 0009: 16 no longer fit a 4 MB stack in an
++/// unoptimised build once execute grew), and costs about 100 KB of native stack in a release
+ /// build (roughly 8 KB per level; an unoptimised build costs ~20x that).
+-pub const MAX_NATIVE_CALL_DEPTH: usize = 16;
++pub const MAX_NATIVE_CALL_DEPTH: usize = 12;
+ 
+ /// Maximum length of a single guest string, in bytes.
+ ///
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index b0a7532..4ade1f8 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -52,11 +52,12 @@ impl ZapcodeSnapshot {
+     /// Capture the current VM state as a snapshot.
+     pub(crate) fn capture(vm: &Vm) -> Result<Self> {
+         // Filter out builtin globals — they'll be re-registered on resume.
++        // (subnet patch) Unless the script replaced one with its own.
+         let builtin_names: HashSet<&str> = Vm::BUILTIN_GLOBAL_NAMES.iter().copied().collect();
+         let user_globals: Vec<(String, Value)> = vm
+             .globals
+             .iter()
+-            .filter(|(k, _)| !builtin_names.contains(k.as_str()))
++            .filter(|(k, v)| !(builtin_names.contains(k.as_str()) && crate::vm::is_builtin_global(v)))
+             .map(|(k, v)| (k.clone(), v.clone()))
+             .collect();
+ 
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 324361e..fff4e11 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -56,11 +56,16 @@ pub enum Value {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub struct FunctionId(pub usize);
+ 
+-/// A closure captures the enclosing scope's variables.
++/// A closure captures the enclosing scopes' variables.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct Closure {
+     pub func_id: FunctionId,
+-    pub captured: Vec<(String, Value)>,
++    /// (subnet patch) The variables it uses from the functions around it,
++    /// in the order its function's `captures` lists them: each a cell shared
++    /// with the frame that declared the variable (and with every other
++    /// closure of it), so an assignment on either side is seen by both.
++    /// Globals are not captured: a closure reads them live.
++    pub captured: Vec<CellRef>,
+     /// Own properties assigned to the function object (e.g. `F.prototype`,
+     /// `f.meta = …`). Value-typed (unlike arrays and objects); written back on
+     /// mutation.
+@@ -75,8 +80,10 @@ pub struct GeneratorObject {
+     pub id: u64,
+     /// The function this generator was created from.
+     pub func_id: FunctionId,
+-    /// Captured closure variables.
+-    pub captured: Vec<(String, Value)>,
++    /// (subnet patch) The generator function's captured variables.
++    pub captured: Vec<CellRef>,
++    /// (subnet patch) The arguments it was called with, bound on the first `next()`.
++    pub args: Vec<Value>,
+     /// Suspended execution state. None = not yet started.
+     pub suspended: Option<SuspendedFrame>,
+     /// Whether the generator has completed.
+@@ -88,6 +95,8 @@ pub struct GeneratorObject {
+ pub struct SuspendedFrame {
+     pub ip: usize,
+     pub locals: Vec<Value>,
++    /// (subnet patch) The frame's locals that closures captured.
++    pub cells: Vec<Option<CellRef>>,
+     pub stack: Vec<Value>,
+ }
+ 
+@@ -127,7 +136,7 @@ impl Contents for Vec<Value> {
+     fn unwrap(container: &Container) -> Option<Shared<Self>> {
+         match container {
+             Container::Array(a) => Some(a.clone()),
+-            Container::Object(_) => None,
++            _ => None,
+         }
+     }
+     fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
+@@ -145,7 +154,7 @@ impl Contents for ObjectMap {
+     fn unwrap(container: &Container) -> Option<Shared<Self>> {
+         match container {
+             Container::Object(o) => Some(o.clone()),
+-            Container::Array(_) => None,
++            _ => None,
+         }
+     }
+     fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
+@@ -153,6 +162,34 @@ impl Contents for ObjectMap {
+     }
+ }
+ 
++/// (subnet patch) What a cell holds: one variable's value.
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct CellData(pub Value);
++
++impl Default for CellData {
++    fn default() -> Self {
++        CellData(Value::Undefined)
++    }
++}
++
++impl Contents for CellData {
++    fn drain_values(&mut self, out: &mut Vec<Value>) {
++        out.push(std::mem::replace(&mut self.0, Value::Undefined));
++    }
++    fn wrap(shared: Shared<Self>) -> Container {
++        Container::Cell(shared)
++    }
++    fn unwrap(container: &Container) -> Option<Shared<Self>> {
++        match container {
++            Container::Cell(c) => Some(c.clone()),
++            _ => None,
++        }
++    }
++    fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer {
++        WeakContainer::Cell(weak)
++    }
++}
++
+ #[doc(hidden)]
+ pub struct Slot<T: Contents> {
+     data: RwLock<T>,
+@@ -193,13 +230,15 @@ fn drop_values(mut pending: Vec<Value>) {
+             }
+             Value::Spread(inner) => pending.push(*inner),
+             Value::Function(c) => {
+-                pending.extend(c.captured.into_iter().map(|(_, v)| v));
++                c.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
+                 pending.extend(c.properties.into_iter().map(|(_, v)| v));
+             }
+             Value::Generator(g) => {
+-                pending.extend(g.captured.into_iter().map(|(_, v)| v));
++                g.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
++                pending.extend(g.args);
+                 if let Some(frame) = g.suspended {
+                     pending.extend(frame.locals);
++                    frame.cells.into_iter().flatten().for_each(|cell| unwrap_cell(cell, &mut pending));
+                     pending.extend(frame.stack);
+                 }
+             }
+@@ -208,13 +247,26 @@ fn drop_values(mut pending: Vec<Value>) {
+     }
+ }
+ 
+-/// A reference to a shared array or object.
++/// The last reference to a cell: its value joins `pending` (see `drop_values`).
++fn unwrap_cell(cell: CellRef, pending: &mut Vec<Value>) {
++    if let Ok(mut slot) = Arc::try_unwrap(cell.0) {
++        slot.data
++            .get_mut()
++            .unwrap_or_else(PoisonError::into_inner)
++            .drain_values(pending);
++    }
++}
++
++/// A reference to a shared array, object or cell.
+ pub struct Shared<T: Contents>(Arc<Slot<T>>);
+ 
+ /// A reference to an array.
+ pub type ArrayRef = Shared<Vec<Value>>;
+ /// A reference to an object.
+ pub type ObjectRef = Shared<ObjectMap>;
++/// (subnet patch) A captured variable: a reference to its value, shared by
++/// the frame that declared it and the closures that use it.
++pub type CellRef = Shared<CellData>;
+ 
+ impl<T: Contents> Clone for Shared<T> {
+     fn clone(&self) -> Self {
+@@ -324,6 +376,19 @@ impl ObjectRef {
+     }
+ }
+ 
++impl CellRef {
++    pub fn cell(v: Value) -> Self {
++        Shared::new(CellData(v))
++    }
++    pub fn get(&self) -> Value {
++        self.borrow().0.clone()
++    }
++    pub fn set(&self, v: Value) {
++        let old = std::mem::replace(&mut self.borrow_mut().0, v);
++        drop(old);
++    }
++}
++
+ impl From<Vec<Value>> for ArrayRef {
+     fn from(v: Vec<Value>) -> Self {
+         Shared::new(v)
+@@ -353,6 +418,7 @@ impl From<ObjectMap> for ObjectRef {
+ pub enum Container {
+     Array(ArrayRef),
+     Object(ObjectRef),
++    Cell(CellRef),
+ }
+ 
+ impl Container {
+@@ -360,6 +426,7 @@ impl Container {
+         match self {
+             Container::Array(a) => a.addr(),
+             Container::Object(o) => o.addr(),
++            Container::Cell(c) => c.addr(),
+         }
+     }
+     fn clear(&self) {
+@@ -368,6 +435,7 @@ impl Container {
+         match self {
+             Container::Array(a) => drop(a.take()),
+             Container::Object(o) => drop(o.take()),
++            Container::Cell(c) => drop(c.take()),
+         }
+     }
+ }
+@@ -422,6 +490,12 @@ impl fmt::Debug for ObjectRef {
+     }
+ }
+ 
++impl fmt::Debug for CellRef {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        debug_container(self.addr(), f, |f| f.debug_tuple("Cell").field(&self.borrow().0).finish())
++    }
++}
++
+ // ── Serialisation: containers by id inside a snapshot ────────────────────
+ //
+ // Inside `encode_graph`/`decode_graph` a container serialises as its number;
+@@ -528,7 +602,7 @@ impl<'de, T: Contents> Deserialize<'de> for Shared<T> {
+ 
+ #[derive(Serialize, Deserialize)]
+ struct GraphBytes {
+-    /// 0 = array, 1 = object, per container id.
++    /// 0 = array, 1 = object, 2 = cell, per container id.
+     kinds: Vec<u8>,
+     /// Each container's contents, by id.
+     entries: Vec<Vec<u8>>,
+@@ -559,6 +633,10 @@ pub(crate) fn encode_graph<B: Serialize>(body: &B) -> std::result::Result<Vec<u8
+                 kinds.push(1);
+                 postcard::to_allocvec(&*o.borrow())
+             }
++            Container::Cell(c) => {
++                kinds.push(2);
++                postcard::to_allocvec(&*c.borrow())
++            }
+         }
+         .map_err(|e| e.to_string())?;
+         entries.push(bytes);
+@@ -578,6 +656,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+         table.push(match k {
+             0 => Container::Array(Shared::default()),
+             1 => Container::Object(Shared::default()),
++            2 => Container::Cell(Shared::default()),
+             _ => return Err(format!("unknown container kind {k}")),
+         });
+     }
+@@ -594,6 +673,10 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+                         let m: ObjectMap = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                         o.replace(m);
+                     }
++                    Container::Cell(c) => {
++                        let v: CellData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++                        c.replace(v);
++                    }
+                 }
+             }
+             postcard::from_bytes::<B>(&g.body).map_err(|e| e.to_string())
+@@ -620,6 +703,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
+ pub enum WeakContainer {
+     Array(Weak<Slot<Vec<Value>>>),
+     Object(Weak<Slot<ObjectMap>>),
++    Cell(Weak<Slot<CellData>>),
+ }
+ 
+ impl WeakContainer {
+@@ -627,12 +711,14 @@ impl WeakContainer {
+         match self {
+             WeakContainer::Array(w) => w.upgrade().map(|s| Container::Array(Shared(s))),
+             WeakContainer::Object(w) => w.upgrade().map(|s| Container::Object(Shared(s))),
++            WeakContainer::Cell(w) => w.upgrade().map(|s| Container::Cell(Shared(s))),
+         }
+     }
+     fn alive(&self) -> bool {
+         match self {
+             WeakContainer::Array(w) => w.strong_count() > 0,
+             WeakContainer::Object(w) => w.strong_count() > 0,
++            WeakContainer::Cell(w) => w.strong_count() > 0,
+         }
+     }
+ }
+@@ -720,22 +806,44 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
+                     stack.extend(o.borrow().values().cloned());
+                 }
+             }
+-            _ => inline_children(&v, &mut |c| stack.push(c.clone())),
++            _ => {
++                inline_children(&v, &mut |c| stack.push(c.clone()));
++                for cell in cells_of(&v) {
++                    if seen.insert(cell.addr()) {
++                        stack.push(cell.get());
++                    }
++                }
++            }
+         }
+     }
+     seen
+ }
+ 
+-/// The values held directly by a non-container composite.
++/// (subnet patch) The cells a closure or generator holds.
++fn cells_of(v: &Value) -> Vec<CellRef> {
++    match v {
++        Value::Function(c) => c.captured.clone(),
++        Value::Generator(g) => {
++            let mut cells = g.captured.clone();
++            if let Some(frame) = &g.suspended {
++                cells.extend(frame.cells.iter().flatten().cloned());
++            }
++            cells
++        }
++        _ => Vec::new(),
++    }
++}
++
++/// The values held directly by a non-container composite (not through its
++/// cells: see `cells_of`).
+ fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
+     match v {
+         Value::Spread(inner) => f(inner),
+         Value::Function(c) => {
+-            c.captured.iter().for_each(|(_, v)| f(v));
+             c.properties.values().for_each(|v| f(v));
+         }
+         Value::Generator(g) => {
+-            g.captured.iter().for_each(|(_, v)| f(v));
++            g.args.iter().for_each(|v| f(v));
+             if let Some(frame) = &g.suspended {
+                 frame.locals.iter().for_each(|v| f(v));
+                 frame.stack.iter().for_each(|v| f(v));
+@@ -766,7 +874,15 @@ pub(crate) enum WalkError {
+ enum Node {
+     Array(ArrayRef),
+     Object(ObjectRef),
+-    Inline(Vec<Value>),
++    /// (subnet patch) A captured variable, walked only by `measure(.., cells: true)`.
++    Cell(CellRef),
++    Inline(Vec<Item>),
++}
++
++/// What a walk steps into: a value, or (subnet patch) a cell it holds.
++enum Item {
++    V(Value),
++    C(CellRef),
+ }
+ 
+ struct Frame {
+@@ -779,11 +895,15 @@ struct Frame {
+ }
+ 
+ impl Frame {
+-    fn child(&self, i: usize) -> Option<Value> {
++    fn child(&self, i: usize) -> Option<Item> {
+         match &self.node {
+-            Node::Array(a) => a.borrow().get(i).cloned(),
+-            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| v.clone()),
+-            Node::Inline(v) => v.get(i).cloned(),
++            Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
++            Node::Object(o) => o.borrow().get_index(i).map(|(_, v)| Item::V(v.clone())),
++            Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
++            Node::Inline(v) => v.get(i).map(|item| match item {
++                Item::V(v) => Item::V(v.clone()),
++                Item::C(c) => Item::C(c.clone()),
++            }),
+         }
+     }
+ }
+@@ -797,19 +917,34 @@ struct Walker<'f> {
+     stack: Vec<Frame>,
+     max_depth: usize,
+     reject_cycles: bool,
++    /// (subnet patch) Whether to walk into closures' captured variables.
++    cells: bool,
+     should_continue: &'f dyn Fn() -> bool,
+ }
+ 
+ impl Walker<'_> {
+-    /// Enter `v` at `level`: `Some((height, expanded))` if it is done at once,
+-    /// `None` if a frame was pushed for it.
+-    fn enter(&mut self, v: &Value, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
++    /// Enter `item` at `level`: `Some((height, expanded))` if it is done at
++    /// once, `None` if a frame was pushed for it.
++    fn enter(&mut self, item: &Item, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
+         self.nodes += 1;
+         if self.nodes.is_multiple_of(65_536) && !(self.should_continue)() {
+             return Err(WalkError::Aborted);
+         }
+         let vsize = std::mem::size_of::<Value>();
+         self.size = self.size.saturating_add(vsize);
++        let v = match item {
++            Item::V(v) => v,
++            Item::C(c) => {
++                let addr = c.addr();
++                if let Some(m) = self.memo.get(&addr) {
++                    return Ok(Some(*m));
++                }
++                if self.active.contains(&addr) {
++                    return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
++                }
++                return self.push_frame(Node::Cell(c.clone()), Some(addr), level);
++            }
++        };
+         let (node, addr) = match v {
+             Value::String(s) => {
+                 if first_sight(&mut self.seen_strings, s) {
+@@ -861,24 +996,18 @@ impl Walker<'_> {
+                 (Node::Object(o.clone()), Some(addr))
+             }
+             Value::Function(_) | Value::Spread(_) | Value::Generator(_) => {
+-                match v {
+-                    Value::Function(c) => {
+-                        for (name, _) in &c.captured {
+-                            self.size = self.size.saturating_add(name.len());
+-                        }
+-                        for k in c.properties.keys() {
+-                            self.size = self.size.saturating_add(k.len());
+-                        }
+-                    }
+-                    Value::Generator(g) => {
+-                        for (name, _) in &g.captured {
+-                            self.size = self.size.saturating_add(name.len());
+-                        }
++                if let Value::Function(c) = v {
++                    for k in c.properties.keys() {
++                        self.size = self.size.saturating_add(k.len());
+                     }
+-                    _ => {}
+                 }
++                let cells = cells_of(v);
++                self.size = self.size.saturating_add(cells.len().saturating_mul(std::mem::size_of::<CellRef>()));
+                 let mut children = Vec::new();
+-                inline_children(v, &mut |c| children.push(c.clone()));
++                inline_children(v, &mut |c| children.push(Item::V(c.clone())));
++                if self.cells {
++                    children.extend(cells.into_iter().map(Item::C));
++                }
+                 if children.is_empty() {
+                     return Ok(Some((0, 1)));
+                 }
+@@ -886,6 +1015,10 @@ impl Walker<'_> {
+             }
+             _ => return Ok(Some((0, 1))),
+         };
++        self.push_frame(node, addr, level)
++    }
++
++    fn push_frame(&mut self, node: Node, addr: Option<usize>, level: usize) -> std::result::Result<Option<(usize, usize)>, WalkError> {
+         if level >= self.max_depth {
+             return Err(WalkError::TooDeep);
+         }
+@@ -921,10 +1054,17 @@ impl Walker<'_> {
+ /// nothing, unless `reject_cycles`, when it fails the walk. A container
+ /// reached again is not walked again, so a DAG costs its size, not its
+ /// expansion; `expanded` is computed from the memo.
++///
++/// (subnet patch) `cells`: whether closures' captured variables are part of
++/// the walk. Only the live-memory audit wants them: a closure does not nest
++/// what it captured (nothing walks a value through a closure but these walks
++/// and serialisation, which is bounded), and walking them would make making
++/// a closure cost the size of everything it can reach.
+ pub(crate) fn measure<'a>(
+     roots: impl IntoIterator<Item = &'a Value>,
+     max_depth: usize,
+     reject_cycles: bool,
++    cells: bool,
+     should_continue: &dyn Fn() -> bool,
+ ) -> std::result::Result<Measure, WalkError> {
+     let mut w = Walker {
+@@ -936,12 +1076,13 @@ pub(crate) fn measure<'a>(
+         stack: Vec::new(),
+         max_depth,
+         reject_cycles,
++        cells,
+         should_continue,
+     };
+     let mut expanded_total: usize = 0;
+ 
+     for root in roots {
+-        if let Some((h, e)) = w.enter(root, 0)? {
++        if let Some((h, e)) = w.enter(&Item::V(root.clone()), 0)? {
+             if h > max_depth {
+                 return Err(WalkError::TooDeep);
+             }
+@@ -1078,7 +1219,10 @@ impl Value {
+                     if i > 0 {
+                         out.push(',');
+                     }
+-                    v.write_js(out, active);
++                    // (subnet patch) `String([null, undefined])` is `","`.
++                    if !matches!(v, Value::Null | Value::Undefined) {
++                        v.write_js(out, active);
++                    }
+                     if out.len() > MAX_STRING_BYTES {
+                         break;
+                     }
+@@ -1104,7 +1248,7 @@ impl Value {
+     /// (subnet patch) Iterative, and each container is walked once however
+     /// often it is shared. A cycle does not count as depth.
+     pub fn depth_checked_size(&self, max: usize) -> Option<usize> {
+-        measure(std::iter::once(self), max, false, &|| true).ok().map(|m| m.size)
++        measure(std::iter::once(self), max, false, false, &|| true).ok().map(|m| m.size)
+     }
+ 
+     /// Strict equality (===): identity for arrays and objects.
+@@ -1154,7 +1298,7 @@ pub fn retained_size<'a, I>(roots: I, should_continue: &dyn Fn() -> bool) -> Opt
+ where
+     I: IntoIterator<Item = &'a Value>,
+ {
+-    measure(roots, usize::MAX, false, should_continue).ok().map(|m| m.size)
++    measure(roots, usize::MAX, false, true, should_continue).ok().map(|m| m.size)
+ }
+ 
+ /// True the first time this exact `Arc<str>` buffer is seen. The set is only
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 2d7e3f2..ece220d 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -9,15 +9,21 @@ use crate::value::Value;
+ 
+ /// Register built-in global objects and functions.
+ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+-    // Register known globals as empty objects — method calls are intercepted by the VM
+-    globals.insert("console".to_string(), Value::object(IndexMap::new()));
+-    globals.insert("JSON".to_string(), Value::object(IndexMap::new()));
+-    globals.insert("Object".to_string(), Value::object(IndexMap::new()));
+-    globals.insert("Array".to_string(), Value::object(IndexMap::new()));
+-    globals.insert("Promise".to_string(), Value::object(IndexMap::new()));
++    // Register known globals as objects whose methods the VM intercepts.
++    // (subnet patch) Each carries its name under `BUILTIN_KEY`: that, not
++    // the name it was loaded by, is what makes `x.m` a built-in method, so
++    // a script's own `console` (or a `Math` passed around) is what it is.
++    let builtin = |name: &str| {
++        let mut m = IndexMap::new();
++        m.insert(Arc::from(BUILTIN_KEY), Value::String(Arc::from(name)));
++        m
++    };
++    for name in ["console", "JSON", "Object", "Array", "Promise"] {
++        globals.insert(name.to_string(), Value::object(builtin(name)));
++    }
+ 
+     // Math gets its constants as real properties
+-    let mut math = IndexMap::new();
++    let mut math = builtin("Math");
+     math.insert(Arc::from("PI"), Value::Float(std::f64::consts::PI));
+     math.insert(Arc::from("E"), Value::Float(std::f64::consts::E));
+     math.insert(Arc::from("LN2"), Value::Float(std::f64::consts::LN_2));
+@@ -32,6 +38,20 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     globals.insert("Math".to_string(), Value::object(math));
+ }
+ 
++/// (subnet patch) The key a built-in global object keeps its name under.
++pub(crate) const BUILTIN_KEY: &str = "__builtin__";
++
++/// (subnet patch) The name of the built-in global `v` is, if it is one.
++pub(crate) fn builtin_name(v: &Value) -> Option<Arc<str>> {
++    match v {
++        Value::Object(o) => match o.get(BUILTIN_KEY) {
++            Some(Value::String(n)) => Some(n),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
+ /// Execute a built-in method call. Returns Some(value) if handled, None if not a builtin.
+ ///
+ /// `tracker`/`limits` let the size-driven methods refuse an over-limit result
+@@ -253,7 +273,7 @@ fn call_json_method(
+ /// (subnet patch) Keys the VM keeps on objects for itself: never listed,
+ /// never serialised.
+ pub(crate) fn is_internal_key(k: &str) -> bool {
+-    matches!(k, "__class__" | "__ancestors__")
++    matches!(k, "__class__" | "__ancestors__" | BUILTIN_KEY)
+ }
+ 
+ /// A JSON string literal, escaped as JSON requires (control characters too).
+@@ -752,13 +772,30 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+             let search = args.first().unwrap_or(&Value::Undefined);
+             Value::Bool(arr.iter().any(|v| v.strict_eq(search)))
+         }
++        // (subnet patch) As arrays rather than iterators: what `for … of`
++        // and spreading take.
++        "entries" => Value::array(
++            arr.iter()
++                .enumerate()
++                .map(|(i, v)| Value::array(vec![Value::Int(i as i64), v.clone()]))
++                .collect(),
++        ),
++        "keys" => Value::array((0..arr.len()).map(|i| Value::Int(i as i64)).collect()),
++        "values" => Value::array(arr.to_vec()),
+         "join" => {
+             let sep = if args.is_empty() {
+                 ",".to_string()
+             } else {
+                 arg_str(args, 0)
+             };
+-            let joined: Vec<String> = arr.iter().map(|v| v.to_js_string()).collect();
++            // (subnet patch) null and undefined elements join as "".
++            let joined: Vec<String> = arr
++                .iter()
++                .map(|v| match v {
++                    Value::Null | Value::Undefined => String::new(),
++                    v => v.to_js_string(),
++                })
++                .collect();
+             // The join itself is one big native allocation: cap it first.
+             let total: usize = joined
+                 .iter()
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index fc6068b..6b1d39d 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -4,14 +4,14 @@ use std::sync::Arc;
+ use indexmap::IndexMap;
+ 
+ use crate::compiler::instruction::{Constant, Instruction};
+-use crate::compiler::CompiledProgram;
++use crate::compiler::{Capture, CompiledProgram};
+ use crate::error::{Result, ZapcodeError};
+ use crate::sandbox::{
+     ResourceLimits, ResourceTracker, MAX_NATIVE_CALL_DEPTH, MAX_STRING_BYTES, MAX_VALUE_DEPTH,
+ };
+ use crate::snapshot::ZapcodeSnapshot;
+ use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
+-use crate::value::{Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
++use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
+ 
+ mod builtins;
+ 
+@@ -59,6 +59,77 @@ pub(crate) struct CallFrame {
+     /// `super(…)` looks for the parent.
+     #[serde(default)]
+     pub(crate) home_class: Option<Box<Value>>,
++    /// (subnet patch) The locals closures captured, by slot: such a local
++    /// lives in its cell (shared with the closures), not in `locals`.
++    #[serde(default)]
++    pub(crate) cells: Vec<Option<CellRef>>,
++    /// (subnet patch) The running closure's captured variables.
++    #[serde(default)]
++    pub(crate) upvalues: Vec<CellRef>,
++}
++
++impl CallFrame {
++    fn new(func_index: Option<usize>, ip: usize, locals: Vec<Value>, stack_base: usize, this_value: Option<Value>) -> Self {
++        CallFrame {
++            func_index,
++            ip,
++            locals,
++            stack_base,
++            this_value,
++            receiver_source: None,
++            home_class: None,
++            cells: Vec::new(),
++            upvalues: Vec::new(),
++        }
++    }
++
++    /// (subnet patch) The local in `slot` (in its cell, if captured).
++    fn local(&self, slot: usize) -> Value {
++        match self.cells.get(slot) {
++            Some(Some(cell)) => cell.get(),
++            _ => self.locals.get(slot).cloned().unwrap_or(Value::Undefined),
++        }
++    }
++
++    /// (subnet patch) Assign the local in `slot` (in its cell, if captured).
++    fn set_local(&mut self, slot: usize, value: Value) {
++        if let Some(Some(cell)) = self.cells.get(slot) {
++            cell.set(value);
++            return;
++        }
++        while self.locals.len() <= slot {
++            self.locals.push(Value::Undefined);
++        }
++        let old = std::mem::replace(&mut self.locals[slot], value);
++        drop(old);
++    }
++
++    /// (subnet patch) The cell of the local in `slot`, moving it into one
++    /// the first time a closure captures it.
++    fn cell(&mut self, slot: usize) -> (CellRef, bool) {
++        if let Some(Some(cell)) = self.cells.get(slot) {
++            return (cell.clone(), false);
++        }
++        let value = match self.locals.get_mut(slot) {
++            Some(v) => std::mem::replace(v, Value::Undefined),
++            None => Value::Undefined,
++        };
++        let cell = CellRef::cell(value);
++        while self.cells.len() <= slot {
++            self.cells.push(None);
++        }
++        self.cells[slot] = Some(cell.clone());
++        (cell, true)
++    }
++
++    /// (subnet patch) A new binding of the local in `slot`, with its value:
++    /// the closures that captured the old one keep it.
++    fn fresh_local(&mut self, slot: usize) {
++        if let Some(cell) = self.cells.get_mut(slot).and_then(Option::take) {
++            let value = cell.get();
++            self.set_local(slot, value);
++        }
++    }
+ }
+ 
+ /// A continuation for array callback methods that may suspend (e.g., `.map()` with async callbacks).
+@@ -106,8 +177,6 @@ pub struct Vm {
+     pub(crate) last_receiver: Option<Value>,
+     /// Where the last receiver came from — used to write back `this` mutations.
+     pub(crate) last_receiver_source: Option<ReceiverSource>,
+-    /// The name of the last global loaded — used to identify known globals.
+-    last_global_name: Option<String>,
+     /// Where recently loaded values came from, each tagged with the stack slot
+     /// it was pushed into.
+     ///
+@@ -168,7 +237,6 @@ impl Vm {
+             continuations: Vec::new(),
+             last_receiver: None,
+             last_receiver_source: None,
+-            last_global_name: None,
+             last_load_sources: [None, None],
+             next_generator_id: 0,
+             native_call_depth: 0,
+@@ -217,7 +285,6 @@ impl Vm {
+             continuations,
+             last_receiver: None,
+             last_receiver_source: None,
+-            last_global_name: None,
+             last_load_sources: [None, None],
+             next_generator_id: 0,
+             native_call_depth: 0,
+@@ -246,7 +313,7 @@ impl Vm {
+             VmState::Complete(v) => vec![v],
+             VmState::Suspended { args, .. } => args.iter().collect(),
+         };
+-        match crate::value::measure(roots, MAX_VALUE_DEPTH, true, &|| true) {
++        match crate::value::measure(roots, MAX_VALUE_DEPTH, true, false, &|| true) {
+             Ok(m) => {
+                 let bytes = m.expanded.saturating_mul(std::mem::size_of::<Value>());
+                 if bytes > self.limits.memory_limit_bytes {
+@@ -268,8 +335,10 @@ impl Vm {
+     /// Deliberately O(1). Such a value was admitted by `push_new` when it was
+     /// built, and re-pushing it neither deepens it nor allocates, so re-walking
+     /// it here would make an ordinary loop over a large array quadratic.
++    ///
++    /// (subnet patch) Not an allocation: `max_allocations` counts the values
++    /// made (`push_new`), not every push.
+     fn push(&mut self, value: Value) -> Result<()> {
+-        self.tracker.track_allocation(&self.limits)?;
+         self.clear_load_source(self.stack.len());
+         self.stack.push(value);
+         Ok(())
+@@ -296,7 +365,14 @@ impl Vm {
+         if self.tracker.charge_bytes(size, &self.limits) {
+             self.audit_memory()?;
+         }
+-        self.tracker.track_allocation(&self.limits)?;
++        // (subnet patch) A string, array, object or function is an
++        // allocation; a number is not.
++        if !matches!(
++            value,
++            Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BuiltinMethod { .. }
++        ) {
++            self.tracker.track_allocation(&self.limits)?;
++        }
+         self.clear_load_source(self.stack.len());
+         self.stack.push(value);
+         Ok(())
+@@ -347,6 +423,19 @@ impl Vm {
+                 roots.extend(frame.locals.iter());
+                 roots.extend(frame.this_value.iter());
+             }
++            // (subnet patch) The frames' cells, as one closure holding them
++            // all, so each is counted once however many closures share it.
++            let cells = Value::Function(Closure {
++                func_id: FunctionId(0),
++                captured: self
++                    .frames
++                    .iter()
++                    .flat_map(|f| f.cells.iter().flatten().chain(f.upvalues.iter()))
++                    .cloned()
++                    .collect(),
++                properties: IndexMap::new(),
++            });
++            roots.push(&cells);
+             for cont in &self.continuations {
+                 match cont {
+                     Continuation::ArrayMap {
+@@ -434,11 +523,7 @@ impl Vm {
+     fn read_source(&self, source: &ReceiverSource) -> Option<Value> {
+         match source {
+             ReceiverSource::Global(name) => self.globals.get(name).cloned(),
+-            ReceiverSource::Local { frame_index, slot } => self
+-                .frames
+-                .get(*frame_index)
+-                .and_then(|f| f.locals.get(*slot))
+-                .cloned(),
++            ReceiverSource::Local { frame_index, slot } => self.frames.get(*frame_index).map(|f| f.local(*slot)),
+             ReceiverSource::Property { base, key } => match self.read_source(base)? {
+                 Value::Object(map) => map.get(key.as_str()),
+                 Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i)),
+@@ -486,10 +571,7 @@ impl Vm {
+             }
+             ReceiverSource::Local { frame_index, slot } => {
+                 if let Some(target_frame) = self.frames.get_mut(*frame_index) {
+-                    while target_frame.locals.len() <= *slot {
+-                        target_frame.locals.push(Value::Undefined);
+-                    }
+-                    target_frame.locals[*slot] = value;
++                    target_frame.set_local(*slot, value);
+                 }
+             }
+             ReceiverSource::Property { base, key } => {
+@@ -619,50 +701,17 @@ impl Vm {
+     }
+ 
+     /// Build the locals vec by binding `args` to the function's declared `params`.
+-    /// Handles positional, rest, and default-value patterns.
++    /// (subnet patch) One local per parameter, as the compiler declares
++    /// them: destructuring and defaults are the function's own code.
+     fn bind_params(params: &[ParamPattern], args: &[Value], local_count: usize) -> Vec<Value> {
+         let mut locals = Vec::with_capacity(local_count);
+         for (i, param) in params.iter().enumerate() {
+             match param {
+-                ParamPattern::Ident(_) => {
+-                    locals.push(args.get(i).cloned().unwrap_or(Value::Undefined));
+-                }
+                 ParamPattern::Rest(_) => {
+                     let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
+                     locals.push(Value::array(rest));
+                 }
+-                ParamPattern::DefaultValue { .. } => {
+-                    let val = args.get(i).cloned().unwrap_or(Value::Undefined);
+-                    // Keep Undefined so the compiler-emitted default init can fire
+-                    locals.push(val);
+-                }
+-                // Destructuring params bind one local per name — matching the
+-                // per-name locals declared in `compile_function_def`. Push a
+-                // value for each *named* slot, in declaration order.
+-                ParamPattern::ObjectDestructure(fields) => {
+-                    let arg = args.get(i).cloned().unwrap_or(Value::Undefined);
+-                    for field in fields {
+-                        let val = match &arg {
+-                            Value::Object(map) => map.get(field.key.as_str()).unwrap_or(Value::Undefined),
+-                            _ => Value::Undefined,
+-                        };
+-                        locals.push(val);
+-                    }
+-                }
+-                ParamPattern::ArrayDestructure(elems) => {
+-                    let arg = args.get(i).cloned().unwrap_or(Value::Undefined);
+-                    for (j, elem) in elems.iter().enumerate() {
+-                        // Only `Some(Ident)` slots declare a local (holes and
+-                        // unsupported nested patterns declare nothing) — stay aligned.
+-                        if let Some(ParamPattern::Ident(_)) = elem {
+-                            let val = match &arg {
+-                                Value::Array(a) => a.get(j).unwrap_or(Value::Undefined),
+-                                _ => Value::Undefined,
+-                            };
+-                            locals.push(val);
+-                        }
+-                    }
+-                }
++                _ => locals.push(args.get(i).cloned().unwrap_or(Value::Undefined)),
+             }
+         }
+         locals
+@@ -678,13 +727,6 @@ impl Vm {
+         self.tracker.push_frame();
+         self.tracker.check_stack(&self.limits)?;
+ 
+-        // Inject captured variables as globals
+-        for (name, val) in &closure.captured {
+-            if !self.globals.contains_key(name) {
+-                self.globals.insert(name.clone(), val.clone());
+-            }
+-        }
+-
+         let func = &self.program.functions[closure.func_id.0];
+         let locals = Self::bind_params(&func.params, args, func.local_count);
+ 
+@@ -697,15 +739,11 @@ impl Vm {
+             None
+         };
+ 
+-        self.frames.push(CallFrame {
+-            func_index: Some(closure.func_id.0),
+-            ip: 0,
+-            locals,
+-            stack_base: self.stack.len(),
+-            this_value,
+-            receiver_source,
+-            home_class: None,
+-        });
++        let mut frame = CallFrame::new(Some(closure.func_id.0), 0, locals, self.stack.len(), this_value);
++        frame.receiver_source = receiver_source;
++        // (subnet patch) Its captured variables, shared, not copied.
++        frame.upvalues = closure.captured.clone();
++        self.frames.push(frame);
+         Ok(())
+     }
+ 
+@@ -713,15 +751,7 @@ impl Vm {
+         self.tracker.start();
+ 
+         // Set up top-level frame
+-        self.frames.push(CallFrame {
+-            func_index: None,
+-            ip: 0,
+-            locals: Vec::new(),
+-            stack_base: 0,
+-            this_value: None,
+-            receiver_source: None,
+-            home_class: None,
+-        });
++        self.frames.push(CallFrame::new(None, 0, Vec::new(), 0, None));
+ 
+         let state = self.execute();
+         self.check_escaping(state)
+@@ -1368,53 +1398,18 @@ impl Vm {
+         if gen_obj.done {
+             return Ok(self.make_iterator_result(Value::Undefined, true));
+         }
+-        for (name, val) in &gen_obj.captured {
+-            if !self.globals.contains_key(name) {
+-                self.globals.insert(name.clone(), val.clone());
+-            }
+-        }
+         let func_idx = gen_obj.func_id.0;
+         match gen_obj.suspended.take() {
+             None => {
+                 let func = &self.program.functions[func_idx];
+                 self.tracker.push_frame();
+                 self.tracker.check_stack(&self.limits)?;
+-                let mut locals = Vec::with_capacity(func.local_count);
+-                for param in func.params.iter() {
+-                    match param {
+-                        ParamPattern::Ident(name) => {
+-                            let val = gen_obj
+-                                .captured
+-                                .iter()
+-                                .find(|(n, _)| n == name)
+-                                .map(|(_, v)| v.clone())
+-                                .unwrap_or(Value::Undefined);
+-                            locals.push(val);
+-                        }
+-                        ParamPattern::Rest(name) => {
+-                            let val = gen_obj
+-                                .captured
+-                                .iter()
+-                                .find(|(n, _)| n == name)
+-                                .map(|(_, v)| v.clone())
+-                                .unwrap_or_else(|| Value::array(Vec::new()));
+-                            locals.push(val);
+-                        }
+-                        _ => {
+-                            locals.push(Value::Undefined);
+-                        }
+-                    }
+-                }
++                // (subnet patch) Its arguments bound as a call's are.
++                let locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
+                 let stack_base = self.stack.len();
+-                self.frames.push(CallFrame {
+-                    func_index: Some(func_idx),
+-                    ip: 0,
+-                    locals,
+-                    stack_base,
+-                    this_value: None,
+-                    receiver_source: None,
+-                    home_class: None,
+-                });
++                let mut frame = CallFrame::new(Some(func_idx), 0, locals, stack_base, None);
++                frame.upvalues = gen_obj.captured.clone();
++                self.frames.push(frame);
+                 self.run_generator_until_yield_or_return(gen_obj)
+             }
+             Some(suspended) => {
+@@ -1431,15 +1426,10 @@ impl Vm {
+                     self.push(val.clone())?;
+                 }
+                 self.push(arg)?;
+-                self.frames.push(CallFrame {
+-                    func_index: Some(func_idx),
+-                    ip: suspended.ip,
+-                    locals: suspended.locals,
+-                    stack_base,
+-                    this_value: None,
+-                    receiver_source: None,
+-                    home_class: None,
+-                });
++                let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, None);
++                frame.cells = suspended.cells;
++                frame.upvalues = gen_obj.captured.clone();
++                self.frames.push(frame);
+                 let frame_depth = self.frames.len();
+                 if let Some(handlers) = self.generator_try_handlers.remove(&gen_obj.id) {
+                     self.try_stack
+@@ -1561,6 +1551,7 @@ impl Vm {
+                 gen_obj.suspended = Some(SuspendedFrame {
+                     ip: frame.ip,
+                     locals: frame.locals,
++                    cells: frame.cells,
+                     stack: frame_stack,
+                 });
+                 gen_obj.done = false;
+@@ -1636,8 +1627,7 @@ impl Vm {
+             }
+             Instruction::LoadLocal(idx) => {
+                 let frame_index = self.frames.len() - 1;
+-                let frame = self.current_frame();
+-                let val = frame.locals.get(idx).cloned().unwrap_or(Value::Undefined);
++                let val = self.current_frame().local(idx);
+                 self.push(val)?;
+                 self.record_load_source(
+                     self.stack.len() - 1,
+@@ -1649,15 +1639,32 @@ impl Vm {
+             }
+             Instruction::StoreLocal(idx) => {
+                 let val = self.pop()?;
+-                let frame = self.current_frame_mut();
+-                while frame.locals.len() <= idx {
+-                    frame.locals.push(Value::Undefined);
+-                }
+-                frame.locals[idx] = val;
++                self.current_frame_mut().set_local(idx, val);
++            }
++            Instruction::LoadUpvalue(i) => {
++                let val = self
++                    .current_frame()
++                    .upvalues
++                    .get(i)
++                    .map(CellRef::get)
++                    .ok_or_else(|| ZapcodeError::RuntimeError(format!("no captured variable {i}")))?;
++                self.push(val)?;
++            }
++            Instruction::StoreUpvalue(i) => {
++                let val = self.pop()?;
++                let cell = self
++                    .current_frame()
++                    .upvalues
++                    .get(i)
++                    .cloned()
++                    .ok_or_else(|| ZapcodeError::RuntimeError(format!("no captured variable {i}")))?;
++                cell.set(val);
++            }
++            Instruction::FreshLocal(idx) => {
++                self.current_frame_mut().fresh_local(idx);
+             }
+             Instruction::LoadGlobal(name) => {
+                 let val = self.globals.get(&name).cloned().unwrap_or(Value::Undefined);
+-                self.last_global_name = Some(name.clone());
+                 // Only track receiver source for user-defined globals — builtins
+                 // (console, Math, JSON, etc.) contain non-serializable BuiltinMethod
+                 // values that would break snapshot serialization if written back.
+@@ -1696,6 +1703,7 @@ impl Vm {
+                         }
+                         let mut s = a.to_string();
+                         s.push_str(&rhs);
++                        self.tracker.track_allocation(&self.limits)?;
+                         Value::String(Arc::from(s.as_str()))
+                     }
+                     (_, Value::String(b)) => {
+@@ -1706,6 +1714,7 @@ impl Vm {
+                         }
+                         let mut s = lhs;
+                         s.push_str(b);
++                        self.tracker.track_allocation(&self.limits)?;
+                         Value::String(Arc::from(s.as_str()))
+                     }
+                     _ => Value::Float(left.to_number() + right.to_number()),
+@@ -1850,7 +1859,6 @@ impl Vm {
+ 
+             // Objects & Arrays
+             Instruction::CreateArray(count) => {
+-                self.tracker.track_allocation(&self.limits)?;
+                 let mut popped = Vec::with_capacity(count);
+                 for _ in 0..count {
+                     popped.push(self.pop()?);
+@@ -1900,7 +1908,6 @@ impl Vm {
+                 self.push_new(Value::array(arr))?;
+             }
+             Instruction::CreateObject(count) => {
+-                self.tracker.track_allocation(&self.limits)?;
+ 
+                 // Each of `count` entries is either a normal property — [key,
+                 // value] with value on top — or a single `Value::Spread(source)`.
+@@ -2158,26 +2165,35 @@ impl Vm {
+ 
+             // Functions
+             Instruction::CreateClosure(func_idx) => {
+-                // Capture current scope for closure
+-                let mut captured = Vec::new();
+-                // Capture all locals from all active frames using local_names
+-                for frame in &self.frames {
+-                    let local_names = if let Some(fidx) = frame.func_index {
+-                        &self.program.functions[fidx].local_names
+-                    } else {
+-                        &self.program.local_names
+-                    };
+-                    for (i, val) in frame.locals.iter().enumerate() {
+-                        if let Some(name) = local_names.get(i) {
+-                            captured.push((name.clone(), val.clone()));
++                // (subnet patch) Capture the variables the function uses
++                // from the functions around it — the cells of this frame's
++                // locals, or this closure's own captures — not copies of
++                // every variable in scope.
++                let captures = self
++                    .program
++                    .functions
++                    .get(func_idx)
++                    .map(|f| f.captures.clone())
++                    .ok_or_else(|| ZapcodeError::RuntimeError(format!("no function {func_idx}")))?;
++                let mut captured = Vec::with_capacity(captures.len());
++                for capture in captures {
++                    match capture {
++                        Capture::Local(slot) => {
++                            let (cell, new) = self.current_frame_mut().cell(slot);
++                            if new {
++                                self.tracker.track_allocation(&self.limits)?;
++                            }
++                            captured.push(cell);
++                        }
++                        Capture::Upvalue(i) => {
++                            let cell = self
++                                .current_frame()
++                                .upvalues
++                                .get(i)
++                                .cloned()
++                                .ok_or_else(|| ZapcodeError::RuntimeError(format!("no captured variable {i}")))?;
++                            captured.push(cell);
+                         }
+-                    }
+-                }
+-                // Also capture all globals that are user-defined (not builtins)
+-                let builtins = ["console", "Math", "JSON", "Object", "Array"];
+-                for (name, val) in &self.globals {
+-                    if !builtins.contains(&name.as_str()) {
+-                        captured.push((name.clone(), val.clone()));
+                     }
+                 }
+                 let closure = Closure {
+@@ -2202,29 +2218,12 @@ impl Vm {
+ 
+                         // Generator function: create a Generator object instead of running
+                         if is_generator {
+-                            let params = self.program.functions[func_idx].params.clone();
+                             let gen_id = self.alloc_generator_id();
+-                            // Capture args as named params so generator_next can restore them
+-                            let mut captured = closure.captured.clone();
+-                            for (i, param) in params.iter().enumerate() {
+-                                match param {
+-                                    ParamPattern::Ident(name) => {
+-                                        captured.push((
+-                                            name.clone(),
+-                                            args.get(i).cloned().unwrap_or(Value::Undefined),
+-                                        ));
+-                                    }
+-                                    ParamPattern::Rest(name) => {
+-                                        let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
+-                                        captured.push((name.clone(), Value::array(rest)));
+-                                    }
+-                                    _ => {}
+-                                }
+-                            }
+                             let gen_obj = GeneratorObject {
+                                 id: gen_id,
+                                 func_id: closure.func_id,
+-                                captured,
++                                captured: closure.captured.clone(),
++                                args,
+                                 suspended: None,
+                                 done: false,
+                             };
+@@ -3101,15 +3100,14 @@ impl Vm {
+                         method_name: Arc::from(name),
+                     });
+                 }
+-                // Check if this is a known global object — return builtin method handle
+-                if let Some(global_name) = &self.last_global_name {
+-                    let known_globals = ["console", "Math", "JSON", "Object", "Array", "Promise"];
+-                    if known_globals.contains(&global_name.as_str()) {
+-                        return Ok(Value::BuiltinMethod {
+-                            object_name: Arc::from(global_name.as_str()),
+-                            method_name: Arc::from(name),
+-                        });
+-                    }
++                // A built-in global object: a built-in method handle.
++                // (subnet patch) Known by the object's own mark, not by the
++                // name last loaded: a script's own `console` is its own.
++                if let Some(global_name) = builtins::builtin_name(obj) {
++                    return Ok(Value::BuiltinMethod {
++                        object_name: global_name,
++                        method_name: Arc::from(name),
++                    });
+                 }
+                 Ok(Value::Undefined)
+             }
+@@ -3384,6 +3382,11 @@ impl ZapcodeRun {
+     }
+ }
+ 
++/// (subnet patch) Whether `v` is one of the built-in global objects.
++pub(crate) fn is_builtin_global(v: &Value) -> bool {
++    builtins::builtin_name(v).is_some()
++}
++
+ /// (subnet patch) The end of a run (to a result, an error or a suspension):
+ /// empty the containers it made that the host cannot reach.
+ pub(crate) fn finish_segment<'a>(
+diff --git a/crates/zapcode-core/tests/error_handling.rs b/crates/zapcode-core/tests/error_handling.rs
+index ecf9021..b67bd75 100644
+--- a/crates/zapcode-core/tests/error_handling.rs
++++ b/crates/zapcode-core/tests/error_handling.rs
+@@ -55,8 +55,10 @@ fn test_generator_handler_allocation_limit_is_not_catchable() {
+         runner.start(Vec::new())
+     };
+ 
++    // (subnet patch) One short of what the run allocates, now that pushes
++    // aren't counted (was 27).
+     assert!(matches!(
+-        run_with_limit(27),
++        run_with_limit(20),
+         Err(ZapcodeError::AllocationLimitExceeded)
+     ));
+     assert!(matches!(
+diff --git a/crates/zapcode-core/tests/hardening.rs b/crates/zapcode-core/tests/hardening.rs
+index 996a36e..8a7634b 100644
+--- a/crates/zapcode-core/tests/hardening.rs
++++ b/crates/zapcode-core/tests/hardening.rs
+@@ -409,11 +409,11 @@ fn guard_false_positives_stay_runnable() {
+     // A ternary whose alternate is a float literal: `?.5` is not chaining.
+     assert_eq!(run_on_small_stack("1 ? .5 : 2").unwrap(), Value::Float(0.5));
+     // Nested templates and brackets inside strings inside interpolations.
+-    // (A template with a lone interpolation evaluates to the value itself —
+-    // pre-existing engine semantics; what matters here is that nesting parses.)
++    // (A template is a string, as in JavaScript, also with one lone
++    // interpolation; what matters here is that nesting parses.)
+     assert_eq!(
+         run_on_small_stack("let a=1; `${`${`${a}`}`}`").unwrap(),
+-        Value::Int(1)
++        Value::String("1".into())
+     );
+     assert_eq!(
+         run_on_small_stack("let s = `${'(((('}`; s.length").unwrap(),
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index a654ef3..6c0ca68 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -419,3 +419,165 @@ fn cycles_left_behind_are_freed_and_host_values_kept() {
+     }
+     cfg.take(); // break the host's cycle
+ }
++
++// ── 0009: closures capture variables; scripts' bindings shadow built-ins ──
++
++#[test]
++fn a_closure_assigns_the_variable_it_captured() {
++    assert_eq!(int("let n = 0; const inc = () => { n += 1; }; inc(); inc(); n"), 2);
++    assert_eq!(int("let x = 1; const f = () => x; x = 5; f()"), 5);
++}
++
++#[test]
++fn counters_keep_their_own_count() {
++    assert_eq!(int("function counter() { let c = 0; return () => ++c; } const f = counter(); f(); f()"), 2);
++    let v = eval_ts("function counter() { let c = 0; return () => ++c; } const a = counter(); const b = counter(); a(); a(); b(); [a(), b()]").unwrap();
++    assert_eq!(ints(&v), [3, 2]);
++}
++
++#[test]
++fn closures_in_a_loop_each_see_their_iteration() {
++    let v = eval_ts("const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [0, 1, 2]);
++    let v = eval_ts("const fs = []; for (const x of [4, 5, 6]) { fs.push(() => x); } fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [4, 5, 6]);
++    let v = eval_ts("const fs = []; let i = 0; while (i < 3) { const j = i * 2; fs.push(() => j); i++; } fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [0, 2, 4]);
++    // A `var`, and a `let` outside the loop, is one variable for all.
++    let v = eval_ts("const fs = []; let k = 0; for (; k < 3; k++) fs.push(() => k); fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [3, 3, 3]);
++}
++
++#[test]
++fn nested_closures_share_through_every_level() {
++    let v = eval_ts("function outer() { let n = 1; function mid() { return () => { n *= 10; return n; }; } const f = mid(); f(); return [n, f()]; } outer()").unwrap();
++    assert_eq!(ints(&v), [10, 100]);
++}
++
++#[test]
++fn globals_are_read_live_not_copied() {
++    assert_eq!(int("function setG() { g = 3; } const read = () => g; setG(); read()"), 3);
++    let runner = ZapcodeRun::new("const f = () => limit * 2; f()".into(), vec!["limit".into()], vec![], ResourceLimits::default()).unwrap();
++    match runner.run(vec![("limit".into(), Value::Int(21))]).unwrap().state {
++        VmState::Complete(v) => assert_eq!(v, Value::Int(42)),
++        other => panic!("{other:?}"),
++    }
++}
++
++#[test]
++fn functions_are_hoisted_and_call_each_other() {
++    assert_eq!(int("const r = twice(4); function twice(x) { return add(x, x); } function add(a, b) { return a + b; } r"), 8);
++    assert_eq!(int("function even(n) { return n === 0 ? 1 : odd(n - 1); } function odd(n) { return n === 0 ? 0 : even(n - 1); } even(10)"), 1);
++    assert_eq!(int("function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); } fact(5)"), 120);
++}
++
++#[test]
++fn a_closure_shares_its_variable_across_a_suspension() {
++    // Made before the suspension, called after it: still the same `n`.
++    let (v, calls) = run_ext("let n = 0; const inc = () => { n += 1; return n; }; inc(); const a = ext(1); inc(); [n, a, inc()]");
++    assert_eq!((ints(&v), calls), (vec![2, 10, 3], 1));
++    // ... and with the frame of the function that declared it.
++    let (v, _) = run_ext("function mk() { let c = 0; const f = () => ++c; f(); ext(1); f(); return [f(), c]; } mk()");
++    assert_eq!(ints(&v), [3, 3]);
++    // Two closures of one variable stay one variable.
++    let (v, _) = run_ext("function pair() { let x = 0; return [() => ++x, () => x]; } const [inc, get] = pair(); inc(); ext(2); inc(); [get(), ext(3)]");
++    assert_eq!(ints(&v), [2, 30]);
++}
++
++#[test]
++fn a_closure_in_the_variable_it_captures_is_fine() {
++    assert_eq!(int("const o = {}; o.f = () => o; let g = () => g; (o.f() === o && typeof g()().length === 'number') ? 1 : 0"), 1);
++    let (v, _) = run_ext("const o = { n: 1 }; o.f = () => o.n; let g = (n) => n > 0 ? g(n - 1) + 1 : 0; ext(1); o.n = 7; [o.f(), g(3)]");
++    assert_eq!(ints(&v), [7, 3]);
++}
++
++#[test]
++fn captured_values_count_towards_the_memory_limit() {
++    let limits = ResourceLimits { memory_limit_bytes: 2 * 1024 * 1024, ..ResourceLimits::default() };
++    let e = run_small("const keep = []; for (let i = 0; i < 20; i++) { const big = 'x'.repeat(500000) + i; keep.push(() => big); } keep.length", limits).unwrap_err();
++    assert!(matches!(e, zapcode_core::ZapcodeError::MemoryLimitExceeded(_)), "{e}");
++}
++
++#[test]
++fn a_prelude_of_many_objects_of_arrows_is_cheap() {
++    // Each object's arrows call the one before's: made once, they capture
++    // only what they use.
++    let mut code = String::from("const m0 = { f: (a) => a + 1, g: (a) => a * 2 };\n");
++    for i in 1..40 {
++        code += &format!("const m{i} = {{ f: (a) => m{}.f(a) + 1, g: (a) => m{}.g(a), h: () => m{i}.f(0) }};\n", i - 1, i - 1);
++    }
++    code += "[m39.f(0), m39.g(3), m39.h()]";
++    let limits = ResourceLimits { time_limit_ms: 200, ..ResourceLimits::default() };
++    let started = std::time::Instant::now();
++    let v = run_small(&code, limits).unwrap();
++    assert_eq!(ints(&v), [40, 6, 40]);
++    assert!(started.elapsed() < std::time::Duration::from_millis(100), "{:?}", started.elapsed());
++}
++
++#[test]
++fn a_scripts_own_globals_shadow_the_built_ins_inside_functions() {
++    let code = r#"
++        const out = [];
++        const console = { log: (x) => out.push("log " + x) };
++        const JSON = { stringify: (x) => "J" };
++        const Math = { max: (a, b) => -1 };
++        const Object = { keys: (o) => ["k"] };
++        const Array = { isArray: (x) => "no" };
++        const Promise = { all: (xs) => "P" };
++        function f() { console.log(1); return [JSON.stringify({}), Math.max(1, 2), Object.keys({})[0], Array.isArray([]), Promise.all([])]; }
++        const g = () => { console.log(2); return f(); };
++        const r = g();
++        console.log(3);
++        out.concat(r).join(",")
++    "#;
++    assert_eq!(text(code), "log 2,log 1,log 3,J,-1,k,no,P");
++    // The built-ins still work where nothing shadows them.
++    assert_eq!(text("function f() { return JSON.stringify({ a: Math.max(1, 2) }); } f()"), r#"{"a":2}"#);
++    // ... and a property no built-in has is undefined, not a method.
++    assert_eq!(text("const o = {}; Math.floor(1.5); typeof o.nope"), "undefined");
++}
++
++#[test]
++fn a_scripts_own_error_class_is_usable() {
++    let code = r#"
++        class Error { constructor(message) { this.name = "Error"; this.message = message; } }
++        class ToolError extends Error { constructor(message) { super(message); this.name = "ToolError"; } }
++        function fail() { throw new ToolError("boom"); }
++        const check = () => { try { fail(); } catch (e) { return [e instanceof Error, e instanceof ToolError, e.message].join(","); } };
++        check() + "," + (new Error("x")).message
++    "#;
++    assert_eq!(text(code), "true,true,boom,x");
++}
++
++#[test]
++fn a_long_loop_does_not_hit_the_allocation_cap() {
++    assert_eq!(int("let s = 0; for (let i = 0; i < 200000; i++) s += i; s"), 19999900000);
++    assert_eq!(int("let n = 0; const xs = [1, 2, 3]; for (let i = 0; i < 100000; i++) { n += xs[i % 3]; } n"), 199999);
++}
++
++#[test]
++fn for_of_destructures() {
++    assert_eq!(text("const o = { a: 1, b: 2 }; let s = ''; for (const [k, v] of Object.entries(o)) { s += k + v; } s"), "a1b2");
++    assert_eq!(text("let s = ''; for (const { a, b } of [{ a: 1, b: 2 }, { a: 3, b: 4 }]) { s += a + '-' + b + ';'; } s"), "1-2;3-4;");
++    assert_eq!(text("let s = ''; for (let [i, x] of ['p', 'q'].entries()) { s += i + x; } s"), "0p1q");
++    assert_eq!(text("let s = ''; for (const { a, b = 9 } of [{ a: 1 }]) { s += a + ',' + b; } s"), "1,9");
++    assert_eq!(text("let s = ''; for (const [a, [b, c]] of [[1, [2, 3]]]) { s += [a, b, c].join(''); } s"), "123");
++    assert_eq!(int("let n = 0; for (const [h, ...t] of [[1, 2, 3]]) { n = h * 100 + t.length; } n"), 102);
++    // Each iteration's binding is its own.
++    let v = eval_ts("const fs = []; for (const [k, v] of Object.entries({ a: 1, b: 2 })) fs.push(() => v); fs.map(f => f())").unwrap();
++    assert_eq!(ints(&v), [1, 2]);
++    // Declarations and parameters take defaults and nest.
++    assert_eq!(int("function f(a = 1, { b, c = 3 } = {}, [d] = [4]) { return a + (b || 0) + c + d; } f() * 100 + f(10, { b: 20 }, [30])"), 863);
++    assert_eq!(text("const { a = 5, b } = { b: 2 }; const [x, [y]] = [1, [2]]; '' + a + b + x + y"), "5212");
++    assert_eq!(ints(&eval_ts("[[1, 2].keys(), [3].values()].flat()").unwrap()), [0, 1, 3]);
++}
++
++#[test]
++fn null_and_undefined_elements_are_empty_strings() {
++    assert_eq!(text("String([null, undefined, 1])"), ",,1");
++    assert_eq!(text("[null].join()"), "");
++    assert_eq!(text("[1, null, 2].join('-')"), "1--2");
++    assert_eq!(text("`${[undefined, 'a']}`"), ",a");
++    // A template of one expression is a string too.
++    assert_eq!(text("const n = 12; `${n}`"), "12");
++}

@@ -26,6 +26,18 @@ pub struct CompiledFunction {
     pub local_names: Vec<String>,
     pub is_async: bool,
     pub is_generator: bool,
+    /// (subnet patch) Where each variable a closure of this function
+    /// captures comes from, by the index `LoadUpvalue`/`StoreUpvalue` use.
+    #[serde(default)]
+    pub captures: Vec<Capture>,
+}
+
+/// (subnet patch) Where a captured variable is found when a closure is made:
+/// a local of the function making it, or one of that function's own captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Capture {
+    Local(usize),
+    Upvalue(usize),
 }
 
 struct Compiler {
@@ -36,9 +48,15 @@ struct Compiler {
     /// compilers of nested function bodies: a method compiled inside a
     /// function gets an index that's valid for the program.
     functions: Rc<RefCell<Vec<CompiledFunction>>>,
-    /// (subnet patch) The parser's functions' names, by index, for
-    /// declarations inside function bodies.
-    fn_names: Rc<Vec<Option<String>>>,
+    /// (subnet patch) The parser's functions, by index: each is compiled
+    /// where it is made, inside the compiler of the function around it.
+    defs: Rc<Vec<FunctionDef>>,
+    /// (subnet patch) The compiler of the function this one's is inside
+    /// (none for the program): where names that aren't local are looked up.
+    parent: Option<Box<Compiler>>,
+    /// (subnet patch) The variables this function captures, and their names.
+    captures: Vec<Capture>,
+    capture_names: HashMap<String, usize>,
     loop_stack: Vec<LoopInfo>,
     try_depth: usize,
     external_functions: HashSet<String>,
@@ -73,7 +91,10 @@ impl Compiler {
             locals: Vec::new(),
             local_indices: HashMap::new(),
             functions: Rc::new(RefCell::new(Vec::new())),
-            fn_names: Rc::new(Vec::new()),
+            defs: Rc::new(Vec::new()),
+            parent: None,
+            captures: Vec::new(),
+            capture_names: HashMap::new(),
             loop_stack: Vec::new(),
             try_depth: 0,
             external_functions,
@@ -120,10 +141,231 @@ impl Compiler {
         self.local_indices.get(name).copied()
     }
 
+    /// (subnet patch) A variable of a function around this one: the index
+    /// of this function's capture of it (made on first use, in every
+    /// function in between too).
+    fn resolve_upvalue(&mut self, name: &str) -> Option<usize> {
+        if let Some(&i) = self.capture_names.get(name) {
+            return Some(i);
+        }
+        let parent = self.parent.as_deref_mut()?;
+        let capture = match parent.resolve_local(name) {
+            Some(slot) => Capture::Local(slot),
+            None => Capture::Upvalue(parent.resolve_upvalue(name)?),
+        };
+        let i = self.captures.len();
+        self.captures.push(capture);
+        self.capture_names.insert(name.to_string(), i);
+        Some(i)
+    }
+
+    /// (subnet patch) Whether the script binds `name` itself (here or in a
+    /// function around): then it means that, not a global or a built-in.
+    fn binds(&mut self, name: &str) -> bool {
+        self.resolve_local(name).is_some() || self.resolve_upvalue(name).is_some()
+    }
+
+    fn emit_load(&mut self, name: &str) {
+        if let Some(idx) = self.resolve_local(name) {
+            self.emit(Instruction::LoadLocal(idx));
+        } else if let Some(i) = self.resolve_upvalue(name) {
+            self.emit(Instruction::LoadUpvalue(i));
+        } else {
+            self.emit(Instruction::LoadGlobal(name.to_string()));
+        }
+    }
+
+    fn emit_store(&mut self, name: &str) {
+        if let Some(idx) = self.resolve_local(name) {
+            self.emit(Instruction::StoreLocal(idx));
+        } else if let Some(i) = self.resolve_upvalue(name) {
+            self.emit(Instruction::StoreUpvalue(i));
+        } else {
+            self.emit(Instruction::StoreGlobal(name.to_string()));
+        }
+    }
+
+    /// (subnet patch) Declare every name the statements declare (not inside
+    /// functions they make) before compiling them, as JavaScript hoists
+    /// them: a function made earlier can then capture a variable declared
+    /// later, and refer to a function declared after it.
+    fn predeclare(&mut self, stmts: &[Statement]) {
+        let mut names = Vec::new();
+        for s in stmts {
+            declared_names(s, &self.defs, false, &mut names);
+        }
+        for n in names {
+            self.declare_local(&n);
+        }
+    }
+
+    /// (subnet patch) The slots of the `let`/`const`/class/function names a
+    /// loop body declares: each iteration gets new bindings of them.
+    fn lexical_slots(&mut self, body: &[Statement]) -> Vec<usize> {
+        let mut names = Vec::new();
+        for s in body {
+            declared_names(s, &self.defs, true, &mut names);
+        }
+        let mut slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    fn emit_fresh(&mut self, slots: &[usize]) {
+        for &slot in slots {
+            self.emit(Instruction::FreshLocal(slot));
+        }
+    }
+
+    /// (subnet patch) The function declarations among a body's statements,
+    /// made before its other statements run (hoisted, as in JavaScript).
+    fn hoist_functions(&mut self, body: &[Statement]) -> Result<()> {
+        for s in body {
+            if let Statement::FunctionDecl { func_index, .. } = s {
+                self.compile_function_decl(*func_index)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) Compile the parser's function `func_index` here, where
+    /// it is made, and make it.
+    fn compile_closure(&mut self, func_index: usize) -> Result<()> {
+        let defs = Rc::clone(&self.defs);
+        let def = defs
+            .get(func_index)
+            .ok_or_else(|| ZapcodeError::CompileError(format!("no function {func_index}")))?;
+        let compiled = self.compile_function_def(def)?;
+        self.functions.borrow_mut()[func_index] = compiled;
+        self.emit(Instruction::CreateClosure(func_index));
+        Ok(())
+    }
+
+    fn compile_function_decl(&mut self, func_index: usize) -> Result<()> {
+        self.compile_closure(func_index)?;
+        match self.defs.get(func_index).and_then(|f| f.name.clone()) {
+            Some(name) => {
+                let idx = self.declare_local(&name);
+                self.emit(Instruction::StoreLocal(idx));
+            }
+            None => {
+                self.emit(Instruction::Pop);
+            }
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) If the value on top is `undefined`, replace it with `default`.
+    fn emit_default(&mut self, default: &Expr) -> Result<()> {
+        self.emit(Instruction::Dup);
+        self.emit(Instruction::Push(Constant::Undefined));
+        self.emit(Instruction::StrictEq);
+        let skip = self.emit(Instruction::JumpIfFalse(0));
+        self.emit(Instruction::Pop);
+        self.compile_expr(default)?;
+        let after = self.current_offset();
+        self.patch_jump(skip, after);
+        Ok(())
+    }
+
+    /// (subnet patch) Bind the value on top (consuming it) to a binding
+    /// pattern: `for (const [k, v] of …)`, `for (const { a, b } of …)`.
+    fn compile_pattern_store(&mut self, pat: &ParamPattern) -> Result<()> {
+        match pat {
+            ParamPattern::Ident(name) | ParamPattern::Rest(name) => {
+                let idx = self.declare_local(name);
+                self.emit(Instruction::StoreLocal(idx));
+            }
+            ParamPattern::DefaultValue { pattern, default } => {
+                self.emit_default(default)?;
+                self.compile_pattern_store(pattern)?;
+            }
+            ParamPattern::ObjectDestructure(fields) => {
+                self.compile_fields_store(fields)?;
+            }
+            ParamPattern::ArrayDestructure(elems) => {
+                for (i, elem) in elems.iter().enumerate() {
+                    match elem {
+                        Some(ParamPattern::Rest(name)) => {
+                            self.emit_rest_of(i);
+                            let idx = self.declare_local(name);
+                            self.emit(Instruction::StoreLocal(idx));
+                        }
+                        Some(p) => {
+                            self.emit(Instruction::Dup);
+                            self.emit(Instruction::Push(Constant::Int(i as i64)));
+                            self.emit(Instruction::GetIndex);
+                            self.compile_pattern_store(p)?;
+                        }
+                        None => {}
+                    }
+                }
+                self.emit(Instruction::Pop);
+            }
+        }
+        Ok(())
+    }
+
+    /// `xs.slice(i)` of the value on top, keeping it.
+    fn emit_rest_of(&mut self, i: usize) {
+        self.emit(Instruction::Dup);
+        self.emit(Instruction::GetProperty("slice".to_string()));
+        self.emit(Instruction::SaveReceiver);
+        self.emit(Instruction::Push(Constant::Int(i as i64)));
+        self.emit(Instruction::RestoreReceiver);
+        self.emit(Instruction::Call(1));
+    }
+
+    /// `{ a, b: c, d = 1 }` of the value on top, consuming it.
+    fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
+        for field in fields {
+            self.emit(Instruction::Dup);
+            self.emit(Instruction::GetProperty(field.key.clone()));
+            if let Some(default) = &field.default {
+                self.emit_default(default)?;
+            }
+            let name = field.alias.as_ref().unwrap_or(&field.key);
+            let idx = self.declare_local(name);
+            self.emit(Instruction::StoreLocal(idx));
+        }
+        self.emit(Instruction::Pop);
+        Ok(())
+    }
+
+    /// (subnet patch) As `compile_pattern_store`, for a declaration's pattern.
+    fn compile_target_store(&mut self, target: &AssignTarget) -> Result<()> {
+        match target {
+            AssignTarget::Ident(name) | AssignTarget::Rest(name) => {
+                let idx = self.declare_local(name);
+                self.emit(Instruction::StoreLocal(idx));
+            }
+            AssignTarget::ObjectDestructure(fields) => self.compile_fields_store(fields)?,
+            AssignTarget::ArrayDestructure(elems) => {
+                for (i, elem) in elems.iter().enumerate() {
+                    if let Some(AssignTarget::Rest(name)) = elem {
+                        self.emit_rest_of(i);
+                        let idx = self.declare_local(name);
+                        self.emit(Instruction::StoreLocal(idx));
+                    } else if let Some(t) = elem {
+                        self.emit(Instruction::Dup);
+                        self.emit(Instruction::Push(Constant::Int(i as i64)));
+                        self.emit(Instruction::GetIndex);
+                        self.compile_target_store(t)?;
+                    }
+                }
+                self.emit(Instruction::Pop);
+            }
+        }
+        Ok(())
+    }
+
     fn compile_program(&mut self, program: &Program) -> Result<()> {
-        // First pass: compile all function definitions, each into the slot
-        // its index names (methods of classes inside them go after these).
-        self.fn_names = Rc::new(program.functions.iter().map(|f| f.name.clone()).collect());
+        // The table of functions, each in the slot its index names (methods
+        // of classes go after these).
+        // (subnet patch) Each is compiled where it is made (see
+        // `compile_closure`), so it knows the variables around it.
+        self.defs = Rc::new(program.functions.clone());
         self.functions.borrow_mut().extend(program.functions.iter().map(|f| CompiledFunction {
             name: f.name.clone(),
             params: vec![],
@@ -132,16 +374,18 @@ impl Compiler {
             local_names: vec![],
             is_async: false,
             is_generator: false,
+            captures: vec![],
         }));
-        for (i, func_def) in program.functions.iter().enumerate() {
-            let compiled = self.compile_function_def(func_def)?;
-            self.functions.borrow_mut()[i] = compiled;
-        }
+        self.predeclare(&program.body);
+        self.hoist_functions(&program.body)?;
 
         // Second pass: compile body
         // For the last statement, if it's an expression, keep the value on the stack
         let len = program.body.len();
         for (i, stmt) in program.body.iter().enumerate() {
+            if matches!(stmt, Statement::FunctionDecl { .. }) {
+                continue; // hoisted
+            }
             let is_last = i == len - 1;
             if is_last {
                 if let Statement::Expression { expr, .. } = stmt {
@@ -159,47 +403,19 @@ impl Compiler {
     }
 
     fn compile_function_def(&mut self, func: &FunctionDef) -> Result<CompiledFunction> {
-        let mut func_compiler = Compiler::new(self.external_functions.clone());
-        func_compiler.functions = self.functions.clone();
-        func_compiler.fn_names = self.fn_names.clone();
-
-        // Set up parameters as locals
-        for param in &func.params {
-            match param {
-                ParamPattern::Ident(name) => {
-                    func_compiler.declare_local(name);
-                }
-                ParamPattern::Rest(name) => {
-                    func_compiler.declare_local(name);
-                }
-                ParamPattern::DefaultValue { pattern, .. } => {
-                    if let ParamPattern::Ident(name) = pattern.as_ref() {
-                        func_compiler.declare_local(name);
-                    }
-                }
-                ParamPattern::ObjectDestructure(fields) => {
-                    for field in fields {
-                        let name = field.alias.as_ref().unwrap_or(&field.key);
-                        func_compiler.declare_local(name);
-                    }
-                }
-                ParamPattern::ArrayDestructure(elems) => {
-                    for elem in elems.iter().flatten() {
-                        if let ParamPattern::Ident(name) = elem {
-                            func_compiler.declare_local(name);
-                        }
-                    }
-                }
-            }
-        }
-
-        for stmt in &func.body {
-            func_compiler.compile_statement(stmt)?;
-        }
-
-        // Implicit return undefined
-        func_compiler.emit(Instruction::Push(Constant::Undefined));
-        func_compiler.emit(Instruction::Return);
+        // (subnet patch) The function's compiler takes this one's place, with
+        // this one as its parent, so names it doesn't declare resolve to the
+        // variables of the functions around it.
+        let mut child = Compiler::new(self.external_functions.clone());
+        child.functions = self.functions.clone();
+        child.defs = self.defs.clone();
+        child.depth = self.depth;
+        let parent = std::mem::replace(self, child);
+        self.parent = Some(Box::new(parent));
+        let body = self.compile_function_body(func);
+        let parent = self.parent.take().expect("the parent compiler");
+        let func_compiler = std::mem::replace(self, *parent);
+        body?;
 
         Ok(CompiledFunction {
             name: func.name.clone(),
@@ -209,7 +425,53 @@ impl Compiler {
             local_names: func_compiler.locals,
             is_async: func.is_async,
             is_generator: func.is_generator,
+            captures: func_compiler.captures,
         })
+    }
+
+    fn compile_function_body(&mut self, func: &FunctionDef) -> Result<()> {
+        let func_compiler = self;
+        // Parameters are the first locals, one each, as `bind_params` binds
+        // the arguments. (subnet patch) A pattern's own names, and every
+        // default, are bound by code at the top of the body, so they nest
+        // and take defaults as declarations do.
+        let mut prologue: Vec<(usize, &ParamPattern)> = Vec::new();
+        for (i, param) in func.params.iter().enumerate() {
+            match param {
+                ParamPattern::Ident(name) | ParamPattern::Rest(name) => {
+                    func_compiler.declare_local(name);
+                }
+                ParamPattern::DefaultValue { pattern, .. } if matches!(pattern.as_ref(), ParamPattern::Ident(_)) => {
+                    if let ParamPattern::Ident(name) = pattern.as_ref() {
+                        let slot = func_compiler.declare_local(name);
+                        prologue.push((slot, param));
+                    }
+                }
+                _ => {
+                    // A slot no name can refer to.
+                    let slot = func_compiler.declare_local(&format!("#param{i}"));
+                    prologue.push((slot, param));
+                }
+            }
+        }
+        for (slot, param) in prologue {
+            func_compiler.emit(Instruction::LoadLocal(slot));
+            func_compiler.compile_pattern_store(param)?;
+        }
+
+        func_compiler.predeclare(&func.body);
+        func_compiler.hoist_functions(&func.body)?;
+        for stmt in &func.body {
+            if matches!(stmt, Statement::FunctionDecl { .. }) {
+                continue; // hoisted
+            }
+            func_compiler.compile_statement(stmt)?;
+        }
+
+        // Implicit return undefined
+        func_compiler.emit(Instruction::Push(Constant::Undefined));
+        func_compiler.emit(Instruction::Return);
+        Ok(())
     }
 
     fn enter_level(&mut self) -> Result<()> {
@@ -292,6 +554,8 @@ impl Compiler {
                 self.compile_expr(test)?;
                 let exit_jump = self.emit(Instruction::JumpIfFalse(0));
 
+                let fresh = self.lexical_slots(body);
+                self.emit_fresh(&fresh);
                 for s in body {
                     self.compile_statement(s)?;
                 }
@@ -317,6 +581,8 @@ impl Compiler {
                     try_depth: self.try_depth,
                 });
 
+                let fresh = self.lexical_slots(body);
+                self.emit_fresh(&fresh);
                 for s in body {
                     self.compile_statement(s)?;
                 }
@@ -344,6 +610,12 @@ impl Compiler {
                 if let Some(init) = init {
                     self.compile_statement(init)?;
                 }
+                // (subnet patch) `for (let i …)`: each iteration has its own
+                // `i`, its value carried over before the update runs.
+                let header = match init.as_deref() {
+                    Some(init @ Statement::VariableDecl { .. }) => self.lexical_slots(std::slice::from_ref(init)),
+                    _ => Vec::new(),
+                };
 
                 let loop_start = self.current_offset();
                 self.loop_stack.push(LoopInfo {
@@ -360,11 +632,14 @@ impl Compiler {
                     None
                 };
 
+                let fresh = self.lexical_slots(body);
+                self.emit_fresh(&fresh);
                 for s in body {
                     self.compile_statement(s)?;
                 }
 
                 let continue_target = self.current_offset();
+                self.emit_fresh(&header);
                 if let Some(update) = update {
                     self.compile_expr(update)?;
                     self.emit(Instruction::Pop);
@@ -407,16 +682,19 @@ impl Compiler {
                 self.emit(Instruction::IteratorDone);
                 let exit_jump = self.emit(Instruction::JumpIfTrue(0));
 
-                // Bind the value
-                match binding {
-                    ForBinding::Ident(name) => {
-                        let idx = self.declare_local(name);
-                        self.emit(Instruction::StoreLocal(idx));
-                    }
-                    ForBinding::Destructure(_) => {
-                        self.emit(Instruction::Pop); // TODO: destructure
-                    }
-                }
+                // Bind the value: (subnet patch) a new binding each iteration,
+                // destructured if it is a pattern.
+                let pattern = match binding {
+                    ForBinding::Ident(name) => ParamPattern::Ident(name.clone()),
+                    ForBinding::Destructure(p) => p.clone(),
+                };
+                let mut names = Vec::new();
+                param_pattern_names(&pattern, &mut names);
+                let slots: Vec<usize> = names.iter().map(|n| self.declare_local(n)).collect();
+                self.emit_fresh(&slots);
+                self.compile_pattern_store(&pattern)?;
+                let fresh = self.lexical_slots(body);
+                self.emit_fresh(&fresh);
 
                 for s in body {
                     self.compile_statement(s)?;
@@ -514,17 +792,9 @@ impl Compiler {
                 self.loop_stack.iter_mut().rev().find(|l| !l.is_switch).unwrap().continue_patches.push(idx);
             }
             Statement::FunctionDecl { func_index, .. } => {
-                self.emit(Instruction::CreateClosure(*func_index));
-                let name = self.fn_names.get(*func_index).cloned().flatten();
-                if let Some(name) = name {
-                    // Store as both local and global so recursion works
-                    self.emit(Instruction::Dup);
-                    let idx = self.declare_local(&name);
-                    self.emit(Instruction::StoreLocal(idx));
-                    self.emit(Instruction::StoreGlobal(name));
-                } else {
-                    self.emit(Instruction::Pop);
-                }
+                // (subnet patch) A local, which the functions that use it
+                // capture (itself included, for recursion); no global.
+                self.compile_function_decl(*func_index)?;
             }
             Statement::ClassDecl {
                 name,
@@ -541,11 +811,9 @@ impl Compiler {
                     methods,
                     static_methods,
                 )?;
-                // Store the class as both local and global
-                self.emit(Instruction::Dup);
+                // (subnet patch) A local, captured where it is used.
                 let idx = self.declare_local(name);
                 self.emit(Instruction::StoreLocal(idx));
-                self.emit(Instruction::StoreGlobal(name.clone()));
             }
             Statement::Switch {
                 discriminant,
@@ -617,61 +885,14 @@ impl Compiler {
     }
 
     fn compile_var_declarator(&mut self, decl: &VarDeclarator) -> Result<()> {
-        match &decl.pattern {
-            AssignTarget::Ident(name) => {
-                let idx = self.declare_local(name);
-                match &decl.init {
-                    Some(expr) => {
-                        self.compile_expr(expr)?;
-                        self.emit(Instruction::StoreLocal(idx));
-                    }
-                    None => {
-                        self.emit(Instruction::Push(Constant::Undefined));
-                        self.emit(Instruction::StoreLocal(idx));
-                    }
-                }
-            }
-            AssignTarget::ObjectDestructure(fields) => {
-                if let Some(expr) = &decl.init {
-                    self.compile_expr(expr)?;
-                } else {
-                    self.emit(Instruction::Push(Constant::Undefined));
-                }
-                for field in fields {
-                    self.emit(Instruction::Dup);
-                    self.emit(Instruction::GetProperty(field.key.clone()));
-                    let name = field.alias.as_ref().unwrap_or(&field.key);
-                    let idx = self.declare_local(name);
-                    self.emit(Instruction::StoreLocal(idx));
-                }
-                self.emit(Instruction::Pop); // pop source object
-            }
-            AssignTarget::ArrayDestructure(elems) => {
-                if let Some(expr) = &decl.init {
-                    self.compile_expr(expr)?;
-                } else {
-                    self.emit(Instruction::Push(Constant::Undefined));
-                }
-                for (i, elem) in elems.iter().enumerate() {
-                    if let Some(target) = elem {
-                        self.emit(Instruction::Dup);
-                        self.emit(Instruction::Push(Constant::Int(i as i64)));
-                        self.emit(Instruction::GetIndex);
-                        match target {
-                            AssignTarget::Ident(name) => {
-                                let idx = self.declare_local(name);
-                                self.emit(Instruction::StoreLocal(idx));
-                            }
-                            _ => {
-                                self.emit(Instruction::Pop); // TODO: nested destructure
-                            }
-                        }
-                    }
-                }
-                self.emit(Instruction::Pop); // pop source array
+        match &decl.init {
+            Some(expr) => self.compile_expr(expr)?,
+            None => {
+                self.emit(Instruction::Push(Constant::Undefined));
             }
         }
-        Ok(())
+        // (subnet patch) Patterns nest and take defaults.
+        self.compile_target_store(&decl.pattern)
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<()> {
@@ -716,7 +937,8 @@ impl Compiler {
                 }
                 if parts == 0 {
                     self.emit(Instruction::Push(Constant::String(String::new())));
-                } else if parts > 1 {
+                } else if parts > 1 || !exprs.is_empty() {
+                    // (subnet patch) `${x}` alone is a string too.
                     self.emit(Instruction::ConcatStrings(parts));
                 }
             }
@@ -727,10 +949,8 @@ impl Compiler {
             Expr::Ident(name) => {
                 if name == "this" {
                     self.emit(Instruction::LoadThis);
-                } else if let Some(idx) = self.resolve_local(name) {
-                    self.emit(Instruction::LoadLocal(idx));
                 } else {
-                    self.emit(Instruction::LoadGlobal(name.clone()));
+                    self.emit_load(name);
                 }
             }
             Expr::Array(elements) => {
@@ -1016,8 +1236,9 @@ impl Compiler {
                     }
                 }
                 // Check if this is a direct call to an external function
+                // (subnet patch) Unless the script binds the name itself.
                 if let Expr::Ident(name) = callee.as_ref() {
-                    if self.external_functions.contains(name) {
+                    if self.external_functions.contains(name) && !self.binds(name) {
                         // Emit args then CallExternal (no callee push needed)
                         for arg in args {
                             self.compile_expr(arg)?;
@@ -1029,7 +1250,7 @@ impl Compiler {
                 // Direct call to a global builtin function (parseInt, Number, …),
                 // unless shadowed by a local of the same name.
                 if let Expr::Ident(name) = callee.as_ref() {
-                    if self.resolve_local(name).is_none() && is_global_builtin_fn(name) {
+                    if is_global_builtin_fn(name) && !self.binds(name) {
                         for arg in args {
                             self.compile_expr(arg)?;
                         }
@@ -1060,7 +1281,7 @@ impl Compiler {
                 self.emit(Instruction::Construct(args.len()));
             }
             Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
-                self.emit(Instruction::CreateClosure(*func_index));
+                self.compile_closure(*func_index)?;
             }
             Expr::Await(expr) => {
                 self.compile_expr(expr)?;
@@ -1115,11 +1336,7 @@ impl Compiler {
 
         // Push super class if present
         if let Some(sc) = super_class {
-            if let Some(idx) = self.resolve_local(sc) {
-                self.emit(Instruction::LoadLocal(idx));
-            } else {
-                self.emit(Instruction::LoadGlobal(sc.to_string()));
-            }
+            self.emit_load(sc);
         }
 
         // Push static methods: name, closure pairs
@@ -1189,11 +1406,7 @@ impl Compiler {
                 self.emit(Instruction::StoreThis);
             }
             Expr::Ident(name) => {
-                if let Some(idx) = self.resolve_local(name) {
-                    self.emit(Instruction::StoreLocal(idx));
-                } else {
-                    self.emit(Instruction::StoreGlobal(name.clone()));
-                }
+                self.emit_store(name);
             }
             Expr::Member {
                 object, property, ..
@@ -1219,6 +1432,92 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+}
+
+/// (subnet patch) The names `stmt` declares, not looking inside the
+/// functions it makes; with `lexical`, only block-scoped ones (not `var`).
+fn declared_names(stmt: &Statement, defs: &[FunctionDef], lexical: bool, out: &mut Vec<String>) {
+    let all = |stmts: &[Statement], out: &mut Vec<String>| {
+        for s in stmts {
+            declared_names(s, defs, lexical, out);
+        }
+    };
+    match stmt {
+        Statement::VariableDecl { kind, declarations, .. } => {
+            if !lexical || !matches!(kind, VarKind::Var) {
+                for d in declarations {
+                    assign_target_names(&d.pattern, out);
+                }
+            }
+        }
+        Statement::FunctionDecl { func_index, .. } => {
+            if let Some(name) = defs.get(*func_index).and_then(|f| f.name.clone()) {
+                out.push(name);
+            }
+        }
+        Statement::ClassDecl { name, .. } => out.push(name.clone()),
+        Statement::If { consequent, alternate, .. } => {
+            all(consequent, out);
+            if let Some(alt) = alternate {
+                all(alt, out);
+            }
+        }
+        Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => all(body, out),
+        Statement::For { init, body, .. } => {
+            if let Some(init) = init {
+                declared_names(init, defs, lexical, out);
+            }
+            all(body, out);
+        }
+        Statement::ForOf { binding, body, .. } => {
+            match binding {
+                ForBinding::Ident(name) => out.push(name.clone()),
+                ForBinding::Destructure(p) => param_pattern_names(p, out),
+            }
+            all(body, out);
+        }
+        Statement::TryCatch { try_body, catch_param, catch_body, finally_body, .. } => {
+            all(try_body, out);
+            if let Some(p) = catch_param {
+                out.push(p.clone());
+            }
+            all(catch_body, out);
+            if let Some(f) = finally_body {
+                all(f, out);
+            }
+        }
+        Statement::Switch { cases, .. } => {
+            for c in cases {
+                all(&c.consequent, out);
+            }
+        }
+        Statement::Expression { .. }
+        | Statement::Return { .. }
+        | Statement::Throw { .. }
+        | Statement::Break { .. }
+        | Statement::Continue { .. } => {}
+    }
+}
+
+fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
+    match t {
+        AssignTarget::Ident(name) | AssignTarget::Rest(name) => out.push(name.clone()),
+        AssignTarget::ObjectDestructure(fields) => {
+            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
+        }
+        AssignTarget::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| assign_target_names(e, out)),
+    }
+}
+
+fn param_pattern_names(p: &ParamPattern, out: &mut Vec<String>) {
+    match p {
+        ParamPattern::Ident(name) | ParamPattern::Rest(name) => out.push(name.clone()),
+        ParamPattern::ObjectDestructure(fields) => {
+            out.extend(fields.iter().map(|f| f.alias.clone().unwrap_or_else(|| f.key.clone())))
+        }
+        ParamPattern::ArrayDestructure(elems) => elems.iter().flatten().for_each(|e| param_pattern_names(e, out)),
+        ParamPattern::DefaultValue { pattern, .. } => param_pattern_names(pattern, out),
     }
 }
 

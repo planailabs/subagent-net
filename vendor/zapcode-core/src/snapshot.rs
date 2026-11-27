@@ -52,11 +52,12 @@ impl ZapcodeSnapshot {
     /// Capture the current VM state as a snapshot.
     pub(crate) fn capture(vm: &Vm) -> Result<Self> {
         // Filter out builtin globals — they'll be re-registered on resume.
+        // (subnet patch) Unless the script replaced one with its own.
         let builtin_names: HashSet<&str> = Vm::BUILTIN_GLOBAL_NAMES.iter().copied().collect();
         let user_globals: Vec<(String, Value)> = vm
             .globals
             .iter()
-            .filter(|(k, _)| !builtin_names.contains(k.as_str()))
+            .filter(|(k, v)| !(builtin_names.contains(k.as_str()) && crate::vm::is_builtin_global(v)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 

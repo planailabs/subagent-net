@@ -55,8 +55,10 @@ fn test_generator_handler_allocation_limit_is_not_catchable() {
         runner.start(Vec::new())
     };
 
+    // (subnet patch) One short of what the run allocates, now that pushes
+    // aren't counted (was 27).
     assert!(matches!(
-        run_with_limit(27),
+        run_with_limit(20),
         Err(ZapcodeError::AllocationLimitExceeded)
     ));
     assert!(matches!(

@@ -4,14 +4,14 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 
 use crate::compiler::instruction::{Constant, Instruction};
-use crate::compiler::CompiledProgram;
+use crate::compiler::{Capture, CompiledProgram};
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::{
     ResourceLimits, ResourceTracker, MAX_NATIVE_CALL_DEPTH, MAX_STRING_BYTES, MAX_VALUE_DEPTH,
 };
 use crate::snapshot::ZapcodeSnapshot;
 use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
-use crate::value::{Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
+use crate::value::{CellRef, Closure, Collector, FunctionId, GeneratorObject, ObjectRef, SuspendedFrame, Value};
 
 mod builtins;
 
@@ -59,6 +59,77 @@ pub(crate) struct CallFrame {
     /// `super(…)` looks for the parent.
     #[serde(default)]
     pub(crate) home_class: Option<Box<Value>>,
+    /// (subnet patch) The locals closures captured, by slot: such a local
+    /// lives in its cell (shared with the closures), not in `locals`.
+    #[serde(default)]
+    pub(crate) cells: Vec<Option<CellRef>>,
+    /// (subnet patch) The running closure's captured variables.
+    #[serde(default)]
+    pub(crate) upvalues: Vec<CellRef>,
+}
+
+impl CallFrame {
+    fn new(func_index: Option<usize>, ip: usize, locals: Vec<Value>, stack_base: usize, this_value: Option<Value>) -> Self {
+        CallFrame {
+            func_index,
+            ip,
+            locals,
+            stack_base,
+            this_value,
+            receiver_source: None,
+            home_class: None,
+            cells: Vec::new(),
+            upvalues: Vec::new(),
+        }
+    }
+
+    /// (subnet patch) The local in `slot` (in its cell, if captured).
+    fn local(&self, slot: usize) -> Value {
+        match self.cells.get(slot) {
+            Some(Some(cell)) => cell.get(),
+            _ => self.locals.get(slot).cloned().unwrap_or(Value::Undefined),
+        }
+    }
+
+    /// (subnet patch) Assign the local in `slot` (in its cell, if captured).
+    fn set_local(&mut self, slot: usize, value: Value) {
+        if let Some(Some(cell)) = self.cells.get(slot) {
+            cell.set(value);
+            return;
+        }
+        while self.locals.len() <= slot {
+            self.locals.push(Value::Undefined);
+        }
+        let old = std::mem::replace(&mut self.locals[slot], value);
+        drop(old);
+    }
+
+    /// (subnet patch) The cell of the local in `slot`, moving it into one
+    /// the first time a closure captures it.
+    fn cell(&mut self, slot: usize) -> (CellRef, bool) {
+        if let Some(Some(cell)) = self.cells.get(slot) {
+            return (cell.clone(), false);
+        }
+        let value = match self.locals.get_mut(slot) {
+            Some(v) => std::mem::replace(v, Value::Undefined),
+            None => Value::Undefined,
+        };
+        let cell = CellRef::cell(value);
+        while self.cells.len() <= slot {
+            self.cells.push(None);
+        }
+        self.cells[slot] = Some(cell.clone());
+        (cell, true)
+    }
+
+    /// (subnet patch) A new binding of the local in `slot`, with its value:
+    /// the closures that captured the old one keep it.
+    fn fresh_local(&mut self, slot: usize) {
+        if let Some(cell) = self.cells.get_mut(slot).and_then(Option::take) {
+            let value = cell.get();
+            self.set_local(slot, value);
+        }
+    }
 }
 
 /// A continuation for array callback methods that may suspend (e.g., `.map()` with async callbacks).
@@ -106,8 +177,6 @@ pub struct Vm {
     pub(crate) last_receiver: Option<Value>,
     /// Where the last receiver came from — used to write back `this` mutations.
     pub(crate) last_receiver_source: Option<ReceiverSource>,
-    /// The name of the last global loaded — used to identify known globals.
-    last_global_name: Option<String>,
     /// Where recently loaded values came from, each tagged with the stack slot
     /// it was pushed into.
     ///
@@ -168,7 +237,6 @@ impl Vm {
             continuations: Vec::new(),
             last_receiver: None,
             last_receiver_source: None,
-            last_global_name: None,
             last_load_sources: [None, None],
             next_generator_id: 0,
             native_call_depth: 0,
@@ -217,7 +285,6 @@ impl Vm {
             continuations,
             last_receiver: None,
             last_receiver_source: None,
-            last_global_name: None,
             last_load_sources: [None, None],
             next_generator_id: 0,
             native_call_depth: 0,
@@ -246,7 +313,7 @@ impl Vm {
             VmState::Complete(v) => vec![v],
             VmState::Suspended { args, .. } => args.iter().collect(),
         };
-        match crate::value::measure(roots, MAX_VALUE_DEPTH, true, &|| true) {
+        match crate::value::measure(roots, MAX_VALUE_DEPTH, true, false, &|| true) {
             Ok(m) => {
                 let bytes = m.expanded.saturating_mul(std::mem::size_of::<Value>());
                 if bytes > self.limits.memory_limit_bytes {
@@ -268,8 +335,10 @@ impl Vm {
     /// Deliberately O(1). Such a value was admitted by `push_new` when it was
     /// built, and re-pushing it neither deepens it nor allocates, so re-walking
     /// it here would make an ordinary loop over a large array quadratic.
+    ///
+    /// (subnet patch) Not an allocation: `max_allocations` counts the values
+    /// made (`push_new`), not every push.
     fn push(&mut self, value: Value) -> Result<()> {
-        self.tracker.track_allocation(&self.limits)?;
         self.clear_load_source(self.stack.len());
         self.stack.push(value);
         Ok(())
@@ -296,7 +365,14 @@ impl Vm {
         if self.tracker.charge_bytes(size, &self.limits) {
             self.audit_memory()?;
         }
-        self.tracker.track_allocation(&self.limits)?;
+        // (subnet patch) A string, array, object or function is an
+        // allocation; a number is not.
+        if !matches!(
+            value,
+            Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BuiltinMethod { .. }
+        ) {
+            self.tracker.track_allocation(&self.limits)?;
+        }
         self.clear_load_source(self.stack.len());
         self.stack.push(value);
         Ok(())
@@ -347,6 +423,19 @@ impl Vm {
                 roots.extend(frame.locals.iter());
                 roots.extend(frame.this_value.iter());
             }
+            // (subnet patch) The frames' cells, as one closure holding them
+            // all, so each is counted once however many closures share it.
+            let cells = Value::Function(Closure {
+                func_id: FunctionId(0),
+                captured: self
+                    .frames
+                    .iter()
+                    .flat_map(|f| f.cells.iter().flatten().chain(f.upvalues.iter()))
+                    .cloned()
+                    .collect(),
+                properties: IndexMap::new(),
+            });
+            roots.push(&cells);
             for cont in &self.continuations {
                 match cont {
                     Continuation::ArrayMap {
@@ -434,11 +523,7 @@ impl Vm {
     fn read_source(&self, source: &ReceiverSource) -> Option<Value> {
         match source {
             ReceiverSource::Global(name) => self.globals.get(name).cloned(),
-            ReceiverSource::Local { frame_index, slot } => self
-                .frames
-                .get(*frame_index)
-                .and_then(|f| f.locals.get(*slot))
-                .cloned(),
+            ReceiverSource::Local { frame_index, slot } => self.frames.get(*frame_index).map(|f| f.local(*slot)),
             ReceiverSource::Property { base, key } => match self.read_source(base)? {
                 Value::Object(map) => map.get(key.as_str()),
                 Value::Array(arr) => key.parse::<usize>().ok().and_then(|i| arr.get(i)),
@@ -486,10 +571,7 @@ impl Vm {
             }
             ReceiverSource::Local { frame_index, slot } => {
                 if let Some(target_frame) = self.frames.get_mut(*frame_index) {
-                    while target_frame.locals.len() <= *slot {
-                        target_frame.locals.push(Value::Undefined);
-                    }
-                    target_frame.locals[*slot] = value;
+                    target_frame.set_local(*slot, value);
                 }
             }
             ReceiverSource::Property { base, key } => {
@@ -619,50 +701,17 @@ impl Vm {
     }
 
     /// Build the locals vec by binding `args` to the function's declared `params`.
-    /// Handles positional, rest, and default-value patterns.
+    /// (subnet patch) One local per parameter, as the compiler declares
+    /// them: destructuring and defaults are the function's own code.
     fn bind_params(params: &[ParamPattern], args: &[Value], local_count: usize) -> Vec<Value> {
         let mut locals = Vec::with_capacity(local_count);
         for (i, param) in params.iter().enumerate() {
             match param {
-                ParamPattern::Ident(_) => {
-                    locals.push(args.get(i).cloned().unwrap_or(Value::Undefined));
-                }
                 ParamPattern::Rest(_) => {
                     let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
                     locals.push(Value::array(rest));
                 }
-                ParamPattern::DefaultValue { .. } => {
-                    let val = args.get(i).cloned().unwrap_or(Value::Undefined);
-                    // Keep Undefined so the compiler-emitted default init can fire
-                    locals.push(val);
-                }
-                // Destructuring params bind one local per name — matching the
-                // per-name locals declared in `compile_function_def`. Push a
-                // value for each *named* slot, in declaration order.
-                ParamPattern::ObjectDestructure(fields) => {
-                    let arg = args.get(i).cloned().unwrap_or(Value::Undefined);
-                    for field in fields {
-                        let val = match &arg {
-                            Value::Object(map) => map.get(field.key.as_str()).unwrap_or(Value::Undefined),
-                            _ => Value::Undefined,
-                        };
-                        locals.push(val);
-                    }
-                }
-                ParamPattern::ArrayDestructure(elems) => {
-                    let arg = args.get(i).cloned().unwrap_or(Value::Undefined);
-                    for (j, elem) in elems.iter().enumerate() {
-                        // Only `Some(Ident)` slots declare a local (holes and
-                        // unsupported nested patterns declare nothing) — stay aligned.
-                        if let Some(ParamPattern::Ident(_)) = elem {
-                            let val = match &arg {
-                                Value::Array(a) => a.get(j).unwrap_or(Value::Undefined),
-                                _ => Value::Undefined,
-                            };
-                            locals.push(val);
-                        }
-                    }
-                }
+                _ => locals.push(args.get(i).cloned().unwrap_or(Value::Undefined)),
             }
         }
         locals
@@ -678,13 +727,6 @@ impl Vm {
         self.tracker.push_frame();
         self.tracker.check_stack(&self.limits)?;
 
-        // Inject captured variables as globals
-        for (name, val) in &closure.captured {
-            if !self.globals.contains_key(name) {
-                self.globals.insert(name.clone(), val.clone());
-            }
-        }
-
         let func = &self.program.functions[closure.func_id.0];
         let locals = Self::bind_params(&func.params, args, func.local_count);
 
@@ -697,15 +739,11 @@ impl Vm {
             None
         };
 
-        self.frames.push(CallFrame {
-            func_index: Some(closure.func_id.0),
-            ip: 0,
-            locals,
-            stack_base: self.stack.len(),
-            this_value,
-            receiver_source,
-            home_class: None,
-        });
+        let mut frame = CallFrame::new(Some(closure.func_id.0), 0, locals, self.stack.len(), this_value);
+        frame.receiver_source = receiver_source;
+        // (subnet patch) Its captured variables, shared, not copied.
+        frame.upvalues = closure.captured.clone();
+        self.frames.push(frame);
         Ok(())
     }
 
@@ -713,15 +751,7 @@ impl Vm {
         self.tracker.start();
 
         // Set up top-level frame
-        self.frames.push(CallFrame {
-            func_index: None,
-            ip: 0,
-            locals: Vec::new(),
-            stack_base: 0,
-            this_value: None,
-            receiver_source: None,
-            home_class: None,
-        });
+        self.frames.push(CallFrame::new(None, 0, Vec::new(), 0, None));
 
         let state = self.execute();
         self.check_escaping(state)
@@ -1368,53 +1398,18 @@ impl Vm {
         if gen_obj.done {
             return Ok(self.make_iterator_result(Value::Undefined, true));
         }
-        for (name, val) in &gen_obj.captured {
-            if !self.globals.contains_key(name) {
-                self.globals.insert(name.clone(), val.clone());
-            }
-        }
         let func_idx = gen_obj.func_id.0;
         match gen_obj.suspended.take() {
             None => {
                 let func = &self.program.functions[func_idx];
                 self.tracker.push_frame();
                 self.tracker.check_stack(&self.limits)?;
-                let mut locals = Vec::with_capacity(func.local_count);
-                for param in func.params.iter() {
-                    match param {
-                        ParamPattern::Ident(name) => {
-                            let val = gen_obj
-                                .captured
-                                .iter()
-                                .find(|(n, _)| n == name)
-                                .map(|(_, v)| v.clone())
-                                .unwrap_or(Value::Undefined);
-                            locals.push(val);
-                        }
-                        ParamPattern::Rest(name) => {
-                            let val = gen_obj
-                                .captured
-                                .iter()
-                                .find(|(n, _)| n == name)
-                                .map(|(_, v)| v.clone())
-                                .unwrap_or_else(|| Value::array(Vec::new()));
-                            locals.push(val);
-                        }
-                        _ => {
-                            locals.push(Value::Undefined);
-                        }
-                    }
-                }
+                // (subnet patch) Its arguments bound as a call's are.
+                let locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
                 let stack_base = self.stack.len();
-                self.frames.push(CallFrame {
-                    func_index: Some(func_idx),
-                    ip: 0,
-                    locals,
-                    stack_base,
-                    this_value: None,
-                    receiver_source: None,
-                    home_class: None,
-                });
+                let mut frame = CallFrame::new(Some(func_idx), 0, locals, stack_base, None);
+                frame.upvalues = gen_obj.captured.clone();
+                self.frames.push(frame);
                 self.run_generator_until_yield_or_return(gen_obj)
             }
             Some(suspended) => {
@@ -1431,15 +1426,10 @@ impl Vm {
                     self.push(val.clone())?;
                 }
                 self.push(arg)?;
-                self.frames.push(CallFrame {
-                    func_index: Some(func_idx),
-                    ip: suspended.ip,
-                    locals: suspended.locals,
-                    stack_base,
-                    this_value: None,
-                    receiver_source: None,
-                    home_class: None,
-                });
+                let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, None);
+                frame.cells = suspended.cells;
+                frame.upvalues = gen_obj.captured.clone();
+                self.frames.push(frame);
                 let frame_depth = self.frames.len();
                 if let Some(handlers) = self.generator_try_handlers.remove(&gen_obj.id) {
                     self.try_stack
@@ -1561,6 +1551,7 @@ impl Vm {
                 gen_obj.suspended = Some(SuspendedFrame {
                     ip: frame.ip,
                     locals: frame.locals,
+                    cells: frame.cells,
                     stack: frame_stack,
                 });
                 gen_obj.done = false;
@@ -1636,8 +1627,7 @@ impl Vm {
             }
             Instruction::LoadLocal(idx) => {
                 let frame_index = self.frames.len() - 1;
-                let frame = self.current_frame();
-                let val = frame.locals.get(idx).cloned().unwrap_or(Value::Undefined);
+                let val = self.current_frame().local(idx);
                 self.push(val)?;
                 self.record_load_source(
                     self.stack.len() - 1,
@@ -1649,15 +1639,32 @@ impl Vm {
             }
             Instruction::StoreLocal(idx) => {
                 let val = self.pop()?;
-                let frame = self.current_frame_mut();
-                while frame.locals.len() <= idx {
-                    frame.locals.push(Value::Undefined);
-                }
-                frame.locals[idx] = val;
+                self.current_frame_mut().set_local(idx, val);
+            }
+            Instruction::LoadUpvalue(i) => {
+                let val = self
+                    .current_frame()
+                    .upvalues
+                    .get(i)
+                    .map(CellRef::get)
+                    .ok_or_else(|| ZapcodeError::RuntimeError(format!("no captured variable {i}")))?;
+                self.push(val)?;
+            }
+            Instruction::StoreUpvalue(i) => {
+                let val = self.pop()?;
+                let cell = self
+                    .current_frame()
+                    .upvalues
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| ZapcodeError::RuntimeError(format!("no captured variable {i}")))?;
+                cell.set(val);
+            }
+            Instruction::FreshLocal(idx) => {
+                self.current_frame_mut().fresh_local(idx);
             }
             Instruction::LoadGlobal(name) => {
                 let val = self.globals.get(&name).cloned().unwrap_or(Value::Undefined);
-                self.last_global_name = Some(name.clone());
                 // Only track receiver source for user-defined globals — builtins
                 // (console, Math, JSON, etc.) contain non-serializable BuiltinMethod
                 // values that would break snapshot serialization if written back.
@@ -1696,6 +1703,7 @@ impl Vm {
                         }
                         let mut s = a.to_string();
                         s.push_str(&rhs);
+                        self.tracker.track_allocation(&self.limits)?;
                         Value::String(Arc::from(s.as_str()))
                     }
                     (_, Value::String(b)) => {
@@ -1706,6 +1714,7 @@ impl Vm {
                         }
                         let mut s = lhs;
                         s.push_str(b);
+                        self.tracker.track_allocation(&self.limits)?;
                         Value::String(Arc::from(s.as_str()))
                     }
                     _ => Value::Float(left.to_number() + right.to_number()),
@@ -1850,7 +1859,6 @@ impl Vm {
 
             // Objects & Arrays
             Instruction::CreateArray(count) => {
-                self.tracker.track_allocation(&self.limits)?;
                 let mut popped = Vec::with_capacity(count);
                 for _ in 0..count {
                     popped.push(self.pop()?);
@@ -1900,7 +1908,6 @@ impl Vm {
                 self.push_new(Value::array(arr))?;
             }
             Instruction::CreateObject(count) => {
-                self.tracker.track_allocation(&self.limits)?;
 
                 // Each of `count` entries is either a normal property — [key,
                 // value] with value on top — or a single `Value::Spread(source)`.
@@ -2158,26 +2165,35 @@ impl Vm {
 
             // Functions
             Instruction::CreateClosure(func_idx) => {
-                // Capture current scope for closure
-                let mut captured = Vec::new();
-                // Capture all locals from all active frames using local_names
-                for frame in &self.frames {
-                    let local_names = if let Some(fidx) = frame.func_index {
-                        &self.program.functions[fidx].local_names
-                    } else {
-                        &self.program.local_names
-                    };
-                    for (i, val) in frame.locals.iter().enumerate() {
-                        if let Some(name) = local_names.get(i) {
-                            captured.push((name.clone(), val.clone()));
+                // (subnet patch) Capture the variables the function uses
+                // from the functions around it — the cells of this frame's
+                // locals, or this closure's own captures — not copies of
+                // every variable in scope.
+                let captures = self
+                    .program
+                    .functions
+                    .get(func_idx)
+                    .map(|f| f.captures.clone())
+                    .ok_or_else(|| ZapcodeError::RuntimeError(format!("no function {func_idx}")))?;
+                let mut captured = Vec::with_capacity(captures.len());
+                for capture in captures {
+                    match capture {
+                        Capture::Local(slot) => {
+                            let (cell, new) = self.current_frame_mut().cell(slot);
+                            if new {
+                                self.tracker.track_allocation(&self.limits)?;
+                            }
+                            captured.push(cell);
                         }
-                    }
-                }
-                // Also capture all globals that are user-defined (not builtins)
-                let builtins = ["console", "Math", "JSON", "Object", "Array"];
-                for (name, val) in &self.globals {
-                    if !builtins.contains(&name.as_str()) {
-                        captured.push((name.clone(), val.clone()));
+                        Capture::Upvalue(i) => {
+                            let cell = self
+                                .current_frame()
+                                .upvalues
+                                .get(i)
+                                .cloned()
+                                .ok_or_else(|| ZapcodeError::RuntimeError(format!("no captured variable {i}")))?;
+                            captured.push(cell);
+                        }
                     }
                 }
                 let closure = Closure {
@@ -2202,29 +2218,12 @@ impl Vm {
 
                         // Generator function: create a Generator object instead of running
                         if is_generator {
-                            let params = self.program.functions[func_idx].params.clone();
                             let gen_id = self.alloc_generator_id();
-                            // Capture args as named params so generator_next can restore them
-                            let mut captured = closure.captured.clone();
-                            for (i, param) in params.iter().enumerate() {
-                                match param {
-                                    ParamPattern::Ident(name) => {
-                                        captured.push((
-                                            name.clone(),
-                                            args.get(i).cloned().unwrap_or(Value::Undefined),
-                                        ));
-                                    }
-                                    ParamPattern::Rest(name) => {
-                                        let rest: Vec<Value> = args.get(i..).map(|s| s.to_vec()).unwrap_or_default();
-                                        captured.push((name.clone(), Value::array(rest)));
-                                    }
-                                    _ => {}
-                                }
-                            }
                             let gen_obj = GeneratorObject {
                                 id: gen_id,
                                 func_id: closure.func_id,
-                                captured,
+                                captured: closure.captured.clone(),
+                                args,
                                 suspended: None,
                                 done: false,
                             };
@@ -3101,15 +3100,14 @@ impl Vm {
                         method_name: Arc::from(name),
                     });
                 }
-                // Check if this is a known global object — return builtin method handle
-                if let Some(global_name) = &self.last_global_name {
-                    let known_globals = ["console", "Math", "JSON", "Object", "Array", "Promise"];
-                    if known_globals.contains(&global_name.as_str()) {
-                        return Ok(Value::BuiltinMethod {
-                            object_name: Arc::from(global_name.as_str()),
-                            method_name: Arc::from(name),
-                        });
-                    }
+                // A built-in global object: a built-in method handle.
+                // (subnet patch) Known by the object's own mark, not by the
+                // name last loaded: a script's own `console` is its own.
+                if let Some(global_name) = builtins::builtin_name(obj) {
+                    return Ok(Value::BuiltinMethod {
+                        object_name: global_name,
+                        method_name: Arc::from(name),
+                    });
                 }
                 Ok(Value::Undefined)
             }
@@ -3382,6 +3380,11 @@ impl ZapcodeRun {
             ))),
         }
     }
+}
+
+/// (subnet patch) Whether `v` is one of the built-in global objects.
+pub(crate) fn is_builtin_global(v: &Value) -> bool {
+    builtins::builtin_name(v).is_some()
 }
 
 /// (subnet patch) The end of a run (to a result, an error or a suspension):

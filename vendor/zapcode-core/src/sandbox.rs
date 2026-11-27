@@ -37,10 +37,11 @@ pub const MAX_SYNTAX_DEPTH: usize = 64;
 ///
 /// Ordinary (non-callback) guest calls do not recurse natively and remain
 /// bounded by `max_stack_depth` alone, so this budget only constrains how
-/// deeply array callbacks may nest inside one another — 16 is far more than
-/// idiomatic code uses, and costs about 128 KB of native stack in a release
+/// deeply array callbacks may nest inside one another — 12 is far more than
+/// idiomatic code uses (subnet patch 0009: 16 no longer fit a 4 MB stack in an
+/// unoptimised build once execute grew), and costs about 100 KB of native stack in a release
 /// build (roughly 8 KB per level; an unoptimised build costs ~20x that).
-pub const MAX_NATIVE_CALL_DEPTH: usize = 16;
+pub const MAX_NATIVE_CALL_DEPTH: usize = 12;
 
 /// Maximum length of a single guest string, in bytes.
 ///

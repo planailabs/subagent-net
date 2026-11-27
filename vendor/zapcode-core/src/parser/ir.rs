@@ -184,6 +184,8 @@ pub enum AssignTarget {
     Ident(String),
     ObjectDestructure(Vec<DestructureField>),
     ArrayDestructure(Vec<Option<AssignTarget>>),
+    /// (subnet patch) `...rest`, last in an array pattern.
+    Rest(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
