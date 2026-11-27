@@ -119,6 +119,10 @@ const content = (m) => m.content ?? (m.tool_calls?.length ? m.tool_calls.map((c)
         <button type="button" title="the tool failed: the model reads error: and the text" @click="answer(c, true)">error</button>
       </div>
     </form>
+    <div v-for="r in t?.scripts ?? []" :key="r.call_id" class="dim">
+      script <span class="hi">{{ r.call_id }}</span>: {{ r.calls }} calls<span v-if="r.running">, running</span>
+      <span v-for="c in r.open" :key="c.call_id">, <span class="hi">{{ c.name }}</span> {{ c.state }} <span class="dim">({{ c.call_id }})</span></span>
+    </div>
     <div v-for="h in t?.hooks ?? []" :key="h.run" class="err">
       waiting for hook <span class="hi">{{ h.name }}</span> <span class="dim">({{ h.run }})</span>
       <div class="row">

@@ -1794,6 +1794,7 @@ fn summary_of(st: &State, c: &subnet_cluster::Cluster, id: AgentId, a: &Agent, s
         awaiting_approval,
         awaiting_client: a.awaiting_client().into_iter().map(|c| crate::api::ClientCall { input: c.input(), call_id: c.id, name: c.function.name }).collect(),
         hooks: a.waiting_hooks().into_iter().map(|(run, name)| crate::api::WaitingHook { run, name }).collect(),
+        scripts: a.scripts(),
         last: a
             .messages
             .iter()

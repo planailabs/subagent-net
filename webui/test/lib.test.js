@@ -98,7 +98,7 @@ test("notices stream text and mark summaries stale", () => {
   applyNotice(live, { kind: "agent", agent: "b", event: { type: "inbox", from: "user:x", content: "hi" } });
   assert.ok(live.stale.has("*"), "unknown agents trigger a refetch");
   // Waits for people show at once: the panel refetches and shows them.
-  for (const type of ["approval_requested", "client_tool_call"]) {
+  for (const type of ["approval_requested", "client_tool_call", "script_started", "script_call", "script_replayed"]) {
     applyNotice(live, { kind: "agent", agent: type, event: { type, call_id: "c1", name: "ask", input: {} } });
     assert.ok(live.stale.has(type), type);
   }

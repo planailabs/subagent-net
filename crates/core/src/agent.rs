@@ -414,6 +414,27 @@ impl Suspension {
     }
 }
 
+/// A script run as surfaces show it (`Agent::scripts`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptView {
+    pub call_id: String,
+    /// Calls it has made.
+    pub calls: usize,
+    /// Its interpreter runs now (between two calls).
+    pub running: bool,
+    /// Its calls not answered yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<ScriptCallView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptCallView {
+    pub call_id: String,
+    pub name: String,
+    /// queued, running, approval, client, children, sleeping, …
+    pub state: String,
+}
+
 /// Which run a call belongs to: its call, suspension and place in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptRef {
@@ -1976,6 +1997,31 @@ impl Agent {
     pub fn pending_call(&self, call_id: &str) -> Option<&ToolCall> {
         let Phase::Tools { calls } = &self.phase else { return None };
         calls.iter().find(|c| c.call.id == call_id).map(|c| &c.call)
+    }
+
+    /// Its script runs, with the calls they wait for.
+    pub fn scripts(&self) -> Vec<ScriptView> {
+        let Phase::Tools { calls } = &self.phase else { return vec![] };
+        calls
+            .iter()
+            .filter_map(|c| match &c.state {
+                CallState::Script { vm, journal, .. } => Some(ScriptView {
+                    call_id: c.call.id.clone(),
+                    calls: journal.iter().map(|s| s.calls.len()).sum(),
+                    running: *vm,
+                    open: calls
+                        .iter()
+                        .filter(|i| i.script.as_ref().is_some_and(|r| r.call == c.call.id) && i.state != CallState::Done)
+                        .map(|i| ScriptCallView {
+                            call_id: i.call.id.clone(),
+                            name: i.call.function.name.clone(),
+                            state: serde_json::to_value(&i.state).ok().and_then(|v| v["state"].as_str().map(String::from)).unwrap_or_default(),
+                        })
+                        .collect(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Its scripts' sleeps: (call, until in unix ms).

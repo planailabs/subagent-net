@@ -93,6 +93,15 @@ impl Printer {
         for c in w["awaiting_client"].as_array().into_iter().flatten() {
             state.push_str(&format!(", waiting for an answer to {} ({})", c["name"].as_str().unwrap_or("?"), c["call_id"].as_str().unwrap_or("?")));
         }
+        for s in w["scripts"].as_array().into_iter().flatten() {
+            state.push_str(&format!(", script {}: {} calls", s["call_id"].as_str().unwrap_or("?"), s["calls"].as_u64().unwrap_or(0)));
+            if s["running"] == true {
+                state.push_str(", running");
+            }
+            for c in s["open"].as_array().into_iter().flatten() {
+                state.push_str(&format!(", {} {}", c["name"].as_str().unwrap_or("?"), c["state"].as_str().unwrap_or("?")));
+            }
+        }
         // A stream that stopped without an answer (aborted, failed) ends its line.
         if w["partial"].is_null() {
             self.end_stream(&mut out);
@@ -159,6 +168,14 @@ mod tests {
             "tools",
         ));
         assert_eq!(out, "  → world.say {\"text\":\"hi\"}\n  ← said …\n· tools\n");
+    }
+
+    #[test]
+    fn a_script_run_shows_its_calls_and_what_it_waits_for() {
+        let mut p = Printer::new(false);
+        let mut run = w(json!([]), Value::Null, "tools");
+        run["scripts"] = json!([{"call_id": "c1", "calls": 3, "running": false, "open": [{"call_id": "c1/2", "name": "shell.run", "state": "approval"}]}]);
+        assert_eq!(p.render(&run), "· tools, script c1: 3 calls, shell.run approval\n");
     }
 
     #[test]

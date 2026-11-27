@@ -62,6 +62,9 @@ pub struct AgentSummary {
     /// Hooks it waits for (`settle_hook` decides one by hand).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<WaitingHook>,
+    /// Its script runs (scripting.run, a script agent's turn) and the calls they wait for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<subnet_core::agent::ScriptView>,
     /// The start of its last answer (up to 200 characters).
     pub last: Option<String>,
 }

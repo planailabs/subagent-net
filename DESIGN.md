@@ -456,8 +456,6 @@ A mixture with a `router { top_k = 3, min_score = 0.78 }` block gets matching la
 
 ## Scripts: the `scripting` MCP
 
-> **Designed, not implemented yet** (see [Status](#status)).
-
 An agent can write TypeScript that calls its tools — loops, filters, fan-out — so that intermediate results don't pass through the model ("code mode"). A script run is **durable**: every call it makes is an event in the agent's log, judged like a call the model makes, and the interpreter's state is saved at each call. A run survives pauses, crashes, moves to another node, forks and waits of any length (an approval, a client's answer, a child's report, a `sleep`).
 
 ### Opting in
@@ -699,7 +697,7 @@ Every operation is defined once in the `ops` crate's typed registry: name, summa
 - **CLI:** every op is a `subnet` subcommand (`list_agents` → `subnet list-agents`). Path parameters are positional; an op without path parameters takes its required scalar fields positionally (`subnet spawn <type> <prompt>`). Other fields are flags, and `--json` passes a whole argument object. The CLI calls the REST/RPC API.
 - **Events:** `GET /v1/events` (SSE) and `/v1/events/ws` (WebSocket), filtered by `agent`, `tree` (an agent and its descendants), `sense`, `route`, or `agents=true|false`. Each notice has a `kind`: `agent` (`agent`, `ancestors`, `seq`, `event`), `sense` (`sense`, `node`, `id`, `at`, `data`) or `delivery` (`route`, `payload`, `outcomes`). A slow subscriber gets `{"kind":"lagged","missed":n}` instead of blocking the hub.
 
-- **Watching an agent** (`watch_agent`, `GET /v1/agents/{id}/watch`, the MCP tool of the same name): a cursor long-poll for callers that can't hold a stream open. It takes `after`, the cursor from the last call. It returns the transcript entries from there (role, content, tool calls with arguments, the call a result answers), the streamed partial, the agent's state and queued-message count, and `next`. With nothing new it waits (`timeout_ms`, default 25 s, max 120 s) until any event of the agent (a streamed delta included) and then 150 ms more to batch a burst. Without a cursor it answers at once with the last `tail` (default 20) entries. Texts and arguments longer than `max_chars` (default 2000, 0 = no cap) are cut and marked `truncated`. It subscribes to notices before reading, so nothing between the read and the wait is missed. `subnet watch <id>` is built on it: user messages, the answer as it streams, tool calls (→) and results (←), and state changes (·, including what it waits for: an approval, a client's answer), coloured on a terminal.
+- **Watching an agent** (`watch_agent`, `GET /v1/agents/{id}/watch`, the MCP tool of the same name): a cursor long-poll for callers that can't hold a stream open. It takes `after`, the cursor from the last call. It returns the transcript entries from there (role, content, tool calls with arguments, the call a result answers), the streamed partial, the agent's state and queued-message count, and `next`. With nothing new it waits (`timeout_ms`, default 25 s, max 120 s) until any event of the agent (a streamed delta included) and then 150 ms more to batch a burst. Without a cursor it answers at once with the last `tail` (default 20) entries. Texts and arguments longer than `max_chars` (default 2000, 0 = no cap) are cut and marked `truncated`. It subscribes to notices before reading, so nothing between the read and the wait is missed. `subnet watch <id>` is built on it: user messages, the answer as it streams, tool calls (→) and results (←), and state changes (·, including what it waits for: an approval, a client's answer, a script run's calls), coloured on a terminal.
 
 The web UI and the TUI use the same API.
 
@@ -741,7 +739,7 @@ Vue 3 + Parcel, in `webui/`, embedded into the binary (`rust-embed`, cargo featu
 - **Design:** monochrome and dark. Black background, white/grey text, no colour. State is shown by glyph and pattern: `●` thinking, `▣` tools, `○` idle, `‖` paused, `✕` failed, `·` cancelled. Monospace type throughout.
 - **Views:**
   - **Park:** agents laid out as *plots*. Each root agent and its descendants form a bordered block (a tree in spawn order), and plots flow in a responsive grid with live plots first. Tiles show glyph, type, a token bar and the last line of output (streaming, else the last answer), updating live from the event stream. A text filter matches type, id, phase, node and "paused". `#park/<id>` opens an agent.
-  - **Agent panel:** live transcript with the streaming partial, tool calls and results, pending approval (approve/deny), client tools' calls waiting for an answer (each with its input, a text box to answer, and an error button), a failed agent's reason (`error`) with resume, pause (safe/quick/hard), resume, compact, fork, cancel, an upgrade button when the agent is outdated (the park marks it ⇡), and a message box.
+  - **Agent panel:** live transcript with the streaming partial, tool calls and results, pending approval (approve/deny), client tools' calls waiting for an answer (each with its input, a text box to answer, and an error button), script runs (calls made, running or what each waits for), a failed agent's reason (`error`) with resume, pause (safe/quick/hard), resume, compact, fork, cancel, an upgrade button when the agent is outdated (the park marks it ⇡), and a message box.
   - **Senses:** live event feed per sense, and stream status (rate, subscribers).
   - **Switchboard:** routes with counters (matched, dropped, throttled, delivered), the holds (frozen or open, how many wait, a freeze/release button), and the latest deliveries.
   - **Cluster:** nodes and what they run, current spec version, diff and apply (admin), history.
@@ -753,7 +751,7 @@ Vue 3 + Parcel, in `webui/`, embedded into the binary (`rust-embed`, cargo featu
 `subnet tui` (ratatui), built on the same API and event stream:
 
 - a park view: plots as headed groups, agents as tree rows with glyph, type, token bar and last line (`?`: waiting for an approval or a client's answer)
-- an agent pane: transcript, streaming partial, pending approval and client calls (with the `subnet answer` command to give one), scrolled to the end
+- an agent pane: transcript, streaming partial, pending approval and client calls (with the `subnet answer` command to give one), script runs and what they wait for, scrolled to the end
 - keys: `j`/`k` select, `s`/`q`/`h` pause safe/quick/hard, `r` resume, `x` cancel, `c` compact, `a`/`d` approve/deny, `m` message, `f` fork, `esc` quit
 
 State and key handling (`tui::App`) are pure and tested; rendering is tested against ratatui's `TestBackend`.
@@ -767,7 +765,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 | `ops` | typed operation registry → MCP server, REST/RPC router + OpenAPI, clap CLI. |
 | `cluster` | HCL cluster files: parsing, validation, hashing, diff. No I/O. |
 | `switchboard` | CEL evaluation, flow control and route state. No I/O. |
-| `script` | *(designed, not built)* durable TypeScript scripts on zapcode: driver, replay, prelude, guides. No I/O. |
+| `script` | durable TypeScript scripts on the vendored zapcode: the driver (start, resume, replay with its checks), `re.*`, the engine gate. No I/O. |
 | `subnet` | hub, node (executors, MCP hosting, senses, streams), API/ops wiring, CLI, TUI, embedded web UI. |
 
 [personality-example/](personality-example/) is a worked example built on these crates: Vesper, a virtual personality in a 3D room, with its own [DESIGN.md](personality-example/DESIGN.md). Its crates share this workspace.
@@ -780,7 +778,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 
 ## Status
 
-Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`; the driver in `crates/script` with replay and its checks; the node's script host; `scripting.run`, `get_skill`, `search`, `sleep`, `ctx.think`; script agent types; the `run_script`, `script_skill` and `search_tools` ops. script hooks and routes (script types spawned by them). Not yet: scripts in the web UI, the TUI and `subnet watch`):
+Everything in this document is implemented, except what "Not in scope yet" lists:
 
 - **Agents:** core state machine (pause modes, recovery, approval, children, budgets, parallel tools, compaction), approval requests and client tools' calls as logged events, client tools (`client_tool`, `answer`), vision (images from tools, converted and attached for models that see; blob arguments), tenants and per-tenant MCP servers, snapshots, forks (with tree), upgrades onto a type's new version (residents automatically), internal and external executors.
 - **Hub:** sequencer, placement with dormancy and eviction, epoch fencing, reports, mailboxes, residents, MCP routing with mixture ACLs, blob store, active-standby HA with term fencing; Postgres and SQLite stores.
@@ -789,6 +787,7 @@ Everything in this document is implemented, except what "Not in scope yet" lists
 - **Switchboard:** CEL, flow control, all delivery kinds, holds (freeze and release, kept in the database), deliveries log.
 - **Hooks:** every point (pre_tool, post_tool, on_message, on_turn_end, on_report, pre_compact), run by MCP, URL (with an optional credential) or agent, `when`, timeouts and `on_lost`, recovery after restarts, `settle_hook` (op, web UI, TUI), call reasons (`_reason` for hooks, never for the tool).
 - **Surfaces:** ops registry (REST/RPC + OpenAPI + docs, MCP, CLI, client), principals/roles/tokens, event stream (SSE/WS), web UI, TUI.
+- **Scripts:** the `scripting` MCP (`run`, `get_skill`, `search`), runs journaled in the state machine and governed call by call, the vendored zapcode with its patches and the engine gate, the driver with replay, the node's script host, `sleep` and `ctx.think`, script agent types, script hooks and routes, `run_script`/`script_skill`/`search_tools`, and runs in the web UI, TUI and `subnet watch`.
 - **Flight recorder:** steps (`events`), scrub (`transcript` with `at`), two runs aligned (`diff`) with the first divergence and its cause; the web UI's replay tab, including fork-from-here.
 
 When something in this document changes, the change and its status land in the same commit.

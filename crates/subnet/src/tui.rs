@@ -280,6 +280,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         for c in &s.awaiting_client {
             lines.push(Line::styled(format!("? {}({}) waits for an answer  answer: subnet answer {} --call-id {} --content …", c.name, c.input, s.id, c.call_id), bold));
         }
+        for r in &s.scripts {
+            let open: Vec<String> = r.open.iter().map(|c| format!("{} {}", c.name, c.state)).collect();
+            let doing = if r.running { "running".to_string() } else { open.join(", ") };
+            lines.push(Line::styled(format!("▸ script {}: {} calls; {doing}", r.call_id, r.calls), dim));
+        }
         for h in &s.hooks {
             lines.push(Line::styled(format!("⌛ waiting for hook {} ({})  settle: subnet settle-hook {} --run {} --decision allow|deny", h.name, h.run, s.id, h.run), bold));
         }
@@ -448,6 +453,7 @@ mod tests {
             seq: 1,
             awaiting_approval: None,
             awaiting_client: vec![],
+            scripts: vec![],
             hooks: vec![],
             last: Some("all done".into()),
         }
