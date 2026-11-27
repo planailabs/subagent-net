@@ -453,6 +453,132 @@ A mixture with a `router { top_k = 3, min_score = 0.78 }` block gets matching la
 - **From events:** an image sent inline in a sense event (`{"$blob": {"base64", "mime": "image/…"}}`, e.g. a picture attached to a chat message) becomes a marker the same way, so a model that sees gets it; it is fitted (converted, scaled) when attached, as it came as it was sent.
 - Nodes keep the last images they stored, and fetch others from the hub (`BlobRaw`, an op only nodes use).
 
+## Scripts: the `scripting` MCP
+
+> **Designed, not implemented yet** (see [Status](#status)).
+
+An agent can write TypeScript that calls its tools — loops, filters, fan-out — so that intermediate results don't pass through the model ("code mode"). A script run is **durable**: every call it makes is an event in the agent's log, judged like a call the model makes, and the interpreter's state is saved at each call. A run survives pauses, crashes, moves to another node, forks and waits of any length (an approval, a client's answer, a child's report, a `sleep`).
+
+### Opting in
+
+`scripting` is a built-in MCP type: it has no `mcp` block, and the node's script host serves it. A mixture opts in by listing it:
+
+```hcl
+mixture "coder" {
+  agent = "deepseek-flash"
+  mcp   = ["gitlab", "web", "scripting"]
+  scripting { memory_mb = 32, cpu_ms = 5000, max_calls = 200 }   # optional; these are the defaults
+}
+```
+
+Its tools are eager (never behind `load_tools`). `scripting` and its block are part of the mixture's identity.
+
+| tool | answered by | does |
+|---|---|---|
+| `scripting.run { code }` | the node's script host | runs `code` (below); the result is `{value, console}`: what it returned (JSON) and what it logged |
+| `scripting.get_skill { name }` | the state machine, like `load_tools` | a built-in guide to the scripting system. Its description lists them: `overview`, `tools`, `durability`, `language`. `tools` is generated from the agent's tool list: TypeScript declarations of every tool (built-ins included; return types from an MCP tool's `outputSchema`, else `unknown`). It follows `ToolsChanged`. |
+| `scripting.search { query }` | the hub | searches the agent's tool registry (lazy tools included) and returns the declarations of the best 10 matches. Without the `router` feature it ranks by a case-insensitive keyword match over name, description and parameter names. With it, it ranks by e5 similarity. Either way the answer is the call's logged result, so a replay never searches again. |
+
+### The engine
+
+Scripts run on [zapcode](https://github.com/TheUncharted/zapcode), pinned to one git revision: a TypeScript subset interpreter in Rust (oxc parses it and strips the types; a bytecode VM runs it).
+
+- **Sandbox:** it has no ambient I/O: no filesystem, network, environment, clock, timers, `import`, `eval` or `globalThis`. The only way out is an external function, and calling one **suspends** the VM. A suspended VM is a snapshot (its program, stack, frames and globals, serialised to bytes) that resumes with the call's result, in any process.
+- **Limits:** `memory_mb` and `cpu_ms` map onto zapcode's per-segment limits (a segment is the run between two calls). `max_calls` is counted by the state machine: a call past it throws inside the script.
+- **The subset:** `let`/`const`, functions, closures, classes, generators, `async`/`await`, destructuring, spread, optional chaining, `try`/`catch`, template literals, and the common String, Array, Math, JSON, Object and Promise methods. Not in it: `var`, `Symbol`, `WeakMap`, decorators, `Promise.race`. Regular expressions are parsed but don't run (use `re.*`). The `language` guide spells this out.
+- **The prelude** is generated per agent from its spec and comes before the code. The code itself is wrapped in `async function __main() { … }`, so `return` and `await` work at its top level.
+
+  | in scope | is |
+  |---|---|
+  | `tools.<mcp>.<tool>(args)` | a call of that tool. Returns its `structuredContent` if it has one, else its text. |
+  | `tools.parallel([{tool, args}, …])` | several calls at once: zapcode suspends at one call at a time, and `Promise.all` doesn't run calls in parallel. Each call is judged on its own. Returns their results in order, and throws the first error. |
+  | `agent.spawn(type, prompt)`, `agent.send(to, content)`, `agent.wait(ids)` | the built-ins `spawn_agent`, `send_message` and `wait_for` |
+  | `mailbox.take(name, max)`, `mailbox.peek(name, max)`, `blob.get(ref)` | the mailbox built-ins (for mailboxes the mixture lists) and `blob_get` |
+  | `client.<tool>(args)` | a client tool. The run waits for `answer`. |
+  | `now()`, `random()`, `sleep("10m")` | the time and a random number, both logged, and a durable timer. `Math.random` is hidden: zapcode's always returns 0.5. |
+  | `re.test(pattern, text, flags?)`, `re.match`, `re.replace` | regular expressions, run by the node. They're pure, so they aren't logged and a replay runs them again. |
+  | `console.log(…)` | added to the result's `console` |
+
+- **Errors:** zapcode can't throw into a suspended script, so the host answers every call with `{ok, value}` or `{ok: false, error, kind}`, and the prelude throws `ToolError` (a tool's error, an aborted call) or `Denied` (a hook or a person said no; `e.by` names who). An uncaught exception ends the run: `scripting.run`'s result is the error (`is_error`).
+
+```ts
+const hits = await tools.web.search({ q: "rquickjs interrupt handler", limit: 10 });
+const pages = await tools.parallel(
+  hits.results.slice(0, 5).map(h => ({ tool: "web.fetch", args: { url: h.url } })));
+try {
+  await tools.gitlab.save_note({ body: `${pages.length} pages read` });
+} catch (e) {
+  if (!(e instanceof Denied)) throw e;
+}
+return pages.filter(p => p.text.includes("set_interrupt_handler")).map(p => p.url);
+```
+
+### The journal
+
+- `ScriptStarted { call_id, code, engine }` starts a run. `code` is a `blob:<sha256>` and `engine` is the zapcode revision: a run always goes on with the code it started with (an upgrade meanwhile doesn't change it).
+- `ScriptCall { call_id, n, name, input }`: the script called `name` (the `n`th call of the run; a `parallel`'s calls are `n.0`, `n.1`, …). Its answer is the usual `ToolResult` with `call_id` `<call_id>/<n>`.
+- `ScriptThought { call_id, content, usage }` is the answer to a `ctx.think` (below). Its usage counts towards the budget.
+- `ScriptReplayed { call_id, from_engine, to_engine }` (below).
+- **The outer call** waits in `CallState::Script`. Each of its inner calls has a `CallState` of its own, so it's judged and run like a call the model makes: `pre_tool` and `post_tool` hooks, `approve`, client tools, `wait_for`, routing through the hub, and idempotent retries after a crash. `sleep` waits in `CallState::Sleeping { until }`: the hub commits its result when the time comes (from the folded state, so a new leader re-arms it). Nothing is in flight while the run waits, so the agent needs no node meanwhile.
+- **Pausing:** a `safe` or `quick` pause lets running inner calls finish and starts no new ones: the run stops at its next call. A `hard` pause aborts them (`ToolAborted`, which the script sees as a `ToolError` if the call isn't re-run). Compaction waits until the run is over, as it does for any pending call.
+- The flight recorder shows each inner call as a step (`script/<n> tool:<name>`). `diff` aligns them by tool name, as it does other tool calls.
+
+### Snapshots and replay
+
+The journal is the source of truth; snapshots are a cache.
+
+- **Storage:** the newest snapshot of each unfinished run is kept in `script_snapshots (agent, call_id, n, engine, bytes)`. The node sends the bytes along with its `ScriptCall` proposal, and the hub stores them in the same transaction as the event. When the run ends, its snapshot is deleted. Snapshots aren't referenced from the log, because blobs a log mentions are never collected.
+- **Resuming:** if the snapshot's `engine` is the node's, the node loads it and resumes it with the call's result: no code runs again. Otherwise (a zapcode upgrade, a lost snapshot, a fork at an earlier seq), it **replays**:
+  - it starts the code on its engine and answers each call from the log in order (the `re.*` helpers it runs again);
+  - at every call it checks that the call's `(name, input)` matches what the log has;
+  - at the end of the log it saves a snapshot and goes on live, logging `ScriptReplayed`.
+- **Divergence fails loudly.** A call that doesn't match means the engine behaves differently. `scripting.run`'s result is then the error "the engine changed behaviour at call n (was X, now Y)", and the model can run the script again. A script agent fails with that error, and can be resumed once it's fixed. Nothing is papered over.
+- **Placement** prefers a node that reports the run's `engine`, so during a rolling upgrade a run is replayed only when no node with its engine is left.
+- **Upgrading zapcode:** a test replays recorded journals on the new revision and must match. Bumping the pinned revision is gated on it.
+
+### Script agent types
+
+An agent type whose turns are a script instead of a model:
+
+```hcl
+agent "ci-watch" {
+  model  = "deepseek-chat"                 # only for ctx.think
+  script = <<-TS
+    async function main(msg, ctx) {
+      let delay = 30;
+      for (let i = 0; i < 10; i++) {
+        const p = await tools.gitlab.get_pipeline({ id: Number(msg.content) });
+        if (p.status !== "running") return p.status;
+        await sleep(`${delay}s`);
+        delay = Math.min(delay * 2, 600);
+      }
+      return await ctx.think("Summarise why CI is still running.");
+    }
+  TS
+}
+```
+
+- **Turns:** each turn is one run of `main(msg, ctx)` (`msg`: `{from, content}`), and its return value is the turn's answer (`null`: none). Messages that arrive during a run are queued for the next turn.
+- **`ctx.think(prompt)`:** a model call with the type's model, without tools. Its answer is logged (`ScriptThought`), never asked for again. It's refused if the type has no `model`.
+- **Tools:** the mixture's tools, as for `scripting.run`. A script type implies `scripting`.
+- **Lifecycle:** pause, resume, fork, upgrade, tenants and budgets work as for any agent. An upgrade during a run goes on with the old code (`ScriptStarted.code`); the next turn runs the new one.
+
+### Hooks and routes
+
+- **Hooks:** a hook can be a script, `run { ts = "…", mcp = ["contacts"] }`. Each run is a short-lived script agent with those MCP types, spawned as a `spawn` hook's agent is (a root of its own, without the judged agent's tenant). It runs `main({hook, point, agent, input})`, and its return value is the outcome. Timeouts, `on_lost` and recovery are as for any hook.
+- **Routes:** a route can deliver to a script, `deliver { ts = "…", mcp = [...] }`, which runs `main(event)` as a script agent the same way. It delivers by its own calls (`agent.send`, tools); its return value is ignored.
+
+### From outside
+
+External MCP clients and apps reach the same engine through ops in the registry (so REST, `/mcp` and the CLI all get them):
+
+- `run_script { mixture, code, tenant?, wait_ms? }` (operator): a short-lived script agent of `mixture` (one with `scripting`) runs `code` with that mixture's tools, hooks and approvals. It waits up to `wait_ms` (default 30 s, at most 120 s) and returns `{agent, done, result?}`. A run still waiting by then (an approval, a `sleep`, a client tool) is followed with `watch_agent` and `answer`.
+- `script_skill { mixture, name }` and `search_tools { mixture, query }` (viewer) answer as `scripting.get_skill` and `scripting.search` do for that mixture's agents.
+
+### Where the code goes
+
+`crates/script` (no I/O; the node supplies every result): the driver (start, suspend, resume, replay with its checks), the prelude and declaration generator, the guides (embedded Markdown) and the limits. Events, call states and `get_skill` go in `core`; the script host and snapshot transport in the node; `search`, `sleep` timers, the snapshot table and the ops in the hub.
+
 ## Senses, streams and the switchboard
 
 ### Events and blobs (durable)
@@ -605,6 +731,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 | `ops` | typed operation registry → MCP server, REST/RPC router + OpenAPI, clap CLI. |
 | `cluster` | HCL cluster files: parsing, validation, hashing, diff. No I/O. |
 | `switchboard` | CEL evaluation, flow control and route state. No I/O. |
+| `script` | *(designed, not built)* durable TypeScript scripts on zapcode: driver, replay, prelude, guides. No I/O. |
 | `subnet` | hub, node (executors, MCP hosting, senses, streams), API/ops wiring, CLI, TUI, embedded web UI. |
 
 [personality-example/](personality-example/) is a worked example built on these crates: Vesper, a virtual personality in a 3D room, with its own [DESIGN.md](personality-example/DESIGN.md). Its crates share this workspace.
@@ -617,7 +744,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 
 ## Status
 
-Everything in this document is implemented, except what "Not in scope yet" lists:
+Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is designed and not built yet:
 
 - **Agents:** core state machine (pause modes, recovery, approval, children, budgets, parallel tools, compaction), approval requests and client tools' calls as logged events, client tools (`client_tool`, `answer`), vision (images from tools, converted and attached for models that see; blob arguments), tenants and per-tenant MCP servers, snapshots, forks (with tree), upgrades onto a type's new version (residents automatically), internal and external executors.
 - **Hub:** sequencer, placement with dormancy and eviction, epoch fencing, reports, mailboxes, residents, MCP routing with mixture ACLs, blob store, active-standby HA with term fencing; Postgres and SQLite stores.
