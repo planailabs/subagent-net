@@ -212,6 +212,13 @@ pub fn builtin_op(call: &ToolCall) -> Option<Result<Op, String>> {
         "mailbox_take" => parse::<Mailbox>(a).map(|m| Op::MailboxTake { name: m.name, max: m.max.max(1) }),
         "mailbox_peek" => parse::<Mailbox>(a).map(|m| Op::MailboxPeek { name: m.name, max: m.max.max(1) }),
         "search_history" => parse::<Search>(a).map(|s| Op::SearchHistory { pattern: s.pattern, page: s.page.max(1) }),
+        crate::scripting::SEARCH => {
+            #[derive(Deserialize)]
+            struct Query {
+                query: String,
+            }
+            parse::<Query>(a).map(|q| Op::SearchTools { query: q.query })
+        }
         "grep_result" => parse::<Grep>(a).and_then(|g| {
             let reading = g.from.is_some() || g.to.is_some() || g.full;
             match g.pattern.filter(|p| !p.is_empty()) {

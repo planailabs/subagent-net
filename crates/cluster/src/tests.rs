@@ -377,3 +377,15 @@ fn file_reads_a_sent_file_relative_to_the_one_naming_it() {
     let e = parse(&BASE.replace("  model = \"m\"\n", "  model = \"m\"\n  system_prompt = file(1)\n")).unwrap_err().to_string();
     assert!(e.contains("one string"), "{e}");
 }
+
+#[test]
+fn scripting_is_a_built_in_mcp_a_mixture_opts_into() {
+    let mix = |body: &str| format!("mixture \"m\" {{\n  agent = \"a\"\n{body}}}\n");
+    let c = with(&mix("  mcp = [\"scripting\"]\n  scripting {\n    max_calls = 50\n  }\n")).unwrap();
+    let l = c.mixtures["m"].scripting.clone().unwrap();
+    assert_eq!((l.max_calls, l.memory_mb), (50, 32), "unset limits are the defaults");
+    assert!(with(&mix("  mcp = [\"scripting\"]\n")).unwrap().mixtures["m"].scripting.is_none());
+    assert!(err(&mix("  scripting {\n    max_calls = 5\n  }\n")).contains("needs \"scripting\" in mcp"));
+    assert!(err(&mix("  mcp = [\"scripting\"]\n  scripting {\n    max_calls = 0\n  }\n")).contains("above 0"));
+    assert!(err("mcp \"scripting\" {\n  command = [\"x\"]\n  nodes = [\"n1\"]\n}\n").contains("built in"));
+}

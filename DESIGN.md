@@ -753,7 +753,7 @@ State and key handling (`tui::App`) are pure and tested; rendering is tested aga
 
 ## Status
 
-Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`: events, call states, `get_skill`, guides, declarations and prelude):
+Everything in this document is implemented, except what "Not in scope yet" lists and [Scripts](#scripts-the-scripting-mcp), which is being built (in: the vendored, patched zapcode; the journal in `core`: events, call states, `get_skill`, guides, declarations and prelude; the `scripting` MCP type and block in mixtures, its tools in specs, `scripting.search` and `sleep`'s timers at the hub):
 
 - **Agents:** core state machine (pause modes, recovery, approval, children, budgets, parallel tools, compaction), approval requests and client tools' calls as logged events, client tools (`client_tool`, `answer`), vision (images from tools, converted and attached for models that see; blob arguments), tenants and per-tenant MCP servers, snapshots, forks (with tree), upgrades onto a type's new version (residents automatically), internal and external executors.
 - **Hub:** sequencer, placement with dormancy and eviction, epoch fencing, reports, mailboxes, residents, MCP routing with mixture ACLs, blob store, active-standby HA with term fencing; Postgres and SQLite stores.

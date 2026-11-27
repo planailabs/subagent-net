@@ -586,6 +586,7 @@ impl Hub {
         let r = st.agents.get_mut(&id).unwrap();
         let mut reports = vec![];
         let mut hooks = vec![];
+        let mut sleeps = vec![];
         // Waits for people (approvals, client tools) go into the log, so event streams see them.
         let mut waits = vec![];
         for event in events {
@@ -595,6 +596,8 @@ impl Hub {
                     Effect::Report { to, status, content } => reports.push((to, status, content)),
                     // Hooks run here too, from the hub's replica, each once.
                     Effect::RunHook { id: run, hook, input } => hooks.push((run, hook, input)),
+                    // Scripts' sleeps are timed here, from the hub's replica.
+                    Effect::Sleep { call_id, until } => sleeps.push((call_id, until)),
                     Effect::RequestApproval { call, reason, hook } => waits.push(Event::ApprovalRequested {
                         input: call.input(),
                         call_id: call.id,
@@ -643,6 +646,9 @@ impl Hub {
         }
         for (run, hook, input) in hooks {
             self.arc().start_hook(id, run, hook, input);
+        }
+        for (call_id, until) in sleeps {
+            self.arc().start_sleep(id, call_id, until);
         }
         let parent = r.a.spec.parent;
         for (to, status, content) in reports {
@@ -782,6 +788,7 @@ impl Hub {
             Op::MailboxPeek { name, max } => j(self.mailbox(caller, &name, max, false).await),
             Op::BlobGet { reference } => j(self.blob_for_model(&reference).await),
             Op::SearchHistory { pattern, page } => j(self.search_history(caller, &pattern, page).await),
+            Op::SearchTools { query } => j(self.search_tools(caller, &query).await),
             Op::GrepResult { call, pattern, context, page } => j(self.grep_result(caller, &call, &pattern, context, page).await),
             Op::ReadResult { call, from, to, full } => j(self.read_result(caller, &call, from, to, full).await),
             Op::BlobRaw { reference } => j(self.get_blob(&reference).await.map(|(mime, data)| serde_json::json!({"mime": mime, "base64": blobs::encode_b64(&data)}))),
@@ -956,6 +963,28 @@ impl Hub {
     /// An agent searching its own whole conversation (summarised parts too):
     /// the messages matching `pattern` (a case-insensitive regex), oldest
     /// first, `HISTORY_PAGE` a page, each cut to the part around the match.
+    /// `scripting.search`: the caller's tools that match `query`, as
+    /// declarations; by similarity when the router has an embedder, else by keywords.
+    pub async fn search_tools(&self, caller: &Addr, query: &str) -> Result<Value, HubError> {
+        const MAX: usize = 10;
+        let Addr::Agent(id) = caller else { return bad("only an agent searches its tools") };
+        let spec = {
+            let st = self.st.lock().await;
+            match st.agents.get(id) {
+                Some(r) => r.a.spec.clone(),
+                None => return no_agent(*id),
+            }
+        };
+        let callable: Vec<ToolDef> = spec.tools.iter().filter(|t| t.name.contains('.') && !t.name.starts_with("scripting.") && !spec.client_tools.contains(&t.name)).cloned().collect();
+        let router = self.router.read().unwrap().clone();
+        let picked: Vec<&ToolDef> = match router.similar(callable.clone(), query.to_string()).await {
+            Some(ranked) => ranked.iter().take(MAX).filter_map(|(_, n)| callable.iter().find(|t| &t.name == n)).collect(),
+            None => subnet_core::scripting::keyword_rank(&callable, query, MAX),
+        };
+        let names: Vec<&str> = picked.iter().map(|t| t.name.as_str()).collect();
+        Ok(serde_json::json!({"matches": names, "declarations": subnet_core::scripting::declarations_of(&picked, &spec.client_tools)}))
+    }
+
     pub async fn search_history(&self, caller: &Addr, pattern: &str, page: u32) -> Result<Value, HubError> {
         const HISTORY_PAGE: usize = 20;
         const AROUND: usize = 200;
@@ -1246,6 +1275,10 @@ impl Hub {
             // Its client tools stay what its type made them.
             tools.extend(spec.tools.iter().filter(|t| spec.client_tools.contains(&t.name)).cloned());
             let (mut idempotent, mut lazy) = (vec![], vec![]);
+            if spec.scripting.is_some() {
+                tools.extend(subnet_core::scripting::tools());
+                idempotent.push(subnet_core::scripting::SEARCH.to_string());
+            }
             let mut all_live = true;
             for (m, mid) in &spec.mcp {
                 // Not running anywhere now: nothing to compare with.
@@ -1448,7 +1481,12 @@ impl Hub {
         let mut mcp = std::collections::BTreeMap::new();
         let mut idempotent = vec![];
         let mut lazy = vec![];
-        for m in &mcps {
+        let scripting = mcps.iter().any(|m| m == subnet_core::scripting::MCP).then(|| mixture.as_ref().and_then(|x| c.mixtures[x].scripting.clone()).unwrap_or_default());
+        if scripting.is_some() {
+            tools.extend(subnet_core::scripting::tools());
+            idempotent.extend([subnet_core::scripting::SEARCH.to_string()]);
+        }
+        for m in mcps.iter().filter(|m| *m != subnet_core::scripting::MCP) {
             let id = c.mcp_id(m).unwrap();
             let Some(listed) = st.nodes.values().find_map(|n| n.mcps.get(&id)) else {
                 return bad(format!("no live node runs mcp {m:?}, needed by {name:?}"));
@@ -1510,7 +1548,7 @@ impl Hub {
             None => tenant,
         };
         let hooks = def.hooks.iter().filter_map(|h| c.hooks.get(h).map(|d| d.spec(h))).collect();
-        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting: None };
+        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting };
         Ok((spec, reserved))
     }
 
@@ -1680,7 +1718,7 @@ fn wants_runner(a: &Agent) -> bool {
         Phase::Idle => !a.inbox.is_empty() || a.children.values().any(|r| !r.is_empty()),
         Phase::Thinking { .. } => true,
         Phase::Tools { calls } => {
-            calls.iter().any(|c| matches!(c.state, CallState::Queued { .. } | CallState::Approved | CallState::Cleared))
+            calls.iter().any(|c| matches!(c.state, CallState::Queued { .. } | CallState::Approved | CallState::Cleared)) || a.wants_interpreter()
         }
         // Hooks run at the hub.
         Phase::Hooking { .. } => false,

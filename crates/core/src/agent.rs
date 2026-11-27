@@ -1954,6 +1954,18 @@ impl Agent {
         }
     }
 
+    /// Its scripts' sleeps: (call, until in unix ms).
+    pub fn sleeps(&self) -> Vec<(String, u64)> {
+        let Phase::Tools { calls } = &self.phase else { return vec![] };
+        calls.iter().filter_map(|c| if let CallState::Sleeping { until } = c.state { Some((c.call.id.clone(), until)) } else { None }).collect()
+    }
+
+    /// A run whose interpreter should be running but isn't (its node gone,
+    /// or it never had one): it needs a node.
+    pub fn wants_interpreter(&self) -> bool {
+        matches!(&self.phase, Phase::Tools { calls } if calls.iter().any(|c| matches!(&c.state, CallState::Script { vm: false, journal, .. } if journal.last().is_none_or(Suspension::answered))))
+    }
+
     /// A script's run, by its call (for the node: its code and journal).
     pub fn script_run(&self, call_id: &str) -> Option<(&str, &str, &[Suspension])> {
         let Phase::Tools { calls } = &self.phase else { return None };

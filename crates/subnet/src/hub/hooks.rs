@@ -125,11 +125,30 @@ impl Hub {
         Ok(Done::OK)
     }
 
-    /// After a restart: agents that were waiting for hooks (and no node will
-    /// recover) are recovered here, so their hooks run again or `on_lost` decides.
+    /// A script's `sleep`: its result at `until` (unix ms), if it still
+    /// sleeps then (a cancel, or a timer started again by a recovery, finds
+    /// it done).
+    pub(crate) fn start_sleep(self: Arc<Self>, agent: AgentId, call_id: String, until: u64) {
+        tokio::spawn(async move {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            tokio::time::sleep(Duration::from_millis(until.saturating_sub(now))).await;
+            let mut st = self.st.lock().await;
+            if !st.agents.get(&agent).is_some_and(|r| r.a.sleeps().iter().any(|(c, _)| *c == call_id)) {
+                return;
+            }
+            let ev = Event::ToolResult { call_id: call_id.clone(), content: String::new(), is_error: false, usage: None };
+            if let Err(e) = self.commit(&mut st, agent, vec![ev]).await {
+                tracing::error!(%agent, %call_id, error = %e, "ending a script's sleep failed");
+            }
+        });
+    }
+
+    /// After a restart: agents that were waiting for hooks or sleeping in a
+    /// script (and no node will recover) are recovered here, so their hooks
+    /// run again or `on_lost` decides, and their sleeps are timed again.
     pub(crate) async fn recover_hooks(&self) -> Result<(), HubError> {
         let mut st = self.st.lock().await;
-        let ids: Vec<AgentId> = st.agents.iter().filter(|(_, r)| r.node.is_none() && !r.a.waiting_hooks().is_empty()).map(|(id, _)| *id).collect();
+        let ids: Vec<AgentId> = st.agents.iter().filter(|(_, r)| r.node.is_none() && (!r.a.waiting_hooks().is_empty() || !r.a.sleeps().is_empty())).map(|(id, _)| *id).collect();
         for id in ids {
             self.commit(&mut st, id, vec![Event::Recovered]).await?;
         }

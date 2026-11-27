@@ -88,6 +88,24 @@ impl Router {
         }
     }
 
+    /// Every tool with its similarity to `text`, best first; `None` when
+    /// there's no embedder (or it failed: logged).
+    pub async fn similar(self: &Arc<Self>, tools: Vec<ToolDef>, text: String) -> Option<Vec<(f32, String)>> {
+        let me = self.clone();
+        match tokio::task::spawn_blocking(move || me.rank(&tools, &text)).await {
+            Ok(Ok(v)) if !v.is_empty() => Some(v),
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "tool search by similarity failed; searching by keywords");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "tool search by similarity panicked; searching by keywords");
+                None
+            }
+        }
+    }
+
     /// Every tool with its similarity to `text`, best first.
     fn rank(&self, tools: &[ToolDef], text: &str) -> anyhow::Result<Vec<(f32, String)>> {
         let Some(e) = self.embedder() else { return Ok(vec![]) };

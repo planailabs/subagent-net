@@ -78,6 +78,8 @@ pub enum Op {
     /// A whole blob, as `{mime, base64}` (nodes fetching images for a model;
     /// not a tool).
     BlobRaw { reference: String },
+    /// Search the caller's tools for a script (`scripting.search`).
+    SearchTools { query: String },
 }
 
 /// A delivered message in a user/client mailbox.

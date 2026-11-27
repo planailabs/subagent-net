@@ -353,6 +353,40 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js
 }
 
+/// Tools a script can call that match a query, best first (at most
+/// `max`): each word of it found in a tool's name counts 3, in its
+/// parameters' names 2, in its description 1. Tools that match nothing are
+/// left out.
+pub fn keyword_rank<'a>(tools: &'a [ToolDef], query: &str, max: usize) -> Vec<&'a ToolDef> {
+    let words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(str::to_lowercase).collect();
+    let mut scored: Vec<(usize, &ToolDef)> = tools
+        .iter()
+        .filter(|t| t.name.contains('.') && !t.name.starts_with("scripting."))
+        .map(|t| {
+            let name = t.name.to_lowercase();
+            let params: String = t.parameters.get("properties").and_then(Value::as_object).map(|p| p.keys().cloned().collect::<Vec<_>>().join(" ").to_lowercase()).unwrap_or_default();
+            let desc = t.description.to_lowercase();
+            let score = words.iter().map(|w| 3 * name.contains(w.as_str()) as usize + 2 * params.contains(w.as_str()) as usize + desc.contains(w.as_str()) as usize).sum();
+            (score, t)
+        })
+        .filter(|(s, _)| *s > 0)
+        .collect();
+    // Stable: equal scores keep the tools' order.
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().take(max).map(|(_, t)| t).collect()
+}
+
+/// The declarations of some tools only (a search's answer).
+pub fn declarations_of(tools: &[&ToolDef], client: &[String]) -> String {
+    let owned: Vec<ToolDef> = tools.iter().map(|t| (*t).clone()).collect();
+    let d = declarations(&owned, client);
+    // Just the tools: the part before the built-ins and helpers.
+    match d.find("  /** Several calls at once") {
+        Some(i) => format!("{}}};\n", &d[..i]),
+        None => d,
+    }
+}
+
 /// How a script's call came out, as the prelude's `__u` reads it: a result
 /// the state machine gave the call (its text, and whether it failed).
 pub fn host_answer(content: &str, is_error: bool, tool: &str) -> Value {
@@ -407,6 +441,21 @@ mod tests {
         assert_eq!(host_answer("error: boom", true, "x"), json!({"ok": false, "kind": "error", "error": "boom", "tool": "x"}));
         assert_eq!(host_answer("[aborted before completion]", false, "x")["kind"], "error");
         assert_eq!(host_answer("{\"a\":1}", false, "x"), json!({"ok": true, "value": "{\"a\":1}"}));
+    }
+
+    #[test]
+    fn search_ranks_by_where_the_words_are() {
+        let tools = vec![
+            ToolDef { name: "web.fetch".into(), description: "Fetch a page by url.".into(), parameters: json!({"properties":{"url":{}}}) },
+            ToolDef { name: "web.search".into(), description: "Search the web for pages.".into(), parameters: json!({"properties":{"q":{}}}) },
+            ToolDef { name: "mail.send".into(), description: "Send mail.".into(), parameters: json!({"properties":{"to":{}}}) },
+            ToolDef { name: RUN.into(), description: "search everything".into(), parameters: json!({}) },
+        ];
+        let names: Vec<&str> = keyword_rank(&tools, "search page", 10).iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["web.search", "web.fetch"]);
+        assert!(keyword_rank(&tools, "zzz", 10).is_empty());
+        let d = declarations_of(&keyword_rank(&tools, "url", 10), &[]);
+        assert!(d.contains("fetch(args:") && !d.contains("search(") && !d.contains("parallel"), "{d}");
     }
 
     #[test]

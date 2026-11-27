@@ -693,7 +693,7 @@ impl ToolTask {
         let r = match builtin_op(&call) {
             Some(Err(e)) => Some(Err(e)),
             // Read-only ops are safe to repeat; the rest may have happened already.
-            Some(Ok(op)) if retry && !matches!(op, Op::ListAgents | Op::ListTypes | Op::MailboxPeek { .. }) => None,
+            Some(Ok(op)) if retry && !matches!(op, Op::ListAgents | Op::ListTypes | Op::MailboxPeek { .. } | Op::SearchTools { .. }) => None,
             Some(Ok(op)) => tokio::select! {
                 r = self.link.request(self.agent, self.epoch, op) => Some(r.map(|v| v.to_string())),
                 _ = self.abort.cancelled() => None,

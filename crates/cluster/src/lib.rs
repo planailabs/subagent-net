@@ -540,6 +540,9 @@ pub struct MixtureDef {
     /// Pre-load matching lazy tools for every message sent to its agents.
     #[serde(default)]
     pub router: Option<RouterDef>,
+    /// Limits of its agents' scripts (with `scripting` in `mcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripting: Option<subnet_core::scripting::Limits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -968,6 +971,9 @@ impl Cluster {
                 node(&ctx, n)?;
             }
         }
+        if self.mcps.contains_key(subnet_core::scripting::MCP) {
+            return invalid("mcp \"scripting\" is built in: list it in a mixture's mcp, without an mcp block");
+        }
         for (name, x) in &self.mixtures {
             let ctx = format!("mixture {name:?}");
             if !self.agents.contains_key(&x.agent) {
@@ -977,9 +983,18 @@ impl Cluster {
                 return invalid(format!("{ctx}: an agent type has the same name"));
             }
             for m in &x.mcp {
-                if !self.mcps.contains_key(m) {
+                // `scripting` is built in: no mcp block.
+                if m != subnet_core::scripting::MCP && !self.mcps.contains_key(m) {
                     return invalid(format!("{ctx}: unknown mcp {m:?}"));
                 }
+            }
+            if x.scripting.is_some() && !x.mcp.iter().any(|m| m == subnet_core::scripting::MCP) {
+                return invalid(format!("{ctx}: a scripting block needs \"scripting\" in mcp"));
+            }
+            if let Some(l) = &x.scripting
+                && (l.memory_mb == 0 || l.cpu_ms == 0 || l.max_calls == 0)
+            {
+                return invalid(format!("{ctx}: scripting limits must be above 0"));
             }
             if let Some(r) = &x.router
                 && (r.top_k == 0 || !(-1.0..=1.0).contains(&r.min_score))
