@@ -27,6 +27,102 @@ fn invalid<T>(m: impl Into<String>) -> Result<T, Error> {
     Err(Error::Invalid(m.into()))
 }
 
+/// The name of the file that `file(path)` in the cluster file `base` reads:
+/// `path` relative to `base`'s directory (unless absolute), `/`-separated,
+/// with `.` and `..` resolved. `\` counts as a separator too, so names from
+/// any OS match. The CLI names the files it sends this way.
+pub fn resolve_file(base: &str, path: &str) -> String {
+    let absolute = path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':');
+    let dir = base.rfind(['/', '\\']).map_or("", |i| &base[..=i]);
+    normalize_path(&if absolute { path.to_string() } else { format!("{dir}{path}") })
+}
+
+fn normalize_path(p: &str) -> String {
+    let p = p.replace('\\', "/");
+    let mut out: Vec<&str> = Vec::new();
+    for (i, seg) in p.split('/').enumerate() {
+        match seg {
+            "" if i > 0 => {}
+            "." => {}
+            ".." if out.last().is_some_and(|s| !s.is_empty() && *s != "..") => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// The files that `file("…")` calls in the cluster file `name` read, as
+/// [`resolve_file`] names them.
+pub fn file_refs(name: &str, text: &str) -> Result<Vec<String>, Error> {
+    let perr = |msg: String| Error::Parse { file: name.to_string(), msg };
+    let mut body: hcl::Body = text.parse().map_err(|e: hcl::Error| perr(e.to_string()))?;
+    let mut refs = Vec::new();
+    inline_files(&mut body, name, &mut |p| {
+        refs.push(p.to_string());
+        Ok(None)
+    })
+    .map_err(perr)?;
+    refs.sort();
+    refs.dedup();
+    Ok(refs)
+}
+
+/// Hands every `file("…")` in `body` (resolved against `base`) to `f`, and
+/// replaces the call by the string `f` returns. A call is a whole value, or
+/// one inside an array, object, parentheses or another call; anywhere else
+/// (a condition, an operation, a `for`) it couldn't be replaced, so it's an
+/// error. ponytail: calls inside `"${…}"` templates aren't seen.
+fn inline_files(body: &mut hcl::Body, base: &str, f: &mut dyn FnMut(&str) -> Result<Option<String>, String>) -> Result<(), String> {
+    fn expr(e: &mut hcl::Expression, ok: bool, base: &str, f: &mut dyn FnMut(&str) -> Result<Option<String>, String>) -> Result<(), String> {
+        use hcl::Expression as E;
+        match e {
+            E::FuncCall(c) if c.name.namespace.is_empty() && c.name.name.as_str() == "file" => {
+                let [E::String(path)] = c.args.as_slice() else {
+                    return Err("file() takes one string, the file's path".into());
+                };
+                if !ok {
+                    return Err(format!("file({path:?}) must be a whole value, not part of a condition, an operation or a for"));
+                }
+                if let Some(text) = f(&resolve_file(base, path))? {
+                    *e = E::String(text);
+                }
+            }
+            E::FuncCall(c) => c.args.iter_mut().try_for_each(|a| expr(a, ok, base, f))?,
+            E::Array(items) => items.iter_mut().try_for_each(|a| expr(a, ok, base, f))?,
+            E::Object(o) => o.values_mut().try_for_each(|a| expr(a, ok, base, f))?,
+            E::Parenthesis(a) => expr(a, ok, base, f)?,
+            E::Conditional(c) => {
+                [&mut c.cond_expr, &mut c.true_expr, &mut c.false_expr].into_iter().try_for_each(|a| expr(a, false, base, f))?
+            }
+            E::Operation(op) => match op.as_mut() {
+                hcl::expr::Operation::Unary(u) => expr(&mut u.expr, false, base, f)?,
+                hcl::expr::Operation::Binary(b) => {
+                    expr(&mut b.lhs_expr, false, base, f)?;
+                    expr(&mut b.rhs_expr, false, base, f)?;
+                }
+            },
+            E::ForExpr(fe) => {
+                expr(&mut fe.collection_expr, false, base, f)?;
+                expr(&mut fe.value_expr, false, base, f)?;
+                for a in fe.key_expr.iter_mut().chain(fe.cond_expr.iter_mut()) {
+                    expr(a, false, base, f)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    for s in body.iter_mut() {
+        match s {
+            hcl::Structure::Attribute(a) => expr(&mut a.expr, true, base, f)?,
+            hcl::Structure::Block(b) => inline_files(&mut b.body, base, f)?,
+        }
+    }
+    Ok(())
+}
+
 /// A single `x { … }` block or several of them.
 fn one_or_many<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
     #[derive(Deserialize)]
@@ -668,12 +764,37 @@ const KINDS: &[&str] = &["user", "client", "node", "agent", "mcp", "mixture", "r
 impl Cluster {
     /// Parses and validates one or more files (`(name, text)`); their blocks
     /// are merged and a name may be declared only once per kind.
+    ///
+    /// A file that an HCL file names in `file("…")` is that call's text
+    /// (see [`resolve_file`]); every other file is HCL.
     pub fn parse(files: &[(&str, &str)]) -> Result<Self, Error> {
+        let parsed: Vec<_> = files.iter().map(|(name, text)| (*name, text.parse::<hcl::Body>())).collect();
+        let mut named = BTreeSet::new();
+        for (name, body) in &parsed {
+            if let Ok(body) = body {
+                let mut body = body.clone();
+                inline_files(&mut body, name, &mut |path| {
+                    named.insert(path.to_string());
+                    Ok(None)
+                })
+                .map_err(|msg| Error::Parse { file: name.to_string(), msg })?;
+            }
+        }
+        let data: BTreeMap<String, &str> =
+            files.iter().map(|(n, t)| (normalize_path(n), *t)).filter(|(n, _)| named.contains(n)).collect();
         let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut merged = Cluster::default();
-        for (name, text) in files {
+        for (name, body) in parsed {
+            if data.contains_key(&normalize_path(name)) {
+                continue;
+            }
             let perr = |msg: String| Error::Parse { file: name.to_string(), msg };
-            let body: hcl::Body = hcl::from_str(text).map_err(|e| perr(e.to_string()))?;
+            let mut body = body.map_err(|e| perr(e.to_string()))?;
+            inline_files(&mut body, name, &mut |path| match data.get(path) {
+                Some(text) => Ok(Some(text.to_string())),
+                None => Err(format!("file({path:?}): no such file among the applied ones")),
+            })
+            .map_err(perr)?;
             for s in body.iter() {
                 match s {
                     hcl::Structure::Attribute(a) => {
@@ -694,7 +815,7 @@ impl Cluster {
                     }
                 }
             }
-            let c: Cluster = hcl::from_str(text).map_err(|e| perr(e.to_string()))?;
+            let c: Cluster = hcl::from_body(body).map_err(|e| perr(e.to_string()))?;
             merged.users.extend(c.users);
             merged.clients.extend(c.clients);
             merged.nodes.extend(c.nodes);

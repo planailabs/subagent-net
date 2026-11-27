@@ -126,14 +126,27 @@ async fn serve_webhooks(addr: &str, senses: Vec<Arc<subnet::node::senses::Senses
     Ok(())
 }
 
+/// The cluster files, and every file their `file("…")` calls read (named as
+/// the hub looks them up, relative to the working directory like `paths`).
 fn read_files(paths: &[PathBuf]) -> anyhow::Result<Vec<ClusterFile>> {
-    paths
-        .iter()
-        .map(|p| {
-            let text = std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-            Ok(ClusterFile { name: p.display().to_string(), text })
-        })
-        .collect()
+    let read = |name: String| -> anyhow::Result<ClusterFile> {
+        let text = std::fs::read_to_string(&name).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        Ok(ClusterFile { name, text })
+    };
+    let mut files = paths.iter().map(|p| read(p.display().to_string())).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut names: std::collections::BTreeSet<String> = files.iter().map(|f| subnet_cluster::resolve_file("", &f.name)).collect();
+    let mut data = Vec::new();
+    for f in &files {
+        // A file that isn't HCL (one named on the command line for its text)
+        // names none; the hub reports it if it isn't named by another.
+        for r in subnet_cluster::file_refs(&f.name, &f.text).unwrap_or_default() {
+            if names.insert(r.clone()) {
+                data.push(read(r)?);
+            }
+        }
+    }
+    files.extend(data);
+    Ok(files)
 }
 
 fn print(v: &Value) {

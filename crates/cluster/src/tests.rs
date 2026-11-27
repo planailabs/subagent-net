@@ -341,3 +341,39 @@ fn url_hooks_may_carry_a_credential() {
     let e = parse(&hook("").replace("run { url = \"https://policy.example.org/hook\" }", "run { spawn = \"a\" }\n  credential = { header = \"X\", env = \"Y\" }")).unwrap_err();
     assert!(e.to_string().contains("credential is for url hooks"), "{e}");
 }
+
+#[test]
+fn file_reads_a_sent_file_relative_to_the_one_naming_it() {
+    assert_eq!(resolve_file("cluster.hcl", "p.md"), "p.md");
+    assert_eq!(resolve_file("ops/cluster.hcl", "./prompts/../p.md"), "ops/p.md");
+    assert_eq!(resolve_file("ops\\cluster.hcl", "..\\p.md"), "p.md");
+    assert_eq!(resolve_file("../a/c.hcl", "p.md"), "../a/p.md");
+    assert_eq!(resolve_file("ops/c.hcl", "/etc/p.md"), "/etc/p.md");
+    assert_eq!(resolve_file("ops/c.hcl", "C:\\p.md"), "C:/p.md");
+
+    let hcl = BASE.replace("  model = \"m\"\n", "  model = \"m\"\n  system_prompt = file(\"prompts/a.md\")\n");
+    let files = [("ops/c.hcl", hcl.as_str()), ("ops\\prompts\\a.md", "Be brief.\n")];
+    assert_eq!(file_refs("ops/c.hcl", &hcl).unwrap(), ["ops/prompts/a.md"]);
+    let c = Cluster::parse(&files).unwrap();
+    assert_eq!(c.agents["a"].system_prompt, "Be brief.\n");
+    // The text is part of the type: another text, another version.
+    let other = Cluster::parse(&[files[0], ("ops/prompts/a.md", "Be thorough.\n")]).unwrap();
+    assert_ne!(c.agent_id("a"), other.agent_id("a"));
+    // Inside objects and other calls too.
+    let tool = BASE.replace(
+        "  nodes = [\"n1\"]\n",
+        "  nodes = [\"n1\"]\n  client_tool \"q\" {\n    description = file(\"q.txt\")\n  }\n",
+    );
+    let c = Cluster::parse(&[("c.hcl", &tool), ("q.txt", "Ask.")]).unwrap();
+    assert_eq!(c.agents["a"].client_tools["q"].description, "Ask.");
+
+    let e = Cluster::parse(&[files[0]]).unwrap_err().to_string();
+    assert!(e.contains("no such file") && e.contains("ops/prompts/a.md"), "{e}");
+    let e = Cluster::parse(&[("c.hcl", BASE), ("a.md", "Be brief.\n")]).unwrap_err().to_string();
+    assert!(e.starts_with("a.md:"), "a file nothing names is HCL: {e}");
+    let cond = BASE.replace("  model = \"m\"\n", "  model = \"m\"\n  system_prompt = true ? file(\"a.md\") : \"\"\n");
+    let e = Cluster::parse(&[("c.hcl", &cond), ("a.md", "x")]).unwrap_err().to_string();
+    assert!(e.contains("whole value"), "{e}");
+    let e = parse(&BASE.replace("  model = \"m\"\n", "  model = \"m\"\n  system_prompt = file(1)\n")).unwrap_err().to_string();
+    assert!(e.contains("one string"), "{e}");
+}

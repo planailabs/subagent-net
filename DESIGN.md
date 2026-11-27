@@ -186,6 +186,7 @@ hook "careful" {
 - Durations are `250ms`, `10s`, `5m`, `2h`, `1d`. Rates are `N/duration`.
 - HCL allows one attribute per line inside a block, so multi-field values on one line use object syntax: `budget = { max_tokens = 1000, max_depth = 2 }`.
 - Several files can be applied together; each `kind "name"` may be declared once across them. Unknown blocks or fields are errors.
+- **`file("path")`** is the text of another file, anywhere a value goes (`system_prompt = file("prompts/coder.md")`, `script = file("ci-watch.ts")`; inside arrays, objects and other calls too, but not inside a condition, an operation or a `for`). `path` is relative to the file that names it. `subnet apply` sends the files it names along with the HCL, and the version stores them like any cluster file, so a rollback brings their text back. A file that an HCL file names is that text; every other file is HCL. In the web UI's cluster view a named file is one more file, with the name `file()` gives it (`prompts/coder.md` next to `cluster.hcl`). Its text is part of whatever uses it: changing it makes a new version of that type.
 - The example above is parsed and validated by the `cluster` crate's tests, so it stays correct.
 - Validation happens at apply time. Unknown references (a route to a missing mixture, a sense on an undeclared node) reject the whole version.
 - `subnet apply --dry-run` prints the diff against the current version. `subnet cluster-history` and `subnet rollback-cluster <version>` manage versions.
@@ -543,18 +544,22 @@ An agent type whose turns are a script instead of a model:
 ```hcl
 agent "ci-watch" {
   model  = "deepseek-chat"                 # only for ctx.think
-  script = <<-TS
-    async function main(msg, ctx) {
-      let delay = 30;
-      for (let i = 0; i < 10; i++) {
-        const p = await tools.gitlab.get_pipeline({ id: Number(msg.content) });
-        if (p.status !== "running") return p.status;
-        await sleep(`${delay}s`);
-        delay = Math.min(delay * 2, 600);
-      }
-      return await ctx.think("Summarise why CI is still running.");
-    }
-  TS
+  script = file("ci-watch.ts")             # or a heredoc: script = <<-TS … TS
+}
+```
+
+`ci-watch.ts`:
+
+```ts
+async function main(msg, ctx) {
+  let delay = 30;
+  for (let i = 0; i < 10; i++) {
+    const p = await tools.gitlab.get_pipeline({ id: Number(msg.content) });
+    if (p.status !== "running") return p.status;
+    await sleep(`${delay}s`);
+    delay = Math.min(delay * 2, 600);
+  }
+  return await ctx.think("Summarise why CI is still running.");
 }
 ```
 
@@ -748,7 +753,7 @@ Everything in this document is implemented, except what "Not in scope yet" lists
 
 - **Agents:** core state machine (pause modes, recovery, approval, children, budgets, parallel tools, compaction), approval requests and client tools' calls as logged events, client tools (`client_tool`, `answer`), vision (images from tools, converted and attached for models that see; blob arguments), tenants and per-tenant MCP servers, snapshots, forks (with tree), upgrades onto a type's new version (residents automatically), internal and external executors.
 - **Hub:** sequencer, placement with dormancy and eviction, epoch fencing, reports, mailboxes, residents, MCP routing with mixture ACLs, blob store, active-standby HA with term fencing; Postgres and SQLite stores.
-- **Cluster files:** parsing, validation, identities, node views, diff, versions and rollback.
+- **Cluster files:** parsing, validation, `file()`, identities, node views, diff, versions and rollback.
 - **Nodes:** pull-based configuration, credential resolution, MCP hosting, senses (all sources and stages), stream relay.
 - **Switchboard:** CEL, flow control, all delivery kinds, holds (freeze and release, kept in the database), deliveries log.
 - **Hooks:** every point (pre_tool, post_tool, on_message, on_turn_end, on_report, pre_compact), run by MCP, URL (with an optional credential) or agent, `when`, timeouts and `on_lost`, recovery after restarts, `settle_hook` (op, web UI, TUI), call reasons (`_reason` for hooks, never for the tool).
