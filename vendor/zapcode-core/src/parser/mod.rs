@@ -1070,10 +1070,15 @@ impl<'a> AstLowerer<'a> {
         for element in &body.body {
             match element {
                 ast::ClassElement::MethodDefinition(method) => {
-                    let method_name = match &method.key {
-                        ast::PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                        ast::PropertyKey::StringLiteral(s) => s.value.to_string(),
-                        _ => continue, // skip computed method names
+                    // (subnet patch) A computed name is evaluated (it was
+                    // skipped, silently).
+                    let (method_name, key_expr) = match &method.key {
+                        ast::PropertyKey::StaticIdentifier(id) if !method.computed => (id.name.to_string(), None),
+                        ast::PropertyKey::StringLiteral(s) if !method.computed => (s.value.to_string(), None),
+                        k => match k.as_expression() {
+                            Some(e) => ("<computed>".to_string(), Some(Box::new(self.lower_expr(e)?))),
+                            None => return Err(self.unsupported(method.span, "this class member name is not supported")),
+                        },
                     };
 
                     let func = &method.value;
@@ -1088,7 +1093,8 @@ impl<'a> AstLowerer<'a> {
                         params,
                         body: body_stmts,
                         is_async: func.r#async,
-                        is_generator: false,
+                        // (subnet patch) `*m() {}` is a generator.
+                        is_generator: func.generator,
                         is_arrow: false,
                         span: self.span(func.span),
                     };
@@ -1110,6 +1116,7 @@ impl<'a> AstLowerer<'a> {
                                 name: method_name,
                                 func: func_def,
                                 kind,
+                                key_expr,
                             };
                             if method.r#static {
                                 static_methods.push(m);

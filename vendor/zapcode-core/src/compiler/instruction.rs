@@ -182,6 +182,17 @@ pub enum Instruction {
     /// (subnet patch) As `CreateObject`, with what each entry is (in source
     /// order): an object literal with getters or setters.
     CreateObjectWith(Vec<PropTag>),
+    /// (subnet patch) `typeof name` where `name` is no variable in scope: the
+    /// global's type, or `"undefined"` if there is none (not an error).
+    TypeOfGlobal(String),
+    /// (subnet patch) `...v` in an array or a call's arguments: as `Spread`,
+    /// an iterable a script made (`[Symbol.iterator]()`) or a generator
+    /// iterated first, into an array.
+    SpreadIter,
+    /// (subnet patch) Before an array pattern: the value on top, if it is an
+    /// iterable that is not an array, iterated into one (`Some(n)`: at most
+    /// `n` items are taken).
+    ToArray(Option<usize>),
 }
 
 /// (subnet patch) An entry of `CreateObjectWith`.

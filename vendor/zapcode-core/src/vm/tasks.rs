@@ -15,7 +15,7 @@ use super::Vm;
 use crate::compiler::instruction::PropTag;
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::MAX_VALUE_DEPTH;
-use crate::value::{ArrayRef, ObjectRef, Value};
+use crate::value::{ArrayRef, IterState, ObjectData, ObjectKind, ObjectRef, Value};
 
 /// A call a task waits for: `f` on `this` with `args`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -39,6 +39,8 @@ pub(crate) enum Step {
     Done(Vec<Value>),
     /// Done: push this new value (admitted as such).
     New(Value),
+    /// Done collecting: `Array.from(items, f)` maps them (as `map` does).
+    Map(Vec<Value>, Value),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -49,6 +51,14 @@ pub(crate) enum Task {
     Assign(Box<Assign>),
     Literal(Box<Literal>),
     Json(Box<Json>),
+    /// (subnet patch) `for … of` over an iterable a script made: getting
+    /// its iterator, or stepping it.
+    Iter(Box<IterTask>),
+    /// (subnet patch) Iterating something into an array (spread,
+    /// destructuring, `Array.from`, `new Set`/`new Map`).
+    Collect(Box<Collect>),
+    /// (subnet patch) An array method's callback run on each element.
+    Each(Box<Each>),
 }
 
 impl Task {
@@ -83,6 +93,9 @@ impl Task {
             Task::Assign(t) => t.step(vm, input),
             Task::Literal(t) => t.step(input),
             Task::Json(t) => t.step(vm, input),
+            Task::Iter(t) => t.step(vm, input),
+            Task::Collect(t) => t.step(vm, input),
+            Task::Each(t) => t.step(input),
         }
     }
 
@@ -130,6 +143,26 @@ impl Task {
                     }
                 }
             }
+            Task::Iter(t) => out.push(match &**t {
+                IterTask::Get(v) => v.clone(),
+                IterTask::Next(o) => Value::Object(o.clone()),
+            }),
+            Task::Collect(t) => {
+                out.extend(t.source.iter().cloned());
+                out.extend(t.iter.iter().cloned());
+                out.extend(t.next.iter().cloned());
+                out.extend(t.out.iter().cloned());
+                if let After::ArrayFrom(Some(f)) = &t.after {
+                    out.push(f.clone());
+                }
+            }
+            Task::Each(t) => {
+                out.extend([t.callback.clone(), t.this.clone(), t.source.clone()]);
+                out.extend(t.items.iter().cloned());
+                out.extend(t.keys.iter().cloned());
+                out.extend(t.out.iter().cloned());
+                out.extend(t.acc.iter().cloned());
+            }
         }
     }
 }
@@ -150,6 +183,22 @@ impl Vm {
                     return Ok(());
                 }
                 Step::New(v) => return self.push_new(v),
+                Step::Map(items, f) => {
+                    if let Some(v) = self.execute_array_callback_method(items, None, "map", vec![f])? {
+                        self.push_new(v)?;
+                    }
+                    return Ok(());
+                }
+                // (subnet patch) A built-in global function (`Number`,
+                // `String`, `Boolean`, …): called at once.
+                Step::Call(Pending { f: Value::BuiltinMethod { object_name, method_name }, args, .. }) if object_name.as_ref() == "__global__" => {
+                    input = super::builtins::call_global_function(&method_name, &args);
+                }
+                // (subnet patch) A generator function makes its generator.
+                Step::Call(Pending { f: Value::Function(c), this, args }) if self.program.functions[c.func_id().0].is_generator => {
+                    self.tracker.track_allocation(&self.limits)?;
+                    input = Some(self.make_generator(&c, args, Some(this)));
+                }
                 Step::Call(Pending { f: Value::Function(c), this, args }) => {
                     let caller_frame_depth = self.frames.len();
                     self.last_receiver = None;
@@ -349,6 +398,10 @@ impl Literal {
             };
             self.next += 1;
             match std::mem::replace(entry, LitEntry::Spread(Value::Undefined)) {
+                // (subnet patch) A symbol key (`[Symbol.iterator]() {}`).
+                LitEntry::Kv(Value::Symbol(sym), val, _) => {
+                    self.obj.borrow_mut().set_symbol(sym, val);
+                }
                 LitEntry::Kv(key, val, tag) => {
                     let k = match key {
                         Value::String(k) => k,
@@ -412,7 +465,7 @@ enum JsonFrame {
 /// What `JSON.stringify` leaves out: undefined, functions (classes too).
 fn omitted(v: &Value) -> bool {
     match v {
-        Value::Undefined | Value::Uninit | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => true,
+        Value::Undefined | Value::Uninit | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) | Value::Symbol(_) => true,
         Value::Object(o) => o.borrow().class().is_some(),
         _ => false,
     }
@@ -548,5 +601,395 @@ impl Json {
             return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
         }
         Ok(())
+    }
+}
+
+/// (subnet patch) A script's iterable in `for … of`: getting its iterator
+/// (`v[Symbol.iterator]()`, which may be a generator, a built-in iterator or
+/// an object with `next()`), then stepping it (`next()` on it, each a call
+/// of the loop: it may suspend).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum IterTask {
+    /// Call `[Symbol.iterator]` of this.
+    Get(Value),
+    /// Step this wrapper (a custom `IterState`).
+    Next(ObjectRef),
+}
+
+/// (subnet patch) The function a script's iterable has as `[Symbol.iterator]`
+/// (not an array, string, Set, Map or built-in iterator: the VM iterates
+/// those itself).
+pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ITERATOR) {
+            Some(f @ Value::Function(_)) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The result of `[Symbol.iterator]()` as what `for … of` steps: a
+/// generator or a built-in iterator as it is, an object with `next()` in a
+/// wrapper that calls it.
+fn as_iterator(r: Value) -> Result<Value> {
+    match r {
+        Value::Generator(_) => Ok(r),
+        Value::Object(ref o) if o.borrow().is_iterator() => Ok(r),
+        Value::Object(ref o) => {
+            let next = match super::lookup(o, "next") {
+                super::Found::Data(f) => f,
+                _ => Value::Undefined,
+            };
+            Ok(Value::Object(ObjectRef::new(ObjectData::with_kind(
+                IndexMap::new(),
+                ObjectKind::Iterator(Box::new(IterState::custom(r.clone(), next))),
+            ))))
+        }
+        other => Err(ZapcodeError::TypeError(format!("Result of the Symbol.iterator method is not an object ({})", other.to_js_string()))),
+    }
+}
+
+/// An iterator result (`{ value, done }`): `None` once done, else the value.
+fn iter_result(r: &Value) -> Result<Option<Value>> {
+    match r {
+        Value::Object(o) => {
+            let done = o.lookup_data("done").is_some_and(|d| d.is_truthy());
+            Ok((!done).then(|| o.lookup_data("value").unwrap_or(Value::Undefined)))
+        }
+        other => Err(ZapcodeError::TypeError(format!("Iterator result {} is not an object", other.to_js_string()))),
+    }
+}
+
+/// A call of a custom wrapper's `next()`.
+fn next_call(o: &ObjectRef) -> Step {
+    let (target, next) = match o.borrow().kind() {
+        ObjectKind::Iterator(it) => (it.source.clone(), it.next.clone().unwrap_or(Value::Undefined)),
+        _ => (Value::Undefined, Value::Undefined),
+    };
+    Step::Call(Pending::new(next, target, Vec::new()))
+}
+
+impl IterTask {
+    fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
+        match self {
+            IterTask::Get(v) => match input {
+                None => match script_iterator_fn(v) {
+                    Some(f) => Ok(Step::Call(Pending::new(f, v.clone(), Vec::new()))),
+                    None => Err(ZapcodeError::TypeError(format!("{} is not iterable", v.type_name()))),
+                },
+                Some(r) => {
+                    let it = as_iterator(r)?;
+                    vm.tracker.track_allocation(&vm.limits)?;
+                    Ok(Step::Done(vec![vm.loop_iterator(it)?]))
+                }
+            },
+            IterTask::Next(o) => match input {
+                None => Ok(next_call(o)),
+                Some(r) => match iter_result(&r)? {
+                    Some(v) => Ok(Step::Done(vec![v])),
+                    None => {
+                        if let Some(it) = o.borrow_mut().iterator_mut() {
+                            it.source = Value::Undefined;
+                        }
+                        Ok(Step::Done(vec![Value::Undefined]))
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// What collected items become.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum After {
+    /// An array (destructuring).
+    Array,
+    /// A spread of them (`[...it]`, `f(...it)`).
+    Spread,
+    /// `new Set(it)` (`true`) or `new Map(it)`.
+    Collection(bool),
+    /// `Array.from(it, f?)`.
+    ArrayFrom(Option<Value>),
+}
+
+/// Iterating `source` into an array: a generator stepped, a script's
+/// iterator's `next()` called (each a call of the loop: it may suspend),
+/// anything else iterable taken as it is.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Collect {
+    /// The iterable, until its iterator is asked for.
+    source: Option<Value>,
+    /// A script's iterator, and its `next`, once got.
+    iter: Option<Value>,
+    next: Option<Value>,
+    out: Vec<Value>,
+    /// At most this many items (an array pattern without `...rest`).
+    limit: Option<usize>,
+    after: After,
+}
+
+impl Task {
+    pub(crate) fn iter_get(v: Value) -> Task {
+        Task::Iter(Box::new(IterTask::Get(v)))
+    }
+
+    pub(crate) fn iter_next(o: ObjectRef) -> Task {
+        Task::Iter(Box::new(IterTask::Next(o)))
+    }
+
+    pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
+        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after }))
+    }
+
+    pub(crate) fn each(each: Each) -> Task {
+        Task::Each(Box::new(each))
+    }
+}
+
+impl Collect {
+    fn full(&self) -> bool {
+        self.limit.is_some_and(|n| self.out.len() >= n)
+    }
+
+    fn add(&mut self, vm: &mut Vm, v: Value) -> Result<()> {
+        vm.admit_inserted(std::slice::from_ref(&v), "push", 0)?;
+        self.out.push(v);
+        Ok(())
+    }
+
+    /// Take what the iterator `it` (a generator or a built-in iterator) has.
+    fn drain(&mut self, vm: &mut Vm, it: Value) -> Result<()> {
+        loop {
+            if self.full() {
+                return Ok(());
+            }
+            let item = match &it {
+                Value::Generator(g) => vm.generator_step(g)?,
+                Value::Object(o) => o.borrow_mut().iterator_mut().and_then(IterState::next_item),
+                _ => None,
+            };
+            match item {
+                Some(v) => self.add(vm, v)?,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
+        if let Some(source) = self.source.take() {
+            match source {
+                Value::Generator(_) => self.drain(vm, source)?,
+                Value::Object(ref o) if o.borrow().is_iterator() => self.drain(vm, source)?,
+                ref v => match script_iterator_fn(v) {
+                    Some(f) => return Ok(Step::Call(Pending::new(f, source, Vec::new()))),
+                    None => match v.iterable_items() {
+                        Some(items) => {
+                            for item in items {
+                                if self.full() {
+                                    break;
+                                }
+                                self.out.push(item);
+                            }
+                        }
+                        None => return Err(ZapcodeError::TypeError(format!("{} is not iterable", v.type_name()))),
+                    },
+                },
+            }
+            return self.finish(vm);
+        }
+        match (self.iter.is_some(), input) {
+            // What `[Symbol.iterator]()` returned.
+            (false, Some(r)) => match as_iterator(r)? {
+                Value::Object(w) if matches!(w.borrow().kind(), ObjectKind::Iterator(it) if it.is_custom()) => {
+                    let (target, next) = match w.borrow().kind() {
+                        ObjectKind::Iterator(it) => (it.source.clone(), it.next.clone()),
+                        _ => unreachable!(),
+                    };
+                    self.iter = Some(target);
+                    self.next = next;
+                }
+                it => {
+                    self.drain(vm, it)?;
+                    return self.finish(vm);
+                }
+            },
+            // What `next()` returned.
+            (true, Some(r)) => match iter_result(&r)? {
+                Some(v) => self.add(vm, v)?,
+                None => return self.finish(vm),
+            },
+            (_, None) => {}
+        }
+        if self.full() {
+            return self.finish(vm);
+        }
+        let (Some(target), next) = (self.iter.clone(), self.next.clone()) else {
+            return self.finish(vm);
+        };
+        Ok(Step::Call(Pending::new(next.unwrap_or(Value::Undefined), target, Vec::new())))
+    }
+
+    fn finish(&mut self, _vm: &mut Vm) -> Result<Step> {
+        let items = std::mem::take(&mut self.out);
+        Ok(match std::mem::replace(&mut self.after, After::Array) {
+            After::Array => Step::New(Value::array(items)),
+            After::Spread => Step::New(Value::Spread(Box::new(Value::array(items)))),
+            After::Collection(is_set) => Step::New(super::construct_collection(is_set, Some(&Value::array(items)))?),
+            After::ArrayFrom(None) => Step::New(Value::array(items)),
+            After::ArrayFrom(Some(f)) => Step::Map(items, f),
+        })
+    }
+}
+
+/// (subnet patch) Which array method an `Each` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum EachKind {
+    Map,
+    Filter,
+    ForEach,
+    Find,
+    FindIndex,
+    Every,
+    Some,
+    Reduce,
+    FlatMap,
+    Sort,
+    /// A Set's or a Map's `forEach` (`items` its values, `keys` its keys).
+    Entries,
+}
+
+impl EachKind {
+    pub(crate) fn of(method: &str) -> Option<EachKind> {
+        Some(match method {
+            "map" => EachKind::Map,
+            "filter" => EachKind::Filter,
+            "forEach" => EachKind::ForEach,
+            "find" => EachKind::Find,
+            "findIndex" => EachKind::FindIndex,
+            "every" => EachKind::Every,
+            "some" => EachKind::Some,
+            "reduce" => EachKind::Reduce,
+            "flatMap" => EachKind::FlatMap,
+            "sort" => EachKind::Sort,
+            _ => return None,
+        })
+    }
+}
+
+/// (subnet patch) An array method running its callback on the elements,
+/// each call a call of the loop (so a callback may make a tool call, and the
+/// run suspend and resume from bytes), not a nested native loop.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Each {
+    pub(crate) kind: EachKind,
+    pub(crate) callback: Value,
+    pub(crate) this: Value,
+    /// The elements (a copy, taken when the method starts).
+    pub(crate) items: Vec<Value>,
+    /// A Set's or Map's keys (`Entries`).
+    pub(crate) keys: Vec<Value>,
+    /// The callback's third argument (the array, Set or Map), if any.
+    pub(crate) source: Value,
+    /// `sort`: the array sorted in place at the end.
+    pub(crate) target: Option<ArrayRef>,
+    /// The element the running call is for; `sort`'s other cursor.
+    pub(crate) i: usize,
+    pub(crate) j: usize,
+    pub(crate) acc: Option<Value>,
+    pub(crate) out: Vec<Value>,
+    /// Whether a call is running (its result due).
+    pub(crate) waiting: bool,
+}
+
+impl Each {
+    fn args(&self) -> Vec<Value> {
+        let i = self.i;
+        let item = self.items.get(i).cloned().unwrap_or(Value::Undefined);
+        let mut args = match self.kind {
+            EachKind::Reduce => vec![self.acc.clone().unwrap_or(Value::Undefined), item, Value::Int(i as i64)],
+            EachKind::Entries => vec![item, self.keys.get(i).cloned().unwrap_or(Value::Undefined)],
+            EachKind::Sort => return vec![self.items[self.j - 1].clone(), self.items[self.j].clone()],
+            _ => vec![item, Value::Int(i as i64)],
+        };
+        if !matches!(self.source, Value::Undefined) {
+            args.push(self.source.clone());
+        }
+        args
+    }
+
+    fn step(&mut self, input: Option<Value>) -> Result<Step> {
+        if std::mem::take(&mut self.waiting) {
+            let r = input.unwrap_or(Value::Undefined);
+            let i = self.i;
+            match self.kind {
+                EachKind::Map => self.out.push(r),
+                EachKind::Filter => {
+                    if r.is_truthy() {
+                        self.out.push(self.items[i].clone());
+                    }
+                }
+                EachKind::ForEach | EachKind::Entries => {}
+                EachKind::Find if r.is_truthy() => return Ok(Step::Done(vec![self.items[i].clone()])),
+                EachKind::FindIndex if r.is_truthy() => return Ok(Step::Done(vec![Value::Int(i as i64)])),
+                EachKind::Every if !r.is_truthy() => return Ok(Step::Done(vec![Value::Bool(false)])),
+                EachKind::Some if r.is_truthy() => return Ok(Step::Done(vec![Value::Bool(true)])),
+                EachKind::Find | EachKind::FindIndex | EachKind::Every | EachKind::Some => {}
+                EachKind::Reduce => self.acc = Some(r),
+                EachKind::FlatMap => match r {
+                    Value::Array(inner) => self.out.extend(inner.to_vec()),
+                    other => self.out.push(other),
+                },
+                EachKind::Sort => {
+                    if r.to_number() > 0.0 {
+                        self.items.swap(self.j - 1, self.j);
+                        self.j -= 1;
+                    } else {
+                        self.j = 0;
+                    }
+                }
+            }
+            if self.kind != EachKind::Sort {
+                self.i += 1;
+            }
+        }
+        if self.kind == EachKind::Sort {
+            // Insertion sort, one comparison per call.
+            loop {
+                if self.j == 0 {
+                    self.i += 1;
+                    self.j = self.i;
+                }
+                if self.i >= self.items.len() {
+                    break;
+                }
+                self.waiting = true;
+                return Ok(Step::Call(Pending::new(self.callback.clone(), self.this.clone(), self.args())));
+            }
+        } else if self.i < self.items.len() {
+            self.waiting = true;
+            return Ok(Step::Call(Pending::new(self.callback.clone(), self.this.clone(), self.args())));
+        }
+        let out = std::mem::take(&mut self.out);
+        Ok(match self.kind {
+            EachKind::Map | EachKind::Filter | EachKind::FlatMap => Step::New(Value::array(out)),
+            EachKind::ForEach | EachKind::Entries => Step::Done(vec![Value::Undefined]),
+            EachKind::Find => Step::Done(vec![Value::Undefined]),
+            EachKind::FindIndex => Step::Done(vec![Value::Int(-1)]),
+            EachKind::Every => Step::Done(vec![Value::Bool(true)]),
+            EachKind::Some => Step::Done(vec![Value::Bool(false)]),
+            EachKind::Reduce => Step::Done(vec![self.acc.take().unwrap_or(Value::Undefined)]),
+            EachKind::Sort => {
+                let items = std::mem::take(&mut self.items);
+                match &self.target {
+                    Some(t) => {
+                        let old = t.replace(items);
+                        drop(old);
+                        Step::Done(vec![Value::Array(t.clone())])
+                    }
+                    None => Step::New(Value::array(items)),
+                }
+            }
+        })
     }
 }

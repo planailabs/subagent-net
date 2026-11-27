@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::{ResourceLimits, ResourceTracker, MAX_STRING_BYTES, MAX_VALUE_DEPTH};
-use crate::value::{ObjectData, ObjectKind, ObjectRef, Value};
+use crate::value::{ClassData, ObjectData, ObjectKind, ObjectRef, Proto, Value};
 
 /// Register built-in global objects and functions.
 pub fn register_globals(globals: &mut HashMap<String, Value>) {
@@ -19,6 +19,20 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     };
     for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
+    }
+    // (subnet patch) `Symbol`, with its well-known `Symbol.iterator`.
+    let mut symbol = IndexMap::new();
+    symbol.insert(Arc::from("iterator"), Value::Symbol(Arc::from(ITERATOR)));
+    globals.insert("Symbol".to_string(), builtin("Symbol", symbol));
+    // (subnet patch) The built-in global functions, as values
+    // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
+    // compiled to `CallBuiltin`.
+    for name in GLOBAL_FUNCTIONS {
+        globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) });
+    }
+    // (subnet patch) The built-in error classes.
+    for name in ERRORS {
+        globals.insert(name.to_string(), error_class(name));
     }
 
     // Math gets its constants as real properties
@@ -35,6 +49,160 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         Value::Float(1.0 / std::f64::consts::SQRT_2),
     );
     globals.insert("Math".to_string(), builtin("Math", math));
+}
+
+/// (subnet patch) The well-known symbol `Symbol.iterator`, by its description.
+pub(crate) const ITERATOR: &str = "Symbol.iterator";
+
+/// (subnet patch) The built-in global functions.
+pub(crate) const GLOBAL_FUNCTIONS: [&str; 7] = ["parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];
+
+/// (subnet patch) The built-in error classes.
+pub(crate) const ERRORS: [&str; 5] = ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError"];
+
+/// (subnet patch) A built-in prototype (`Object.prototype`, `Array.prototype`,
+/// `Error.prototype`, `TypeError.prototype`, …), made afresh: it is known by
+/// its name (`ObjectRef::builtin_identity`), whichever copy it is, so `===`
+/// holds between copies, and it cannot be changed. What it has (`hasOwnProperty`,
+/// the array methods, an error's `toString`) the VM finds by that name.
+pub(crate) fn builtin_proto(name: &str) -> Value {
+    let error = name.strip_suffix(".prototype").filter(|n| ERRORS.contains(n));
+    let mut props = IndexMap::new();
+    if let Some(n) = error {
+        props.insert(Arc::from("name"), Value::String(Arc::from(n)));
+        props.insert(Arc::from("message"), Value::String(Arc::from("")));
+    }
+    let mut data = ObjectData::with_kind(props, ObjectKind::Builtin(Arc::from(name)));
+    data.proto = match (name, error) {
+        ("Object.prototype", _) => Some(Value::Null),
+        (_, Some(n)) if n != "Error" => Some(builtin_proto("Error.prototype")),
+        _ => None,
+    };
+    if error.is_some() {
+        data.hide(Arc::from("name"));
+        data.hide(Arc::from("message"));
+    }
+    Value::Object(ObjectRef::new(data))
+}
+
+/// (subnet patch) A built-in error class (`Error`, `TypeError`, …): a class
+/// whose constructor is the VM's (it sets `message`, and `cause` from its
+/// options), so `new TypeError(m)` and `class E extends Error` with
+/// `super(m)` work as in JavaScript.
+pub(crate) fn error_class(name: &str) -> Value {
+    let parent = (name != "Error").then(|| error_class("Error"));
+    let mut data = ObjectData::with_kind(
+        IndexMap::new(),
+        ObjectKind::Class(Box::new(ClassData {
+            name: Arc::from(name),
+            constructor: Value::BuiltinMethod { object_name: Arc::from("__error__"), method_name: Arc::from(name) },
+            prototype: builtin_proto(&format!("{name}.prototype")),
+            parent: parent.clone(),
+        })),
+    );
+    // Its statics are the parent's (as a class's are).
+    data.proto = parent;
+    Value::Object(ObjectRef::new(data))
+}
+
+/// (subnet patch) A new built-in error (`name` one of `ERRORS`).
+pub(crate) fn make_error(name: &str, message: &str) -> Value {
+    let o = ObjectRef::new(ObjectData::new(IndexMap::new(), Some(builtin_proto(&format!("{name}.prototype")))));
+    init_error(&o, &[Value::String(Arc::from(message))]);
+    Value::Object(o)
+}
+
+/// (subnet patch) What a built-in error's constructor does to `this`: its
+/// own `message` (unless it is `undefined`) and `cause` (from the options),
+/// neither enumerable, as in JavaScript.
+pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
+    let mut o = this.borrow_mut();
+    match args.first() {
+        None | Some(Value::Undefined) => {}
+        Some(m) => {
+            o.insert(Arc::from("message"), Value::String(Arc::from(m.to_js_string().as_str())));
+            o.hide(Arc::from("message"));
+        }
+    }
+    if let Some(Value::Object(opts)) = args.get(1) {
+        if opts.contains_key("cause") {
+            o.insert(Arc::from("cause"), opts.get("cause").unwrap_or(Value::Undefined));
+            o.hide(Arc::from("cause"));
+        }
+    }
+}
+
+/// (subnet patch) What `Object.getPrototypeOf(v)` and `v.__proto__` give.
+pub(crate) fn proto_value(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => match o.proto_of() {
+            Proto::Default => builtin_proto("Object.prototype"),
+            Proto::Null => Value::Null,
+            Proto::Object(p) => Value::Object(p),
+        },
+        Value::Array(_) => builtin_proto("Array.prototype"),
+        Value::Null | Value::Undefined => Value::Null,
+        _ => builtin_proto("Object.prototype"),
+    }
+}
+
+/// (subnet patch) `Object.prototype`'s methods, called on `this`.
+pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Value]) -> Option<Value> {
+    let this = this.unwrap_or(&Value::Undefined);
+    let key = args.first().map(|k| k.to_js_string()).unwrap_or_else(|| "undefined".to_string());
+    Some(match method {
+        "hasOwnProperty" | "propertyIsEnumerable" => {
+            let enumerable = method == "propertyIsEnumerable";
+            Value::Bool(match (this, args.first()) {
+                (Value::Object(o), Some(Value::Symbol(s))) => !enumerable && o.borrow().symbol(s).is_some(),
+                (Value::Object(o), _) => {
+                    let o = o.borrow();
+                    o.has_own(&key) && (!enumerable || o.is_enumerable(&key))
+                }
+                (Value::Array(a), _) => key.parse::<usize>().is_ok_and(|i| i < a.len()) || (!enumerable && key == "length"),
+                (Value::String(s), _) => key.parse::<usize>().is_ok_and(|i| i < s.chars().count()) || (!enumerable && key == "length"),
+                (Value::Function(f), _) => f.get(&key).is_some(),
+                _ => false,
+            })
+        }
+        "isPrototypeOf" => {
+            let Value::Object(p) = this else { return Some(Value::Bool(false)) };
+            let Some(Value::Object(o)) = args.first() else { return Some(Value::Bool(false)) };
+            let object_proto = p.borrow().builtin_proto() == Some("Object.prototype");
+            let mut cur = o.proto_of();
+            let mut found = false;
+            for _ in 0..=MAX_VALUE_DEPTH {
+                match cur {
+                    Proto::Object(c) if c.same(p) => {
+                        found = true;
+                        break;
+                    }
+                    Proto::Object(c) => cur = c.proto_of(),
+                    Proto::Default => {
+                        found = object_proto;
+                        break;
+                    }
+                    Proto::Null => break,
+                }
+            }
+            Value::Bool(found)
+        }
+        "toString" => Value::String(Arc::from(match this {
+            Value::Undefined => "[object Undefined]",
+            Value::Null => "[object Null]",
+            Value::Array(_) => "[object Array]",
+            Value::Function(_) | Value::BuiltinMethod { .. } => "[object Function]",
+            Value::String(_) => "[object String]",
+            Value::Int(_) | Value::Float(_) => "[object Number]",
+            Value::Bool(_) => "[object Boolean]",
+            Value::Object(o) if o.is_error() => "[object Error]",
+            Value::Object(o) if o.borrow().class().is_some() => "[object Function]",
+            _ => "[object Object]",
+        })),
+        "toLocaleString" => Value::String(Arc::from(this.to_js_string().as_str())),
+        "valueOf" => this.clone(),
+        _ => return None,
+    })
 }
 
 /// (subnet patch) The name of the built-in global `v` is, if it is one.
@@ -288,7 +456,7 @@ fn json_to_value(s: &str) -> Result<Value> {
 
 fn json_to_value_depth(s: &str, depth: usize) -> Result<Value> {
     if depth > JSON_MAX_DEPTH {
-        return Err(ZapcodeError::RuntimeError(format!(
+        return Err(ZapcodeError::SyntaxError(format!(
             "JSON nesting depth exceeded (max {JSON_MAX_DEPTH})"
         )));
     }
@@ -323,7 +491,7 @@ fn json_to_value_depth(s: &str, depth: usize) -> Result<Value> {
     if s.starts_with('{') {
         return parse_json_object(s, depth);
     }
-    Err(ZapcodeError::RuntimeError(format!("Invalid JSON: {}", s)))
+    Err(ZapcodeError::SyntaxError(format!("Invalid JSON: {}", s)))
 }
 
 fn parse_json_array(s: &str, depth: usize) -> Result<Value> {
@@ -674,6 +842,8 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
                 .collect(),
         ),
         "keys" => Value::array((0..arr.len()).map(|i| Value::Int(i as i64)).collect()),
+        // (subnet patch) `Array.prototype.toString` is `join()`.
+        "toString" => return call_array_method(arr, "join", &[]),
         "values" => Value::array(arr.to_vec()),
         "join" => {
             let sep = if args.is_empty() {
@@ -824,6 +994,41 @@ pub fn call_global_function(name: &str, args: &[Value]) -> Option<Value> {
         _ => return None,
     };
     Some(value)
+}
+
+/// (subnet patch) `Number.x`.
+pub(crate) fn number_static(name: &str) -> Value {
+    match name {
+        "MAX_SAFE_INTEGER" => Value::Int(9007199254740991),
+        "MIN_SAFE_INTEGER" => Value::Int(-9007199254740991),
+        "EPSILON" => Value::Float(f64::EPSILON),
+        "MAX_VALUE" => Value::Float(f64::MAX),
+        "MIN_VALUE" => Value::Float(5e-324),
+        "POSITIVE_INFINITY" => Value::Float(f64::INFINITY),
+        "NEGATIVE_INFINITY" => Value::Float(f64::NEG_INFINITY),
+        "NaN" => Value::Float(f64::NAN),
+        "isInteger" | "isSafeInteger" | "isFinite" | "isNaN" | "parseInt" | "parseFloat" => {
+            Value::BuiltinMethod { object_name: Arc::from("__number__"), method_name: Arc::from(name) }
+        }
+        _ => Value::Undefined,
+    }
+}
+
+/// (subnet patch) `Number.isInteger(v)` and the like: no conversion.
+pub(crate) fn call_number_static(name: &str, args: &[Value]) -> Option<Value> {
+    let n = match args.first() {
+        Some(Value::Int(i)) => Some(*i as f64),
+        Some(Value::Float(f)) => Some(*f),
+        _ => None,
+    };
+    Some(match name {
+        "isInteger" => Value::Bool(n.is_some_and(|n| n.is_finite() && n.fract() == 0.0)),
+        "isSafeInteger" => Value::Bool(n.is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0)),
+        "isFinite" => Value::Bool(n.is_some_and(f64::is_finite)),
+        "isNaN" => Value::Bool(n.is_some_and(f64::is_nan)),
+        "parseInt" | "parseFloat" => return call_global_function(name, args),
+        _ => return None,
+    })
 }
 
 /// Represent a finite integral number as `Int` (nicer `===`), else `Float`.
@@ -1027,6 +1232,8 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
         "keys" => {
             let obj = args.first().unwrap_or(&Value::Undefined);
             match obj {
+                // (subnet patch) An array's indices.
+                Value::Array(a) => Ok(Some(Value::array((0..a.len()).map(|i| Value::String(Arc::from(i.to_string().as_str()))).collect()))),
                 Value::Object(map) => {
                     let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
                     Ok(Some(Value::array(keys)))
@@ -1077,10 +1284,7 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Ok(Some(Value::Object(obj)))
         }
-        "getPrototypeOf" => Ok(Some(match args.first() {
-            Some(Value::Object(o)) => o.proto().unwrap_or(Value::Null),
-            _ => Value::Null,
-        })),
+        "getPrototypeOf" => Ok(Some(proto_value(args.first().unwrap_or(&Value::Undefined)))),
         "setPrototypeOf" => {
             let target = args.first().cloned().unwrap_or(Value::Undefined);
             let proto = args.get(1).cloned().unwrap_or(Value::Undefined);
@@ -1113,6 +1317,9 @@ pub(crate) fn set_proto(obj: &ObjectRef, proto: &Value) -> Result<()> {
         Value::Null => None,
         _ => return Ok(()),
     };
+    if obj.builtin_identity().is_some() {
+        return Err(ZapcodeError::TypeError("a built-in object's prototype cannot be changed".to_string()));
+    }
     if let Some(p) = &new {
         let mut cur = Some(p.clone());
         let mut steps = 0;
@@ -1130,7 +1337,13 @@ pub(crate) fn set_proto(obj: &ObjectRef, proto: &Value) -> Result<()> {
             };
         }
     }
-    obj.borrow_mut().proto = new.map(Value::Object);
+    // (subnet patch) Held as `None` for the default (`Object.prototype`),
+    // `Some(null)` for none.
+    obj.borrow_mut().proto = match new {
+        Some(p) if p.borrow().builtin_proto() == Some("Object.prototype") => None,
+        Some(p) => Some(Value::Object(p)),
+        None => Some(Value::Null),
+    };
     Ok(())
 }
 

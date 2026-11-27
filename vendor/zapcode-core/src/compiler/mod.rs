@@ -372,6 +372,9 @@ impl Compiler {
                 self.compile_fields_store(fields)?;
             }
             ParamPattern::ArrayDestructure(elems) => {
+                // (subnet patch) An iterable that is not an array is iterated.
+                let rest = elems.iter().any(|e| matches!(e, Some(ParamPattern::Rest(_))));
+                self.emit(Instruction::ToArray((!rest).then_some(elems.len())));
                 for (i, elem) in elems.iter().enumerate() {
                     match elem {
                         Some(ParamPattern::Rest(name)) => {
@@ -438,6 +441,8 @@ impl Compiler {
             AssignTarget::ObjectDestructure(fields) => self.compile_fields_store(fields)?,
             AssignTarget::Pattern(p) => self.compile_pattern_store(p)?,
             AssignTarget::ArrayDestructure(elems) => {
+                let rest = elems.iter().any(|e| matches!(e, Some(AssignTarget::Rest(_))));
+                self.emit(Instruction::ToArray((!rest).then_some(elems.len())));
                 for (i, elem) in elems.iter().enumerate() {
                     if let Some(AssignTarget::Rest(name)) = elem {
                         self.emit_rest_of(i);
@@ -1100,7 +1105,7 @@ impl Compiler {
             }
             Expr::Spread(expr) => {
                 self.compile_expr(expr)?;
-                self.emit(Instruction::Spread);
+                self.emit(Instruction::SpreadIter);
             }
             Expr::Binary { op, left, right } => {
                 self.compile_expr(left)?;
@@ -1448,6 +1453,24 @@ impl Compiler {
                 // before this point — Await only handles internal promise values.
                 self.emit(Instruction::Await);
             }
+            // (subnet patch) `yield* it`: each of the iterable's values
+            // yielded in turn (it was a plain `yield` of the iterable).
+            Expr::Yield { value: Some(expr), delegate: true } => {
+                self.compile_expr(expr)?;
+                self.emit(Instruction::GetIterator);
+                let loop_start = self.current_offset();
+                self.emit(Instruction::Dup);
+                self.emit(Instruction::IteratorNext);
+                self.emit(Instruction::IteratorDone);
+                let exit_jump = self.emit(Instruction::JumpIfTrue(0));
+                self.emit(Instruction::Yield);
+                self.emit(Instruction::Pop);
+                self.emit(Instruction::Jump(loop_start));
+                let loop_end = self.current_offset();
+                self.patch_jump(exit_jump, loop_end);
+                self.emit(Instruction::Pop);
+                self.emit(Instruction::Push(Constant::Undefined));
+            }
             Expr::Yield { value, delegate: _ } => {
                 // Compile the yielded value (or undefined if none)
                 match value {
@@ -1458,6 +1481,11 @@ impl Compiler {
                 }
                 // Yield instruction: suspends the generator, pops value, pushes received value on resume
                 self.emit(Instruction::Yield);
+            }
+            // (subnet patch) A name declared nowhere is `"undefined"`, not an error.
+            Expr::TypeOf(operand) if matches!(operand.as_ref(), Expr::Ident(n) if n != "this" && self.resolve_local(n).is_none() && self.resolve_upvalue(n).is_none()) => {
+                let Expr::Ident(n) = operand.as_ref() else { unreachable!() };
+                self.emit(Instruction::TypeOfGlobal(n.clone()));
             }
             Expr::TypeOf(operand) => {
                 self.compile_expr(operand)?;
@@ -1499,7 +1527,12 @@ impl Compiler {
 
         // Push static methods: name, closure pairs
         for sm in static_methods {
-            self.emit(Instruction::Push(Constant::String(sm.name.clone())));
+            match &sm.key_expr {
+                Some(k) => self.compile_expr(k)?,
+                None => {
+                    self.emit(Instruction::Push(Constant::String(sm.name.clone())));
+                }
+            }
             let compiled = self.compile_function_def(&sm.func)?;
             let func_idx = {
                 let mut t = self.functions.borrow_mut();
@@ -1511,7 +1544,12 @@ impl Compiler {
 
         // Push instance methods: name, closure pairs
         for m in methods {
-            self.emit(Instruction::Push(Constant::String(m.name.clone())));
+            match &m.key_expr {
+                Some(k) => self.compile_expr(k)?,
+                None => {
+                    self.emit(Instruction::Push(Constant::String(m.name.clone())));
+                }
+            }
             let compiled = self.compile_function_def(&m.func)?;
             let func_idx = {
                 let mut t = self.functions.borrow_mut();

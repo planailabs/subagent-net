@@ -201,6 +201,26 @@ fn math_random_is_the_logged_random() {
 }
 
 #[test]
+fn math_random_stays_the_logged_random_after_a_call() {
+    // The engine kept the built-in `Math` of a resume, not the prelude's
+    // `Math.random`: after the first call it gave 0.5.
+    let code = "const a = Math.random(); await tools.web.search({ q: 'x' }); return [a, Math.random(), Math.floor(2.7)];";
+    let mut n = 0;
+    let (step, journal) = run_all(&prog(code), |name, _| match name {
+        "__random" => {
+            n += 1;
+            (format!("0.{n}"), false)
+        }
+        _ => ("found".into(), false),
+    });
+    assert_eq!(journal.len(), 3);
+    assert_eq!(done_value(&step), &json!([0.1, 0.2, 2]));
+    // And so it is on a replay.
+    let (step, _) = replay(&prog(code), &lim(), &journal).unwrap();
+    assert_eq!(done_value(&step), &json!([0.1, 0.2, 2]));
+}
+
+#[test]
 fn dates_are_utc_on_the_logged_clock() {
     let code = r#"
         const d = new Date();
@@ -236,4 +256,9 @@ fn console_prints_what_json_has_no_text_for() {
     let (step, _) = run_all(&prog("console.log(undefined, 'a', 1, { b: 2 }, null); return 0;"), |n, _| panic!("{n}"));
     let Step::Done { console, .. } = step else { panic!("{step:?}") };
     assert_eq!(console, "undefined a 1 {\"b\":2} null");
+    // An error as JavaScript prints it (`JSON.stringify` of one is `{}`).
+    let code = "try { null.x; } catch (e) { console.log('failed:', e); } try { await tools.web.fetch({ url: 'x' }); } catch (e) { console.log(e); } console.log(new RangeError('r')); return 0;";
+    let (step, _) = run_all(&prog(code), |_, _| ("error: 404".into(), true));
+    let Step::Done { console, .. } = step else { panic!("{step:?}") };
+    assert_eq!(console, "failed: TypeError: Cannot read properties of null (reading 'x')\nToolError: 404\nRangeError: r");
 }

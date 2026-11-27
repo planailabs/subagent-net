@@ -144,7 +144,12 @@ chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` 
 `Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
 template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
 String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
-`isNaN`, `isFinite`, `Error` (and `TypeError`), `console.log`.
+`isNaN`, `isFinite`, `console.log`, `Error`, `TypeError`, `ReferenceError`, `SyntaxError` and `RangeError` \
+(`new`, `extends Error` with `super(message)`, `name`/`message`/`cause`; what the interpreter throws, \
+like reading a property of `null` or a name declared nowhere, is caught as one of them), `Object.prototype` \
+(`hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toString`, `valueOf`) and `Array.prototype`, \
+`f.call`/`f.apply`, `Symbol.iterator` (an object with `[Symbol.iterator]()` returning `{ next() }`, or a \
+generator, works in `for…of`, spread, destructuring, `Array.from`, `new Set`/`new Map`).
 
 `Date` is there, in UTC, on the logged clock (`now()`, unix ms); `Math.random()` is `random()`, logged.
 
@@ -158,13 +163,17 @@ Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `Symbol`, `W
 - `re.split(pattern, text, flags?)` → the parts
 
 (`flags`: `i` for case-insensitive, `m`, `s`.) `Promise.all` works, but runs tool calls one after the \
-other: use `tools.parallel` for calls at once. Tool calls in a callback need an `async` one \
-(`xs.map(async (x) => await tools.a.b(x))` with `Promise.all`, or `forEach(async …)`); in a plain callback \
-they're an error, as their promises would be in JavaScript.\n\
+other: use `tools.parallel` for calls at once. A tool call may be made anywhere, also in a plain callback \
+(`xs.map((x) => tools.a.b(x))`: there it gives its result, not a promise) or in a getter, setter or `next()`; \
+not inside a generator's body or a `.then` callback.\n\
 \
-Known limits: a plain object's (and an array's) prototype is `null`: there's no `Object.prototype` \
-(no `hasOwnProperty`: use `in` or `Object.keys`); `Object.create`'s descriptors keep `value`, `get`, `set` and \
-`enumerable`, not `writable`.";
+Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
+`TypeError`); there's no `constructor` property and no `Function.prototype` (`bind` is missing); `Symbol()` \
+can't make symbols (only `Symbol.iterator` is there); `String(x)` and template literals don't call a \
+class's own `toString`; leaving a `for…of` early doesn't call the iterator's `return()`; an error has no \
+`stack`, and `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
+`console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
+not `writable`.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -325,14 +334,12 @@ pub fn declarations(tools: &[ToolDef], client: &[String]) -> String {
 /// back as JSON. `console.*` is collected in `__logs`.
 pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     let mut js = String::from(
-        "class Error { constructor(message) { this.name = \"Error\"; this.message = message; } }\n\
-         class TypeError extends Error { constructor(message) { super(message); this.name = \"TypeError\"; } }\n\
-         class ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } }\n\
+        "class ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } }\n\
          class Denied extends Error { constructor(message, by) { super(message); this.name = \"Denied\"; this.by = by; } }\n\
          function __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\n\
          function __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\n\
          const __logs = [];\n\
-         function __line(xs) { return xs.map((x) => { if (typeof x === \"string\") { return x; } const j = JSON.stringify(x); return j === undefined ? String(x) : j; }).join(\" \"); }\n\
+         function __line(xs) { return xs.map((x) => { if (typeof x === \"string\") { return x; } if (x instanceof Error) { return String(x); } const j = JSON.stringify(x); return j === undefined ? String(x) : j; }).join(\" \"); }\n\
          const console = { log: (...xs) => { __logs.push(__line(xs)); }, info: (...xs) => { __logs.push(__line(xs)); }, warn: (...xs) => { __logs.push(__line(xs)); }, error: (...xs) => { __logs.push(__line(xs)); } };\n",
     );
     js += "const tools = {\n";
@@ -359,9 +366,14 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     }
     let clients: Vec<String> = tools.iter().filter(|t| client.contains(&t.name)).map(|t| format!("{}: (args) => __c({}, args)", prop(&t.name), serde_json::to_string(&t.name).unwrap())).collect();
     js += &format!("const client = {{ {} }};\n", clients.join(", "));
+    // `Math` is the script's own object (its `random` the logged one, the rest
+    // the built-in's): the engine makes its built-ins afresh on each resume,
+    // so `Math.random = …` on the built-in would not outlast the first call.
     js += "function now() { return Number(__c(\"__now\", {})); }\n\
            function random() { return Number(__c(\"__random\", {})); }\n\
-           Math.random = () => random();\n\
+           const __Math = Math;\n\
+           Math = { ...__Math, random: () => random() };\n\
+           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\"]) { Math[k] = (...a) => __Math[k](...a); }\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\
            const re = {\n\

@@ -51,14 +51,19 @@ pub enum Value {
     /// assigning it is a `ReferenceError`. Only ever in a variable, never on
     /// the operand stack.
     Uninit,
+    /// (subnet patch) A well-known symbol, by its description
+    /// (`Symbol.iterator`): a property key of its own kind, kept apart from
+    /// string keys, so no string a script or a tool's data uses can be it.
+    Symbol(Arc<str>),
     /// A generator object — calling function* creates one of these.
-    /// Generators are stateful and cannot be serialized mid-yield.
+    /// (subnet patch) Serialized like any other value, so a generator (a
+    /// `for … of` over one, say) survives a suspension; its body still runs
+    /// in a nested loop of its own and cannot make a tool call.
     ///
     /// Keep skipped variants last: `serde` derives serialization tags over
     /// every variant but deserialization tags over the live ones only, so a
     /// skipped variant in front of a live one shifts the tag and makes the
     /// value serialize cleanly and then fail to load.
-    #[serde(skip)]
     Generator(GeneratorObject),
 }
 
@@ -96,7 +101,7 @@ impl Closure {
 }
 
 /// The state of a generator object.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratorObject {
     /// Unique ID for this generator instance (used as key in VM generator registry).
     pub id: u64,
@@ -106,6 +111,9 @@ pub struct GeneratorObject {
     pub captured: Vec<CellRef>,
     /// (subnet patch) The arguments it was called with, bound on the first `next()`.
     pub args: Vec<Value>,
+    /// (subnet patch) The `this` it was called with (a generator method's object).
+    #[serde(default)]
+    pub this: Option<Box<Value>>,
     /// Suspended execution state. None = not yet started.
     pub suspended: Option<SuspendedFrame>,
     /// Whether the generator has completed.
@@ -113,7 +121,7 @@ pub struct GeneratorObject {
 }
 
 /// Saved execution state of a suspended generator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuspendedFrame {
     pub ip: usize,
     pub locals: Vec<Value>,
@@ -189,6 +197,10 @@ struct Extra {
     /// `undefined`), keeping its place among the others.
     accessors: IndexMap<Arc<str>, Accessor>,
     kind: ObjectKind,
+    /// (subnet patch) Symbol-keyed properties (by the symbol's
+    /// description): never enumerable, never listed with the string keys.
+    #[serde(default)]
+    symbols: IndexMap<Arc<str>, Value>,
 }
 
 /// (subnet patch) An accessor property's functions (either may be missing).
@@ -196,6 +208,17 @@ struct Extra {
 pub struct Accessor {
     pub get: Option<Value>,
     pub set: Option<Value>,
+}
+
+/// (subnet patch) An object's prototype. `ObjectData::proto` holds it as
+/// `None` for the default, `Object.prototype` (what every object gets: the
+/// built-in prototypes are not values the VM keeps, so no snapshot need
+/// carry them), `Some(null)` for none, or the object.
+#[derive(Debug, Clone)]
+pub enum Proto {
+    Default,
+    Null,
+    Object(ObjectRef),
 }
 
 /// (subnet patch) What the VM made an object as.
@@ -223,6 +246,10 @@ pub struct IterState {
     pub kind: IterKind,
     /// What it was made over (for `String(it)`).
     of: IterOf,
+    /// (subnet patch) An iterator a script made (an object with `next()`,
+    /// from a `[Symbol.iterator]()`): its `next`, called on `source`.
+    #[serde(default)]
+    pub next: Option<Value>,
     /// An array's next index; for a Set or Map, the stamp (see `MapData`)
     /// the next entry has at least, so entries added during the iteration
     /// are visited and removed ones skipped, as in JavaScript.
@@ -234,6 +261,7 @@ enum IterOf {
     Set,
     Map,
     Array,
+    Custom,
 }
 
 /// (subnet patch) What an iterator gives.
@@ -251,11 +279,25 @@ impl IterState {
             Value::Map(_) => IterOf::Map,
             _ => IterOf::Array,
         };
-        IterState { source, kind, of, cursor: 0 }
+        IterState { source, kind, of, cursor: 0, next: None }
+    }
+
+    /// (subnet patch) A script's iterator `source`, stepped by calling `next` on it.
+    pub fn custom(source: Value, next: Value) -> Self {
+        IterState { source, kind: IterKind::Values, of: IterOf::Custom, cursor: 0, next: Some(next) }
+    }
+
+    /// (subnet patch) Whether it steps a script's iterator (its `next()` a call).
+    pub fn is_custom(&self) -> bool {
+        matches!(self.of, IterOf::Custom)
     }
 
     /// The next item, or `None` (for good: it is done).
     pub fn next_item(&mut self) -> Option<Value> {
+        // (subnet patch) A script's iterator is stepped by the VM (a call).
+        if self.is_custom() {
+            return None;
+        }
         let kind = self.kind;
         let item = match &self.source {
             Value::Map(m) => {
@@ -308,6 +350,7 @@ impl IterState {
             IterOf::Set => "[object Set Iterator]",
             IterOf::Map => "[object Map Iterator]",
             IterOf::Array => "[object Array Iterator]",
+            IterOf::Custom => "[object Object]",
         }
     }
 }
@@ -411,6 +454,35 @@ impl ObjectData {
         self.extra.as_ref().and_then(|e| e.accessors.get(key))
     }
 
+    /// (subnet patch) The own property keyed by the symbol `sym`.
+    pub fn symbol(&self, sym: &str) -> Option<&Value> {
+        self.extra.as_ref().and_then(|e| e.symbols.get(sym))
+    }
+
+    /// (subnet patch) Set the own property keyed by the symbol `sym`.
+    pub fn set_symbol(&mut self, sym: Arc<str>, v: Value) -> Option<Value> {
+        self.extra_mut().symbols.insert(sym, v)
+    }
+
+    /// (subnet patch) Its prototype: the default (`Object.prototype`),
+    /// none (`null`), or an object.
+    pub fn proto_of(&self) -> Proto {
+        match &self.proto {
+            None => Proto::Default,
+            Some(Value::Object(p)) => Proto::Object(p.clone()),
+            Some(_) => Proto::Null,
+        }
+    }
+
+    /// (subnet patch) The built-in prototype this object is (`Object.prototype`,
+    /// `Array.prototype`, `Error.prototype`, …), by name.
+    pub fn builtin_proto(&self) -> Option<&str> {
+        match self.kind() {
+            ObjectKind::Builtin(n) if n.ends_with(".prototype") => Some(n),
+            _ => None,
+        }
+    }
+
     /// Whether the object has any accessor of its own.
     pub fn has_accessors(&self) -> bool {
         self.extra.as_ref().is_some_and(|e| !e.accessors.is_empty())
@@ -443,13 +515,17 @@ impl ObjectData {
                 out.extend(a.get.iter().cloned());
                 out.extend(a.set.iter().cloned());
             }
+            out.extend(e.symbols.values().cloned());
             match &e.kind {
                 ObjectKind::Class(c) => {
                     out.push(c.constructor.clone());
                     out.push(c.prototype.clone());
                     out.extend(c.parent.iter().cloned());
                 }
-                ObjectKind::Iterator(it) => out.push(it.source.clone()),
+                ObjectKind::Iterator(it) => {
+                    out.push(it.source.clone());
+                    out.extend(it.next.iter().cloned());
+                }
                 _ => {}
             }
         }
@@ -587,7 +663,11 @@ impl MapKey {
             }
             Value::String(s) => MapKey::Str(s.clone()),
             Value::Array(a) => MapKey::Ref(a.addr()),
-            Value::Object(o) => MapKey::Ref(o.addr()),
+            Value::Object(o) => match o.builtin_identity() {
+                Some(n) => MapKey::Builtin(Arc::from("#builtin"), n),
+                None => MapKey::Ref(o.addr()),
+            },
+            Value::Symbol(s) => MapKey::Builtin(Arc::from("#symbol"), s.clone()),
             Value::Map(m) => MapKey::Ref(m.addr()),
             Value::Function(f) => MapKey::Ref(f.addr()),
             Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
@@ -781,6 +861,7 @@ fn drop_values(mut pending: Vec<Value>) {
             Value::Generator(g) => {
                 g.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
                 pending.extend(g.args);
+                pending.extend(g.this.map(|b| *b));
                 if let Some(frame) = g.suspended {
                     pending.extend(frame.locals);
                     frame.cells.into_iter().flatten().for_each(|cell| unwrap_cell(cell, &mut pending));
@@ -923,9 +1004,101 @@ impl ObjectRef {
     pub fn to_map(&self) -> ObjectMap {
         self.borrow().props.clone()
     }
-    /// (subnet patch) Its prototype.
+    /// (subnet patch) Its prototype, as it is held (see `Proto`).
     pub fn proto(&self) -> Option<Value> {
         self.borrow().proto.clone()
+    }
+
+    /// (subnet patch) Its prototype: the default, none, or an object.
+    pub fn proto_of(&self) -> Proto {
+        self.borrow().proto_of()
+    }
+
+    /// (subnet patch) What makes a built-in object the one it is, whichever
+    /// copy of it this is: a built-in global or prototype by its name, a
+    /// built-in error class by its. The VM makes them afresh (in each run,
+    /// after each resume, for each error), so they are told apart by this,
+    /// not by address, and they cannot be changed.
+    pub fn builtin_identity(&self) -> Option<Arc<str>> {
+        let o = self.borrow();
+        match o.kind() {
+            ObjectKind::Builtin(n) => Some(n.clone()),
+            ObjectKind::Class(c) => match &c.constructor {
+                Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__error__" => {
+                    Some(Arc::from(format!("class {method_name}").as_str()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// (subnet patch) The same object: by address, or the same built-in.
+    pub fn same(&self, other: &ObjectRef) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        match (self.builtin_identity(), other.builtin_identity()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// (subnet patch) A data property, own or inherited (getters are not
+    /// run: an accessor reads as missing).
+    pub fn lookup_data(&self, key: &str) -> Option<Value> {
+        let mut cur = self.clone();
+        for _ in 0..=MAX_VALUE_DEPTH {
+            let next = {
+                let data = cur.borrow();
+                if data.accessor(key).is_some() {
+                    return None;
+                }
+                if let Some(v) = data.get(key) {
+                    return Some(v.clone());
+                }
+                match data.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => return None,
+                }
+            };
+            cur = next;
+        }
+        None
+    }
+
+    /// (subnet patch) Whether it is an error: `Error.prototype` is on its chain.
+    pub fn is_error(&self) -> bool {
+        let mut cur = self.clone();
+        for _ in 0..=MAX_VALUE_DEPTH {
+            let next = {
+                let data = cur.borrow();
+                if data.builtin_proto() == Some("Error.prototype") {
+                    return true;
+                }
+                match data.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => return false,
+                }
+            };
+            cur = next;
+        }
+        false
+    }
+
+    /// (subnet patch) What `Error.prototype.toString` gives: `name: message`
+    /// (either alone if the other is empty).
+    pub fn error_text(&self) -> String {
+        let text = |k: &str, default: &str| match self.lookup_data(k) {
+            None | Some(Value::Undefined) => default.to_string(),
+            Some(v) => v.to_js_string(),
+        };
+        let (name, message) = (text("name", "Error"), text("message", ""));
+        match (name.is_empty(), message.is_empty()) {
+            (true, _) => message,
+            (_, true) => name,
+            _ => format!("{name}: {message}"),
+        }
     }
 }
 
@@ -1489,6 +1662,7 @@ fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
         Value::Spread(inner) => f(inner),
         Value::Generator(g) => {
             g.args.iter().for_each(|v| f(v));
+            g.this.iter().for_each(|v| f(v));
             if let Some(frame) = &g.suspended {
                 frame.locals.iter().for_each(|v| f(v));
                 frame.stack.iter().for_each(|v| f(v));
@@ -1832,7 +2006,7 @@ impl Value {
             Value::String(s) => Some(s.chars().map(|c| Value::String(Arc::from(c.to_string().as_str()))).collect()),
             Value::Map(m) => Some(m.borrow().items()),
             // (subnet patch) An iterator: what it has left (it is used up).
-            Value::Object(o) if o.borrow().is_iterator() => {
+            Value::Object(o) if o.borrow().is_iterator() && !matches!(o.borrow().kind(), ObjectKind::Iterator(it) if it.is_custom()) => {
                 let mut items = Vec::new();
                 loop {
                     let next = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
@@ -1854,7 +2028,7 @@ impl Value {
             Value::String(s) => Some(s.chars().count()),
             Value::Map(m) => Some(m.borrow().len()),
             Value::Object(o) => match o.borrow().kind() {
-                ObjectKind::Iterator(it) => Some(it.remaining()),
+                ObjectKind::Iterator(it) if !it.is_custom() => Some(it.remaining()),
                 _ => None,
             },
             _ => None,
@@ -1888,10 +2062,11 @@ impl Value {
             // constructors.
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Class(_) => "function",
-                ObjectKind::Builtin(n) if matches!(n.as_ref(), "Object" | "Array" | "Promise" | "Set" | "Map") => "function",
+                ObjectKind::Builtin(n) if matches!(n.as_ref(), "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol") => "function",
                 _ => "object",
             },
             Value::Map(_) => "object",
+            Value::Symbol(_) => "symbol",
             Value::Function(_) | Value::BuiltinMethod { .. } => "function",
             Value::Generator(_) => "object",
             Value::Spread(_) => "object",
@@ -1912,6 +2087,7 @@ impl Value {
             | Value::Function(_)
             | Value::BuiltinMethod { .. }
             | Value::Generator(_)
+            | Value::Symbol(_)
             | Value::Spread(_) => true,
         }
     }
@@ -1984,8 +2160,15 @@ impl Value {
             }
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Iterator(it) => out.push_str(it.tag()),
+                // (subnet patch) An error reads as `Name: message`.
+                _ if o.is_error() => out.push_str(&o.error_text()),
                 _ => out.push_str("[object Object]"),
             },
+            Value::Symbol(s) => {
+                out.push_str("Symbol(");
+                out.push_str(s);
+                out.push(')');
+            }
             Value::Uninit => out.push_str("undefined"),
             Value::Map(m) => out.push_str(if m.borrow().is_set { "[object Set]" } else { "[object Map]" }),
             Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
@@ -2019,9 +2202,10 @@ impl Value {
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => a.ptr_eq(b),
-            (Value::Object(a), Value::Object(b)) => a.ptr_eq(b),
+            (Value::Object(a), Value::Object(b)) => a.same(b),
             (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
             (Value::Function(a), Value::Function(b)) => a.ptr_eq(b),
+            (Value::Symbol(a), Value::Symbol(b)) => a == b,
             (
                 Value::BuiltinMethod { object_name: o1, method_name: m1 },
                 Value::BuiltinMethod { object_name: o2, method_name: m2 },

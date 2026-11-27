@@ -11,7 +11,7 @@ use crate::sandbox::{
 };
 use crate::snapshot::ZapcodeSnapshot;
 use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
-use crate::value::{Accessor, CellRef, ClassData, Closure, Collector, FunctionId, FunctionRef, GeneratorObject, IterKind, IterState, MapRef, ObjectData, ObjectKind, ObjectRef, SuspendedFrame, Value};
+use crate::value::{self, Accessor, ArrayRef, CellRef, ClassData, Closure, Collector, FunctionId, FunctionRef, GeneratorObject, IterKind, IterState, MapRef, ObjectData, ObjectKind, ObjectRef, SuspendedFrame, Value};
 
 mod builtins;
 mod tasks;
@@ -247,12 +247,12 @@ pub struct Vm {
     /// slot clears whatever was recorded for it.
     last_load_sources: [Option<(usize, ReceiverSource)>; 2],
     /// Counter for assigning unique generator IDs.
-    next_generator_id: u64,
+    pub(crate) next_generator_id: u64,
     /// How many guest calls are currently running inside a *nested native*
     /// `execute` loop (synchronous array callbacks and promise callbacks).
     /// Unlike ordinary calls, each of these consumes real native stack.
     native_call_depth: usize,
-    generator_try_handlers: HashMap<u64, Vec<SuspendedTryHandler>>,
+    pub(crate) generator_try_handlers: HashMap<u64, Vec<SuspendedTryHandler>>,
     /// (subnet patch) Receivers of method calls whose arguments are running.
     pub(crate) receivers: Vec<(Option<Value>, Option<ReceiverSource>)>,
 }
@@ -267,7 +267,8 @@ pub(crate) struct TryInfo {
     pub(crate) receivers_depth: usize,
 }
 
-struct SuspendedTryHandler {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SuspendedTryHandler {
     catch_ip: usize,
     stack_offset: usize,
 }
@@ -306,7 +307,8 @@ impl Vm {
 
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
-        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map"];
+        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
+          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];
 
     /// Restore a VM from snapshot state and continue execution.
     /// Builtins are re-registered after restoring user globals.
@@ -695,13 +697,7 @@ impl Vm {
     }
 
     fn try_handle_error(&mut self, err: &ZapcodeError, min_frame_depth: usize) -> Result<bool> {
-        if matches!(
-            err,
-            ZapcodeError::MemoryLimitExceeded(_)
-                | ZapcodeError::TimeLimitExceeded
-                | ZapcodeError::StackOverflow(_)
-                | ZapcodeError::AllocationLimitExceeded
-        ) {
+        if err.is_limit() {
             return Ok(false);
         }
 
@@ -715,11 +711,16 @@ impl Vm {
             self.pop_call_frame();
         }
         self.stack.truncate(try_info.stack_depth);
-        // What `catch` binds: the thrown value itself, or the VM's own error
-        // as its text (as before).
+        // What `catch` binds: the thrown value itself, or (subnet patch) the
+        // VM's own error as the built-in error JavaScript would throw (a
+        // `TypeError`, a `ReferenceError`, …, with its `message`).
         let caught = match err {
             ZapcodeError::Thrown(v) => v.clone(),
-            e => Value::String(Arc::from(e.to_string())),
+            e => {
+                let (name, message) = e.js_error();
+                self.tracker.track_allocation(&self.limits)?;
+                builtins::make_error(name, &message)
+            }
         };
         self.push(caught)?;
         let frame = self
@@ -1121,9 +1122,13 @@ impl Vm {
                     // This shouldn't happen inside a callback but handle gracefully.
                     return Ok(val);
                 }
+                // (subnet patch) Array methods' callbacks, getters and
+                // setters run as calls of the loop, and may suspend; what
+                // still runs here (a promise's `.then`/`.catch`/`.finally`
+                // callback) may not.
                 Ok(Some(VmState::Suspended { .. })) => {
                     return Err(ZapcodeError::RuntimeError(
-                        "cannot suspend inside array callback".to_string(),
+                        "cannot suspend inside a promise callback (.then/.catch/.finally): use await".to_string(),
                     ));
                 }
                 Ok(None) => {
@@ -1140,18 +1145,6 @@ impl Vm {
                 }
             }
         }
-    }
-
-    /// Call a callback for each array element. Passes (item, index) — the full
-    /// array reference (3rd JS argument) is only built lazily if the callback
-    /// actually uses 3+ params, avoiding O(n²) cloning.
-    fn call_element_callback(
-        &mut self,
-        callback: &Value,
-        item: &Value,
-        index: usize,
-    ) -> Result<Value> {
-        self.call_function_internal(callback, vec![item.clone(), Value::Int(index as i64)])
     }
 
     /// Check if a callback value is an async function that might suspend.
@@ -1243,150 +1236,72 @@ impl Vm {
 
     /// Execute an array callback method (map, filter, reduce, forEach, etc.)
     /// Returns `Ok(Some(value))` if the method completed synchronously, or
-    /// `Ok(None)` if a continuation was started (async callback).
+    /// `Ok(None)` if it has pushed its result or started (subnet patch: a
+    /// plain callback runs as a task, each call a call of the loop, so it may
+    /// suspend; an async one of `map`/`forEach` as the continuation it was).
+    /// `target`: the array itself (sorted in place; the callbacks' third
+    /// argument).
     fn execute_array_callback_method(
         &mut self,
         arr: Vec<Value>,
+        target: Option<ArrayRef>,
         method: &str,
         all_args: Vec<Value>,
     ) -> Result<Option<Value>> {
         let callback = all_args.first().cloned().unwrap_or(Value::Undefined);
-
-        match method {
-            "map" => {
-                // Use continuation-based execution for async callbacks
-                if self.is_async_callback(&callback) {
-                    return self.start_continuation_map(callback, arr);
-                }
-                let mut result = Vec::with_capacity(arr.len());
-                for (i, item) in arr.iter().enumerate() {
-                    result.push(self.call_element_callback(&callback, item, i)?);
-                }
-                Ok(Some(Value::array(result)))
-            }
-            "filter" | "find" | "findIndex" | "every" | "some" | "reduce" | "sort" | "flatMap" => {
-                // Async callbacks are not supported for these methods
-                if self.is_async_callback(&callback) {
-                    return Err(ZapcodeError::RuntimeError(format!(
-                        ".{}() does not support async callbacks — use .map() or a for-of loop instead",
-                        method
-                    )));
-                }
-                match method {
-                    "filter" => {
-                        let mut result = Vec::new();
-                        for (i, item) in arr.iter().enumerate() {
-                            if self.call_element_callback(&callback, item, i)?.is_truthy() {
-                                result.push(item.clone());
-                            }
-                        }
-                        Ok(Some(Value::array(result)))
-                    }
-                    "find" => {
-                        for (i, item) in arr.iter().enumerate() {
-                            if self.call_element_callback(&callback, item, i)?.is_truthy() {
-                                return Ok(Some(item.clone()));
-                            }
-                        }
-                        Ok(Some(Value::Undefined))
-                    }
-                    "findIndex" => {
-                        for (i, item) in arr.iter().enumerate() {
-                            if self.call_element_callback(&callback, item, i)?.is_truthy() {
-                                return Ok(Some(Value::Int(i as i64)));
-                            }
-                        }
-                        Ok(Some(Value::Int(-1)))
-                    }
-                    "every" => {
-                        for (i, item) in arr.iter().enumerate() {
-                            if !self.call_element_callback(&callback, item, i)?.is_truthy() {
-                                return Ok(Some(Value::Bool(false)));
-                            }
-                        }
-                        Ok(Some(Value::Bool(true)))
-                    }
-                    "some" => {
-                        for (i, item) in arr.iter().enumerate() {
-                            if self.call_element_callback(&callback, item, i)?.is_truthy() {
-                                return Ok(Some(Value::Bool(true)));
-                            }
-                        }
-                        Ok(Some(Value::Bool(false)))
-                    }
-                    "reduce" => {
-                        let mut acc = match all_args.get(1).cloned() {
-                            Some(init) => Some(init),
-                            None if !arr.is_empty() => Some(arr[0].clone()),
-                            None => {
-                                return Err(ZapcodeError::TypeError(
-                                    "Reduce of empty array with no initial value".to_string(),
-                                ));
-                            }
-                        };
-                        let start = if all_args.get(1).is_some() { 0 } else { 1 };
-                        for (i, item) in arr.iter().enumerate().skip(start) {
-                            acc = Some(self.call_function_internal(
-                                &callback,
-                                vec![acc.unwrap(), item.clone(), Value::Int(i as i64)],
-                            )?);
-                        }
-                        Ok(Some(acc.unwrap_or(Value::Undefined)))
-                    }
-                    "sort" => {
-                        let mut result = arr;
-                        if matches!(callback, Value::Function(_)) {
-                            let len = result.len();
-                            for i in 1..len {
-                                let mut j = i;
-                                while j > 0 {
-                                    let cmp = self
-                                        .call_function_internal(
-                                            &callback,
-                                            vec![result[j - 1].clone(), result[j].clone()],
-                                        )?
-                                        .to_number();
-                                    if cmp > 0.0 {
-                                        result.swap(j - 1, j);
-                                        j -= 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            result.sort_by_key(|a| a.to_js_string());
-                        }
-                        Ok(Some(Value::array(result)))
-                    }
-                    "flatMap" => {
-                        let mut result = Vec::new();
-                        for (i, item) in arr.iter().enumerate() {
-                            match self.call_element_callback(&callback, item, i)? {
-                                Value::Array(inner) => result.extend(inner.to_vec()),
-                                other => result.push(other),
-                            }
-                        }
-                        Ok(Some(Value::array(result)))
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            "forEach" => {
-                // Use continuation-based execution for async callbacks
-                if self.is_async_callback(&callback) {
-                    return self.start_continuation_foreach(callback, arr);
-                }
-                for (i, item) in arr.iter().enumerate() {
-                    self.call_element_callback(&callback, item, i)?;
-                }
-                Ok(Some(Value::Undefined))
-            }
-            _ => Err(ZapcodeError::TypeError(format!(
-                "Unknown array callback method: {}",
-                method
-            ))),
+        if self.is_async_callback(&callback) {
+            return match method {
+                "map" => self.start_continuation_map(callback, arr),
+                "forEach" => self.start_continuation_foreach(callback, arr),
+                _ => Err(ZapcodeError::RuntimeError(format!(
+                    ".{}() does not support async callbacks — use .map() or a for-of loop instead",
+                    method
+                ))),
+            };
         }
+        let Some(kind) = tasks::EachKind::of(method) else {
+            return Err(ZapcodeError::TypeError(format!("Unknown array callback method: {}", method)));
+        };
+        if kind == tasks::EachKind::Sort && !matches!(callback, Value::Function(_)) {
+            let mut result = arr;
+            result.sort_by_key(|a| a.to_js_string());
+            return Ok(Some(Value::array(result)));
+        }
+        if !is_callable(&callback) {
+            return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
+        }
+        let mut acc = None;
+        let mut start = 0;
+        if kind == tasks::EachKind::Reduce {
+            match all_args.get(1).cloned() {
+                Some(init) => acc = Some(init),
+                None if !arr.is_empty() => {
+                    acc = Some(arr[0].clone());
+                    start = 1;
+                }
+                None => return Err(ZapcodeError::TypeError("Reduce of empty array with no initial value".to_string())),
+            }
+        }
+        let this = match kind {
+            tasks::EachKind::Reduce | tasks::EachKind::Sort => Value::Undefined,
+            _ => all_args.get(1).cloned().unwrap_or(Value::Undefined),
+        };
+        let each = tasks::Each {
+            kind,
+            callback,
+            this,
+            items: arr,
+            keys: Vec::new(),
+            source: target.clone().map_or(Value::Undefined, Value::Array),
+            target: if kind == tasks::EachKind::Sort { target } else { None },
+            i: start,
+            j: 0,
+            acc,
+            out: Vec::new(),
+            waiting: false,
+        };
+        self.drive_task(Task::each(each), None)?;
+        Ok(None)
     }
 
     /// Execute .then(), .catch(), or .finally() on a resolved/rejected promise.
@@ -1498,7 +1413,7 @@ impl Vm {
                 // (subnet patch) Its arguments bound as a call's are.
                 let locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
                 let stack_base = self.stack.len();
-                let mut frame = CallFrame::new(Some(func_idx), 0, locals, stack_base, None);
+                let mut frame = CallFrame::new(Some(func_idx), 0, locals, stack_base, gen_obj.this.as_deref().cloned());
                 frame.upvalues = gen_obj.captured.clone();
                 self.frames.push(frame);
                 self.run_generator_until_yield_or_return(gen_obj)
@@ -1517,7 +1432,7 @@ impl Vm {
                     self.push(val.clone())?;
                 }
                 self.push(arg)?;
-                let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, None);
+                let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, gen_obj.this.as_deref().cloned());
                 frame.cells = suspended.cells;
                 frame.upvalues = gen_obj.captured.clone();
                 self.frames.push(frame);
@@ -1695,6 +1610,50 @@ impl Vm {
         }
     }
 
+    /// A generator object for a call of the generator function `closure`
+    /// (registered, so it is found by its id).
+    pub(crate) fn make_generator(&mut self, closure: &FunctionRef, args: Vec<Value>, this: Option<Value>) -> Value {
+        let gen_id = self.alloc_generator_id();
+        let gen_obj = GeneratorObject {
+            id: gen_id,
+            func_id: closure.func_id(),
+            captured: closure.borrow().captured.clone(),
+            args,
+            this: this.map(Box::new),
+            suspended: None,
+            done: false,
+        };
+        // Store in globals registry so we can look it up by ID later
+        self.globals.insert(format!("__gen_{}", gen_id), Value::Generator(gen_obj.clone()));
+        Value::Generator(gen_obj)
+    }
+
+    /// (subnet patch) What `for … of` steps for an iterator: a generator as
+    /// the VM's marker for it, anything else as it is.
+    pub(crate) fn loop_iterator(&mut self, it: Value) -> Result<Value> {
+        Ok(match it {
+            Value::Generator(gen_obj) => Value::array(vec![
+                Value::String(Arc::from("__gen__")),
+                Value::Int(gen_obj.id as i64),
+                Value::Bool(false),
+            ]),
+            other => other,
+        })
+    }
+
+    /// (subnet patch) A generator's next value, or `None` once it is done.
+    pub(crate) fn generator_step(&mut self, g: &GeneratorObject) -> Result<Option<Value>> {
+        let gen_key = format!("__gen_{}", g.id);
+        let Some(Value::Generator(g)) = self.globals.remove(&gen_key) else {
+            return Ok(None);
+        };
+        let result = self.generator_next(g, Value::Undefined)?;
+        match &result {
+            Value::Object(o) if !o.get("done").is_some_and(|d| d.is_truthy()) => Ok(Some(o.get("value").unwrap_or(Value::Undefined))),
+            _ => Ok(None),
+        }
+    }
+
     fn make_iterator_result(&self, value: Value, done: bool) -> Value {
         let mut obj = IndexMap::new();
         obj.insert(Arc::from("value"), value);
@@ -1780,7 +1739,11 @@ impl Vm {
                 self.current_frame_mut().fresh_local(idx);
             }
             Instruction::LoadGlobal(name) => {
-                let val = self.globals.get(&name).cloned().unwrap_or(Value::Undefined);
+                // (subnet patch) A name declared nowhere is a ReferenceError.
+                let val = match self.globals.get(&name) {
+                    Some(v) => v.clone(),
+                    None => return Err(ZapcodeError::ReferenceError(name)),
+                };
                 // Only track receiver source for user-defined globals — builtins
                 // (console, Math, JSON, etc.) contain non-serializable BuiltinMethod
                 // values that would break snapshot serialization if written back.
@@ -2037,10 +2000,33 @@ impl Vm {
                 let v = self.pop()?;
                 self.push_new(Value::Spread(Box::new(v)))?;
             }
+            // (subnet patch) Spreading a script's iterable or a generator iterates it.
+            Instruction::SpreadIter => {
+                let v = self.pop()?;
+                if matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(&v).is_some() {
+                    return self.drive_task(Task::collecting(v, None, tasks::After::Spread), None).map(|_| None);
+                }
+                self.push_new(Value::Spread(Box::new(v)))?;
+            }
+            // (subnet patch) An array pattern takes an iterable's items.
+            Instruction::ToArray(limit) => {
+                let v = self.pop()?;
+                let iterate = match &v {
+                    Value::Map(_) | Value::Generator(_) => true,
+                    Value::Object(o) => o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some(),
+                    _ => false,
+                };
+                if iterate {
+                    return self.drive_task(Task::collecting(v, limit, tasks::After::Array), None).map(|_| None);
+                }
+                self.push(v)?;
+            }
             Instruction::In => {
                 let right = self.pop()?;
                 let left = self.pop()?;
-                let result = match &right {
+                let result = match (&right, &left) {
+                    (Value::Object(map), Value::Symbol(sym)) => lookup_symbol(map, sym).is_some(),
+                    _ => match &right {
                     Value::Object(map) => {
                         let key = left.to_js_string();
                         // (subnet patch) Own or inherited, data or accessor
@@ -2056,6 +2042,7 @@ impl Vm {
                     }
                     Value::Function(f) => f.get(&left.to_js_string()).is_some(),
                     _ => false,
+                    },
                 };
                 self.push(Value::Bool(result))?;
             }
@@ -2137,256 +2124,8 @@ impl Vm {
             }
             Instruction::Call(arg_count) => {
                 let args = self.pop_args(arg_count)?;
-
                 let callee = self.pop()?;
-                match callee {
-                    Value::Function(closure) => {
-                        let func_idx = closure.func_id().0;
-                        let is_generator = self.program.functions[func_idx].is_generator;
-
-                        // Generator function: create a Generator object instead of running
-                        if is_generator {
-                            let gen_id = self.alloc_generator_id();
-                            let gen_obj = GeneratorObject {
-                                id: gen_id,
-                                func_id: closure.func_id(),
-                                captured: closure.borrow().captured.clone(),
-                                args,
-                                suspended: None,
-                                done: false,
-                            };
-                            // Store in globals registry so we can look it up by ID later
-                            self.globals.insert(
-                                format!("__gen_{}", gen_id),
-                                Value::Generator(gen_obj.clone()),
-                            );
-                            self.push_new(Value::Generator(gen_obj))?;
-                            self.last_receiver = None;
-                            self.last_receiver_source = None;
-                        } else {
-                            let this_value = self.last_receiver.take();
-                            self.push_call_frame(&closure, &args, this_value)?;
-                        }
-                    }
-                    Value::BuiltinMethod {
-                        object_name,
-                        method_name,
-                    } => {
-                        let receiver = self.last_receiver.take();
-                        // console.* appends to `stdout`, which is live memory
-                        // (returned to the host): charge the append so audits
-                        // get scheduled, exactly as for value construction.
-                        let stdout_before = self.stdout.len();
-                        let result = match object_name.as_ref() {
-                            "__array__" if builtins::is_mutating_array_method(&method_name) => {
-                                // (subnet patch) In place: the array is a
-                                // reference, so every alias sees the change.
-                                if let Some(Value::Array(arr)) = receiver {
-                                    // Only the arguments are new: the array
-                                    // itself was admitted when it was built, so
-                                    // checking the whole thing on every `push`
-                                    // would make building an array quadratic.
-                                    self.admit_inserted(&args, &method_name, arr.len())?;
-                                    self.last_receiver_source = None;
-                                    let ret = {
-                                        let mut items = arr.borrow_mut();
-                                        builtins::call_array_mutator(&mut items, &method_name, &args)
-                                    };
-                                    // `reverse` and `fill` return the array itself.
-                                    ret.map(|r| match r {
-                                        builtins::MutatorResult::Value(v) => v,
-                                        builtins::MutatorResult::This => Value::Array(arr.clone()),
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                            "__array__" => {
-                                if let Some(Value::Array(arr)) = &receiver {
-                                    // Check if this is a callback method first
-                                    match method_name.as_ref() {
-                                        // (subnet patch) Iterators over the array itself.
-                                        "keys" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Keys)),
-                                        "values" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Values)),
-                                        "entries" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Entries)),
-                                        "map" | "filter" | "forEach" | "find" | "findIndex"
-                                        | "every" | "some" | "reduce" | "sort" | "flatMap" => {
-                                            match self.execute_array_callback_method(
-                                                arr.to_vec(),
-                                                &method_name,
-                                                args,
-                                            )? {
-                                                // (subnet patch) `sort` sorts the
-                                                // array itself and returns it.
-                                                Some(Value::Array(sorted)) if method_name.as_ref() == "sort" => {
-                                                    let old = arr.replace(sorted.take());
-                                                    drop(old);
-                                                    Some(Value::Array(arr.clone()))
-                                                }
-                                                Some(val) => Some(val),
-                                                None => {
-                                                    // Continuation started — the main execute()
-                                                    // loop will drive the callbacks. Don't push
-                                                    // a result; just return Ok(None).
-                                                    return Ok(None);
-                                                }
-                                            }
-                                        }
-                                        _ => builtins::call_builtin(
-                                            &Value::array(arr.to_vec()),
-                                            &method_name,
-                                            &args,
-                                            &mut self.stdout,
-                                            &self.tracker,
-                                            &self.limits,
-                                        )?,
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                            "__string__" => {
-                                if let Some(Value::String(s)) = &receiver {
-                                    builtins::call_builtin(
-                                        &Value::String(s.clone()),
-                                        &method_name,
-                                        &args,
-                                        &mut self.stdout,
-                                        &self.tracker,
-                                        &self.limits,
-                                    )?
-                                } else {
-                                    None
-                                }
-                            }
-                            "__generator__" => {
-                                if let Some(Value::Generator(gen_obj)) = receiver {
-                                    match method_name.as_ref() {
-                                        "next" => {
-                                            let arg =
-                                                args.into_iter().next().unwrap_or(Value::Undefined);
-                                            // Get the latest generator state from registry.
-                                            // If the key is missing, the generator has finished
-                                            // and was cleaned up — return done immediately.
-                                            let gen_key = format!("__gen_{}", gen_obj.id);
-                                            if let Some(Value::Generator(g)) =
-                                                self.globals.remove(&gen_key)
-                                            {
-                                                let result = self.generator_next(g, arg)?;
-                                                Some(result)
-                                            } else {
-                                                Some(
-                                                    self.make_iterator_result(
-                                                        Value::Undefined,
-                                                        true,
-                                                    ),
-                                                )
-                                            }
-                                        }
-                                        "return" => {
-                                            let val =
-                                                args.into_iter().next().unwrap_or(Value::Undefined);
-                                            let gen_key = format!("__gen_{}", gen_obj.id);
-                                            if let Some(Value::Generator(g)) =
-                                                self.globals.remove(&gen_key)
-                                            {
-                                                let result = self.finish_generator(g, val)?;
-                                                Some(result)
-                                            } else {
-                                                Some(self.make_iterator_result(val, true))
-                                            }
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                            // (subnet patch) Set and Map methods.
-                            "__collection__" => match receiver {
-                                Some(Value::Map(m)) => match self.call_collection_method(m, &method_name, args)? {
-                                    Collected::Existing(v) => {
-                                        self.push(v)?;
-                                        return Ok(None);
-                                    }
-                                    Collected::New(v) => Some(v),
-                                    Collected::Unknown => None,
-                                },
-                                _ => None,
-                            },
-                            // (subnet patch) `Array.from(xs, f)` maps.
-                            "Array" if method_name.as_ref() == "from" && matches!(args.get(1), Some(Value::Function(_))) => {
-                                match self.array_from_mapped(args)? {
-                                    Some(v) => Some(v),
-                                    None => return Ok(None),
-                                }
-                            }
-                            "__promise__" => {
-                                if let Some(promise) = receiver {
-                                    self.execute_promise_method(promise, &method_name, args)?
-                                } else {
-                                    None
-                                }
-                            }
-                            // (subnet patch) What lists an object's own
-                            // properties runs their getters.
-                            // (subnet patch) As tasks: their getters (and
-                            // setters) are calls of the loop.
-                            "JSON" if method_name.as_ref() == "stringify" => {
-                                self.json_stringify(args)?;
-                                return Ok(None);
-                            }
-                            "Object" if matches!(method_name.as_ref(), "values" | "entries" | "assign") => {
-                                self.object_listing(&method_name, args)?;
-                                return Ok(None);
-                            }
-                            // (subnet patch) An iterator's `next()`.
-                            "__iterator__" if method_name.as_ref() == "next" => match &receiver {
-                                Some(Value::Object(o)) if o.borrow().is_iterator() => {
-                                    let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
-                                    let done = item.is_none();
-                                    Some(self.make_iterator_result(item.unwrap_or(Value::Undefined), done))
-                                }
-                                _ => None,
-                            },
-                            global_name => builtins::call_global_method(
-                                global_name,
-                                &method_name,
-                                &args,
-                                &mut self.stdout,
-                                &self.tracker,
-                                &self.limits,
-                            )?,
-                        };
-                        // console.* appended to `stdout`: charge it now that
-                        // the call is done, and audit if the quarter-limit
-                        // has accumulated.
-                        let appended = self.stdout.len().saturating_sub(stdout_before);
-                        if appended > 0 && self.tracker.charge_bytes(appended, &self.limits) {
-                            self.audit_memory()?;
-                        }
-                        match result {
-                            Some(val) => self.push_new(val)?,
-                            None => {
-                                return Err(ZapcodeError::TypeError(format!(
-                                    "{}.{} is not a function",
-                                    object_name, method_name
-                                )));
-                            }
-                        }
-                    }
-                    // (subnet patch) A class is called with `new` only.
-                    Value::Object(c) if c.borrow().class().is_some() => {
-                        let name = c.borrow().class().map(|c| c.name.clone()).unwrap_or_default();
-                        return Err(ZapcodeError::TypeError(format!("Class constructor {name} cannot be invoked without 'new'")));
-                    }
-                    _ => {
-                        return Err(ZapcodeError::TypeError(format!(
-                            "{} is not a function",
-                            callee.to_js_string()
-                        )));
-                    }
-                }
+                return self.call_value(callee, args);
             }
             Instruction::Return => {
                 let return_val = self.pop().unwrap_or(Value::Undefined);
@@ -2519,14 +2258,13 @@ impl Vm {
                     }
                     // (subnet patch) An iterator is its own.
                     Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
-                    Value::Generator(gen_obj) => {
-                        let iter_obj = Value::array(vec![
-                            Value::String(Arc::from("__gen__")),
-                            Value::Int(gen_obj.id as i64),
-                            Value::Bool(false),
-                        ]);
+                    Value::Generator(_) => {
+                        let iter_obj = self.loop_iterator(val)?;
                         self.push_new(iter_obj)?;
                     }
+                    // (subnet patch) A script's iterable: `[Symbol.iterator]()`,
+                    // a call of the loop.
+                    Value::Object(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
                     _ => {
                         return Err(ZapcodeError::TypeError(format!(
                             "{} is not iterable",
@@ -2537,6 +2275,19 @@ impl Vm {
             }
             Instruction::IteratorNext => {
                 let iter = self.pop()?;
+                // (subnet patch) The loop's copy goes too: what is pushed
+                // below (the iterator as it now is, then the value) replaces
+                // it. It was left behind, a stack slot per iteration that only
+                // returning from the function gave back.
+                self.pop()?;
+                // (subnet patch) A script's iterator: its `next()`, a call of the loop.
+                if let Value::Object(o) = &iter {
+                    if matches!(o.borrow().kind(), ObjectKind::Iterator(it) if it.is_custom() && !matches!(it.source, Value::Undefined)) {
+                        let o = o.clone();
+                        self.push(iter)?;
+                        return self.drive_task(Task::iter_next(o), None).map(|_| None);
+                    }
+                }
                 // (subnet patch) An iterator object.
                 if let Value::Object(o) = &iter {
                     let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
@@ -2720,6 +2471,11 @@ impl Vm {
                 self.last_receiver_source = source;
             }
 
+            // (subnet patch) `typeof name` of a name declared nowhere.
+            Instruction::TypeOfGlobal(name) => {
+                let t = self.globals.get(&name).map_or("undefined", Value::type_name);
+                self.push(Value::String(Arc::from(t)))?;
+            }
             // Typeof
             Instruction::TypeOf => {
                 let val = self.pop()?;
@@ -2897,7 +2653,14 @@ impl Vm {
                     _ => (None, None),
                 };
 
-                if let Some(Value::Function(closure)) = super_ctor {
+                // (subnet patch) `super(message)` of a built-in error class.
+                if let Some(Value::BuiltinMethod { .. }) = super_ctor {
+                    if let Value::Object(o) = &this_val {
+                        builtins::init_error(o, &args);
+                    }
+                    self.last_receiver = None;
+                    self.push(Value::Undefined)?;
+                } else if let Some(Value::Function(closure)) = super_ctor {
                     self.last_receiver_source = None;
                     self.push_call_frame(&closure, &args, Some(this_val))?;
                     if let Some(f) = self.frames.last_mut() {
@@ -2912,6 +2675,316 @@ impl Vm {
             }
         }
 
+        Ok(None)
+    }
+
+    /// (subnet patch) Call `callee` with `args` (its receiver, if any, in
+    /// `last_receiver`): what `Call` does, also for `f.call(…)`/`f.apply(…)`.
+    #[inline(never)]
+    fn call_value(&mut self, callee: Value, args: Vec<Value>) -> Result<Option<VmState>> {
+        match callee {
+            Value::Function(closure) => {
+                let func_idx = closure.func_id().0;
+                let is_generator = self.program.functions[func_idx].is_generator;
+
+                // Generator function: create a Generator object instead of running
+                if is_generator {
+                    let this = self.last_receiver.take();
+                    let g = self.make_generator(&closure, args, this);
+                    self.push_new(g)?;
+                    self.last_receiver = None;
+                    self.last_receiver_source = None;
+                } else {
+                    let this_value = self.last_receiver.take();
+                    self.push_call_frame(&closure, &args, this_value)?;
+                }
+            }
+            Value::BuiltinMethod {
+                object_name,
+                method_name,
+            } => {
+                let receiver = self.last_receiver.take();
+                // console.* appends to `stdout`, which is live memory
+                // (returned to the host): charge the append so audits
+                // get scheduled, exactly as for value construction.
+                let stdout_before = self.stdout.len();
+                let result = match object_name.as_ref() {
+                    "__array__" if builtins::is_mutating_array_method(&method_name) => {
+                        // (subnet patch) In place: the array is a
+                        // reference, so every alias sees the change.
+                        if let Some(Value::Array(arr)) = receiver {
+                            // Only the arguments are new: the array
+                            // itself was admitted when it was built, so
+                            // checking the whole thing on every `push`
+                            // would make building an array quadratic.
+                            self.admit_inserted(&args, &method_name, arr.len())?;
+                            self.last_receiver_source = None;
+                            let ret = {
+                                let mut items = arr.borrow_mut();
+                                builtins::call_array_mutator(&mut items, &method_name, &args)
+                            };
+                            // `reverse` and `fill` return the array itself.
+                            ret.map(|r| match r {
+                                builtins::MutatorResult::Value(v) => v,
+                                builtins::MutatorResult::This => Value::Array(arr.clone()),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    "__array__" => {
+                        if let Some(Value::Array(arr)) = &receiver {
+                            // Check if this is a callback method first
+                            match method_name.as_ref() {
+                                // (subnet patch) Iterators over the array itself.
+                                "keys" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Keys)),
+                                "values" | "@@iterator" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Values)),
+                                "entries" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Entries)),
+                                "map" | "filter" | "forEach" | "find" | "findIndex"
+                                | "every" | "some" | "reduce" | "sort" | "flatMap" => {
+                                    match self.execute_array_callback_method(
+                                        arr.to_vec(),
+                                        Some(arr.clone()),
+                                        &method_name,
+                                        args,
+                                    )? {
+                                        // (subnet patch) `sort` sorts the
+                                        // array itself and returns it.
+                                        Some(Value::Array(sorted)) if method_name.as_ref() == "sort" => {
+                                            let old = arr.replace(sorted.take());
+                                            drop(old);
+                                            Some(Value::Array(arr.clone()))
+                                        }
+                                        Some(val) => Some(val),
+                                        None => {
+                                            // Continuation started — the main execute()
+                                            // loop will drive the callbacks. Don't push
+                                            // a result; just return Ok(None).
+                                            return Ok(None);
+                                        }
+                                    }
+                                }
+                                _ => builtins::call_builtin(
+                                    &Value::array(arr.to_vec()),
+                                    &method_name,
+                                    &args,
+                                    &mut self.stdout,
+                                    &self.tracker,
+                                    &self.limits,
+                                )?,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    // (subnet patch) A string's `[Symbol.iterator]()`.
+                    "__string__" if method_name.as_ref() == "@@iterator" => match &receiver {
+                        Some(v @ Value::String(_)) => Some(Value::iterator(Value::array(v.iterable_items().unwrap_or_default()), IterKind::Values)),
+                        _ => None,
+                    },
+                    "__string__" => {
+                        if let Some(Value::String(s)) = &receiver {
+                            builtins::call_builtin(
+                                &Value::String(s.clone()),
+                                &method_name,
+                                &args,
+                                &mut self.stdout,
+                                &self.tracker,
+                                &self.limits,
+                            )?
+                        } else {
+                            None
+                        }
+                    }
+                    "__generator__" => {
+                        if let Some(Value::Generator(gen_obj)) = receiver {
+                            match method_name.as_ref() {
+                                // (subnet patch) A generator is its own iterator.
+                                "@@iterator" => {
+                                    self.push(Value::Generator(gen_obj))?;
+                                    return Ok(None);
+                                }
+                                "next" => {
+                                    let arg =
+                                        args.into_iter().next().unwrap_or(Value::Undefined);
+                                    // Get the latest generator state from registry.
+                                    // If the key is missing, the generator has finished
+                                    // and was cleaned up — return done immediately.
+                                    let gen_key = format!("__gen_{}", gen_obj.id);
+                                    if let Some(Value::Generator(g)) =
+                                        self.globals.remove(&gen_key)
+                                    {
+                                        let result = self.generator_next(g, arg)?;
+                                        Some(result)
+                                    } else {
+                                        Some(
+                                            self.make_iterator_result(
+                                                Value::Undefined,
+                                                true,
+                                            ),
+                                        )
+                                    }
+                                }
+                                "return" => {
+                                    let val =
+                                        args.into_iter().next().unwrap_or(Value::Undefined);
+                                    let gen_key = format!("__gen_{}", gen_obj.id);
+                                    if let Some(Value::Generator(g)) =
+                                        self.globals.remove(&gen_key)
+                                    {
+                                        let result = self.finish_generator(g, val)?;
+                                        Some(result)
+                                    } else {
+                                        Some(self.make_iterator_result(val, true))
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    // (subnet patch) Set and Map methods.
+                    "__collection__" => match receiver {
+                        Some(Value::Map(m)) => match self.call_collection_method(m, &method_name, args)? {
+                            Collected::Existing(v) => {
+                                self.push(v)?;
+                                return Ok(None);
+                            }
+                            Collected::New(v) => Some(v),
+                            Collected::Started => return Ok(None),
+                            Collected::Unknown => None,
+                        },
+                        _ => None,
+                    },
+                    // (subnet patch) `Array.from` of a script's iterable or a
+                    // generator iterates it (each `next()` a call of the loop).
+                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(|v| matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(v).is_some()) => {
+                        let mut args = args.into_iter();
+                        let source = args.next().unwrap_or(Value::Undefined);
+                        let f = args.next().filter(is_callable);
+                        self.drive_task(Task::collecting(source, None, tasks::After::ArrayFrom(f)), None)?;
+                        return Ok(None);
+                    }
+                    // (subnet patch) `Array.from(xs, f)` maps.
+                    "Array" if method_name.as_ref() == "from" && matches!(args.get(1), Some(Value::Function(_))) => {
+                        match self.array_from_mapped(args)? {
+                            Some(v) => Some(v),
+                            None => return Ok(None),
+                        }
+                    }
+                    "__promise__" => {
+                        if let Some(promise) = receiver {
+                            self.execute_promise_method(promise, &method_name, args)?
+                        } else {
+                            None
+                        }
+                    }
+                    // (subnet patch) What lists an object's own
+                    // properties runs their getters.
+                    // (subnet patch) As tasks: their getters (and
+                    // setters) are calls of the loop.
+                    "JSON" if method_name.as_ref() == "stringify" => {
+                        self.json_stringify(args)?;
+                        return Ok(None);
+                    }
+                    "Object" if matches!(method_name.as_ref(), "values" | "entries" | "assign") => {
+                        self.object_listing(&method_name, args)?;
+                        return Ok(None);
+                    }
+                    // (subnet patch) An iterator is its own iterable.
+                    "__iterator__" if method_name.as_ref() == "@@iterator" => match receiver {
+                        Some(it) => {
+                            self.push(it)?;
+                            return Ok(None);
+                        }
+                        None => None,
+                    },
+                    // (subnet patch) `Object.prototype`'s methods, and an error's `toString`.
+                    "Object.prototype" => builtins::object_proto_method(receiver.as_ref(), &method_name, &args),
+                    "Error.prototype" => Some(Value::String(Arc::from(match &receiver {
+                        Some(Value::Object(o)) => o.error_text(),
+                        _ => "Error".to_string(),
+                    }.as_str()))),
+                    // (subnet patch) The built-in global functions as values.
+                    "__global__" => builtins::call_global_function(&method_name, &args),
+                    "__number__" => builtins::call_number_static(&method_name, &args),
+                    // (subnet patch) `f.call(this, ...args)`, `f.apply(this, args)`.
+                    "__fn__" => {
+                        let Some(target) = receiver else {
+                            return Err(ZapcodeError::TypeError(format!("Function.prototype.{method_name} called on undefined")));
+                        };
+                        let mut args = args.into_iter();
+                        let this = args.next().unwrap_or(Value::Undefined);
+                        let rest: Vec<Value> = match method_name.as_ref() {
+                            "apply" => match args.next() {
+                                Some(Value::Array(a)) => a.to_vec(),
+                                None | Some(Value::Undefined | Value::Null) => Vec::new(),
+                                Some(other) => other.iterable_items().ok_or_else(|| ZapcodeError::TypeError("CreateListFromArrayLike called on non-object".to_string()))?,
+                            },
+                            _ => args.collect(),
+                        };
+                        self.last_receiver = (!matches!(this, Value::Undefined)).then_some(this);
+                        self.last_receiver_source = None;
+                        return self.call_value(target, rest);
+                    }
+                    // (subnet patch) An iterator's `next()`.
+                    "__iterator__" if method_name.as_ref() == "next" => match &receiver {
+                        Some(Value::Object(o)) if o.borrow().is_iterator() => {
+                            let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                            let done = item.is_none();
+                            Some(self.make_iterator_result(item.unwrap_or(Value::Undefined), done))
+                        }
+                        _ => None,
+                    },
+                    global_name => builtins::call_global_method(
+                        global_name,
+                        &method_name,
+                        &args,
+                        &mut self.stdout,
+                        &self.tracker,
+                        &self.limits,
+                    )?,
+                };
+                // console.* appended to `stdout`: charge it now that
+                // the call is done, and audit if the quarter-limit
+                // has accumulated.
+                let appended = self.stdout.len().saturating_sub(stdout_before);
+                if appended > 0 && self.tracker.charge_bytes(appended, &self.limits) {
+                    self.audit_memory()?;
+                }
+                match result {
+                    Some(val) => self.push_new(val)?,
+                    None => {
+                        return Err(ZapcodeError::TypeError(format!(
+                            "{}.{} is not a function",
+                            object_name, method_name
+                        )));
+                    }
+                }
+            }
+            // (subnet patch) A built-in error class called without `new`
+            // makes one all the same, as in JavaScript.
+            Value::Object(c) if matches!(c.borrow().class().map(|c| &c.constructor), Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__error__") => {
+                self.last_receiver = None;
+                let proto = c.borrow().class().map(|c| c.prototype.clone());
+                let o = ObjectRef::new(ObjectData::new(IndexMap::new(), proto));
+                builtins::init_error(&o, &args);
+                self.tracker.track_allocation(&self.limits)?;
+                self.push_new(Value::Object(o))?;
+            }
+            // (subnet patch) A class is called with `new` only.
+            Value::Object(c) if c.borrow().class().is_some() => {
+                let name = c.borrow().class().map(|c| c.name.clone()).unwrap_or_default();
+                return Err(ZapcodeError::TypeError(format!("Class constructor {name} cannot be invoked without 'new'")));
+            }
+            _ => {
+                return Err(ZapcodeError::TypeError(format!(
+                    "{} is not a function",
+                    callee.to_js_string()
+                )));
+            }
+        }
         Ok(None)
     }
 
@@ -2992,6 +3065,8 @@ impl Vm {
                     .unwrap_or(Value::Undefined),
             ),
             (Value::Null | Value::Undefined, _) => Got::Value(Value::Undefined),
+            // (subnet patch) A symbol key (`o[Symbol.iterator]`).
+            (_, Value::Symbol(sym)) => Got::Value(symbol_property(&obj, sym)),
             (_, Value::String(k)) => self.get_property(&obj, k)?,
             _ => self.get_property(&obj, &index.to_js_string())?,
         };
@@ -3050,6 +3125,9 @@ impl Vm {
     /// getter alone makes the property read-only). `__proto__`, unless an
     /// object on the chain has it as data, sets the prototype.
     fn assign(&mut self, obj: &ObjectRef, key: Arc<str>, value: Value) -> Result<Option<Pending>> {
+        if frozen(obj) {
+            return Err(frozen_error(obj, &key));
+        }
         match lookup(obj, &key) {
             Found::Accessor(a) => {
                 return match a.set {
@@ -3149,6 +3227,16 @@ impl Vm {
                 drop(items);
                 drop(old);
             }
+            // (subnet patch) A symbol key: kept apart from the string keys.
+            Value::Object(map) if matches!(index, Value::Symbol(_)) => {
+                let Value::Symbol(sym) = &index else { unreachable!() };
+                if frozen(map) {
+                    return Err(frozen_error(map, &index.to_js_string()));
+                }
+                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+                let old = map.borrow_mut().set_symbol(sym.clone(), value);
+                drop(old);
+            }
             Value::Object(map) => {
                 let key: Arc<str> = match &index {
                     Value::String(k) => k.clone(),
@@ -3180,12 +3268,8 @@ impl Vm {
             None => self.pop()?.to_js_string(),
         };
         let this = self.current_frame().this_value.clone().unwrap_or(Value::Undefined);
-        let start = match &self.current_frame().home {
-            Some(Value::Object(home)) => home.proto(),
-            _ => None,
-        };
-        let found = match &start {
-            Some(Value::Object(p)) => lookup(p, &key),
+        let found = match &self.current_frame().home {
+            Some(Value::Object(home)) => lookup_from(home.proto().as_ref(), &key),
             _ => Found::Missing,
         };
         match found {
@@ -3362,6 +3446,15 @@ impl Vm {
                 // (subnet patch) A class without one runs its nearest
                 // ancestor's, as an implicit constructor would.
                 match own_or_inherited_constructor(class_obj) {
+                    // (subnet patch) A built-in error class (or one extending
+                    // it without a constructor of its own).
+                    (Some(Value::BuiltinMethod { .. }), _) => {
+                        if let Value::Object(o) = &instance_val {
+                            builtins::init_error(o, &args);
+                        }
+                        self.last_receiver = None;
+                        self.push_new(instance_val)
+                    }
                     (Some(Value::Function(closure)), owner) => {
                         // Clear receiver source — constructors should not
                         // write back to a receiver variable.
@@ -3381,6 +3474,10 @@ impl Vm {
             // (subnet patch) `new Set(…)`, `new Map(…)`.
             Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
                 let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
+                // (subnet patch) A script's iterable, or a generator, is iterated.
+                if let Some(source) = args.first().filter(|v| matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(v).is_some()) {
+                    return self.drive_task(Task::collecting(source.clone(), None, tasks::After::Collection(is_set)), None);
+                }
                 let made = construct_collection(is_set, args.first())?;
                 self.push_new(made)
             }
@@ -3531,13 +3628,29 @@ impl Vm {
                             .to_string(),
                     ));
                 }
-                let entries: Vec<(Value, Value)> = m.borrow().entries().cloned().collect();
-                for (k, v) in entries {
-                    let v = if is_set { k.clone() } else { v };
-                    self.call_function_internal(&callback, vec![v, k, Value::Map(m.clone())])?;
+                if !is_callable(&callback) {
+                    return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
                 }
-                Collected::Existing(Value::Undefined)
+                // (subnet patch) As a task: the callback may suspend.
+                let (keys, items): (Vec<Value>, Vec<Value>) = m.borrow().entries().map(|(k, v)| (k.clone(), if is_set { k.clone() } else { v.clone() })).unzip();
+                let each = tasks::Each {
+                    kind: tasks::EachKind::Entries,
+                    callback,
+                    this: arg(1),
+                    items,
+                    keys,
+                    source: Value::Map(m.clone()),
+                    target: None,
+                    i: 0,
+                    j: 0,
+                    acc: None,
+                    out: Vec::new(),
+                    waiting: false,
+                };
+                self.drive_task(Task::each(each), None)?;
+                Collected::Started
             }
+            "@@iterator" => Collected::New(Value::iterator(Value::Map(m), if is_set { IterKind::Values } else { IterKind::Entries })),
             // (subnet patch) Iterators, live.
             "keys" => Collected::New(Value::iterator(Value::Map(m), IterKind::Keys)),
             "values" => Collected::New(Value::iterator(Value::Map(m), IterKind::Values)),
@@ -3561,7 +3674,7 @@ impl Vm {
             Some(Value::Array(a)) => a.take(),
             _ => Vec::new(),
         };
-        self.execute_array_callback_method(items, "map", vec![args[1].clone()])
+        self.execute_array_callback_method(items, None, "map", vec![args[1].clone()])
     }
 
     /// A property of `obj`: its value, or (subnet patch) the getter to run
@@ -3584,7 +3697,7 @@ impl Vm {
                         Found::Data(v) => Got::Value(v),
                         Found::Accessor(Accessor { get: Some(g), .. }) => Got::Getter(g),
                         Found::Accessor(_) => Got::Value(Value::Undefined),
-                        Found::Missing => Got::Value(map.proto().unwrap_or(Value::Null)),
+                        Found::Missing => Got::Value(builtins::proto_value(obj)),
                     });
                 }
                 // (subnet patch) Own or along the prototype chain, data or
@@ -3621,6 +3734,19 @@ impl Vm {
                         method_name: Arc::from(name),
                     }));
                 }
+                // (subnet patch) `Object.prototype`, `Array.prototype`.
+                if let Some(global_name) = builtins::builtin_name(obj) {
+                    if name == "prototype" && matches!(global_name.as_ref(), "Object" | "Array") {
+                        return Ok(Got::Value(builtins::builtin_proto(&format!("{global_name}.prototype"))));
+                    }
+                    // A built-in prototype has what `lookup` found.
+                    if global_name.ends_with(".prototype") {
+                        return Ok(Got::Value(Value::Undefined));
+                    }
+                    if global_name.as_ref() == "Symbol" {
+                        return Ok(Got::Value(Value::Undefined));
+                    }
+                }
                 // A built-in global object: a built-in method handle.
                 // (subnet patch) Known by the object's own mark, not by the
                 // name last loaded: a script's own `console` is its own.
@@ -3640,7 +3766,8 @@ impl Vm {
                 },
                 _ => match name.parse::<usize>() {
                     Ok(idx) => arr.get(idx).unwrap_or(Value::Undefined),
-                    Err(_) => Value::Undefined,
+                    // (subnet patch) Then `Object.prototype`'s.
+                    Err(_) => inherited(name),
                 },
             },
             Value::String(s) => match name {
@@ -3655,7 +3782,7 @@ impl Vm {
                         .nth(i)
                         .map(|c| Value::String(Arc::from(c.to_string().as_str())))
                         .unwrap_or(Value::Undefined),
-                    Err(_) => Value::Undefined,
+                    Err(_) => inherited(name),
                 },
             },
             // (subnet patch) Set and Map.
@@ -3665,21 +3792,31 @@ impl Vm {
                     object_name: Arc::from("__collection__"),
                     method_name: Arc::from(name),
                 },
-                _ => Value::Undefined,
+                _ => inherited(name),
             },
             Value::Generator(_) => match name {
                 "next" | "return" | "throw" => Value::BuiltinMethod {
                     object_name: Arc::from("__generator__"),
                     method_name: Arc::from(name),
                 },
+                _ => inherited(name),
+            },
+            // (subnet patch) `f.call`, `f.apply` of a built-in method;
+            // `Number`'s statics.
+            Value::BuiltinMethod { object_name, method_name } => match name {
+                "call" | "apply" => builtin_method("__fn__", name),
+                _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
                 _ => Value::Undefined,
             },
+            Value::Symbol(s) if name == "description" => Value::String(s.clone()),
             Value::Function(closure) => {
                 if let Some(val) = closure.get(name) {
                     return Ok(Got::Value(val));
                 }
                 let func = &self.program.functions[closure.func_id().0];
                 match name {
+                    // (subnet patch) `f.call(this, …)`, `f.apply(this, args)`.
+                    "call" | "apply" => builtin_method("__fn__", name),
                     // (subnet patch) `prototype` is made the first time it
                     // is read, and kept: the same object every time. An
                     // arrow has none.
@@ -3687,7 +3824,7 @@ impl Vm {
                     "prototype" => self.function_prototype(closure)?,
                     "name" => Value::String(Arc::from(func.name.clone().unwrap_or_default().as_str())),
                     "length" => Value::Int(func.params.len() as i64),
-                    _ => Value::Undefined,
+                    _ => inherited(name),
                 }
             }
             _ => Value::Undefined,
@@ -3700,10 +3837,29 @@ impl Vm {
 /// dead zone: a `ReferenceError` (as an object with its `name` and
 /// `message`, so `catch` reads it as it would one).
 fn tdz_error(name: &str) -> ZapcodeError {
-    let mut o = IndexMap::new();
-    o.insert(Arc::from("name"), Value::String(Arc::from("ReferenceError")));
-    o.insert(Arc::from("message"), Value::String(Arc::from(format!("Cannot access '{name}' before initialization").as_str())));
-    ZapcodeError::Thrown(Value::object(o))
+    ZapcodeError::Thrown(builtins::make_error("ReferenceError", &format!("Cannot access '{name}' before initialization")))
+}
+
+/// (subnet patch) What a value that is not an object inherits as `name`
+/// (`hasOwnProperty`, `toString`, …): `Object.prototype`'s.
+fn inherited(name: &str) -> Value {
+    match lookup_default(name) {
+        Found::Data(v) => v,
+        _ => Value::Undefined,
+    }
+}
+
+/// (subnet patch) A built-in object that cannot be changed: a built-in
+/// prototype or error class (made afresh where they are needed, so a change
+/// would not be seen everywhere).
+fn frozen(obj: &ObjectRef) -> bool {
+    let o = obj.borrow();
+    o.builtin_proto().is_some() || matches!(o.class().map(|c| &c.constructor), Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__error__")
+}
+
+fn frozen_error(obj: &ObjectRef, key: &str) -> ZapcodeError {
+    let name = obj.builtin_identity().unwrap_or_default();
+    ZapcodeError::TypeError(format!("Cannot assign to '{key}' of {}: built-in prototypes and error classes cannot be changed here", name.trim_start_matches("class ")))
 }
 
 /// (subnet patch) What reading a property gives: a value, or a getter to
@@ -3722,7 +3878,9 @@ enum Found {
 }
 
 /// (subnet patch) Look `key` up on `obj`, then along its prototype chain
-/// (bounded, so a long chain is cut off rather than walked for ever).
+/// (bounded, so a long chain is cut off rather than walked for ever), which
+/// ends at `Object.prototype` unless an object on it has none. What the
+/// built-in prototypes have is found by their name (`intrinsic`).
 fn lookup(obj: &ObjectRef, key: &str) -> Found {
     let mut cur = obj.clone();
     for _ in 0..=MAX_VALUE_DEPTH {
@@ -3734,9 +3892,13 @@ fn lookup(obj: &ObjectRef, key: &str) -> Found {
             if let Some(v) = data.get(key) {
                 return Found::Data(v.clone());
             }
-            match &data.proto {
-                Some(Value::Object(p)) => p.clone(),
-                _ => return Found::Missing,
+            if let Some(v) = data.builtin_proto().and_then(|p| intrinsic(p, key)) {
+                return Found::Data(v);
+            }
+            match data.proto_of() {
+                value::Proto::Object(p) => p,
+                value::Proto::Default => return lookup_default(key),
+                value::Proto::Null => return Found::Missing,
             }
         };
         cur = next;
@@ -3744,9 +3906,102 @@ fn lookup(obj: &ObjectRef, key: &str) -> Found {
     Found::Missing
 }
 
+/// (subnet patch) Look `key` up from a prototype as an object holds it (for
+/// `super.x`, which starts one step up).
+fn lookup_from(proto: Option<&Value>, key: &str) -> Found {
+    match proto {
+        None => lookup_default(key),
+        Some(Value::Object(p)) => lookup(p, key),
+        Some(_) => Found::Missing,
+    }
+}
+
+/// (subnet patch) What `Object.prototype` has.
+fn lookup_default(key: &str) -> Found {
+    match intrinsic("Object.prototype", key) {
+        Some(v) => Found::Data(v),
+        None => Found::Missing,
+    }
+}
+
+/// (subnet patch) The symbol-keyed property `sym` of `obj`, own or along
+/// its chain (the built-in prototypes' by name).
+fn lookup_symbol(obj: &ObjectRef, sym: &str) -> Option<Value> {
+    let mut cur = obj.clone();
+    for _ in 0..=MAX_VALUE_DEPTH {
+        let next = {
+            let data = cur.borrow();
+            if let Some(v) = data.symbol(sym) {
+                return Some(v.clone());
+            }
+            if let Some(v) = data.builtin_proto().and_then(|p| intrinsic_symbol(p, sym)) {
+                return Some(v);
+            }
+            if data.is_iterator() && sym == builtins::ITERATOR {
+                return Some(builtin_method("__iterator__", "@@iterator"));
+            }
+            match data.proto_of() {
+                value::Proto::Object(p) => p,
+                _ => return None,
+            }
+        };
+        cur = next;
+    }
+    None
+}
+
+fn builtin_method(object: &str, method: &str) -> Value {
+    Value::BuiltinMethod { object_name: Arc::from(object), method_name: Arc::from(method) }
+}
+
+/// (subnet patch) What the built-in prototype `proto` has as `key`.
+fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+    match proto {
+        "Object.prototype" if matches!(key, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf") => {
+            Some(builtin_method("Object.prototype", key))
+        }
+        "Array.prototype" if is_array_method(key) => Some(builtin_method("__array__", key)),
+        "Error.prototype" if key == "toString" => Some(builtin_method("Error.prototype", key)),
+        _ => None,
+    }
+}
+
+/// (subnet patch) What the built-in prototype `proto` has keyed by `sym`.
+fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
+    match proto {
+        "Array.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__array__", "@@iterator")),
+        _ => None,
+    }
+}
+
+/// (subnet patch) `v[sym]`.
+fn symbol_property(v: &Value, sym: &str) -> Value {
+    let iterator = sym == builtins::ITERATOR;
+    match v {
+        Value::Object(o) => lookup_symbol(o, sym).unwrap_or(Value::Undefined),
+        Value::Array(_) if iterator => builtin_method("__array__", "@@iterator"),
+        Value::Map(_) if iterator => builtin_method("__collection__", "@@iterator"),
+        Value::String(_) if iterator => builtin_method("__string__", "@@iterator"),
+        Value::Generator(_) if iterator => builtin_method("__generator__", "@@iterator"),
+        _ => Value::Undefined,
+    }
+}
+
 /// (subnet patch) A class member on `target` (a class's prototype, or the
 /// class itself for a static): not enumerable, and knowing its home.
 fn define_member(target: &ObjectRef, name: Value, f: Value, kind: MethodKind) {
+    // A symbol-keyed method (`[Symbol.iterator]() {}`, `*[Symbol.iterator]() {}`).
+    if let Value::Symbol(sym) = &name {
+        if let Value::Function(c) = &f {
+            c.borrow_mut().home = Some(Value::Object(target.clone()));
+        }
+        target.borrow_mut().set_symbol(sym.clone(), f);
+        return;
+    }
+    let name = match name {
+        Value::String(n) => Value::String(n),
+        other => Value::String(Arc::from(other.to_js_string().as_str())),
+    };
     let Value::String(n) = name else { return };
     if let Value::Function(c) = &f {
         c.borrow_mut().home = Some(Value::Object(target.clone()));
@@ -3796,6 +4051,7 @@ fn is_array_method(name: &str) -> bool {
             | "entries"
             | "keys"
             | "values"
+            | "toString"
     )
 }
 
@@ -3843,12 +4099,23 @@ fn is_promise_method(name: &str) -> bool {
 enum Collected {
     Existing(Value),
     New(Value),
+    /// (subnet patch) A task, which pushes the result.
+    Started,
     Unknown,
+}
+
+/// (subnet patch) What an array method takes as its callback.
+fn is_callable(v: &Value) -> bool {
+    match v {
+        Value::Function(_) => true,
+        Value::BuiltinMethod { object_name, .. } => object_name.as_ref() == "__global__",
+        _ => false,
+    }
 }
 
 fn is_collection_method(name: &str, is_set: bool) -> bool {
     match name {
-        "has" | "delete" | "clear" | "forEach" | "keys" | "values" | "entries" => true,
+        "has" | "delete" | "clear" | "forEach" | "keys" | "values" | "entries" | "@@iterator" => true,
         "add" => is_set,
         "get" | "set" => !is_set,
         _ => false,
@@ -3887,15 +4154,24 @@ fn construct_collection(is_set: bool, source: Option<&Value>) -> Result<Value> {
     Ok(made)
 }
 
-/// (subnet patch) Whether `proto` is on `v`'s prototype chain.
+/// (subnet patch) Whether `proto` is on `v`'s prototype chain (the same
+/// object, or the same built-in prototype).
 fn inherits_from(v: &Value, proto: &ObjectRef) -> bool {
-    let Value::Object(o) = v else { return false };
-    let mut cur = o.proto();
+    let Value::Object(o) = v else {
+        return match v {
+            Value::Array(_) => matches!(proto.borrow().builtin_proto(), Some("Array.prototype" | "Object.prototype")),
+            Value::Map(_) | Value::Function(_) => proto.borrow().builtin_proto() == Some("Object.prototype"),
+            _ => false,
+        };
+    };
+    let object_proto = proto.borrow().builtin_proto() == Some("Object.prototype");
+    let mut cur = o.proto_of();
     for _ in 0..=MAX_VALUE_DEPTH {
         match cur {
-            Some(Value::Object(p)) if p.ptr_eq(proto) => return true,
-            Some(Value::Object(p)) => cur = p.proto(),
-            _ => return false,
+            value::Proto::Object(p) if p.same(proto) => return true,
+            value::Proto::Object(p) => cur = p.proto_of(),
+            value::Proto::Default => return object_proto,
+            value::Proto::Null => return false,
         }
     }
     false
@@ -3907,7 +4183,12 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
         ("Set", Value::Map(m)) => m.borrow().is_set,
         ("Map", Value::Map(m)) => !m.borrow().is_set,
         ("Array", Value::Array(_)) => true,
-        ("Object", Value::Array(_) | Value::Object(_) | Value::Map(_) | Value::Function(_)) => true,
+        ("Object", Value::Array(_) | Value::Map(_) | Value::Function(_)) => true,
+        // Unless its chain ends without `Object.prototype` (`Object.create(null)`).
+        ("Object", Value::Object(_)) => match builtins::builtin_proto("Object.prototype") {
+            Value::Object(p) => inherits_from(v, &p),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -4054,7 +4335,12 @@ impl ZapcodeRun {
 
 /// (subnet patch) Whether `v` is one of the built-in global objects.
 pub(crate) fn is_builtin_global(v: &Value) -> bool {
-    builtins::builtin_name(v).is_some()
+    // (subnet patch) The built-in error classes and global functions too.
+    match v {
+        Value::Object(o) => o.builtin_identity().is_some(),
+        Value::BuiltinMethod { object_name, .. } => object_name.as_ref() == "__global__",
+        _ => false,
+    }
 }
 
 /// (subnet patch) The end of a run (to a result, an error or a suspension):
@@ -4124,7 +4410,8 @@ fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option
             Some(c) => (c.constructor.clone(), c.parent.clone()),
             None => return (None, None),
         };
-        if let c @ Value::Function(_) = ctor {
+        // (subnet patch) A built-in error class's is the VM's.
+        if let c @ (Value::Function(_) | Value::BuiltinMethod { .. }) = ctor {
             return (Some(c), Some(Value::Object(cur)));
         }
         match parent {

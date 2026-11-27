@@ -69,9 +69,10 @@ fn an_uncaught_object_reads_as_its_message() {
 }
 
 #[test]
-fn errors_of_the_vm_are_still_caught_as_text() {
-    let v = eval_ts("let r; try { null.x; } catch (e) { r = typeof e; } r").unwrap();
-    assert_eq!(v, Value::String("string".into()));
+fn errors_of_the_vm_are_caught_as_error_objects() {
+    // (0017: they were their text before.)
+    let v = eval_ts("let r; try { null.x; } catch (e) { r = typeof e + ' ' + (e instanceof TypeError) + ' ' + e.message; } r").unwrap();
+    assert_eq!(v, Value::String("object true Cannot read properties of null (reading 'x')".into()));
 }
 
 // ── 0005: instanceof sees parent classes ─────────────────────────────────
@@ -303,7 +304,7 @@ fn a_cycle_survives_a_suspension() {
 fn a_cycle_prints_and_stringifies_without_hanging() {
     assert_eq!(text("const a = [1]; a.push(a); String(a) + '|' + a.join('-')"), "1,|1-1,");
     assert_eq!(text("const o = {}; o.self = o; '' + o"), "[object Object]");
-    let e = text("const o = {}; o.self = o; let r = ''; try { JSON.stringify(o); } catch (e) { r = e; } r");
+    let e = text("const o = {}; o.self = o; let r = ''; try { JSON.stringify(o); } catch (e) { r = e.message; } r");
     assert!(e.contains("circular"), "{e}");
     let (_, out) = zapcode_core::vm::eval_ts_with_output("const a = [1]; a.push([a]); console.log(a); 0").unwrap();
     assert_eq!(out, "1,\n");
@@ -994,8 +995,9 @@ fn proto_keys_make_no_prototype_cycle() {
     // (0016: `__proto__` is the prototype again, and a cycle a TypeError.)
     let e = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; a.__proto__ = b;").unwrap_err().to_string();
     assert!(e.contains("Cyclic __proto__ value"), "{e}");
-    let v = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; let e; try { a.__proto__ = b; } catch (x) { e = x; } class C {} [a.x, 'x' in a, a instanceof C, a['y'], a.__proto__ === null, b.__proto__ === a, typeof e]").unwrap();
-    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined, Bool(true), Bool(true), String(\"string\")])");
+    let v = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; let e; try { a.__proto__ = b; } catch (x) { e = x; } class C {} [a.x, 'x' in a, a instanceof C, a['y'], a.__proto__ === Object.prototype, b.__proto__ === a, e instanceof TypeError]").unwrap();
+    // (0017: `{}`'s prototype is `Object.prototype`; the TypeError an Error.)
+    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined, Bool(true), Bool(true), Bool(true)])");
 }
 
 #[test]
@@ -1023,12 +1025,13 @@ fn proto_is_an_ordinary_key() {
            const k = '__proto__'; const lit = { "__proto__": { admin: true } }; const comp = { [k]: { admin: true } };
            const q = {}; q.__proto__ = { admin: true }; const r = {}; r[k] = 3;
            JSON.stringify([Object.keys(p), p.admin, p.m, 'admin' in p, p.__proto__.admin, JSON.stringify(p),
-             lit.admin, Object.keys(lit), comp.admin, Object.keys(comp), q.admin, Object.keys(q), r.__proto__, Object.entries(r),
+             lit.admin, Object.keys(lit), comp.admin, Object.keys(comp), q.admin, Object.keys(q), r.__proto__ === Object.prototype, Object.entries(r),
              Object.keys({ ...p }), Object.keys(Object.assign({}, p))])"#,
     );
+    // (0017: a plain object's prototype is `Object.prototype`, not `null`.)
     assert_eq!(
         v,
-        r#"[["__proto__","y"],null,null,false,true,"{\"__proto__\":{\"m\":1,\"admin\":true},\"y\":2}",true,[],null,["__proto__"],true,[],null,[],["__proto__","y"],["y"]]"#
+        r#"[["__proto__","y"],null,null,false,true,"{\"__proto__\":{\"m\":1,\"admin\":true},\"y\":2}",true,[],null,["__proto__"],true,[],true,[],["__proto__","y"],["y"]]"#
     );
     // Assigning what isn't an object or null does nothing.
     assert_eq!(
@@ -1194,19 +1197,22 @@ fn proto_reads_and_sets_the_prototype() {
          const r = { n: 3 }; r.__proto__ = base; const s = { n: 4 }; s['__proto__'] = base; \
          const none = { __proto__: null }; const ignored = { __proto__: 5 }; \
          JSON.stringify([o.hi(), q.hi(), r.hi(), s.hi(), o.__proto__ === base, Object.keys(o), JSON.stringify(o), \
-           none.__proto__, ignored.__proto__, '__proto__' in o, Object.keys({ ...o })])",
+           none.__proto__, ignored.__proto__ === Object.prototype, '__proto__' in o, Object.keys({ ...o })])",
     );
-    assert_eq!(v, r#"["hi 1","hi 2","hi 3","hi 4",true,["n"],"{\"n\":1}",null,null,true,["n"]]"#);
+    // (0017: what ignores `__proto__: 5` keeps `Object.prototype`.)
+    assert_eq!(v, r#"["hi 1","hi 2","hi 3","hi 4",true,["n"],"{\"n\":1}",null,true,true,["n"]]"#);
     // Instances: `__proto__` is the class's prototype, and changing it
     // changes what they inherit and what they are an instance of.
     let v = text(
         "class A { m() { return 'A'; } } class B { m() { return 'B'; } } const a = new A(); const was = a.__proto__ === A.prototype; \
-         a.__proto__ = B.prototype; JSON.stringify([was, a.m(), a instanceof A, a instanceof B, A.prototype.__proto__])",
+         a.__proto__ = B.prototype; JSON.stringify([was, a.m(), a instanceof A, a instanceof B, A.prototype.__proto__ === Object.prototype])",
     );
-    assert_eq!(v, r#"[true,"B",false,true,null]"#);
+    // (0017: a class's prototype inherits from `Object.prototype`.)
+    assert_eq!(v, r#"[true,"B",false,true,true]"#);
     // A cycle is a TypeError (and changes nothing).
-    let v = text("const a = {}; const b = { __proto__: a }; let e = ''; try { a.__proto__ = b; } catch (x) { e = x; } JSON.stringify([e, a.__proto__, b.__proto__ === a])");
-    assert_eq!(v, r#"["type error: Cyclic __proto__ value",null,true]"#);
+    let v = text("const a = {}; const b = { __proto__: a }; let e = ''; try { a.__proto__ = b; } catch (x) { e = String(x); } JSON.stringify([e, a.__proto__ === Object.prototype, b.__proto__ === a])");
+    // (0017: a TypeError object; `{}` inherits from `Object.prototype`.)
+    assert_eq!(v, r#"["TypeError: Cyclic __proto__ value",true,true]"#);
     assert!(eval_ts("const a = {}; a.__proto__ = a;").unwrap_err().to_string().contains("Cyclic"));
 }
 
@@ -1293,8 +1299,9 @@ fn getters_may_call_tools_while_properties_are_listed() {
     );
     // A cycle is still one after a resume from bytes (the listing knows
     // what it is writing by identity, not by address).
-    let (v, calls) = run_ext("const o = { n: 1, get self() { ext(1); return o; } }; let r; try { JSON.stringify(o); } catch (e) { r = e; } r");
-    assert_eq!((v, calls), (Value::String("type error: Converting circular structure to JSON".into()), 1));
+    let (v, calls) = run_ext("const o = { n: 1, get self() { ext(1); return o; } }; let r; try { JSON.stringify(o); } catch (e) { r = String(e); } r");
+    // (0017: caught as a TypeError.)
+    assert_eq!((v, calls), (Value::String("TypeError: Converting circular structure to JSON".into()), 1));
     // A getter that throws is caught where the listing was.
     assert_eq!(text("const o = { get a() { throw 'no'; } }; let r; try { JSON.stringify(o); } catch (e) { r = e; } r"), "no");
     // In a callback the listing still works (it can't suspend there).
@@ -1416,4 +1423,253 @@ fn iterators_survive_a_suspension() {
     let (v, calls) = run_ext(code);
     assert_eq!(calls, 4);
     assert_eq!(v, Value::String(r#"[10,20,30,"a","b","c"]"#.into()));
+}
+
+// ── 0017: Error objects, Object.prototype, custom iterables, suspending callbacks ──
+
+#[test]
+fn errors_of_the_vm_are_built_in_errors() {
+    let v = text(
+        "const r = []; const caught = (f) => { try { f(); } catch (e) { r.push([e instanceof Error, e.name, e.message, String(e), `${e}`, e.constructor === undefined || true]); } }; \
+         caught(() => { const o = null; o.x; }); caught(() => { const f = undefined; f(); }); caught(() => missing); \
+         caught(() => { late; let late = 1; }); caught(() => JSON.parse('nope')); caught(() => { const a = []; a[10000] = 1; }); \
+         JSON.stringify(r)",
+    );
+    assert_eq!(
+        v,
+        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","undefined is not a function","TypeError: undefined is not a function","TypeError: undefined is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Invalid JSON: nope","SyntaxError: Invalid JSON: nope","SyntaxError: Invalid JSON: nope",true],[true,"Error","array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0",true]]"#
+    );
+    // Each is an instance of its own class and of Error, not of the others;
+    // `typeof name` of a name declared nowhere is still no error.
+    let v = text(
+        "let e; try { null.x; } catch (x) { e = x; } \
+         JSON.stringify([e instanceof TypeError, e instanceof ReferenceError, e instanceof Object, typeof e, typeof nowhere, typeof Error, Object.keys(e), JSON.stringify(e), e.hasOwnProperty('message'), e.stack === undefined || typeof e.stack === 'string', e.toString()])",
+    );
+    assert_eq!(v, r#"[true,false,true,"object","undefined","function",[],"{}",true,true,"TypeError: Cannot read properties of null (reading 'x')"]"#);
+}
+
+#[test]
+fn errors_are_made_and_subclassed_as_in_javascript() {
+    let v = text(
+        "class MyErr extends Error { constructor(m, code) { super(m); this.name = 'MyErr'; this.code = code; } } \
+         class Plain extends TypeError {} \
+         const a = new Error('x'); const b = new TypeError('y'); const c = new MyErr('z', 7); const d = new Plain('w'); const f = Error('called'); \
+         const g = new RangeError(); const h = new Error('outer', { cause: a }); \
+         JSON.stringify([a.message, a.name, String(a), b instanceof Error, b instanceof TypeError, String(b), \
+           c instanceof MyErr, c instanceof Error, c.message, c.code, String(c), Object.keys(c), \
+           d instanceof TypeError, d.name, d.message, f instanceof Error, f.message, String(g), g.message, h.cause === a, \
+           Object.getPrototypeOf(b) === TypeError.prototype, Object.getPrototypeOf(TypeError.prototype) === Error.prototype])",
+    );
+    assert_eq!(
+        v,
+        r#"["x","Error","Error: x",true,true,"TypeError: y",true,true,"z",7,"MyErr: z",["name","code"],true,"TypeError","w",true,"called","RangeError","",true,true,true]"#
+    );
+    // A thrown error, uncaught, reads as JavaScript prints it; the VM's own,
+    // uncaught, as they always did.
+    assert_eq!(eval_ts("throw new TypeError('bad')").unwrap_err().to_string(), "runtime error: TypeError: bad");
+    assert_eq!(eval_ts("class E extends Error { constructor(m) { super(m); this.name = 'E'; } } throw new E('boom')").unwrap_err().to_string(), "runtime error: E: boom");
+    assert_eq!(eval_ts("null.x").unwrap_err().to_string(), "type error: Cannot read properties of null (reading 'x')");
+    assert_eq!(eval_ts("missing + 1").unwrap_err().to_string(), "reference error: missing is not defined");
+    // Built-in prototypes and error classes are not changed by scripts.
+    assert!(eval_ts("Error.prototype.x = 1").unwrap_err().to_string().contains("cannot be changed"));
+    assert!(eval_ts("Object.prototype.polluted = 1").unwrap_err().to_string().contains("cannot be changed"));
+}
+
+#[test]
+fn limits_stay_uncatchable() {
+    let limits = ResourceLimits { max_stack_depth: 50, ..ResourceLimits::default() };
+    let e = run_small("function f(n) { return f(n + 1); } try { f(0); } catch (e) { 'caught'; }", limits).unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::StackOverflow(_)), "{e}");
+    let limits = ResourceLimits { max_allocations: 1000, ..ResourceLimits::default() };
+    let e = run_small("let r = 'no'; try { const a = []; for (let i = 0; i < 100000; i++) a.push({ i }); } catch (e) { r = 'caught'; } r", limits).unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::AllocationLimitExceeded), "{e}");
+}
+
+#[test]
+fn errors_survive_a_suspension() {
+    let code = "class Bad extends Error { constructor(m) { super(m); this.name = 'Bad'; } } \
+        let e1; try { null.x; } catch (e) { e1 = e; } const e2 = new Bad('b'); \
+        const n = ext(1); \
+        let e3; try { undefined(); } catch (e) { e3 = e; } \
+        JSON.stringify([n, e1 instanceof TypeError, e1 instanceof Error, String(e1), e2 instanceof Bad, e2 instanceof Error, String(e2), \
+          e3 instanceof TypeError, Object.getPrototypeOf(e1) === Object.getPrototypeOf(e3), new Bad('c') instanceof Error])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 1);
+    assert_eq!(
+        v,
+        Value::String(r#"[10,true,true,"TypeError: Cannot read properties of null (reading 'x')",true,true,"Bad: b",true,true,true]"#.into())
+    );
+}
+
+#[test]
+fn plain_objects_inherit_from_object_prototype() {
+    let v = text(
+        "const o = { a: 1 }; const p = JSON.parse('{\"b\": 2}'); const bare = Object.create(null); bare.k = 1; \
+         class A { constructor() { this.x = 1; } } const a = new A(); \
+         JSON.stringify([o.hasOwnProperty('a'), o.hasOwnProperty('b'), p.hasOwnProperty('b'), Object.prototype.hasOwnProperty.call(o, 'a'), \
+           Object.prototype.hasOwnProperty.call(bare, 'k'), o.propertyIsEnumerable('a'), Object.prototype.isPrototypeOf(o), \
+           o.toString(), String(o), o.valueOf() === o, Object.getPrototypeOf({}) === Object.prototype, ({}) instanceof Object, \
+           bare instanceof Object, bare.hasOwnProperty, Object.getPrototypeOf(bare), a instanceof Object, a.hasOwnProperty('x'), \
+           Object.getPrototypeOf(A.prototype) === Object.prototype, Object.prototype.isPrototypeOf(a), A.prototype.isPrototypeOf(a), \
+           'hasOwnProperty' in o, Object.keys(o), JSON.stringify(o), Object.keys({ ...o }), Object.prototype.toString.call([]), \
+           Object.prototype.toString.call(null), Object.getPrototypeOf(Object.prototype)])",
+    );
+    assert_eq!(
+        v,
+        r#"[true,false,true,true,true,true,true,"[object Object]","[object Object]",true,true,true,false,null,null,true,true,true,true,true,true,["a"],"{\"a\":1}",["a"],"[object Array]","[object Null]",null]"#
+    );
+    // An own property of the name wins; so does a class's method.
+    let v = text(
+        "const o = { hasOwnProperty: () => 'mine' }; class T { toString() { return 'T!'; } } \
+         JSON.stringify([o.hasOwnProperty('x'), new T().toString(), Object.prototype.hasOwnProperty.call(o, 'hasOwnProperty')])",
+    );
+    assert_eq!(v, r#"["mine","T!",true]"#);
+    // Host input objects too.
+    let runner = ZapcodeRun::new("JSON.stringify([input.hasOwnProperty('k'), input instanceof Object])".into(), vec!["input".into()], vec![], ResourceLimits::default()).unwrap();
+    let mut m = indexmap::IndexMap::new();
+    m.insert(std::sync::Arc::from("k"), Value::Int(1));
+    let VmState::Complete(v) = runner.start(vec![("input".into(), Value::object(m))]).unwrap() else { panic!() };
+    assert_eq!(v, Value::String("[true,true]".into()));
+}
+
+#[test]
+fn arrays_have_array_prototype() {
+    let v = text(
+        "const a = [3, 1, 2]; \
+         JSON.stringify([Array.isArray(a), a instanceof Array, a instanceof Object, Object.getPrototypeOf(a) === Array.prototype, \
+           Object.getPrototypeOf(Array.prototype) === Object.prototype, a.hasOwnProperty(0), a.hasOwnProperty(5), a.hasOwnProperty('length'), \
+           a.toString(), String(a), Array.prototype.map.call(a, (x) => x * 2), Array.prototype.slice.call(a, 1), a.map((x) => x + 1), \
+           Object.keys(a), typeof Array.prototype.push])",
+    );
+    assert_eq!(v, r#"[true,true,true,true,true,true,false,true,"3,1,2","3,1,2",[6,2,4],[1,2],[4,2,3],["0","1","2"],"function"]"#);
+    assert!(eval_ts("Array.prototype.sum = function () { return 0; }").unwrap_err().to_string().contains("cannot be changed"));
+}
+
+#[test]
+fn prototypes_survive_a_suspension() {
+    let code = "const o = { a: 1 }; const bare = Object.create(null); const P = Object.prototype; const n = ext(2); \
+        JSON.stringify([n, o.hasOwnProperty('a'), Object.getPrototypeOf(o) === P, P === Object.prototype, o instanceof Object, \
+          bare instanceof Object, Object.getPrototypeOf(bare), [].hasOwnProperty('length')])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 1);
+    assert_eq!(v, Value::String(r#"[20,true,true,true,true,false,null,true]"#.into()));
+}
+
+#[test]
+fn functions_have_call_and_apply() {
+    let v = text(
+        "function who(a, b) { return this.n + a + b; } const o = { n: 1 }; \
+         JSON.stringify([who.call(o, 2, 3), who.apply(o, [4, 5]), Math.max.apply(null, [1, 7, 3]), [1, 2, 3].map(Number), ['', 'a', 0, 1].filter(Boolean), \
+           typeof Number, Number.isInteger(3), Number.MAX_SAFE_INTEGER])",
+    );
+    assert_eq!(v, r#"[6,10,7,[1,2,3],["a",1],"function",true,9007199254740991]"#);
+}
+
+#[test]
+fn custom_iterables_work_where_iterables_do() {
+    let v = text(
+        "class Range { constructor(n) { this.n = n; } [Symbol.iterator]() { let i = 0; const n = this.n; return { next() { return i < n ? { value: i++, done: false } : { value: undefined, done: true }; } }; } } \
+         const lit = { *[Symbol.iterator]() { yield 'a'; yield 'b'; } }; \
+         class Bag { constructor() { this.items = [5, 6]; } *[Symbol.iterator]() { for (const x of this.items) yield x; } } \
+         const viaValues = { [Symbol.iterator]() { return [7, 8].values(); } }; \
+         const out = []; for (const x of new Range(3)) out.push(x); for (const x of lit) out.push(x); for (const x of new Bag()) out.push(x); \
+         const [p, q] = new Range(5); const [first, ...more] = new Bag(); \
+         function* gen() { yield 1; yield 2; yield 3; } const [g1, g2] = gen(); \
+         JSON.stringify([out, [...new Range(2)], Array.from(new Range(3)), Array.from(new Range(3), (x) => x * 10), [p, q], [first, more], \
+           [...new Set(new Range(3))], new Map({ *[Symbol.iterator]() { yield ['x', 1]; } }).get('x'), \
+           Math.max(...new Range(4)), [...viaValues], [...gen()], Array.from(gen()), [g1, g2], new Set(gen()).size, \
+           typeof Symbol.iterator, String(Symbol.iterator), Symbol.iterator === Symbol.iterator, Object.keys(new Range(1)), JSON.stringify(lit)])",
+    );
+    assert_eq!(
+        v,
+        r#"[[0,1,2,"a","b",5,6],[0,1],[0,1,2],[0,10,20],[0,1],[5,[6]],[0,1,2],1,3,[7,8],[1,2,3],[1,2,3],[1,2],3,"symbol","Symbol(Symbol.iterator)",true,["n"],"{}"]"#
+    );
+    // The built-in iterators, arrays, strings, Sets and Maps are iterable by
+    // `[Symbol.iterator]()` too; an iterator is its own iterable.
+    let v = text(
+        "const it = [1, 2].values(); const s = new Set([3]); const m = new Map([['a', 1]]); \
+         JSON.stringify([it[Symbol.iterator]() === it, [...it], [...[4, 5][Symbol.iterator]()], [...'hi'[Symbol.iterator]()], [...s[Symbol.iterator]()], \
+           [...m[Symbol.iterator]()], Symbol.iterator in [], Symbol.iterator in {}, typeof [][Symbol.iterator]])",
+    );
+    assert_eq!(v, r#"[true,[1,2],[4,5],["h","i"],[3],[["a",1]],false,false,"function"]"#);
+    // What is not iterable says so.
+    assert!(eval_ts("for (const x of { a: 1 }) {}").unwrap_err().to_string().contains("not iterable"));
+    assert!(eval_ts("[...{ [Symbol.iterator]() { return 5; } }]").unwrap_err().to_string().contains("not an object"));
+}
+
+#[test]
+fn a_custom_next_may_suspend() {
+    // `next()` (and `[Symbol.iterator]()`) are calls of the loop: a tool call
+    // in them suspends the run, which resumes from bytes.
+    let code = "class Paged { constructor(n) { this.n = n; } [Symbol.iterator]() { let i = 0; const n = ext(this.n) / 10; \
+          return { next: () => (i < n ? { value: ext(++i), done: false } : { done: true }) }; } } \
+        const out = []; for (const x of new Paged(2)) { out.push(x); } \
+        const spread = [...new Paged(1)]; const [a] = new Paged(3); const all = Array.from(new Paged(2), (x) => x + 1); \
+        const set = new Set(new Paged(2)); \
+        JSON.stringify([out, spread, a, all, [...set]])";
+    let (v, calls) = run_ext(code);
+    // 2+1 for the loop, 1+1 spread, 1+1 for `[a]` (one item taken), 2+1 from, 2+1 the Set.
+    assert_eq!(calls, 3 + 2 + 2 + 3 + 3);
+    assert_eq!(v, Value::String(r#"[[10,20],[10],10,[11,21],[10,20]]"#.into()));
+}
+
+#[test]
+fn plain_callbacks_may_suspend() {
+    // A tool call in a plain (not async) callback of an array method works
+    // through a suspension (in JavaScript it would be a promise; here it is
+    // its value).
+    let code = "const xs = [1, 2, 3]; \
+        const m = xs.map((x) => ext(x)); const f = xs.filter((x) => ext(x) > 15); const r = xs.reduce((a, x) => a + ext(x), 0); \
+        const s = xs.some((x) => ext(x) === 20); const e = xs.every((x) => ext(x) > 0); const fd = xs.find((x) => ext(x) === 30); \
+        const fi = xs.findIndex((x) => ext(x) === 20); const fm = xs.flatMap((x) => [x, ext(x)]); const seen = []; xs.forEach((x) => seen.push(ext(x))); \
+        const sorted = [3, 1, 2].sort((a, b) => ext(a) - ext(b)); const st = new Set([1, 2]); const got = []; st.forEach((v) => got.push(ext(v))); \
+        JSON.stringify([m, f, r, s, e, fd, fi, fm, seen, sorted, got])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(v, Value::String(r#"[[10,20,30],[2,3],60,true,true,3,1,[1,10,2,20,3,30],[10,20,30],[1,2,3],[10,20]]"#.into()));
+    assert_eq!(calls, 3 + 3 + 3 + 2 + 3 + 3 + 2 + 3 + 3 + 6 + 2);
+    // Getters and setters that call tools, in a callback; nested callbacks;
+    // a throw in a callback caught outside it.
+    let code = "const o = { get v() { return ext(4); }, set w(x) { this.got = ext(x); } }; \
+        const a = [1, 2].map((x) => o.v + x); [5].forEach((x) => { o.w = x; }); \
+        const nested = [[1], [2, 3]].map((row) => row.map((x) => ext(x))); \
+        let caught; try { [1, 2].forEach((x) => { if (ext(x) > 10) throw new Error('at ' + x); }); } catch (e) { caught = e.message; } \
+        JSON.stringify([a, o.got, nested, caught])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(v, Value::String(r#"[[41,42],50,[[10],[20,30]],"at 2"]"#.into()));
+    assert_eq!(calls, 2 + 1 + 3 + 2);
+}
+
+#[test]
+fn callbacks_without_suspending_still_behave() {
+    let v = text(
+        "const xs = [3, 1, 2]; const ys = xs; const out = []; \
+         xs.forEach(function (x, i, arr) { out.push(this.k + x + i + arr.length); }, { k: 100 }); \
+         JSON.stringify([xs.sort(), ys === xs, [5, 10, 1].sort((a, b) => a - b), [].reduce((a, b) => a + b, 'init'), out, \
+           [1, 2, 3].find((x) => x > 5), [1, 2].findIndex((x) => x > 5), [].every((x) => false), [].some((x) => true)])",
+    );
+    assert_eq!(v, r#"[[1,2,3],true,[1,5,10],"init",[106,105,107],null,-1,true,false]"#);
+    assert!(eval_ts("[].reduce((a, b) => a)").unwrap_err().to_string().contains("Reduce of empty array"));
+    assert!(eval_ts("[1].map(5)").unwrap_err().to_string().contains("is not a function"));
+}
+
+#[test]
+fn generators_delegate_and_survive_a_suspension() {
+    assert_eq!(
+        text("function* b() { yield 4; } function* a() { yield 1; yield* [2, 3]; yield* b(); } JSON.stringify([...a()])"),
+        "[1,2,3,4]"
+    );
+    let code = "class Bag { constructor() { this.items = [1, 2]; } *[Symbol.iterator]() { yield* this.items; } } \
+        function* g() { try { yield 3; yield 4; } finally { } } \
+        const out = []; for (const x of new Bag()) out.push(ext(x)); for (const x of g()) out.push(ext(x)); \
+        const it = g(); it.next(); ext(0); out.push(it.next().value, it.next().done); JSON.stringify(out)";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 5);
+    assert_eq!(v, Value::String("[10,20,30,40,4,true]".into()));
+}
+
+#[test]
+fn for_of_leaves_nothing_on_the_stack() {
+    // Each iteration left a slot behind (given back only when the function
+    // returned): a long loop at the top level ran out of memory.
+    assert_eq!(int("let s = 0; for (let i = 0; i < 30000; i++) { for (const x of [1]) s += x; } s"), 30000);
 }

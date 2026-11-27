@@ -166,6 +166,9 @@ pub struct ClassMethod {
     /// (subnet patch) A method, a getter or a setter.
     #[serde(default)]
     pub kind: MethodKind,
+    /// (subnet patch) A computed name (`[Symbol.iterator]() {}`), evaluated.
+    #[serde(default)]
+    pub key_expr: Option<Box<Expr>>,
 }
 
 /// (subnet patch) What a class member (or an object literal's accessor) is.

@@ -6,7 +6,7 @@ use crate::compiler::CompiledProgram;
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::ResourceLimits;
 use crate::value::{Collector, Value};
-use crate::vm::{CallFrame, Continuation, ReceiverSource, TryInfo, Vm, VmState};
+use crate::vm::{CallFrame, Continuation, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
 
 /// Internal serializable representation of VM state at a suspension point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +31,12 @@ struct VmSnapshot {
     /// (subnet patch) Receivers of method calls whose arguments are running.
     #[serde(default)]
     receivers: Vec<(Option<Value>, Option<ReceiverSource>)>,
+    /// (subnet patch) Generators survive a suspension: the next id, and the
+    /// `try` handlers of those that yielded inside one.
+    #[serde(default)]
+    next_generator_id: u64,
+    #[serde(default)]
+    generator_try_handlers: Vec<(u64, Vec<SuspendedTryHandler>)>,
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -74,6 +80,8 @@ impl ZapcodeSnapshot {
             last_receiver: vm.last_receiver.clone(),
             last_receiver_source: vm.last_receiver_source.clone(),
             receivers: vm.receivers.clone(),
+            next_generator_id: vm.next_generator_id,
+            generator_try_handlers: vm.generator_try_handlers.iter().map(|(k, v)| (*k, v.clone())).collect(),
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -138,6 +146,8 @@ impl ZapcodeSnapshot {
         vm.last_receiver = vm_snap.last_receiver;
         vm.last_receiver_source = vm_snap.last_receiver_source;
         vm.receivers = vm_snap.receivers;
+        vm.next_generator_id = vm_snap.next_generator_id;
+        vm.generator_try_handlers = vm_snap.generator_try_handlers.into_iter().collect();
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.
