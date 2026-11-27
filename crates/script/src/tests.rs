@@ -230,3 +230,10 @@ fn dates_are_utc_on_the_logged_clock() {
     );
 }
 
+
+#[test]
+fn console_prints_what_json_has_no_text_for() {
+    let (step, _) = run_all(&prog("console.log(undefined, 'a', 1, { b: 2 }, null); return 0;"), |n, _| panic!("{n}"));
+    let Step::Done { console, .. } = step else { panic!("{step:?}") };
+    assert_eq!(console, "undefined a 1 {\"b\":2} null");
+}

@@ -46,6 +46,11 @@ pub enum Value {
     },
     /// (subnet patch) A reference to a `Set` or a `Map`, shared like `Array`.
     Map(MapRef),
+    /// (subnet patch) What a `let`, `const` or class binding holds before
+    /// its declaration has run (the temporal dead zone): reading or
+    /// assigning it is a `ReferenceError`. Only ever in a variable, never on
+    /// the operand stack.
+    Uninit,
     /// A generator object — calling function* creates one of these.
     /// Generators are stateful and cannot be serialized mid-yield.
     ///
@@ -204,6 +209,107 @@ pub enum ObjectKind {
     Class(Box<ClassData>),
     /// A promise the VM made (`status`, `value`, `reason` are its keys).
     Promise,
+    /// (subnet patch) An iterator over a Set's, a Map's or an array's
+    /// entries (`keys()`, `values()`, `entries()`), with a `next()`.
+    Iterator(Box<IterState>),
+}
+
+/// (subnet patch) Where an iterator is: what it iterates, what it gives, and
+/// how far it got.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IterState {
+    /// What it iterates (`undefined` once it is done: it lets go of it).
+    pub source: Value,
+    pub kind: IterKind,
+    /// What it was made over (for `String(it)`).
+    of: IterOf,
+    /// An array's next index; for a Set or Map, the stamp (see `MapData`)
+    /// the next entry has at least, so entries added during the iteration
+    /// are visited and removed ones skipped, as in JavaScript.
+    pub cursor: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum IterOf {
+    Set,
+    Map,
+    Array,
+}
+
+/// (subnet patch) What an iterator gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+impl IterState {
+    pub fn new(source: Value, kind: IterKind) -> Self {
+        let of = match &source {
+            Value::Map(m) if m.borrow().is_set => IterOf::Set,
+            Value::Map(_) => IterOf::Map,
+            _ => IterOf::Array,
+        };
+        IterState { source, kind, of, cursor: 0 }
+    }
+
+    /// The next item, or `None` (for good: it is done).
+    pub fn next_item(&mut self) -> Option<Value> {
+        let kind = self.kind;
+        let item = match &self.source {
+            Value::Map(m) => {
+                let m = m.borrow();
+                let is_set = m.is_set;
+                m.entry_from(self.cursor).map(|(k, v, stamp)| {
+                    self.cursor = stamp + 1;
+                    let v = if is_set { k.clone() } else { v.clone() };
+                    match kind {
+                        IterKind::Keys => k.clone(),
+                        IterKind::Values => v,
+                        IterKind::Entries => Value::array(vec![k.clone(), v]),
+                    }
+                })
+            }
+            Value::Array(a) => {
+                let i = self.cursor as usize;
+                a.get(i).map(|v| {
+                    self.cursor += 1;
+                    match kind {
+                        IterKind::Keys => Value::Int(i as i64),
+                        IterKind::Values => v,
+                        IterKind::Entries => Value::array(vec![Value::Int(i as i64), v]),
+                    }
+                })
+            }
+            _ => None,
+        };
+        if item.is_none() {
+            self.source = Value::Undefined;
+        }
+        item
+    }
+
+    /// How many items are left, cheaply.
+    pub fn remaining(&self) -> usize {
+        match &self.source {
+            Value::Map(m) => {
+                let m = m.borrow();
+                m.len() - m.position_from(self.cursor)
+            }
+            Value::Array(a) => a.len().saturating_sub(self.cursor as usize),
+            _ => 0,
+        }
+    }
+
+    /// What `String(it)` says.
+    fn tag(&self) -> &'static str {
+        match self.of {
+            IterOf::Set => "[object Set Iterator]",
+            IterOf::Map => "[object Map Iterator]",
+            IterOf::Array => "[object Array Iterator]",
+        }
+    }
 }
 
 /// (subnet patch) A class's own links.
@@ -257,6 +363,23 @@ impl ObjectData {
             ObjectKind::Class(c) => Some(c),
             _ => None,
         }
+    }
+
+    /// (subnet patch) An iterator's state, if the object is one.
+    pub fn iterator_mut(&mut self) -> Option<&mut IterState> {
+        match self.extra.as_mut().map(|e| &mut e.kind) {
+            Some(ObjectKind::Iterator(it)) => Some(it),
+            _ => None,
+        }
+    }
+
+    pub fn is_iterator(&self) -> bool {
+        matches!(self.kind(), ObjectKind::Iterator(_))
+    }
+
+    /// (subnet patch) Whether `key` is an own property (data or accessor).
+    pub fn has_own(&self, key: &str) -> bool {
+        self.props.contains_key(key)
     }
 
     /// Set (or add) a data property. A data property replaces an accessor
@@ -320,10 +443,14 @@ impl ObjectData {
                 out.extend(a.get.iter().cloned());
                 out.extend(a.set.iter().cloned());
             }
-            if let ObjectKind::Class(c) = &e.kind {
-                out.push(c.constructor.clone());
-                out.push(c.prototype.clone());
-                out.extend(c.parent.iter().cloned());
+            match &e.kind {
+                ObjectKind::Class(c) => {
+                    out.push(c.constructor.clone());
+                    out.push(c.prototype.clone());
+                    out.extend(c.parent.iter().cloned());
+                }
+                ObjectKind::Iterator(it) => out.push(it.source.clone()),
+                _ => {}
             }
         }
         out
@@ -414,10 +541,16 @@ impl Contents for CellData {
 /// (subnet patch) What a `Set` or `Map` holds: its entries in insertion
 /// order, found by their key's SameValueZero identity (`MapKey`). A set's
 /// entries have `undefined` for their value.
+///
+/// (subnet patch) Each entry has a stamp, larger than any before it, kept
+/// while the key stays: iterators go by them (see `IterState`).
 #[derive(Debug, Clone, Default)]
 pub struct MapData {
     pub is_set: bool,
     entries: IndexMap<MapKey, (Value, Value)>,
+    /// The entries' stamps, in their order (so ascending).
+    stamps: Vec<u64>,
+    next_stamp: u64,
 }
 
 /// (subnet patch) A key as SameValueZero compares it: numbers by value
@@ -459,6 +592,7 @@ impl MapKey {
             Value::Function(f) => MapKey::Ref(f.addr()),
             Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
             Value::Generator(g) => MapKey::Other(g.id),
+            Value::Uninit => MapKey::Undefined,
             Value::Spread(_) => MapKey::Other(u64::MAX),
         }
     }
@@ -466,7 +600,18 @@ impl MapKey {
 
 impl MapData {
     pub fn new(is_set: bool) -> Self {
-        MapData { is_set, entries: IndexMap::new() }
+        MapData { is_set, ..MapData::default() }
+    }
+
+    /// The position of the first entry stamped `cursor` or later.
+    fn position_from(&self, cursor: u64) -> usize {
+        self.stamps.partition_point(|s| *s < cursor)
+    }
+
+    /// The first entry stamped `cursor` or later, with its stamp.
+    pub fn entry_from(&self, cursor: u64) -> Option<(&Value, &Value, u64)> {
+        let p = self.position_from(cursor);
+        self.entries.get_index(p).map(|(_, (k, v))| (k, v, self.stamps[p]))
     }
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -493,15 +638,20 @@ impl MapData {
             Some(slot) => Some((std::mem::replace(&mut slot.0, key), std::mem::replace(&mut slot.1, value))),
             None => {
                 self.entries.insert(k, (key, value));
+                self.stamps.push(self.next_stamp);
+                self.next_stamp += 1;
                 None
             }
         }
     }
     /// Remove `key`, keeping the others' order. Returns the entry removed.
     pub fn remove(&mut self, key: &Value) -> Option<(Value, Value)> {
-        self.entries.shift_remove(&MapKey::of(key))
+        let (i, _, e) = self.entries.shift_remove_full(&MapKey::of(key))?;
+        self.stamps.remove(i);
+        Some(e)
     }
     pub fn clear(&mut self) -> Vec<(Value, Value)> {
+        self.stamps.clear();
         self.entries.drain(..).map(|(_, e)| e).collect()
     }
     /// The entries, in order: (key, value), a set's value being `undefined`.
@@ -528,7 +678,7 @@ impl MapData {
 impl Serialize for MapData {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let entries: Vec<&(Value, Value)> = self.entries.values().collect();
-        (self.is_set, entries).serialize(s)
+        (self.is_set, entries, &self.stamps, self.next_stamp).serialize(s)
     }
 }
 
@@ -536,11 +686,18 @@ impl<'de> Deserialize<'de> for MapData {
     /// The keys are made again from the entries: a container key is known by
     /// its identity, which is new in a new process.
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let (is_set, entries): (bool, Vec<(Value, Value)>) = Deserialize::deserialize(d)?;
+        let (is_set, entries, stamps, next_stamp): (bool, Vec<(Value, Value)>, Vec<u64>, u64) = Deserialize::deserialize(d)?;
         let mut m = MapData::new(is_set);
         for (k, v) in entries {
             m.insert(k, v);
         }
+        // (subnet patch) The stamps as they were, so iterators go on where
+        // they were.
+        if stamps.len() != m.stamps.len() || stamps.windows(2).any(|w| w[0] >= w[1]) || stamps.last().is_some_and(|s| *s >= next_stamp) {
+            return Err(serde::de::Error::custom("a Set's or Map's stamps are inconsistent"));
+        }
+        m.stamps = stamps;
+        m.next_stamp = next_stamp;
         Ok(m)
     }
 }
@@ -1674,6 +1831,18 @@ impl Value {
             Value::Array(a) => Some(a.to_vec()),
             Value::String(s) => Some(s.chars().map(|c| Value::String(Arc::from(c.to_string().as_str()))).collect()),
             Value::Map(m) => Some(m.borrow().items()),
+            // (subnet patch) An iterator: what it has left (it is used up).
+            Value::Object(o) if o.borrow().is_iterator() => {
+                let mut items = Vec::new();
+                loop {
+                    let next = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                    match next {
+                        Some(v) => items.push(v),
+                        None => break,
+                    }
+                }
+                Some(items)
+            }
             _ => None,
         }
     }
@@ -1684,8 +1853,17 @@ impl Value {
             Value::Array(a) => Some(a.len()),
             Value::String(s) => Some(s.chars().count()),
             Value::Map(m) => Some(m.borrow().len()),
+            Value::Object(o) => match o.borrow().kind() {
+                ObjectKind::Iterator(it) => Some(it.remaining()),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// (subnet patch) A new iterator over `source`.
+    pub fn iterator(source: Value, kind: IterKind) -> Value {
+        Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(IterState::new(source, kind))))))
     }
 
     /// (subnet patch) A new object holding `map`.
@@ -1706,16 +1884,24 @@ impl Value {
             Value::Int(_) | Value::Float(_) => "number",
             Value::String(_) => "string",
             Value::Array(_) => "object",
-            Value::Object(_) | Value::Map(_) => "object",
+            // (subnet patch) A class is a function, and so are the built-in
+            // constructors.
+            Value::Object(o) => match o.borrow().kind() {
+                ObjectKind::Class(_) => "function",
+                ObjectKind::Builtin(n) if matches!(n.as_ref(), "Object" | "Array" | "Promise" | "Set" | "Map") => "function",
+                _ => "object",
+            },
+            Value::Map(_) => "object",
             Value::Function(_) | Value::BuiltinMethod { .. } => "function",
             Value::Generator(_) => "object",
             Value::Spread(_) => "object",
+            Value::Uninit => "undefined",
         }
     }
 
     pub fn is_truthy(&self) -> bool {
         match self {
-            Value::Undefined | Value::Null => false,
+            Value::Undefined | Value::Null | Value::Uninit => false,
             Value::Bool(b) => *b,
             Value::Int(n) => *n != 0,
             Value::Float(n) => *n != 0.0 && !n.is_nan(),
@@ -1796,7 +1982,11 @@ impl Value {
                 drop(items);
                 active.pop();
             }
-            Value::Object(_) => out.push_str("[object Object]"),
+            Value::Object(o) => match o.borrow().kind() {
+                ObjectKind::Iterator(it) => out.push_str(it.tag()),
+                _ => out.push_str("[object Object]"),
+            },
+            Value::Uninit => out.push_str("undefined"),
             Value::Map(m) => out.push_str(if m.borrow().is_set { "[object Set]" } else { "[object Map]" }),
             Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
             Value::Generator(_) => out.push_str("[object Generator]"),

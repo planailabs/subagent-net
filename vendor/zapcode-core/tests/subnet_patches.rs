@@ -569,7 +569,8 @@ fn for_of_destructures() {
     // Declarations and parameters take defaults and nest.
     assert_eq!(int("function f(a = 1, { b, c = 3 } = {}, [d] = [4]) { return a + (b || 0) + c + d; } f() * 100 + f(10, { b: 20 }, [30])"), 863);
     assert_eq!(text("const { a = 5, b } = { b: 2 }; const [x, [y]] = [1, [2]]; '' + a + b + x + y"), "5212");
-    assert_eq!(ints(&eval_ts("[[1, 2].keys(), [3].values()].flat()").unwrap()), [0, 1, 3]);
+    // (0016: iterators, which spread.)
+    assert_eq!(ints(&eval_ts("[...[1, 2].keys(), ...[3].values()]").unwrap()), [0, 1, 3]);
 }
 
 #[test]
@@ -990,9 +991,11 @@ fn instanceof_follows_the_prototype_chain() {
 
 #[test]
 fn proto_keys_make_no_prototype_cycle() {
-    // (0015: `__proto__` is an ordinary key, so this makes no chain at all.)
-    let v = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; a.__proto__ = b; class C {} [a.x, 'x' in a, a instanceof C, a['y'], a.__proto__ === b]").unwrap();
-    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined, Bool(true)])");
+    // (0016: `__proto__` is the prototype again, and a cycle a TypeError.)
+    let e = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; a.__proto__ = b;").unwrap_err().to_string();
+    assert!(e.contains("Cyclic __proto__ value"), "{e}");
+    let v = eval_ts("const a = {}; const b = { __proto__: a, x: 1 }; let e; try { a.__proto__ = b; } catch (x) { e = x; } class C {} [a.x, 'x' in a, a instanceof C, a['y'], a.__proto__ === null, b.__proto__ === a, typeof e]").unwrap();
+    assert_eq!(format!("{v:?}"), "Array([Undefined, Bool(false), Bool(false), Undefined, Bool(true), Bool(true), String(\"string\")])");
 }
 
 #[test]
@@ -1012,8 +1015,9 @@ fn instances_and_their_prototypes_survive_a_suspension() {
 
 #[test]
 fn proto_is_an_ordinary_key() {
-    // Parsed, quoted in a literal, computed, assigned: an own property, listed
-    // and written out, never a prototype.
+    // (0016: as in JavaScript.) Parsed, computed in a literal, or copied by
+    // spread: an own property, listed and written out. In a literal (quoted
+    // or not) and assigned (`Object.assign` assigns): the prototype.
     let v = text(
         r#"const p = JSON.parse('{"__proto__": {"m": 1, "admin": true}, "y": 2}');
            const k = '__proto__'; const lit = { "__proto__": { admin: true } }; const comp = { [k]: { admin: true } };
@@ -1024,12 +1028,12 @@ fn proto_is_an_ordinary_key() {
     );
     assert_eq!(
         v,
-        r#"[["__proto__","y"],null,null,false,true,"{\"__proto__\":{\"m\":1,\"admin\":true},\"y\":2}",null,["__proto__"],null,["__proto__"],null,["__proto__"],3,[["__proto__",3]],["__proto__","y"],["__proto__","y"]]"#
+        r#"[["__proto__","y"],null,null,false,true,"{\"__proto__\":{\"m\":1,\"admin\":true},\"y\":2}",true,[],null,["__proto__"],true,[],null,[],["__proto__","y"],["y"]]"#
     );
-    // Class instances keep their real prototype whatever keys they get.
+    // Assigning what isn't an object or null does nothing.
     assert_eq!(
-        text("class A { m() { return 'm'; } } const a = new A(); a.__proto__ = {}; a['__proto__'] = 1; JSON.stringify([a.m(), a instanceof A, Object.keys(a)])"),
-        r#"["m",true,["__proto__"]]"#
+        text("class A { m() { return 'm'; } } const a = new A(); a['__proto__'] = 1; a.__proto__ = 'x'; JSON.stringify([a.m(), a instanceof A, Object.keys(a)])"),
+        r#"["m",true,[]]"#
     );
     // Nor do the VM's other marks live among the keys: data shaped like them
     // is data.
@@ -1140,7 +1144,8 @@ fn static_methods_are_not_enumerable() {
         "class C { static s() { return 1; } static get g() { return 2; } m() {} } class D extends C {} C.count = 1; \
          JSON.stringify([Object.keys(C), JSON.stringify(C), Object.keys(D), C.s(), D.s(), D.g, C.name, Object.keys(C.prototype), Object.entries(C)])",
     );
-    assert_eq!(v, r#"[["count"],"{\"count\":1}",[],1,1,2,"C",[],[["count",1]]]"#);
+    // (0016: a class is a function, which `JSON.stringify` leaves out.)
+    assert_eq!(v, r#"[["count"],null,[],1,1,2,"C",[],[["count",1]]]"#);
 }
 
 #[test]
@@ -1159,9 +1164,9 @@ fn functions_accessors_and_prototypes_survive_a_suspension() {
 
 #[test]
 fn accessors_that_recurse_are_bounded() {
-    // A getter read as a property is a call (bounded by the stack depth);
-    // one run while listing properties, or a setter, nests natively (bounded
-    // by the native budget). None of them aborts.
+    // A getter or setter is a call of the loop (bounded by the stack
+    // depth), when a property is read or assigned and (0016) when
+    // properties are listed. None of them aborts.
     for code in [
         "class A { get x() { return this.x; } } new A().x",
         "class A { set x(v) { this.x = v; } } const a = new A(); a.x = 1;",
@@ -1178,4 +1183,237 @@ fn accessors_that_recurse_are_bounded() {
             .unwrap_err();
         assert!(matches!(e, zapcode_core::ZapcodeError::StackOverflow(_)), "{e}");
     }
+}
+
+// ── 0016: __proto__ and Object.create, suspending accessors, classes are functions, TDZ, iterators ──
+
+#[test]
+fn proto_reads_and_sets_the_prototype() {
+    let v = text(
+        "const base = { hi() { return 'hi ' + this.n; } }; const o = { __proto__: base, n: 1 }; const q = { \"__proto__\": base, n: 2 }; \
+         const r = { n: 3 }; r.__proto__ = base; const s = { n: 4 }; s['__proto__'] = base; \
+         const none = { __proto__: null }; const ignored = { __proto__: 5 }; \
+         JSON.stringify([o.hi(), q.hi(), r.hi(), s.hi(), o.__proto__ === base, Object.keys(o), JSON.stringify(o), \
+           none.__proto__, ignored.__proto__, '__proto__' in o, Object.keys({ ...o })])",
+    );
+    assert_eq!(v, r#"["hi 1","hi 2","hi 3","hi 4",true,["n"],"{\"n\":1}",null,null,true,["n"]]"#);
+    // Instances: `__proto__` is the class's prototype, and changing it
+    // changes what they inherit and what they are an instance of.
+    let v = text(
+        "class A { m() { return 'A'; } } class B { m() { return 'B'; } } const a = new A(); const was = a.__proto__ === A.prototype; \
+         a.__proto__ = B.prototype; JSON.stringify([was, a.m(), a instanceof A, a instanceof B, A.prototype.__proto__])",
+    );
+    assert_eq!(v, r#"[true,"B",false,true,null]"#);
+    // A cycle is a TypeError (and changes nothing).
+    let v = text("const a = {}; const b = { __proto__: a }; let e = ''; try { a.__proto__ = b; } catch (x) { e = x; } JSON.stringify([e, a.__proto__, b.__proto__ === a])");
+    assert_eq!(v, r#"["type error: Cyclic __proto__ value",null,true]"#);
+    assert!(eval_ts("const a = {}; a.__proto__ = a;").unwrap_err().to_string().contains("Cyclic"));
+}
+
+#[test]
+fn a_proto_that_is_data_stays_data() {
+    // JSON.parse, a computed key and a spread copy make an own data
+    // property `__proto__`; reading it gives it, and it is no prototype.
+    let v = text(
+        r#"const p = JSON.parse('{"__proto__": {"admin": true}, "id": 1}'); const k = '__proto__';
+           const c = { [k]: { admin: true } }; const sp = { ...p };
+           p.__proto__ = { other: 1 };
+           JSON.stringify([p.admin, p.__proto__, Object.keys(p), c.admin, c.__proto__.admin, Object.keys(c), sp.admin, Object.keys(sp), JSON.stringify(c)])"#,
+    );
+    assert_eq!(v, r#"[null,{"other":1},["__proto__","id"],null,true,["__proto__"],null,["__proto__","id"],"{\"__proto__\":{\"admin\":true}}"]"#);
+    // The host's values too.
+    let mut map = indexmap::IndexMap::new();
+    map.insert(std::sync::Arc::from("__proto__"), Value::object([(std::sync::Arc::from("admin"), Value::Bool(true))].into_iter().collect()));
+    let runner = ZapcodeRun::new(
+        "JSON.stringify([inp.admin, inp.__proto__.admin, Object.keys(inp)])".to_string(),
+        vec!["inp".into()],
+        vec![],
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let VmState::Complete(v) = runner.start(vec![("inp".into(), Value::object(map))]).unwrap() else { panic!("suspended") };
+    assert_eq!(v, Value::String(r#"[null,true,["__proto__"]]"#.into()));
+}
+
+#[test]
+fn object_create_and_the_prototype_functions() {
+    let v = text(
+        "const base = { greet() { return 'hi ' + this.name; } }; const o = Object.create(base); o.name = 'x'; \
+         const bare = Object.create(null); bare.k = 1; \
+         const d = Object.create(base, { name: { value: 'd' }, shown: { value: 1, enumerable: true }, up: { get() { return this.name.toUpperCase(); } } }); \
+         class A { m() { return 'm' + this.v; } } const a = Object.create(A.prototype); a.v = 2; \
+         const t = { v: 3 }; const same = Object.setPrototypeOf(t, A.prototype) === t; \
+         JSON.stringify([o.greet(), Object.getPrototypeOf(o) === base, Object.getPrototypeOf(bare), Object.keys(bare), \
+           d.greet(), d.up, Object.keys(d), JSON.stringify(d), a.m(), a instanceof A, t.m(), t instanceof A, same, \
+           Object.getPrototypeOf(new A()) === A.prototype, Object.getPrototypeOf(Object.setPrototypeOf(t, null)), t instanceof A])",
+    );
+    assert_eq!(v, r#"["hi x",true,null,["k"],"hi d","D",["shown"],"{\"shown\":1}","m2",true,"m3",true,true,true,null,false]"#);
+    for (code, msg) in [
+        ("Object.create(5)", "Object prototype may only be an Object or null"),
+        ("Object.setPrototypeOf({}, 'x')", "Object prototype may only be an Object or null"),
+        ("const a = {}; const b = Object.create(a); Object.setPrototypeOf(a, b)", "Cyclic __proto__ value"),
+    ] {
+        let e = eval_ts(code).unwrap_err().to_string();
+        assert!(e.contains(msg), "{code}: {e}");
+    }
+    // Statics follow the class's own prototype.
+    assert_eq!(text("class A { static s() { return 'sA'; } } class B extends A {} Object.getPrototypeOf(B) === A ? B.s() : 'no'"), "sA");
+}
+
+#[test]
+fn a_setter_may_call_a_tool() {
+    let code = "const log = []; class A { set x(v) { this._x = ext(v); log.push('set'); } get x() { return this._x; } } \
+        const a = new A(); a.x = 1; const o = { set y(v) { this._y = ext(v) + 1; } }; o.y = 2; \
+        const k = 'y'; o[k] = 3; \
+        JSON.stringify([a.x, o._y, log])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 3);
+    assert_eq!(v, Value::String(r#"[10,31,["set"]]"#.into()));
+    // The assignment's value is what was assigned; compound assignment and
+    // `Object.assign` (into a target with a setter) go through it too.
+    let code = "const o = { _v: 1, get v() { return this._v; }, set v(n) { this._v = ext(n); } }; \
+        const r = (o.v = 2); o.v += 1; Object.assign(o, { v: 4 }); JSON.stringify([r, o._v])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 3);
+    assert_eq!(v, Value::String("[2,40]".into()));
+}
+
+#[test]
+fn getters_may_call_tools_while_properties_are_listed() {
+    let code = "let reads = 0; const o = { a: 1, get b() { reads++; return ext(2); }, get c() { return { d: ext(3) }; } }; \
+        const json = JSON.stringify([o, { inner: o }]); \
+        const spread = { ...o, e: 5 }; const vals = Object.values(o); const ents = Object.entries(o).length; \
+        const copy = Object.assign({}, o); const { a, ...rest } = o; \
+        JSON.stringify([json, spread.b, spread.c.d, vals[1], ents, copy.b, a, rest.b, rest.c.d, reads])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 14);
+    assert_eq!(
+        v,
+        Value::String(r#"["[{\"a\":1,\"b\":20,\"c\":{\"d\":30}},{\"inner\":{\"a\":1,\"b\":20,\"c\":{\"d\":30}}}]",20,30,20,3,20,1,20,30,7]"#.into())
+    );
+    // A cycle is still one after a resume from bytes (the listing knows
+    // what it is writing by identity, not by address).
+    let (v, calls) = run_ext("const o = { n: 1, get self() { ext(1); return o; } }; let r; try { JSON.stringify(o); } catch (e) { r = e; } r");
+    assert_eq!((v, calls), (Value::String("type error: Converting circular structure to JSON".into()), 1));
+    // A getter that throws is caught where the listing was.
+    assert_eq!(text("const o = { get a() { throw 'no'; } }; let r; try { JSON.stringify(o); } catch (e) { r = e; } r"), "no");
+    // In a callback the listing still works (it can't suspend there).
+    assert_eq!(text("const o = { get a() { return 1; } }; [o, o].map((x) => JSON.stringify(x)).join()"), r#"{"a":1},{"a":1}"#);
+}
+
+#[test]
+fn classes_are_functions() {
+    let v = text(
+        "class A { static s() { return 1; } } class B extends A {} const C = class {}; \
+         JSON.stringify([typeof A, typeof B, typeof C, JSON.stringify(A) === undefined, [A], { a: A, n: 1 }, A.name, B.name, \
+           typeof Object, typeof Map, typeof Math])",
+    );
+    assert_eq!(v, r#"["function","function","function",true,[null],{"n":1},"A","B","function","function","object"]"#);
+    // JSON.stringify of what it leaves out is undefined, as in JavaScript.
+    assert_eq!(text("JSON.stringify([JSON.stringify(undefined) === undefined, JSON.stringify(() => 1) === undefined])"), "[true,true]");
+    let e = eval_ts("class A {} A()").unwrap_err().to_string();
+    assert!(e.contains("Class constructor A cannot be invoked without 'new'"), "{e}");
+}
+
+#[test]
+fn super_assignment_assigns_on_this() {
+    let v = text(
+        "class A { set s(v) { this.viaSetter = v + this.k; } } \
+         class B extends A { constructor() { super(); this.k = 1; super.x = 5; super['y'] = 6; super.s = 10; super.x += 1; } } \
+         const b = new B(); JSON.stringify([b.x, b.y, b.viaSetter, Object.keys(b), Object.keys(A.prototype)])",
+    );
+    // (`super.x += 1` reads `super.x`, from A's prototype: undefined.)
+    assert_eq!(v, r#"[null,6,11,["k","x","y","viaSetter"],[]]"#);
+    // In a static method, on the class.
+    assert_eq!(text("class A {} class B extends A { static init() { super.tag = 't'; return this.tag; } } B.init() + (A.tag === undefined ? '' : '!')"), "t");
+    // A setter up the chain may call a tool.
+    let (v, calls) = run_ext("class A { set s(v) { this.got = ext(v); } } class B extends A { put(v) { super.s = v; return this.got; } } new B().put(4)");
+    assert_eq!((v, calls), (Value::Int(40), 1));
+}
+
+#[test]
+fn bindings_are_dead_before_their_declaration() {
+    let err = |code: &str| -> String {
+        eval_ts(&format!("let r; try {{ {code} }} catch (e) {{ r = e.name + ': ' + e.message; }} r"))
+            .map(|v| v.to_js_string())
+            .unwrap_or_else(|e| e.to_string())
+    };
+    assert_eq!(err("x; let x = 1;"), "ReferenceError: Cannot access 'x' before initialization");
+    assert_eq!(err("x = 2; let x = 1;"), "ReferenceError: Cannot access 'x' before initialization");
+    assert_eq!(err("{ c + 1; const c = 1; }"), "ReferenceError: Cannot access 'c' before initialization");
+    assert_eq!(err("new K(); class K {}"), "ReferenceError: Cannot access 'K' before initialization");
+    // A closure called too early, reading or assigning.
+    assert_eq!(err("const f = () => y; f(); const y = 1;"), "ReferenceError: Cannot access 'y' before initialization");
+    assert_eq!(err("function g() { z = 1; } g(); let z;"), "ReferenceError: Cannot access 'z' before initialization");
+    assert_eq!(err("function h() { const g = () => w; g(); let w = 1; } h();"), "ReferenceError: Cannot access 'w' before initialization");
+    // In a switch, a case's `let` is dead in the others before it runs.
+    assert_eq!(err("switch (2) { case 1: let s = 1; break; case 2: s = 2; }"), "ReferenceError: Cannot access 's' before initialization");
+    // Uncaught, it reads as JavaScript would print it.
+    assert_eq!(eval_ts("q; const q = 1;").unwrap_err().to_string(), "runtime error: ReferenceError: Cannot access 'q' before initialization");
+    // Hoisted functions are fine, and so is a closure called after the
+    // declaration, `let x;` (undefined), and each pass of a loop's block.
+    assert_eq!(
+        text("const r = [f()]; function f() { return 'f'; } const g = () => late; const late = 'late'; r.push(g()); \
+              let u; r.push(typeof u); for (let i = 0; i < 2; i++) { let v; r.push(v === undefined); v = i; } \
+              { function inner() { return 'in'; } r.push(inner()); } JSON.stringify(r)"),
+        r#"["f","late","undefined",true,true,"in"]"#
+    );
+}
+
+#[test]
+fn a_dead_binding_survives_a_suspension() {
+    let code = "const r = []; const read = () => { try { return x; } catch (e) { return e.message; } }; \
+        r.push(read()); r.push(ext(1)); r.push(read()); let x = 'alive'; r.push(ext(2)); r.push(read()); JSON.stringify(r)";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 2);
+    assert_eq!(
+        v,
+        Value::String(r#"["Cannot access 'x' before initialization",10,"Cannot access 'x' before initialization",20,"alive"]"#.into())
+    );
+}
+
+#[test]
+fn set_and_map_iterators() {
+    let v = text(
+        "const s = new Set(['a', 'b']); const it = s.values(); const r = [it.next(), it.next(), it.next(), it.next()]; \
+         const m = new Map([['k', 1], ['l', 2]]); const ks = m.keys(); const es = m.entries(); \
+         JSON.stringify([r, [...ks], [...ks], [...es], Array.from(m.values()), [...s.entries()], [...s.keys()], \
+           Array.from(new Set([1, 2]).values(), (x) => x * 2), new Set(m.keys()).size, Object.fromEntries(m.entries()), \
+           typeof it.next, String(it), String(m.keys()), JSON.stringify(m.keys())])",
+    );
+    assert_eq!(
+        v,
+        r#"[[{"value":"a","done":false},{"value":"b","done":false},{"done":true},{"done":true}],["k","l"],[],[["k",1],["l",2]],[1,2],[["a","a"],["b","b"]],["a","b"],[2,4],2,{"k":1,"l":2},"function","[object Set Iterator]","[object Map Iterator]","{}"]"#
+    );
+    // Live, as in JavaScript: entries added during the iteration are
+    // visited, deleted ones are not, and deleting the current one (or one
+    // before it) skips nothing.
+    let v = text(
+        "const s = new Set([1, 2, 3]); const seen = []; for (const x of s) { seen.push(x); if (x === 1) { s.add(4); s.delete(2); } if (x === 3) { s.delete(1); s.delete(3); } } \
+         const m = new Map([['a', 1]]); const ks = []; for (const [k, v] of m) { ks.push(k + v); if (m.size < 3) m.set(k + 'x', v + 1); } \
+         const t = new Set([1]); const ti = t.values(); ti.next(); ti.next(); t.add(2); const after = ti.next().done; \
+         const c = new Set([1, 2]); const ci = c.values(); ci.next(); c.clear(); c.add(9); \
+         JSON.stringify([seen, ks, after, ci.next().value, [...s]])",
+    );
+    assert_eq!(v, r#"[[1,3,4],["a1","ax2","axx3"],true,9,[4]]"#);
+}
+
+#[test]
+fn array_iterators() {
+    let v = text(
+        "const a = [5, 6]; const e = a.entries(); const first = e.next().value; a.push(7); \
+         JSON.stringify([first, [...e], [...a.keys()], Array.from(a.values()), typeof a.values().next])",
+    );
+    assert_eq!(v, r#"[[0,5],[[1,6],[2,7]],[0,1,2],[5,6,7],"function"]"#);
+}
+
+#[test]
+fn iterators_survive_a_suspension() {
+    let code = "const s = new Set([1, 2]); const out = []; const it = s.values(); \
+        for (const x of it) { out.push(ext(x)); if (x === 1) s.add(3); } \
+        const m = new Map([['a', 1], ['b', 2]]); const ks = m.keys(); out.push(ks.next().value); ext(0); m.delete('a'); m.set('c', 3); \
+        out.push(...ks); JSON.stringify(out)";
+    let (v, calls) = run_ext(code);
+    assert_eq!(calls, 4);
+    assert_eq!(v, Value::String(r#"[10,20,30,"a","b","c"]"#.into()));
 }

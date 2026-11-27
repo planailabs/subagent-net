@@ -81,7 +81,7 @@ pub fn call_global_method(
     match global_name {
         "console" => call_console_method(method, args, stdout),
         "Math" => call_math_method(method, args),
-        "JSON" => call_json_method(method, args, tracker, limits),
+        "JSON" => call_json_method(method, args),
         "Object" => call_object_method(method, args),
         "Array" => call_array_static_method(method, args, tracker, limits),
         "Promise" => call_promise_method(method, args),
@@ -238,20 +238,9 @@ fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
 
 // ── JSON ─────────────────────────────────────────────────────────────
 
-fn call_json_method(
-    method: &str,
-    args: &[Value],
-    tracker: &ResourceTracker,
-    limits: &ResourceLimits,
-) -> Result<Option<Value>> {
+fn call_json_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
     match method {
-        "stringify" => {
-            let val = args.first().unwrap_or(&Value::Undefined);
-            let cap = MAX_STRING_BYTES.min(limits.memory_limit_bytes);
-            let json = stringify(val, cap, &mut |o| Ok(o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect()))?;
-            tracker.check_alloc_request(json.len(), limits)?;
-            Ok(Some(Value::String(Arc::from(json.as_str()))))
-        }
+        // (subnet patch) `stringify` is the VM's (`tasks`): it runs getters.
         "parse" => {
             let s = match args.first() {
                 Some(Value::String(s)) => s.to_string(),
@@ -268,12 +257,8 @@ fn call_json_method(
     }
 }
 
-/// (subnet patch) An object's own enumerable properties, in order, as
-/// `JSON.stringify` writes them (the VM's version runs getters).
-pub(crate) type Entries<'a> = dyn FnMut(&ObjectRef) -> Result<Vec<(Arc<str>, Value)>> + 'a;
-
 /// A JSON string literal, escaped as JSON requires (control characters too).
-fn json_quote(s: &str) -> String {
+pub(crate) fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -291,95 +276,6 @@ fn json_quote(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-/// What `JSON.stringify` gives for a value, as JavaScript has it: `None`
-/// for what it leaves out (undefined, functions), which an object drops and
-/// an array writes as `null`. (subnet patch: escapes strings and keys, and
-/// never writes `undefined` inside a document.)
-///
-/// (subnet patch) Writes into `out` and returns `false` for what it leaves
-/// out. A circular structure is a TypeError, as in JavaScript; nesting past
-/// `MAX_VALUE_DEPTH` is refused; and output is capped as it is written (a
-/// shared DAG expands exponentially).
-fn json_of(val: &Value, out: &mut String, active: &mut Vec<usize>, cap: usize, entries: &mut Entries<'_>) -> Result<bool> {
-    if out.len() > cap {
-        return Err(ZapcodeError::AllocationLimitExceeded);
-    }
-    match val {
-        Value::Undefined | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_) | Value::Spread(_) => return Ok(false),
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(n) => out.push_str(&n.to_string()),
-        Value::Float(n) => {
-            if n.is_nan() || n.is_infinite() {
-                out.push_str("null")
-            } else {
-                out.push_str(&n.to_string())
-            }
-        }
-        Value::String(s) => out.push_str(&json_quote(s)),
-        // (subnet patch) A Set or Map has no own enumerable properties.
-        Value::Map(_) => out.push_str("{}"),
-        Value::Array(arr) => {
-            enter_json(arr.addr(), active)?;
-            out.push('[');
-            for (i, v) in arr.to_vec().iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                if !json_of(v, out, active, cap, entries)? {
-                    out.push_str("null");
-                }
-            }
-            out.push(']');
-            active.pop();
-        }
-        Value::Object(map) => {
-            enter_json(map.addr(), active)?;
-            out.push('{');
-            let mut first = true;
-            for (k, v) in entries(map)? {
-                let mark = out.len();
-                if !first {
-                    out.push(',');
-                }
-                out.push_str(&json_quote(&k));
-                out.push(':');
-                if json_of(&v, out, active, cap, entries)? {
-                    first = false;
-                } else {
-                    out.truncate(mark);
-                }
-            }
-            out.push('}');
-            active.pop();
-        }
-    }
-    Ok(true)
-}
-
-fn enter_json(addr: usize, active: &mut Vec<usize>) -> Result<()> {
-    if active.contains(&addr) {
-        return Err(ZapcodeError::TypeError("Converting circular structure to JSON".to_string()));
-    }
-    if active.len() >= MAX_VALUE_DEPTH {
-        return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
-    }
-    active.push(addr);
-    Ok(())
-}
-
-/// `JSON.stringify(val)`, at most `cap` bytes, objects listed by `entries`.
-pub(crate) fn stringify(val: &Value, cap: usize, entries: &mut Entries<'_>) -> Result<String> {
-    let mut out = String::new();
-    if !json_of(val, &mut out, &mut Vec::new(), cap, entries)? {
-        return Ok("undefined".to_string());
-    }
-    if out.len() > cap {
-        return Err(ZapcodeError::AllocationLimitExceeded);
-    }
-    Ok(out)
 }
 
 /// Maximum nesting depth for JSON parsing. Kept equal to the runtime value
@@ -1165,11 +1061,104 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Ok(Some(Value::object(map)))
         }
+        // (subnet patch) Prototypes.
+        "create" => {
+            let proto = args.first().cloned().unwrap_or(Value::Undefined);
+            if !matches!(proto, Value::Object(_) | Value::Null) {
+                return Err(ZapcodeError::TypeError(format!(
+                    "Object prototype may only be an Object or null: {}",
+                    proto.to_js_string()
+                )));
+            }
+            let obj = ObjectRef::from(IndexMap::new());
+            set_proto(&obj, &proto)?;
+            if let Some(Value::Object(props)) = args.get(1) {
+                define_properties(&obj, props);
+            }
+            Ok(Some(Value::Object(obj)))
+        }
+        "getPrototypeOf" => Ok(Some(match args.first() {
+            Some(Value::Object(o)) => o.proto().unwrap_or(Value::Null),
+            _ => Value::Null,
+        })),
+        "setPrototypeOf" => {
+            let target = args.first().cloned().unwrap_or(Value::Undefined);
+            let proto = args.get(1).cloned().unwrap_or(Value::Undefined);
+            if !matches!(proto, Value::Object(_) | Value::Null) {
+                return Err(ZapcodeError::TypeError(format!(
+                    "Object prototype may only be an Object or null: {}",
+                    proto.to_js_string()
+                )));
+            }
+            if let Value::Object(o) = &target {
+                set_proto(o, &proto)?;
+            }
+            Ok(Some(target))
+        }
         "freeze" | "seal" => {
             // No-op in sandbox — return object as-is
             Ok(args.first().cloned())
         }
         _ => Ok(None),
+    }
+}
+
+/// (subnet patch) Make `proto` (an object, or `null` for none) `obj`'s
+/// prototype; anything else is ignored, as `o.__proto__ = 5` is. A cycle is
+/// a TypeError, as in JavaScript, and so (here) is a chain longer than
+/// `MAX_VALUE_DEPTH`, the length lookups follow.
+pub(crate) fn set_proto(obj: &ObjectRef, proto: &Value) -> Result<()> {
+    let new = match proto {
+        Value::Object(p) => Some(p.clone()),
+        Value::Null => None,
+        _ => return Ok(()),
+    };
+    if let Some(p) = &new {
+        let mut cur = Some(p.clone());
+        let mut steps = 0;
+        while let Some(c) = cur {
+            if c.ptr_eq(obj) {
+                return Err(ZapcodeError::TypeError("Cyclic __proto__ value".to_string()));
+            }
+            steps += 1;
+            if steps > MAX_VALUE_DEPTH {
+                return Err(ZapcodeError::TypeError(format!("prototype chain longer than {MAX_VALUE_DEPTH}")));
+            }
+            cur = match c.proto() {
+                Some(Value::Object(n)) => Some(n),
+                _ => None,
+            };
+        }
+    }
+    obj.borrow_mut().proto = new.map(Value::Object);
+    Ok(())
+}
+
+/// (subnet patch) `Object.create`'s second argument: each own enumerable
+/// property a descriptor (`value`, or `get`/`set`; `enumerable` defaults to
+/// false; `writable` and `configurable` are not kept).
+fn define_properties(obj: &ObjectRef, props: &ObjectRef) {
+    let descriptors: Vec<(Arc<str>, Value)> = props.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (k, d) in descriptors {
+        let Value::Object(d) = d else { continue };
+        let (get, set, value, enumerable) = (d.get("get"), d.get("set"), d.get("value"), d.get("enumerable"));
+        let mut o = obj.borrow_mut();
+        match (get, set) {
+            (None, None) => {
+                o.insert(k.clone(), value.unwrap_or(Value::Undefined));
+            }
+            (get, set) => {
+                if let Some(g) = get {
+                    o.define_accessor(k.clone(), g, false);
+                }
+                if let Some(s) = set {
+                    o.define_accessor(k.clone(), s, true);
+                }
+            }
+        }
+        if !enumerable.is_some_and(|e| e.is_truthy()) {
+            o.hide(k);
+        }
     }
 }
 
@@ -1190,6 +1179,8 @@ fn call_array_static_method(
                 Value::Array(arr) => Ok(Some(Value::array(arr.to_vec()))),
                 // (subnet patch) A Set's values, a Map's [key, value] pairs.
                 Value::Map(m) => Ok(Some(Value::array(m.borrow().items()))),
+                // (subnet patch) What an iterator has left.
+                Value::Object(o) if o.borrow().is_iterator() => Ok(Some(Value::array(val.iterable_items().unwrap_or_default()))),
                 // (subnet patch) An array-like: `Array.from({ length: n }, f)`.
                 Value::Object(o) if matches!(o.get("length"), Some(Value::Int(_) | Value::Float(_))) => {
                     let n = o.get("length").map(|v| v.to_number()).unwrap_or(0.0);

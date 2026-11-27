@@ -137,10 +137,11 @@ const LANGUAGE: &str = "\
 Scripts are TypeScript, run by a small interpreter (types are stripped, not checked).
 
 There: `let`/`const` (block-scoped, as are functions declared in a block), functions (also nested), \
-arrow functions, closures, classes with `extends`, `super(…)`, `super.method()` and `instanceof`, getters and \
-setters (in classes and object literals), `async`/`await`, generators, \
+arrow functions, closures, classes with `extends`, `super(…)`, `super.method()`, `super.x = v` and `instanceof`, getters and \
+setters (in classes and object literals; they may call tools), `async`/`await`, generators, \
 destructuring (nested, with defaults and `...rest`), spread (in arrays, objects and calls), optional \
-chaining, `??`, `Set`, `Map`, `Object.fromEntries`, \
+chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` are iterators), `Object.fromEntries`, \
+`Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
 template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
 String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
 `isNaN`, `isFinite`, `Error` (and `TypeError`), `console.log`.
@@ -161,10 +162,9 @@ other: use `tools.parallel` for calls at once. Tool calls in a callback need an 
 (`xs.map(async (x) => await tools.a.b(x))` with `Promise.all`, or `forEach(async …)`); in a plain callback \
 they're an error, as their promises would be in JavaScript.\n\
 \
-Known limits: `typeof` a class is `\"object\"`; there's no `Object.create`/`Object.setPrototypeOf` \
-(`__proto__` is an ordinary property); a setter can't make tool calls; `super.x = v` isn't there; reading a \
-block's `let` before its declaration gives `undefined` (no error); a Set's or Map's `keys()`/`values()`/`entries()` \
-are arrays.";
+Known limits: a plain object's (and an array's) prototype is `null`: there's no `Object.prototype` \
+(no `hasOwnProperty`: use `in` or `Object.keys`); `Object.create`'s descriptors keep `value`, `get`, `set` and \
+`enumerable`, not `writable`.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -332,7 +332,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          function __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\n\
          function __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\n\
          const __logs = [];\n\
-         function __line(xs) { return xs.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \"); }\n\
+         function __line(xs) { return xs.map((x) => { if (typeof x === \"string\") { return x; } const j = JSON.stringify(x); return j === undefined ? String(x) : j; }).join(\" \"); }\n\
          const console = { log: (...xs) => { __logs.push(__line(xs)); }, info: (...xs) => { __logs.push(__line(xs)); }, warn: (...xs) => { __logs.push(__line(xs)); }, error: (...xs) => { __logs.push(__line(xs)); } };\n",
     );
     js += "const tools = {\n";

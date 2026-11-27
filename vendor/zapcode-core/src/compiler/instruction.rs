@@ -25,6 +25,13 @@ pub enum Instruction {
     /// closures made before keep the old one. Each loop iteration's
     /// `let`/`const` are new bindings in JavaScript.
     FreshLocal(usize),
+    /// (subnet patch) A declaration's store into its local: unlike
+    /// `StoreLocal` (an assignment), it may find the binding uninitialized.
+    InitLocal(usize),
+    /// (subnet patch) A new binding for a `let`/`const`/class local, not yet
+    /// initialized (its temporal dead zone): closures made before keep the
+    /// old one.
+    Uninit(usize),
 
     // Arithmetic
     Add,
@@ -164,6 +171,11 @@ pub enum Instruction {
     /// the property of the running method's home object's prototype, read
     /// with the current `this` (which a method found there is called on).
     GetSuper(Option<String>),
+    /// (subnet patch) `super.name = v` (`None`: `super[key] = v`, the key
+    /// popped, then the value): a setter found from the home object's
+    /// prototype runs with the current `this`; otherwise `this` gets the
+    /// property.
+    SetSuper(Option<String>),
     /// (subnet patch) Forget the last receiver: a call that is not a method
     /// call has no `this`.
     ClearReceiver,
@@ -183,6 +195,9 @@ pub enum PropTag {
     Set,
     /// A `Value::Spread` of a source.
     Spread,
+    /// (subnet patch) `__proto__: v` (not computed, not shorthand): the
+    /// object's prototype, if `v` is an object or `null`.
+    Proto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

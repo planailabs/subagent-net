@@ -34,6 +34,10 @@ pub struct CompiledFunction {
     /// made, kept in a cell after its captures, not its caller's receiver.
     #[serde(default)]
     pub is_arrow: bool,
+    /// (subnet patch) The names of the variables it captures, by index (for
+    /// the temporal dead zone's errors).
+    #[serde(default)]
+    pub capture_names: Vec<String>,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -176,8 +180,31 @@ impl Compiler {
             slots.push(idx);
         }
         self.scopes.push(scope);
-        self.emit_fresh(&slots);
+        // (subnet patch) Uninitialized until their declarations run.
+        for &slot in &slots {
+            self.emit(Instruction::Uninit(slot));
+        }
         slots
+    }
+
+    /// (subnet patch) A declaration's store of the value on top into `name`.
+    fn emit_init(&mut self, name: &str) {
+        let idx = self.declare_local(name);
+        self.emit(Instruction::InitLocal(idx));
+    }
+
+    /// (subnet patch) A body's own `let`/`const`/class bindings start
+    /// uninitialized (before its functions are made, which capture them).
+    fn uninit_lexicals(&mut self, body: &[Statement]) {
+        let mut names = Vec::new();
+        for s in body {
+            lexical_names(s, &mut names);
+        }
+        for n in names {
+            if let Some(slot) = self.resolve_local(&n) {
+                self.emit(Instruction::Uninit(slot));
+            }
+        }
     }
 
     fn close_scope(&mut self) {
@@ -311,10 +338,7 @@ impl Compiler {
     fn compile_function_decl(&mut self, func_index: usize) -> Result<()> {
         self.compile_closure(func_index)?;
         match self.defs.get(func_index).and_then(|f| f.name.clone()) {
-            Some(name) => {
-                let idx = self.declare_local(&name);
-                self.emit(Instruction::StoreLocal(idx));
-            }
+            Some(name) => self.emit_init(&name),
             None => {
                 self.emit(Instruction::Pop);
             }
@@ -339,10 +363,7 @@ impl Compiler {
     /// pattern: `for (const [k, v] of …)`, `for (const { a, b } of …)`.
     fn compile_pattern_store(&mut self, pat: &ParamPattern) -> Result<()> {
         match pat {
-            ParamPattern::Ident(name) | ParamPattern::Rest(name) => {
-                let idx = self.declare_local(name);
-                self.emit(Instruction::StoreLocal(idx));
-            }
+            ParamPattern::Ident(name) | ParamPattern::Rest(name) => self.emit_init(name),
             ParamPattern::DefaultValue { pattern, default } => {
                 self.emit_default(default)?;
                 self.compile_pattern_store(pattern)?;
@@ -355,8 +376,7 @@ impl Compiler {
                     match elem {
                         Some(ParamPattern::Rest(name)) => {
                             self.emit_rest_of(i);
-                            let idx = self.declare_local(name);
-                            self.emit(Instruction::StoreLocal(idx));
+                            self.emit_init(name);
                         }
                         Some(p) => {
                             self.emit(Instruction::Dup);
@@ -391,8 +411,7 @@ impl Compiler {
             if field.rest {
                 // (subnet patch) The properties the others did not take.
                 self.emit(Instruction::ObjectRest(taken.clone()));
-                let idx = self.declare_local(&field.key);
-                self.emit(Instruction::StoreLocal(idx));
+                self.emit_init(&field.key);
                 continue;
             }
             taken.push(field.key.clone());
@@ -405,9 +424,8 @@ impl Compiler {
                 self.compile_pattern_store(pattern)?;
                 continue;
             }
-            let name = field.alias.as_ref().unwrap_or(&field.key);
-            let idx = self.declare_local(name);
-            self.emit(Instruction::StoreLocal(idx));
+            let name = field.alias.as_ref().unwrap_or(&field.key).clone();
+            self.emit_init(&name);
         }
         self.emit(Instruction::Pop);
         Ok(())
@@ -416,18 +434,14 @@ impl Compiler {
     /// (subnet patch) As `compile_pattern_store`, for a declaration's pattern.
     fn compile_target_store(&mut self, target: &AssignTarget) -> Result<()> {
         match target {
-            AssignTarget::Ident(name) | AssignTarget::Rest(name) => {
-                let idx = self.declare_local(name);
-                self.emit(Instruction::StoreLocal(idx));
-            }
+            AssignTarget::Ident(name) | AssignTarget::Rest(name) => self.emit_init(name),
             AssignTarget::ObjectDestructure(fields) => self.compile_fields_store(fields)?,
             AssignTarget::Pattern(p) => self.compile_pattern_store(p)?,
             AssignTarget::ArrayDestructure(elems) => {
                 for (i, elem) in elems.iter().enumerate() {
                     if let Some(AssignTarget::Rest(name)) = elem {
                         self.emit_rest_of(i);
-                        let idx = self.declare_local(name);
-                        self.emit(Instruction::StoreLocal(idx));
+                        self.emit_init(name);
                     } else if let Some(t) = elem {
                         self.emit(Instruction::Dup);
                         self.emit(Instruction::Push(Constant::Int(i as i64)));
@@ -457,8 +471,10 @@ impl Compiler {
             is_generator: false,
             captures: vec![],
             is_arrow: false,
+            capture_names: vec![],
         }));
         self.predeclare(&program.body);
+        self.uninit_lexicals(&program.body);
         self.hoist_functions(&program.body)?;
 
         // Second pass: compile body
@@ -498,6 +514,12 @@ impl Compiler {
         let parent = self.parent.take().expect("the parent compiler");
         let func_compiler = std::mem::replace(self, *parent);
         body?;
+        let mut capture_names = vec![String::new(); func_compiler.captures.len()];
+        for (name, &i) in &func_compiler.capture_names {
+            if let Some(slot) = capture_names.get_mut(i) {
+                *slot = name.clone();
+            }
+        }
 
         Ok(CompiledFunction {
             name: func.name.clone(),
@@ -509,6 +531,7 @@ impl Compiler {
             is_generator: func.is_generator,
             captures: func_compiler.captures,
             is_arrow: func.is_arrow,
+            capture_names,
         })
     }
 
@@ -543,6 +566,7 @@ impl Compiler {
         }
 
         func_compiler.predeclare(&func.body);
+        func_compiler.uninit_lexicals(&func.body);
         func_compiler.hoist_functions(&func.body)?;
         for stmt in &func.body {
             if matches!(stmt, Statement::FunctionDecl { .. }) {
@@ -810,8 +834,7 @@ impl Compiler {
                 // (subnet patch) The parameter is the catch block's.
                 self.open_scope(catch_param.iter().cloned().collect());
                 if let Some(param) = catch_param {
-                    let idx = self.declare_local(param);
-                    self.emit(Instruction::StoreLocal(idx));
+                    self.emit_init(param);
                 } else {
                     self.emit(Instruction::Pop); // discard error
                 }
@@ -874,8 +897,7 @@ impl Compiler {
                     static_methods,
                 )?;
                 // (subnet patch) A local, captured where it is used.
-                let idx = self.declare_local(name);
-                self.emit(Instruction::StoreLocal(idx));
+                self.emit_init(name);
             }
             Statement::Switch {
                 discriminant,
@@ -1046,6 +1068,12 @@ impl Compiler {
                             self.emit(Instruction::Spread);
                             tags.push(PropTag::Spread);
                         }
+                        // (subnet patch) `__proto__: v` sets the prototype.
+                        PropKind::Init if prop.key_expr.is_none() && prop.key == "__proto__" => {
+                            self.emit(Instruction::Push(Constant::String(prop.key.clone())));
+                            self.compile_expr(&prop.value)?;
+                            tags.push(PropTag::Proto);
+                        }
                         kind => {
                             // (subnet patch) A computed key is evaluated.
                             match &prop.key_expr {
@@ -1064,7 +1092,7 @@ impl Compiler {
                     }
                 }
                 // (subnet patch) With getters or setters, say which entries are.
-                if tags.iter().any(|t| matches!(t, PropTag::Get | PropTag::Set)) {
+                if tags.iter().any(|t| matches!(t, PropTag::Get | PropTag::Set | PropTag::Proto)) {
                     self.emit(Instruction::CreateObjectWith(tags));
                 } else {
                     self.emit(Instruction::CreateObject(tags.len()));
@@ -1539,6 +1567,14 @@ impl Compiler {
             }
             Expr::Ident(name) => {
                 self.emit_store(name);
+            }
+            // (subnet patch) `super.x = v`: on `this` (or a setter up the chain).
+            Expr::Member { object, property, .. } if is_super(object) => {
+                self.emit(Instruction::SetSuper(Some(property.clone())));
+            }
+            Expr::ComputedMember { object, property, .. } if is_super(object) => {
+                self.compile_expr(property)?;
+                self.emit(Instruction::SetSuper(None));
             }
             Expr::Member {
                 object, property, ..
