@@ -778,10 +778,12 @@ impl<'a> AstLowerer<'a> {
     fn lower_object_fields(&mut self, obj: &ast::ObjectPattern<'_>) -> Result<Vec<DestructureField>> {
         let mut fields = Vec::new();
         for prop in &obj.properties {
-            if prop.computed {
-                return Err(self.unsupported(prop.span, "computed keys in destructuring patterns are not supported"));
-            }
-            let key = property_key_to_string(&prop.key);
+            // (0022) A computed key is evaluated where it stands.
+            let key_expr = match prop.key.as_expression() {
+                Some(e) if prop.computed => Some(Box::new(self.lower_expr(e)?)),
+                _ => None,
+            };
+            let key = if key_expr.is_some() { String::new() } else { property_key_to_string(&prop.key) };
             let (target, default) = match &prop.value {
                 ast::BindingPattern::AssignmentPattern(assign) => (&assign.left, Some(self.lower_expr(&assign.right)?)),
                 other => (other, None),
@@ -789,11 +791,11 @@ impl<'a> AstLowerer<'a> {
             let (alias, pattern) = match target {
                 ast::BindingPattern::BindingIdentifier(id) => {
                     let name = id.name.to_string();
-                    ((name != key).then_some(name), None)
+                    ((name != key || key_expr.is_some()).then_some(name), None)
                 }
                 other => (None, Some(Box::new(self.lower_binding_pattern_to_param(other)?))),
             };
-            fields.push(DestructureField { key, alias, default, pattern, rest: false });
+            fields.push(DestructureField { key, alias, default, pattern, rest: false, key_expr });
         }
         if let Some(rest) = &obj.rest {
             match &rest.argument {
@@ -803,6 +805,7 @@ impl<'a> AstLowerer<'a> {
                     default: None,
                     pattern: None,
                     rest: true,
+                    key_expr: None,
                 }),
                 _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
             }
@@ -1675,9 +1678,6 @@ impl<'a> AstLowerer<'a> {
                     Some(r) => Some(Box::new(self.lower_assign_pattern(&r.target)?)),
                     None => None,
                 };
-                if rest.is_some() && props.iter().any(|(k, _)| matches!(k, AssignKey::Computed(_))) {
-                    return Err(self.unsupported(obj.span, "a rest with computed keys in an object pattern is not supported"));
-                }
                 Ok(AssignPattern::Object { props, rest })
             }
             other => Ok(AssignPattern::Target(self.lower_assignment_target(other)?)),

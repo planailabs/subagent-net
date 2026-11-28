@@ -1,0 +1,1088 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subnet <subnet@localhost>
+Date: Sat, 28 Nov 2026 03:36:00 +0100
+Subject: [PATCH 22/22] asyncIterator, async generators in Array.from and
+ spread, pattern defaults in order, postfix numbers, rest without computed
+ keys
+
+for await takes an object's [Symbol.asyncIterator]() (a class's async
+generator method too), falling back to Symbol.iterator. Its next() and
+return() are calls of the loop whose results are awaited, so they may make
+tool calls; yield* in an async generator takes such an iterator as well.
+An async generator has [Symbol.asyncIterator]() returning itself and no
+[Symbol.iterator], and generators compare by identity.
+
+An async generator is not iterable: Array.from takes it as an array-like
+without a length ([]), and spreading it is a TypeError. Spreading anything
+that is not iterable says so as JavaScript does, naming the spread's
+source ("x is not iterable", "g is not a function or its return value is
+not iterable", "Spread syntax requires ...iterable[Symbol.iterator] to be a
+function" in a call).
+
+Array patterns in declarations, parameters and for-of bindings that have
+defaults or nested patterns step their iterator one item at a time, each
+item's default and pattern done before the next item is taken, closing the
+iterator when it is not done (also when a default throws). Patterns of
+names only still take their items at once, which is the same.
+
+x++ and x-- give the old value as a number, for names and members; objects
+are converted with valueOf or [Symbol.toPrimitive] (prefix too).
+
+Computed keys work in declaration and parameter patterns, and object rest
+leaves out the computed keys, in assignment patterns as well.
+---
+ .../zapcode-core/src/compiler/instruction.rs  |  12 +-
+ crates/zapcode-core/src/compiler/mod.rs       | 168 +++++++++++++---
+ crates/zapcode-core/src/parser/ir.rs          |   4 +
+ crates/zapcode-core/src/parser/mod.rs         |  18 +-
+ crates/zapcode-core/src/value.rs              |  20 +-
+ crates/zapcode-core/src/vm/builtins.rs        |   5 +-
+ crates/zapcode-core/src/vm/jobs.rs            |  11 ++
+ crates/zapcode-core/src/vm/mod.rs             | 136 ++++++++++---
+ crates/zapcode-core/src/vm/tasks.rs           |  54 ++++-
+ crates/zapcode-core/tests/subnet_patches.rs   | 185 +++++++++++++++++-
+ 10 files changed, 536 insertions(+), 77 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index 8562558..ba51d4e 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -166,6 +166,9 @@ pub enum Instruction {
+     /// (subnet patch) `{ a, ...rest }`: pops an object, pushes a copy of its
+     /// own properties without these keys.
+     ObjectRest(Vec<String>),
++    /// (0022) As `ObjectRest`, without the `n` computed keys popped first
++    /// (above the object) too.
++    ObjectRestExcept(Vec<String>, usize),
+ 
+     /// (subnet patch) `super.name` (`None`: `super[key]`, the key popped):
+     /// the property of the running method's home object's prototype, read
+@@ -187,8 +190,13 @@ pub enum Instruction {
+     TypeOfGlobal(String),
+     /// (subnet patch) `...v` in an array or a call's arguments: as `Spread`,
+     /// an iterable a script made (`[Symbol.iterator]()`) or a generator
+-    /// iterated first, into an array.
+-    SpreadIter,
++    /// iterated first, into an array. (0022) What is not iterable is a
++    /// `TypeError`: this message (as JavaScript words it for the spread's
++    /// source), or one naming the value.
++    SpreadIter(Option<String>),
++    /// (0022) `x` as a number (`x++` gives it): an object's
++    /// `[Symbol.toPrimitive]`/`valueOf`/`toString` called (a call of the loop).
++    ToNumber,
+     /// (subnet patch) Before an array pattern: the value on top, if it is an
+     /// iterable that is not an array, iterated into one (`Some(n)`: at most
+     /// `n` items are taken).
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index c9b4963..3aab635 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -451,6 +451,21 @@ impl Compiler {
+         Ok(())
+     }
+ 
++    /// A call's arguments. (0022) A spread one that is not iterable is a
++    /// `TypeError` as JavaScript words it.
++    fn compile_args(&mut self, args: &[Expr]) -> Result<()> {
++        for arg in args {
++            match arg {
++                Expr::Spread(inner) => {
++                    self.compile_expr(inner)?;
++                    self.emit(Instruction::SpreadIter(Some("Spread syntax requires ...iterable[Symbol.iterator] to be a function".to_string())));
++                }
++                other => self.compile_expr(other)?,
++            }
++        }
++        Ok(())
++    }
++
+     /// (subnet patch) If the value on top is `undefined`, replace it with `default`.
+     fn emit_default(&mut self, default: &Expr) -> Result<()> {
+         self.emit(Instruction::Dup);
+@@ -476,8 +491,37 @@ impl Compiler {
+             ParamPattern::ObjectDestructure(fields) => {
+                 self.compile_fields_store(fields)?;
+             }
++            // (0022) With defaults or nested patterns, in JavaScript's order:
++            // the iterator stepped one item at a time, each item's default
++            // and pattern done before the next item is taken, and closed if
++            // it is not done (also when something in the pattern throws).
++            ParamPattern::ArrayDestructure(elems) if !elems.iter().all(|e| matches!(e, None | Some(ParamPattern::Ident(_) | ParamPattern::Rest(_)))) => {
++                self.emit(Instruction::PatternIter);
++                let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
++                self.emit(Instruction::InitLocal(slot));
++                let setup = self.emit(Instruction::SetupFinally(0));
++                for elem in elems {
++                    match elem {
++                        Some(ParamPattern::Rest(name)) => {
++                            self.emit(Instruction::IterRest(slot));
++                            self.emit_init(name);
++                        }
++                        Some(p) => {
++                            self.emit(Instruction::IterStep(slot));
++                            self.compile_pattern_store(p)?;
++                        }
++                        None => {
++                            self.emit(Instruction::IterStep(slot));
++                            self.emit(Instruction::Pop);
++                        }
++                    }
++                }
++                self.emit_pattern_close(slot, setup);
++            }
+             ParamPattern::ArrayDestructure(elems) => {
+                 // (subnet patch) An iterable that is not an array is iterated.
++                // (0022) Names only: taking the items first is the same as
++                // stepping for each.
+                 let rest = elems.iter().any(|e| matches!(e, Some(ParamPattern::Rest(_))));
+                 self.emit(Instruction::ToArray((!rest).then_some(elems.len())));
+                 for (i, elem) in elems.iter().enumerate() {
+@@ -501,6 +545,36 @@ impl Compiler {
+         Ok(())
+     }
+ 
++    /// (subnet patch) The end of an array pattern stepping the iterator in
++    /// `slot` under the handler `setup`: it is closed (if not done), also
++    /// when a throw (or a generator's `return()`) leaves the pattern.
++    fn emit_pattern_close(&mut self, slot: usize, setup: usize) {
++        self.emit(Instruction::EndTry);
++        self.emit(Instruction::LoadLocal(slot));
++        self.emit(Instruction::IterClose);
++        let jump_after = self.emit(Instruction::Jump(0));
++        let on_throw = self.current_offset();
++        self.patch_jump(setup, on_throw);
++        self.emit(Instruction::LoadLocal(slot));
++        self.emit(Instruction::IterClose);
++        self.emit(Instruction::EndFinally);
++        let after = self.current_offset();
++        self.patch_jump(jump_after, after);
++    }
++
++    /// The rest of an object pattern of the value on top (consumed): without
++    /// the `taken` keys and (0022) the computed ones kept in `computed`.
++    fn emit_object_rest(&mut self, taken: &[String], computed: &[usize]) {
++        if computed.is_empty() {
++            self.emit(Instruction::ObjectRest(taken.to_vec()));
++            return;
++        }
++        for &slot in computed {
++            self.emit(Instruction::LoadLocal(slot));
++        }
++        self.emit(Instruction::ObjectRestExcept(taken.to_vec(), computed.len()));
++    }
++
+     /// `xs.slice(i)` of the value on top, keeping it.
+     fn emit_rest_of(&mut self, i: usize) {
+         self.emit(Instruction::Dup);
+@@ -514,16 +588,33 @@ impl Compiler {
+     /// `{ a, b: c, d = 1, e: { f }, ...g }` of the value on top, consuming it.
+     fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
+         let mut taken = Vec::new();
++        let mut computed = Vec::new();
++        let has_rest = fields.iter().any(|f| f.rest);
+         for field in fields {
+             self.emit(Instruction::Dup);
+             if field.rest {
+                 // (subnet patch) The properties the others did not take.
+-                self.emit(Instruction::ObjectRest(taken.clone()));
++                self.emit_object_rest(&taken, &computed);
+                 self.emit_init(&field.key);
+                 continue;
+             }
+-            taken.push(field.key.clone());
+-            self.emit(Instruction::GetProperty(field.key.clone()));
++            match &field.key_expr {
++                // (0022) A computed key, evaluated in its turn (and kept for a rest).
++                Some(key) => {
++                    self.compile_expr(key)?;
++                    if has_rest {
++                        let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
++                        self.emit(Instruction::Dup);
++                        self.emit(Instruction::InitLocal(slot));
++                        computed.push(slot);
++                    }
++                    self.emit(Instruction::GetIndex);
++                }
++                None => {
++                    taken.push(field.key.clone());
++                    self.emit(Instruction::GetProperty(field.key.clone()));
++                }
++            }
+             if let Some(default) = &field.default {
+                 self.emit_default(default)?;
+             }
+@@ -576,23 +667,13 @@ impl Compiler {
+                         Ok(())
+                     })?;
+                 }
+-                self.emit(Instruction::EndTry);
+-                self.emit(Instruction::LoadLocal(slot));
+-                self.emit(Instruction::IterClose);
+-                let jump_after = self.emit(Instruction::Jump(0));
+-                // A throw (or a generator's `return()`) closes it, then goes on.
+-                let on_throw = self.current_offset();
+-                self.patch_jump(setup, on_throw);
+-                self.emit(Instruction::LoadLocal(slot));
+-                self.emit(Instruction::IterClose);
+-                self.emit(Instruction::EndFinally);
+-                let after = self.current_offset();
+-                self.patch_jump(jump_after, after);
++                self.emit_pattern_close(slot, setup);
+             }
+             AssignPattern::Object { props, rest } => {
+                 let source = self.declare_local(&format!("%pat{}", self.locals.len()));
+                 self.emit(Instruction::InitLocal(source));
+                 let mut taken = Vec::new();
++                let mut computed = Vec::new();
+                 for (key, p) in props {
+                     match key {
+                         AssignKey::Static(k) => {
+@@ -608,6 +689,7 @@ impl Compiler {
+                             self.compile_expr(e)?;
+                             let key = self.declare_local(&format!("%pat{}", self.locals.len()));
+                             self.emit(Instruction::InitLocal(key));
++                            computed.push(key);
+                             self.compile_assign_element(p, &mut |c| {
+                                 c.emit(Instruction::LoadLocal(source));
+                                 c.emit(Instruction::LoadLocal(key));
+@@ -620,7 +702,7 @@ impl Compiler {
+                 if let Some(rest) = rest {
+                     self.compile_assign_element(rest, &mut |c| {
+                         c.emit(Instruction::LoadLocal(source));
+-                        c.emit(Instruction::ObjectRest(taken.clone()));
++                        c.emit_object_rest(&taken, &computed);
+                         Ok(())
+                     })?;
+                 }
+@@ -1506,7 +1588,14 @@ impl Compiler {
+             }
+             Expr::Spread(expr) => {
+                 self.compile_expr(expr)?;
+-                self.emit(Instruction::SpreadIter);
++                // (0022) Its source named, as JavaScript does when it is not iterable.
++                let msg = match expr.as_ref() {
++                    Expr::Call { callee, .. } => {
++                        Some(format!("{} is not a function or its return value is not iterable", source_text(callee).unwrap_or_else(|| "(intermediate value)".to_string())))
++                    }
++                    other => source_text(other).map(|t| format!("{t} is not iterable")),
++                };
++                self.emit(Instruction::SpreadIter(msg));
+             }
+             Expr::Binary { op, left, right } => {
+                 self.compile_expr(left)?;
+@@ -1564,6 +1653,8 @@ impl Compiler {
+                 let r = self.compile_ref(operand)?;
+                 self.compile_get_ref(&r)?;
+                 if !prefix {
++                    // (0022) The old value, as a number.
++                    self.emit(Instruction::ToNumber);
+                     self.emit(Instruction::Dup); // keep pre-value
+                 }
+                 match op {
+@@ -1769,9 +1860,7 @@ impl Compiler {
+                 // Check if this is a super() call
+                 if let Expr::Ident(name) = callee.as_ref() {
+                     if name == "super" {
+-                        for arg in args {
+-                            self.compile_expr(arg)?;
+-                        }
++                        self.compile_args(args)?;
+                         self.emit(Instruction::CallSuper(args.len()));
+                         return Ok(());
+                     }
+@@ -1781,9 +1870,7 @@ impl Compiler {
+                 if let Expr::Ident(name) = callee.as_ref() {
+                     if self.external_functions.contains(name) && !self.binds(name) {
+                         // Emit args then CallExternal (no callee push needed)
+-                        for arg in args {
+-                            self.compile_expr(arg)?;
+-                        }
++                        self.compile_args(args)?;
+                         self.emit(Instruction::CallExternal(name.clone(), args.len()));
+                         return Ok(());
+                     }
+@@ -1792,9 +1879,7 @@ impl Compiler {
+                 // unless shadowed by a local of the same name.
+                 if let Expr::Ident(name) = callee.as_ref() {
+                     if is_global_builtin_fn(name) && !self.binds(name) {
+-                        for arg in args {
+-                            self.compile_expr(arg)?;
+-                        }
++                        self.compile_args(args)?;
+                         self.emit(Instruction::CallBuiltin(name.clone(), args.len()));
+                         return Ok(());
+                     }
+@@ -1826,9 +1911,7 @@ impl Compiler {
+                 if method {
+                     self.emit(Instruction::SaveReceiver);
+                 }
+-                for arg in args {
+-                    self.compile_expr(arg)?;
+-                }
++                self.compile_args(args)?;
+                 if method {
+                     self.emit(Instruction::RestoreReceiver);
+                 } else {
+@@ -1852,9 +1935,7 @@ impl Compiler {
+             }
+             Expr::New { callee, args } => {
+                 self.compile_expr(callee)?;
+-                for arg in args {
+-                    self.compile_expr(arg)?;
+-                }
++                self.compile_args(args)?;
+                 self.emit(Instruction::Construct(args.len()));
+             }
+             Expr::ArrowFunction { func_index } => {
+@@ -2204,6 +2285,29 @@ enum Ref {
+ }
+ 
+ /// (subnet patch) `super`, as the object of a member expression.
++/// (0022) An expression as JavaScript writes it in an error's message (a
++/// name, a member chain of names and literal keys), if it is that simple.
++fn source_text(e: &Expr) -> Option<String> {
++    match e {
++        Expr::Ident(n) => Some(n.clone()),
++        Expr::UndefinedLit => Some("undefined".to_string()),
++        Expr::NullLit => Some("null".to_string()),
++        Expr::BoolLit(b) => Some(b.to_string()),
++        Expr::NumberLit(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(format!("{}", *n as i64)),
++        Expr::Object(props) if props.is_empty() => Some("{}".to_string()),
++        Expr::Member { object, property, optional: false } => Some(format!("{}.{property}", source_text(object)?)),
++        Expr::ComputedMember { object, property, optional: false } => {
++            let object = source_text(object)?;
++            match property.as_ref() {
++                Expr::StringLit(k) => Some(format!("{object}.{k}")),
++                p @ (Expr::Ident(_) | Expr::NumberLit(_)) => Some(format!("{object}[{}]", source_text(p)?)),
++                _ => None,
++            }
++        }
++        _ => None,
++    }
++}
++
+ fn is_super(e: &Expr) -> bool {
+     matches!(e, Expr::Ident(n) if n == "super")
+ }
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index 7783357..5c5d302 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -69,6 +69,10 @@ pub struct DestructureField {
+     /// (subnet patch) `...rest` (named by `key`): the properties not taken.
+     #[serde(default)]
+     pub rest: bool,
++    /// (0022) A computed key's expression (`{ [k]: v }`), evaluated in its
++    /// turn (`key` is then unused, the binding is `alias` or `pattern`).
++    #[serde(default)]
++    pub key_expr: Option<Box<Expr>>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index 541c8dd..921ab7e 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -778,10 +778,12 @@ impl<'a> AstLowerer<'a> {
+     fn lower_object_fields(&mut self, obj: &ast::ObjectPattern<'_>) -> Result<Vec<DestructureField>> {
+         let mut fields = Vec::new();
+         for prop in &obj.properties {
+-            if prop.computed {
+-                return Err(self.unsupported(prop.span, "computed keys in destructuring patterns are not supported"));
+-            }
+-            let key = property_key_to_string(&prop.key);
++            // (0022) A computed key is evaluated where it stands.
++            let key_expr = match prop.key.as_expression() {
++                Some(e) if prop.computed => Some(Box::new(self.lower_expr(e)?)),
++                _ => None,
++            };
++            let key = if key_expr.is_some() { String::new() } else { property_key_to_string(&prop.key) };
+             let (target, default) = match &prop.value {
+                 ast::BindingPattern::AssignmentPattern(assign) => (&assign.left, Some(self.lower_expr(&assign.right)?)),
+                 other => (other, None),
+@@ -789,11 +791,11 @@ impl<'a> AstLowerer<'a> {
+             let (alias, pattern) = match target {
+                 ast::BindingPattern::BindingIdentifier(id) => {
+                     let name = id.name.to_string();
+-                    ((name != key).then_some(name), None)
++                    ((name != key || key_expr.is_some()).then_some(name), None)
+                 }
+                 other => (None, Some(Box::new(self.lower_binding_pattern_to_param(other)?))),
+             };
+-            fields.push(DestructureField { key, alias, default, pattern, rest: false });
++            fields.push(DestructureField { key, alias, default, pattern, rest: false, key_expr });
+         }
+         if let Some(rest) = &obj.rest {
+             match &rest.argument {
+@@ -803,6 +805,7 @@ impl<'a> AstLowerer<'a> {
+                     default: None,
+                     pattern: None,
+                     rest: true,
++                    key_expr: None,
+                 }),
+                 _ => return Err(self.unsupported(rest.span, "complex rest patterns are not supported")),
+             }
+@@ -1675,9 +1678,6 @@ impl<'a> AstLowerer<'a> {
+                     Some(r) => Some(Box::new(self.lower_assign_pattern(&r.target)?)),
+                     None => None,
+                 };
+-                if rest.is_some() && props.iter().any(|(k, _)| matches!(k, AssignKey::Computed(_))) {
+-                    return Err(self.unsupported(obj.span, "a rest with computed keys in an object pattern is not supported"));
+-                }
+                 Ok(AssignPattern::Object { props, rest })
+             }
+             other => Ok(AssignPattern::Target(self.lower_assignment_target(other)?)),
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 2e3366b..904a6e9 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -323,6 +323,10 @@ enum IterOf {
+     Map,
+     Array,
+     Custom,
++    /// (0022) A script's async iterator (from `[Symbol.asyncIterator]()`),
++    /// stepped by `for await` and `yield*` in an async generator: its
++    /// `next()` gives a promise of the result.
++    AsyncCustom,
+ }
+ 
+ /// (subnet patch) What an iterator gives.
+@@ -350,7 +354,17 @@ impl IterState {
+ 
+     /// (subnet patch) Whether it steps a script's iterator (its `next()` a call).
+     pub fn is_custom(&self) -> bool {
+-        matches!(self.of, IterOf::Custom)
++        matches!(self.of, IterOf::Custom | IterOf::AsyncCustom)
++    }
++
++    /// (0022) A script's async iterator `source`, stepped by calling `next` on it.
++    pub fn custom_async(source: Value, next: Value) -> Self {
++        IterState { source, kind: IterKind::Values, of: IterOf::AsyncCustom, cursor: 0, next: Some(next) }
++    }
++
++    /// (0022) Whether it steps a script's async iterator.
++    pub fn is_async(&self) -> bool {
++        matches!(self.of, IterOf::AsyncCustom)
+     }
+ 
+     /// The next item, or `None` (for good: it is done).
+@@ -411,7 +425,7 @@ impl IterState {
+             IterOf::Set => "[object Set Iterator]",
+             IterOf::Map => "[object Map Iterator]",
+             IterOf::Array => "[object Array Iterator]",
+-            IterOf::Custom => "[object Object]",
++            IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
+         }
+     }
+ }
+@@ -2280,6 +2294,8 @@ impl Value {
+             (Value::Object(a), Value::Object(b)) => a.same(b),
+             (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
+             (Value::Function(a), Value::Function(b)) => a.ptr_eq(b),
++            // (0022) A generator is itself (`g[Symbol.iterator]() === g`).
++            (Value::Generator(a), Value::Generator(b)) => a.id == b.id,
+             (Value::Symbol(a), Value::Symbol(b)) => a == b,
+             (
+                 Value::BuiltinMethod { object_name: o1, method_name: m1 },
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index e90b188..5b3f20c 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -19,9 +19,10 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
+     }
+     // (subnet patch) `Symbol`, with its well-known `Symbol.iterator` and
+-    // `Symbol.toPrimitive`.
++    // `Symbol.toPrimitive` (and (0022) `Symbol.asyncIterator`).
+     let mut symbol = IndexMap::new();
+     symbol.insert(Arc::from("iterator"), Value::Symbol(Arc::from(ITERATOR)));
++    symbol.insert(Arc::from("asyncIterator"), Value::Symbol(Arc::from(ASYNC_ITERATOR)));
+     symbol.insert(Arc::from("toPrimitive"), Value::Symbol(Arc::from(TO_PRIMITIVE)));
+     globals.insert("Symbol".to_string(), builtin("Symbol", symbol));
+     // (subnet patch) The built-in global functions, as values
+@@ -53,6 +54,8 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+ 
+ /// (subnet patch) The well-known symbol `Symbol.iterator`, by its description.
+ pub(crate) const ITERATOR: &str = "Symbol.iterator";
++/// (0022) `Symbol.asyncIterator`.
++pub(crate) const ASYNC_ITERATOR: &str = "Symbol.asyncIterator";
+ /// (subnet patch) And `Symbol.toPrimitive`.
+ pub(crate) const TO_PRIMITIVE: &str = "Symbol.toPrimitive";
+ 
+diff --git a/crates/zapcode-core/src/vm/jobs.rs b/crates/zapcode-core/src/vm/jobs.rs
+index 02688c7..4daf91b 100644
+--- a/crates/zapcode-core/src/vm/jobs.rs
++++ b/crates/zapcode-core/src/vm/jobs.rs
+@@ -576,6 +576,17 @@ impl Vm {
+         self.program.functions.get(g.func_id.0).is_some_and(|f| f.is_async)
+     }
+ 
++    /// (0022) Whether `for await` (or an async generator's `yield*`) steps
++    /// `v` as an async iterator: an async generator, or a script's async
++    /// iterator (its `next()` gives promises).
++    pub(crate) fn is_async_iter(&self, v: &Value) -> bool {
++        match v {
++            Value::Generator(g) => self.is_async_gen(g),
++            Value::Object(o) => matches!(o.borrow().kind(), ObjectKind::Iterator(st) if st.is_async()),
++            _ => false,
++        }
++    }
++
+     /// (0021) `next(v)`, `return(v)` or `throw(v)` of the `async` generator
+     /// `id`: a promise of its result, pushed. A busy generator (running a
+     /// request, or waiting at an `await` in one) queues it; an idle one
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index c5d29c3..c196bc5 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -1731,7 +1731,7 @@ impl Vm {
+             Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
+             // (0021) An `async` generator is iterated by `for await`.
+             Value::Generator(ref g) if self.is_async_gen(g) => {
+-                return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
++                return Err(ZapcodeError::TypeError("object is not iterable (cannot read property Symbol(Symbol.iterator))".to_string()));
+             }
+             Value::Generator(_) => {
+                 let iter_obj = self.loop_iterator(val)?;
+@@ -2167,7 +2167,7 @@ impl Vm {
+                 let result = self.binary_value(&instr, left, right)?;
+                 self.push(result)?;
+             }
+-            Instruction::Neg | Instruction::BitNot => {
++            Instruction::Neg | Instruction::BitNot | Instruction::ToNumber => {
+                 let val = self.pop()?;
+                 if needs_prim(&val) {
+                     return self.drive_task(Task::prim(vec![val], tasks::Hint::Number, tasks::PrimOp::Unary(instr)), None).map(|_| None);
+@@ -2259,11 +2259,25 @@ impl Vm {
+                 self.push_new(Value::Spread(Box::new(v)))?;
+             }
+             // (subnet patch) Spreading a script's iterable or a generator iterates it.
+-            Instruction::SpreadIter => {
++            Instruction::SpreadIter(msg) => {
+                 let v = self.pop()?;
+-                if matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(&v).is_some() {
++                if matches!(&v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(&v).is_some() {
+                     return self.drive_task(Task::collecting(v, None, tasks::After::Spread), None).map(|_| None);
+                 }
++                // (0022) What is not iterable (an async generator too) says
++                // so, as JavaScript does.
++                let iterable = match &v {
++                    Value::Array(_) | Value::String(_) | Value::Map(_) => true,
++                    Value::Object(o) => o.borrow().is_iterator(),
++                    _ => false,
++                };
++                if !iterable {
++                    let msg = msg.unwrap_or_else(|| match &v {
++                        Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => format!("{} is not iterable", v.to_js_string()),
++                        _ => "(intermediate value) is not iterable".to_string(),
++                    });
++                    return Err(ZapcodeError::TypeError(msg));
++                }
+                 self.push_new(Value::Spread(Box::new(v)))?;
+             }
+             // (subnet patch) An array pattern takes an iterable's items.
+@@ -2606,7 +2620,9 @@ impl Vm {
+             Instruction::PatternIter => {
+                 let v = self.pop()?;
+                 match v {
+-                    Value::Array(_) => self.push_new(Value::iterator(v, IterKind::Values))?,
++                    // (0022) As `for … of`'s: not counted as an allocation
++                    // (it reaches nothing new).
++                    Value::Array(_) => self.push(Value::iterator(v, IterKind::Values))?,
+                     Value::String(_) => {
+                         let chars = Value::array(v.iterable_items().unwrap_or_default());
+                         self.push_new(Value::iterator(chars, IterKind::Values))?
+@@ -2663,6 +2679,11 @@ impl Vm {
+                 let val = self.pop()?;
+                 match val {
+                     Value::Generator(ref g) if self.is_async_gen(g) => self.push(val)?,
++                    // (0022) A script's async iterable: `[Symbol.asyncIterator]()`,
++                    // a call of the loop.
++                    Value::Object(_) if tasks::script_async_iterator_fn(&val).is_some() => {
++                        return self.drive_task(Task::iter_get_async(val), None).map(|_| None);
++                    }
+                     Value::Array(_) => self.push_new(Value::iterator(val, IterKind::Values))?,
+                     Value::String(_) => {
+                         let chars = Value::array(val.iterable_items().unwrap_or_default());
+@@ -2672,16 +2693,31 @@ impl Vm {
+                 }
+             }
+             Instruction::IsAsyncIter => {
+-                let is = matches!(self.peek()?, Value::Generator(g) if self.is_async_gen(g));
++                let is = self.is_async_iter(self.peek()?);
+                 self.push(Value::Bool(is))?;
+             }
+             Instruction::AsyncIterNext => {
+                 let it = self.pop()?;
+-                let Value::Generator(g) = it else {
+-                    return Err(ZapcodeError::TypeError("not an async iterator".to_string()));
+-                };
+-                if let Some(e) = self.async_gen_request(g.id, Resume::Next(Value::Undefined))? {
+-                    return Err(e);
++                match it {
++                    Value::Generator(g) => {
++                        if let Some(e) = self.async_gen_request(g.id, Resume::Next(Value::Undefined))? {
++                            return Err(e);
++                        }
++                    }
++                    // (0022) A script's async iterator: its `next()`, a call
++                    // of the loop, whose result (a promise) is pushed.
++                    Value::Object(o) => {
++                        let (source, next) = match o.borrow().kind() {
++                            ObjectKind::Iterator(st) if st.is_async() => (st.source.clone(), st.next.clone().unwrap_or_default()),
++                            _ => return Err(ZapcodeError::TypeError("not an async iterator".to_string())),
++                        };
++                        if !is_callable(&next) {
++                            return Err(ZapcodeError::TypeError(format!("{} is not a function", next.to_js_string())));
++                        }
++                        self.last_receiver = None;
++                        return self.drive_task(Task::get(Pending::new(next, source, Vec::new())), None).map(|_| None);
++                    }
++                    _ => return Err(ZapcodeError::TypeError("not an async iterator".to_string())),
+                 }
+             }
+             Instruction::AsyncIterClose => {
+@@ -2692,12 +2728,34 @@ impl Vm {
+                             return Err(e);
+                         }
+                     }
++                    // (0022) A script's async iterator: its `return()`, if it
++                    // has one (what it gives is awaited), a call of the loop.
++                    Value::Object(ref o) if self.is_async_iter(&it) => {
++                        let source = match o.borrow().kind() {
++                            ObjectKind::Iterator(st) => st.source.clone(),
++                            _ => Value::Undefined,
++                        };
++                        let ret = match &source {
++                            Value::Generator(_) => builtin_method("__generator__", "return"),
++                            Value::Object(src) => match lookup(src, "return") {
++                                Found::Data(f) if is_callable(&f) => f,
++                                _ => Value::Undefined,
++                            },
++                            _ => Value::Undefined,
++                        };
++                        if matches!(ret, Value::Undefined) {
++                            self.push(Value::Undefined)?;
++                        } else {
++                            self.last_receiver = None;
++                            return self.drive_task(Task::get(Pending::new(ret, source, Vec::new())), None).map(|_| None);
++                        }
++                    }
+                     other => self.iter_close_then(other, vec![Value::Undefined])?,
+                 }
+             }
+             Instruction::AwaitUnlessAsync => {
+                 let below = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i));
+-                if !matches!(below, Some(Value::Generator(g)) if self.is_async_gen(g)) {
++                if !below.is_some_and(|b| self.is_async_iter(b)) {
+                     let v = self.pop()?;
+                     self.await_value(v)?;
+                 }
+@@ -2900,20 +2958,13 @@ impl Vm {
+             }
+ 
+             // Update
+-            Instruction::Increment => {
++            // (0022) An object is converted first (its `valueOf`, …: a call of the loop).
++            Instruction::Increment | Instruction::Decrement => {
+                 let val = self.pop()?;
+-                let result = match val {
+-                    Value::Int(n) => Value::Int(n + 1),
+-                    _ => Value::Float(val.to_number() + 1.0),
+-                };
+-                self.push(result)?;
+-            }
+-            Instruction::Decrement => {
+-                let val = self.pop()?;
+-                let result = match val {
+-                    Value::Int(n) => Value::Int(n - 1),
+-                    _ => Value::Float(val.to_number() - 1.0),
+-                };
++                if needs_prim(&val) {
++                    return self.drive_task(Task::prim(vec![val], tasks::Hint::Number, tasks::PrimOp::Unary(instr)), None).map(|_| None);
++                }
++                let result = self.unary_value(&instr, val);
+                 self.push(result)?;
+             }
+ 
+@@ -2961,6 +3012,16 @@ impl Vm {
+                 let obj = self.pop()?;
+                 self.object_rest(&obj, keys)?;
+             }
++            Instruction::ObjectRestExcept(mut keys, n) => {
++                let mut computed = Vec::with_capacity(n);
++                for _ in 0..n {
++                    computed.push(self.pop()?);
++                }
++                let obj = self.pop()?;
++                // A symbol key is no string key the rest would copy.
++                keys.extend(computed.iter().filter(|k| !matches!(k, Value::Symbol(_))).map(Value::to_js_string));
++                self.object_rest(&obj, keys)?;
++            }
+ 
+             // Generators
+             Instruction::CreateGenerator(_func_idx) => {
+@@ -3176,6 +3237,11 @@ impl Vm {
+                             // (0021) An `async` generator's requests give promises.
+                             if self.is_async_gen(&gen_obj) {
+                                 return match method_name.as_ref() {
++                                    // (0022) It is its own async iterator.
++                                    "@@asyncIterator" => {
++                                        self.push(Value::Generator(gen_obj))?;
++                                        Ok(None)
++                                    }
+                                     "next" | "return" | "throw" => {
+                                         let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+                                         match self.async_gen_request(gen_obj.id, Resume::of(&method_name, arg))? {
+@@ -3183,7 +3249,7 @@ impl Vm {
+                                             None => Ok(None),
+                                         }
+                                     }
+-                                    _ => Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string())),
++                                    _ => Err(ZapcodeError::TypeError("object is not iterable (cannot read property Symbol(Symbol.iterator))".to_string())),
+                                 };
+                             }
+                             match method_name.as_ref() {
+@@ -3223,7 +3289,9 @@ impl Vm {
+                     },
+                     // (subnet patch) `Array.from` of a script's iterable or a
+                     // generator iterates it (each `next()` a call of the loop).
+-                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(|v| matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(v).is_some()) => {
++                    // (0022) An async generator is not iterable: an array-like
++                    // without a length, so `[]`.
++                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(|v| matches!(v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(v).is_some()) => {
+                         let mut args = args.into_iter();
+                         let source = args.next().unwrap_or(Value::Undefined);
+                         let f = args.next().filter(is_callable);
+@@ -3480,10 +3548,17 @@ impl Vm {
+         })
+     }
+ 
+-    /// (subnet patch) `-x`, `~x`.
++    /// (subnet patch) `-x`, `~x`; (0022) `++`, `--` and `x` as a number.
+     fn unary_value(&self, instr: &Instruction, val: Value) -> Value {
+         match (instr, &val) {
+             (Instruction::BitNot, _) => Value::Int(!(val.to_number() as i32) as i64),
++            (Instruction::Increment, Value::Int(n)) => n.checked_add(1).map_or(Value::Float(*n as f64 + 1.0), Value::Int),
++            (Instruction::Increment, _) => Value::Float(val.to_number() + 1.0),
++            (Instruction::Decrement, Value::Int(n)) => n.checked_sub(1).map_or(Value::Float(*n as f64 - 1.0), Value::Int),
++            (Instruction::Decrement, _) => Value::Float(val.to_number() - 1.0),
++            // (0022) What `x++` gives: `x` as a number.
++            (Instruction::ToNumber, Value::Int(_) | Value::Float(_)) => val,
++            (Instruction::ToNumber, _) => Value::Float(val.to_number()),
+             (_, Value::Int(n)) => n.checked_neg().map_or(Value::Float(-(*n as f64)), Value::Int),
+             _ => Value::Float(-val.to_number()),
+         }
+@@ -3615,6 +3690,11 @@ impl Vm {
+             ),
+             (Value::Null | Value::Undefined, _) => Got::Value(Value::Undefined),
+             // (subnet patch) A symbol key (`o[Symbol.iterator]`).
++            // (0022) An async generator has `[Symbol.asyncIterator]`, not `[Symbol.iterator]`.
++            (Value::Generator(g), Value::Symbol(sym)) if self.is_async_gen(g) => Got::Value(match sym.as_ref() {
++                builtins::ASYNC_ITERATOR => builtin_method("__generator__", "@@asyncIterator"),
++                _ => Value::Undefined,
++            }),
+             (_, Value::Symbol(sym)) => Got::Value(symbol_property(&obj, sym)),
+             (_, Value::String(k)) => self.get_property(&obj, k)?,
+             _ => self.get_property(&obj, &index.to_js_string())?,
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index 0aaad88..e84436b 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -241,7 +241,7 @@ impl Task {
+                 }
+             }
+             Task::Iter(t) => match &**t {
+-                IterTask::Get(v) => out.push(v.clone()),
++                IterTask::Get(v) | IterTask::GetAsync(v) => out.push(v.clone()),
+                 IterTask::Next(o) => out.push(Value::Object(o.clone())),
+                 IterTask::Step(o, source, next) => out.extend([Value::Object(o.clone()), source.clone(), next.clone()]),
+             },
+@@ -789,6 +789,8 @@ impl Json {
+ pub(crate) enum IterTask {
+     /// Call `[Symbol.iterator]` of this.
+     Get(Value),
++    /// (0022) Call `[Symbol.asyncIterator]` of this (`for await`).
++    GetAsync(Value),
+     /// Step this wrapper (a custom `IterState`).
+     Next(ObjectRef),
+     /// (0021) Step an array pattern's iterator: this wrapper's source (taken
+@@ -810,6 +812,38 @@ pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
+     }
+ }
+ 
++/// (0022) The function a script's object has as `[Symbol.asyncIterator]`.
++pub(crate) fn script_async_iterator_fn(v: &Value) -> Option<Value> {
++    match v {
++        Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ASYNC_ITERATOR) {
++            Some(f @ Value::Function(_)) => Some(f),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++/// (0022) The result of `[Symbol.asyncIterator]()` as what `for await`
++/// steps: an async generator as it is, another generator or an object with
++/// `next()` in a wrapper that calls it (its results awaited), a built-in
++/// iterator as it is (stepped as a sync one).
++fn as_async_iterator(vm: &Vm, r: Value) -> Result<Value> {
++    let next = match &r {
++        Value::Generator(g) if vm.is_async_gen(g) => return Ok(r),
++        Value::Generator(_) => generator_next(),
++        Value::Object(o) if o.borrow().is_iterator() => return Ok(r),
++        Value::Object(o) => match super::lookup(o, "next") {
++            super::Found::Data(f) => f,
++            _ => Value::Undefined,
++        },
++        other => return Err(ZapcodeError::TypeError(format!("Result of the Symbol.asyncIterator method is not an object ({})", other.to_js_string()))),
++    };
++    Ok(Value::Object(ObjectRef::new(ObjectData::with_kind(
++        IndexMap::new(),
++        ObjectKind::Iterator(Box::new(IterState::custom_async(r, next))),
++    ))))
++}
++
+ /// The result of `[Symbol.iterator]()` as what `for … of` steps: a
+ /// generator or a built-in iterator as it is, an object with `next()` in a
+ /// wrapper that calls it.
+@@ -870,6 +904,17 @@ impl IterTask {
+                     Ok(Step::Done(vec![vm.loop_iterator(it)?]))
+                 }
+             },
++            IterTask::GetAsync(v) => match input {
++                None => match script_async_iterator_fn(v) {
++                    Some(f) => Ok(Step::Call(Pending::new(f, v.clone(), Vec::new()))),
++                    None => Err(ZapcodeError::TypeError(format!("{} is not async iterable", v.type_name()))),
++                },
++                Some(r) => {
++                    let it = as_async_iterator(vm, r)?;
++                    vm.tracker.track_allocation(&vm.limits)?;
++                    Ok(Step::Done(vec![it]))
++                }
++            },
+             IterTask::Step(o, source, next) => match input {
+                 None => Ok(Step::Call(Pending::new(next.clone(), source.clone(), Vec::new()))),
+                 Some(r) => match iter_result(&r)? {
+@@ -937,6 +982,11 @@ impl Task {
+         Task::Iter(Box::new(IterTask::Get(v)))
+     }
+ 
++    /// (0022) `v[Symbol.asyncIterator]()`, for `for await`.
++    pub(crate) fn iter_get_async(v: Value) -> Task {
++        Task::Iter(Box::new(IterTask::GetAsync(v)))
++    }
++
+     pub(crate) fn iter_next(o: ObjectRef) -> Task {
+         Task::Iter(Box::new(IterTask::Next(o)))
+     }
+@@ -1018,7 +1068,7 @@ impl Collect {
+             match source {
+                 // (0021) An `async` generator is iterated by `for await`.
+                 Value::Generator(ref g) if vm.is_async_gen(g) => {
+-                    return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
++                    return Err(ZapcodeError::TypeError("object is not iterable (cannot read property Symbol(Symbol.iterator))".to_string()));
+                 }
+                 // (subnet patch) A generator: its `next()` called (its body
+                 // a frame of the loop).
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 18bc8ec..fd5c54a 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -735,8 +735,9 @@ fn spread_in_call_arguments() {
+     assert_eq!(int("function f(...r) { return r.length; } f(...new Set([1, 2, 2]), ...'ab')"), 4);
+     assert_eq!(int("class A { constructor(a, b) { this.v = a * b; } } class B extends A { constructor(...xs) { super(...xs); } } new B(6, 7).v"), 42);
+     assert_eq!(text("const o = { f(a, b) { return a + b; } }; o.f(...['x', 'y'])"), "xy");
++    // (0022: as JavaScript words it; it said "not iterable" before.)
+     let e = eval_ts("function f() {} f(...5)").unwrap_err().to_string();
+-    assert!(e.contains("not iterable"), "{e}");
++    assert!(e.contains("Spread syntax requires ...iterable[Symbol.iterator] to be a function"), "{e}");
+     // Into an external call, and across its suspension.
+     let (v, calls) = run_ext("const xs = [4]; const r = ext(...xs); [r, Math.max(...xs, ext(...[1])) | 0]");
+     assert_eq!((ints(&v), calls), (vec![40, 10], 2));
+@@ -2661,3 +2662,185 @@ fn async_generators_suspend_through_bytes() {
+     );
+     assert_eq!((v.to_js_string(), calls), (r#"[["a 10","fin 40"],[{"value":70,"done":false},{"value":30,"done":false},{"value":"R","done":true}],"Assignment to constant variable. 70",1,[10,20]]"#.to_string(), 9));
+ }
++
++// ── 0022: asyncIterator, async generators in Array.from and spread, pattern defaults in order, postfix numbers, rest without computed keys ──
++
++#[test]
++fn for_await_takes_symbol_async_iterator() {
++    // An object's (and a class's async generator method's)
++    // `[Symbol.asyncIterator]()`, preferred to `[Symbol.iterator]`, which is
++    // the fallback; `break` and a throw call its `return()`; `yield*` of
++    // one; an async generator is its own async iterator and has no
++    // `[Symbol.iterator]`; what isn't an object is a TypeError.
++    as_node(
++        r#"
++        const log = [];
++        const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; log.push('n' + i); return Promise.resolve({ value: i, done: i > 2 }); }, return() { log.push('ret'); return Promise.resolve({ done: true }); } }; } };
++        async function main() {
++          for await (const v of ai) log.push(v);
++          for await (const v of ai) { log.push(v); break; }
++          class C { async *[Symbol.asyncIterator]() { yield 'c1'; yield 'c2'; } }
++          for await (const v of new C()) log.push(v);
++          const both = { [Symbol.iterator]() { return [9][Symbol.iterator](); }, [Symbol.asyncIterator]() { return { next: () => ({ value: 'async', done: (this.d = !this.d) === false }) }; } };
++          for await (const v of both) log.push(v);
++          for await (const v of { [Symbol.iterator]() { return [Promise.resolve('sync')][Symbol.iterator](); } }) log.push(v);
++          async function* dg() { yield* ai; yield* new C(); }
++          for await (const v of dg()) log.push('d' + v);
++          try { for await (const v of ai) { throw 'boom'; } } catch (e) { log.push('caught ' + e); }
++          try { for await (const v of { [Symbol.asyncIterator]() { return 5; } }) {} } catch (e) { log.push(e.constructor.name); }
++          try { for await (const v of { [Symbol.asyncIterator]() { return { next() { return Promise.resolve(3); } }; } }) {} } catch (e) { log.push(e.constructor.name); }
++          async function* g() { yield 1; }
++          const x = g();
++          function* sg() {}
++          const s = sg();
++          log.push(x[Symbol.asyncIterator]() === x, typeof x[Symbol.iterator], typeof Symbol.asyncIterator, String(Symbol.asyncIterator), s[Symbol.iterator]() === s, typeof s[Symbol.asyncIterator]);
++        }
++        await main();
++        JSON.stringify(log)
++"#,
++        r#"["n1",1,"n2",2,"n3","n1",1,"ret","c1","c2","async","sync","n1","d1","n2","d2","n3","dc1","dc2","n1","ret","caught boom","TypeError","TypeError",true,"undefined","symbol","Symbol(Symbol.asyncIterator)",true,"undefined"]"#,
++    );
++    // A custom async iterator's turns, interleaved with a `.then` chain as
++    // node interleaves them (a result's value that is a promise is not
++    // awaited); `yield*` of one passes `return()` on.
++    as_node(
++        r#"
++        const log = [];
++        const ai = { [Symbol.asyncIterator]() { let i = 0; log.push('get'); return { next(v) { i++; log.push('next' + i); return i === 2 ? { value: Promise.resolve('p'), done: false } : Promise.resolve({ value: i, done: i > 3 }); } }; } };
++        Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3')).then(() => log.push('t4')).then(() => log.push('t5')).then(() => log.push('t6')).then(() => log.push('t7'));
++        (async () => { for await (const v of ai) log.push('v ' + (v instanceof Promise ? 'promise' : v)); log.push('end'); })();
++        log.push('sync');
++        for (let i = 0; i < 12; i++) await null;
++        const r = { [Symbol.asyncIterator]() { return { i: 0, next() { this.i++; return Promise.resolve({ value: this.i, done: this.i > 2 }); }, return() { log.push('ret'); return Promise.resolve({ done: true }); } }; } };
++        async function* dg() { const x = yield* r; log.push('r ' + x); }
++        const out = [];
++        for await (const v of dg()) out.push(v);
++        const it = dg();
++        const a = await it.next(), b = await it.return('R');
++        JSON.stringify([log, out, a, b])
++"#,
++        r#"[["get","next1","sync","t1","v 1","next2","t2","v promise","next3","t3","v 3","next4","t4","end","t5","t6","t7","r 3","ret"],[1,2],{"value":1,"done":false},{"done":true}]"#,
++    );
++}
++
++#[test]
++fn async_generators_in_array_from_and_spread() {
++    // Not iterable: `Array.from` takes it as an array-like without a
++    // length, spreading it (or any other non-iterable) is a TypeError
++    // worded as node words it.
++    as_node(
++        r#"
++        async function* g() { yield 1; yield 2; }
++        const r = [];
++        r.push(JSON.stringify(Array.from(g())), JSON.stringify(Array.from(g(), (x) => x * 2)));
++        const x = g(); const o = { m: g, p: g() };
++        for (const f of [() => [...g()], () => [...x], () => [...o.m()], () => [...o.p], () => [...o['p']], () => Math.max(...x), () => [...5], () => [...{}], () => new Set(x), () => [...null], () => [...o[0]]]) {
++          try { f(); r.push('ok'); } catch (e) { r.push(e.name + ': ' + e.message); }
++        }
++        JSON.stringify(r)
++"#,
++        r#"["[]","[]","TypeError: g is not a function or its return value is not iterable","TypeError: x is not iterable","TypeError: o.m is not a function or its return value is not iterable","TypeError: o.p is not iterable","TypeError: o.p is not iterable","TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function","TypeError: 5 is not iterable","TypeError: {} is not iterable","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: null is not iterable","TypeError: o[0] is not iterable"]"#,
++    );
++}
++
++#[test]
++fn array_pattern_defaults_run_in_order() {
++    // Declarations, parameters and `for … of` bindings: each item taken,
++    // its default (or nested pattern) done, then the next item; the
++    // iterator closed when not exhausted, and when a default throws.
++    as_node(
++        r#"
++        const log = [];
++        function* gen(n) { try { for (let i = 1; i <= n; i++) { log.push('y' + i); yield i === 2 || i === 3 ? undefined : i; } } finally { log.push('fin'); } }
++        const f = (s) => (log.push(s), s);
++        const [a, b = f('b'), [c, d = f('d')] = f(['c']), , ...r] = gen(6);
++        log.push('|');
++        let [p = f('p')] = gen(1);
++        log.push('|');
++        try { const [q, w = (() => { throw 'bad'; })()] = gen(5); } catch (e) { log.push('caught ' + e); }
++        log.push('|');
++        function params(x, [y = f('y'), z] = f([]), { k = f('k') } = {}) { return [x, y, z, k]; }
++        const pr = params(1, gen(3));
++        log.push('|');
++        const fs = []; for (const [i, j = f('j' + i)] of [[1], [2, 3]]) fs.push(i, j);
++        const [h1, , h3 = 'h'] = 'ab';
++        const [{ m } = { m: f('m') }] = [];
++        JSON.stringify([log, a, b, c, d, r, p, pr, fs, h1, h3, m])
++"#,
++        r#"[["y1","y2","b","y3",["c"],"d","y4","y5","y6","fin","|","y1","fin","|","y1","y2","fin","caught bad","|","y1","y2","fin","k","|","j1","m"],1,"b","c","d",[5,6],1,[1,1,null,"k"],[1,"j1",2,3],"a","h","m"]"#,
++    );
++}
++
++#[test]
++fn postfix_gives_the_old_value_as_a_number() {
++    // Names and members; strings, booleans, `null`, `undefined`, objects
++    // (`valueOf`, `[Symbol.toPrimitive]` with the hint "number"), prefix too.
++    as_node(
++        r#"
++        const r = [];
++        let s = '1'; r.push(s++, s, s--, s);
++        const o = { valueOf() { r.push('vo'); return 7; } }; let u = o; r.push(u++, u);
++        let w = o; r.push(++w, w);
++        const tp = { [Symbol.toPrimitive](h) { r.push(h); return '3'; } }; let t = tp; r.push(t--, t);
++        const m = { x: '3', y: { z: true } }; r.push(m.x++, m.x, m.y.z--, m.y.z, m['x']--, m.x);
++        const arr = ['9', null]; r.push(arr[0]++, arr[0], arr[1]++, arr[1]);
++        let b = false; r.push(b++, b); let un; r.push(String(un++)); let nl = null; r.push(nl--, nl);
++        let big = 9007199254740991; r.push(big++, big);
++        let i = 0; for (let k = 0; k < 3; k++) i++; r.push(i);
++        JSON.stringify(r)
++"#,
++        r#"[1,2,2,1,"vo",7,8,"vo",8,8,"number",3,2,3,4,1,0,4,3,9,10,0,1,0,1,"NaN",0,-1,9007199254740991,9007199254740992,3]"#,
++    );
++}
++
++#[test]
++fn object_rest_leaves_out_computed_keys() {
++    // Declarations, assignments, parameters, `for … of` bindings: the
++    // computed key evaluated in its turn, its property left out of the
++    // rest; with defaults and nested patterns; symbol keys.
++    as_node(
++        r#"
++        const log = [];
++        const k = () => (log.push('key'), 'b');
++        const sym = Symbol('s');
++        const o = { a: 1, b: 2, c: 3, get g() { log.push('get g'); return 5; } };
++        const { [k()]: v, ...rest } = o;
++        let v2, rest2; ({ [k()]: v2, ...rest2 } = o);
++        function f({ [k()]: v3 = 'dflt', a: { x } = { x: 'xx' }, ...r3 }) { return [v3, x, r3]; }
++        const { [sym]: sv, ['a']: av, [1 + 1]: nv, ...r4 } = { [sym]: 4, a: 1, 2: 'two', b: 2 };
++        const { [k()]: { deep } } = { b: { deep: 'D' } };
++        for (const { [k()]: lv, ...lr } of [{ a: 9, b: 8 }]) log.push(lv, JSON.stringify(lr));
++        const n = 'c'; const { [n]: cc } = o;
++        JSON.stringify([log, v, rest, v2, rest2, f(o), f({ c: 1 }), sv, av, nv, r4, deep, cc])
++"#,
++        r#"[["key","get g","key","get g","key","key",8,"{\"a\":9}","key","get g","key"],2,{"a":1,"c":3,"g":5},2,{"a":1,"c":3,"g":5},[2,null,{"c":3,"g":5}],["dflt","xx",{"c":1}],4,1,"two",{"b":2},"D",3]"#,
++    );
++}
++
++#[test]
++fn for_await_and_pattern_defaults_suspend_through_bytes() {
++    // Tool calls in a custom async iterator's `next()` and `return()`, in
++    // the loop's body, in a declaration's and a parameter's default (the
++    // generator stepped around them, closed after), in a computed key and
++    // in a `valueOf` that `c++` calls. Every suspension goes through bytes.
++    let (v, calls) = run_ext(
++        r#"
++        const log = [];
++        const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve({ value: ext(i), done: i > 3 }); }, return() { log.push('ret ' + ext(9)); return Promise.resolve({ done: true }); } }; } };
++        async function main() {
++          const out = [];
++          for await (const v of ai) { out.push(v + ext(1)); }
++          for await (const v of ai) { if (v === ext(2)) break; out.push(v); }
++          function* g() { try { yield undefined; log.push('g2'); yield 5; log.push('g3'); yield 6; } finally { log.push('g fin ' + ext(3)); } }
++          const [a = ext(4), b = ext(5)] = g();
++          const { [`k${ext(1)}`]: kv, ...kr } = { k10: 1, k20: 2 };
++          let c = { valueOf() { return ext(7); } }; const old = c++;
++          function p([x = ext(8)] = []) { return x; }
++          return [out, a, b, kv, kr, old, c, p()];
++        }
++        const r = await main();
++        JSON.stringify([log, r])
++"#,
++    );
++    assert_eq!((v.to_js_string(), calls), (r#"[["ret 90","g2","g fin 30"],[[20,30,40,10],40,5,1,{"k20":2},70,71,80]]"#.to_string(), 17));
++}

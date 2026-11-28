@@ -1731,7 +1731,7 @@ impl Vm {
             Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
             // (0021) An `async` generator is iterated by `for await`.
             Value::Generator(ref g) if self.is_async_gen(g) => {
-                return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
+                return Err(ZapcodeError::TypeError("object is not iterable (cannot read property Symbol(Symbol.iterator))".to_string()));
             }
             Value::Generator(_) => {
                 let iter_obj = self.loop_iterator(val)?;
@@ -2167,7 +2167,7 @@ impl Vm {
                 let result = self.binary_value(&instr, left, right)?;
                 self.push(result)?;
             }
-            Instruction::Neg | Instruction::BitNot => {
+            Instruction::Neg | Instruction::BitNot | Instruction::ToNumber => {
                 let val = self.pop()?;
                 if needs_prim(&val) {
                     return self.drive_task(Task::prim(vec![val], tasks::Hint::Number, tasks::PrimOp::Unary(instr)), None).map(|_| None);
@@ -2259,10 +2259,24 @@ impl Vm {
                 self.push_new(Value::Spread(Box::new(v)))?;
             }
             // (subnet patch) Spreading a script's iterable or a generator iterates it.
-            Instruction::SpreadIter => {
+            Instruction::SpreadIter(msg) => {
                 let v = self.pop()?;
-                if matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(&v).is_some() {
+                if matches!(&v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(&v).is_some() {
                     return self.drive_task(Task::collecting(v, None, tasks::After::Spread), None).map(|_| None);
+                }
+                // (0022) What is not iterable (an async generator too) says
+                // so, as JavaScript does.
+                let iterable = match &v {
+                    Value::Array(_) | Value::String(_) | Value::Map(_) => true,
+                    Value::Object(o) => o.borrow().is_iterator(),
+                    _ => false,
+                };
+                if !iterable {
+                    let msg = msg.unwrap_or_else(|| match &v {
+                        Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => format!("{} is not iterable", v.to_js_string()),
+                        _ => "(intermediate value) is not iterable".to_string(),
+                    });
+                    return Err(ZapcodeError::TypeError(msg));
                 }
                 self.push_new(Value::Spread(Box::new(v)))?;
             }
@@ -2606,7 +2620,9 @@ impl Vm {
             Instruction::PatternIter => {
                 let v = self.pop()?;
                 match v {
-                    Value::Array(_) => self.push_new(Value::iterator(v, IterKind::Values))?,
+                    // (0022) As `for … of`'s: not counted as an allocation
+                    // (it reaches nothing new).
+                    Value::Array(_) => self.push(Value::iterator(v, IterKind::Values))?,
                     Value::String(_) => {
                         let chars = Value::array(v.iterable_items().unwrap_or_default());
                         self.push_new(Value::iterator(chars, IterKind::Values))?
@@ -2663,6 +2679,11 @@ impl Vm {
                 let val = self.pop()?;
                 match val {
                     Value::Generator(ref g) if self.is_async_gen(g) => self.push(val)?,
+                    // (0022) A script's async iterable: `[Symbol.asyncIterator]()`,
+                    // a call of the loop.
+                    Value::Object(_) if tasks::script_async_iterator_fn(&val).is_some() => {
+                        return self.drive_task(Task::iter_get_async(val), None).map(|_| None);
+                    }
                     Value::Array(_) => self.push_new(Value::iterator(val, IterKind::Values))?,
                     Value::String(_) => {
                         let chars = Value::array(val.iterable_items().unwrap_or_default());
@@ -2672,16 +2693,31 @@ impl Vm {
                 }
             }
             Instruction::IsAsyncIter => {
-                let is = matches!(self.peek()?, Value::Generator(g) if self.is_async_gen(g));
+                let is = self.is_async_iter(self.peek()?);
                 self.push(Value::Bool(is))?;
             }
             Instruction::AsyncIterNext => {
                 let it = self.pop()?;
-                let Value::Generator(g) = it else {
-                    return Err(ZapcodeError::TypeError("not an async iterator".to_string()));
-                };
-                if let Some(e) = self.async_gen_request(g.id, Resume::Next(Value::Undefined))? {
-                    return Err(e);
+                match it {
+                    Value::Generator(g) => {
+                        if let Some(e) = self.async_gen_request(g.id, Resume::Next(Value::Undefined))? {
+                            return Err(e);
+                        }
+                    }
+                    // (0022) A script's async iterator: its `next()`, a call
+                    // of the loop, whose result (a promise) is pushed.
+                    Value::Object(o) => {
+                        let (source, next) = match o.borrow().kind() {
+                            ObjectKind::Iterator(st) if st.is_async() => (st.source.clone(), st.next.clone().unwrap_or_default()),
+                            _ => return Err(ZapcodeError::TypeError("not an async iterator".to_string())),
+                        };
+                        if !is_callable(&next) {
+                            return Err(ZapcodeError::TypeError(format!("{} is not a function", next.to_js_string())));
+                        }
+                        self.last_receiver = None;
+                        return self.drive_task(Task::get(Pending::new(next, source, Vec::new())), None).map(|_| None);
+                    }
+                    _ => return Err(ZapcodeError::TypeError("not an async iterator".to_string())),
                 }
             }
             Instruction::AsyncIterClose => {
@@ -2692,12 +2728,34 @@ impl Vm {
                             return Err(e);
                         }
                     }
+                    // (0022) A script's async iterator: its `return()`, if it
+                    // has one (what it gives is awaited), a call of the loop.
+                    Value::Object(ref o) if self.is_async_iter(&it) => {
+                        let source = match o.borrow().kind() {
+                            ObjectKind::Iterator(st) => st.source.clone(),
+                            _ => Value::Undefined,
+                        };
+                        let ret = match &source {
+                            Value::Generator(_) => builtin_method("__generator__", "return"),
+                            Value::Object(src) => match lookup(src, "return") {
+                                Found::Data(f) if is_callable(&f) => f,
+                                _ => Value::Undefined,
+                            },
+                            _ => Value::Undefined,
+                        };
+                        if matches!(ret, Value::Undefined) {
+                            self.push(Value::Undefined)?;
+                        } else {
+                            self.last_receiver = None;
+                            return self.drive_task(Task::get(Pending::new(ret, source, Vec::new())), None).map(|_| None);
+                        }
+                    }
                     other => self.iter_close_then(other, vec![Value::Undefined])?,
                 }
             }
             Instruction::AwaitUnlessAsync => {
                 let below = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i));
-                if !matches!(below, Some(Value::Generator(g)) if self.is_async_gen(g)) {
+                if !below.is_some_and(|b| self.is_async_iter(b)) {
                     let v = self.pop()?;
                     self.await_value(v)?;
                 }
@@ -2900,20 +2958,13 @@ impl Vm {
             }
 
             // Update
-            Instruction::Increment => {
+            // (0022) An object is converted first (its `valueOf`, …: a call of the loop).
+            Instruction::Increment | Instruction::Decrement => {
                 let val = self.pop()?;
-                let result = match val {
-                    Value::Int(n) => Value::Int(n + 1),
-                    _ => Value::Float(val.to_number() + 1.0),
-                };
-                self.push(result)?;
-            }
-            Instruction::Decrement => {
-                let val = self.pop()?;
-                let result = match val {
-                    Value::Int(n) => Value::Int(n - 1),
-                    _ => Value::Float(val.to_number() - 1.0),
-                };
+                if needs_prim(&val) {
+                    return self.drive_task(Task::prim(vec![val], tasks::Hint::Number, tasks::PrimOp::Unary(instr)), None).map(|_| None);
+                }
+                let result = self.unary_value(&instr, val);
                 self.push(result)?;
             }
 
@@ -2959,6 +3010,16 @@ impl Vm {
             Instruction::Nop => {}
             Instruction::ObjectRest(keys) => {
                 let obj = self.pop()?;
+                self.object_rest(&obj, keys)?;
+            }
+            Instruction::ObjectRestExcept(mut keys, n) => {
+                let mut computed = Vec::with_capacity(n);
+                for _ in 0..n {
+                    computed.push(self.pop()?);
+                }
+                let obj = self.pop()?;
+                // A symbol key is no string key the rest would copy.
+                keys.extend(computed.iter().filter(|k| !matches!(k, Value::Symbol(_))).map(Value::to_js_string));
                 self.object_rest(&obj, keys)?;
             }
 
@@ -3176,6 +3237,11 @@ impl Vm {
                             // (0021) An `async` generator's requests give promises.
                             if self.is_async_gen(&gen_obj) {
                                 return match method_name.as_ref() {
+                                    // (0022) It is its own async iterator.
+                                    "@@asyncIterator" => {
+                                        self.push(Value::Generator(gen_obj))?;
+                                        Ok(None)
+                                    }
                                     "next" | "return" | "throw" => {
                                         let arg = args.into_iter().next().unwrap_or(Value::Undefined);
                                         match self.async_gen_request(gen_obj.id, Resume::of(&method_name, arg))? {
@@ -3183,7 +3249,7 @@ impl Vm {
                                             None => Ok(None),
                                         }
                                     }
-                                    _ => Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string())),
+                                    _ => Err(ZapcodeError::TypeError("object is not iterable (cannot read property Symbol(Symbol.iterator))".to_string())),
                                 };
                             }
                             match method_name.as_ref() {
@@ -3223,7 +3289,9 @@ impl Vm {
                     },
                     // (subnet patch) `Array.from` of a script's iterable or a
                     // generator iterates it (each `next()` a call of the loop).
-                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(|v| matches!(v, Value::Generator(_)) || tasks::script_iterator_fn(v).is_some()) => {
+                    // (0022) An async generator is not iterable: an array-like
+                    // without a length, so `[]`.
+                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(|v| matches!(v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(v).is_some()) => {
                         let mut args = args.into_iter();
                         let source = args.next().unwrap_or(Value::Undefined);
                         let f = args.next().filter(is_callable);
@@ -3480,10 +3548,17 @@ impl Vm {
         })
     }
 
-    /// (subnet patch) `-x`, `~x`.
+    /// (subnet patch) `-x`, `~x`; (0022) `++`, `--` and `x` as a number.
     fn unary_value(&self, instr: &Instruction, val: Value) -> Value {
         match (instr, &val) {
             (Instruction::BitNot, _) => Value::Int(!(val.to_number() as i32) as i64),
+            (Instruction::Increment, Value::Int(n)) => n.checked_add(1).map_or(Value::Float(*n as f64 + 1.0), Value::Int),
+            (Instruction::Increment, _) => Value::Float(val.to_number() + 1.0),
+            (Instruction::Decrement, Value::Int(n)) => n.checked_sub(1).map_or(Value::Float(*n as f64 - 1.0), Value::Int),
+            (Instruction::Decrement, _) => Value::Float(val.to_number() - 1.0),
+            // (0022) What `x++` gives: `x` as a number.
+            (Instruction::ToNumber, Value::Int(_) | Value::Float(_)) => val,
+            (Instruction::ToNumber, _) => Value::Float(val.to_number()),
             (_, Value::Int(n)) => n.checked_neg().map_or(Value::Float(-(*n as f64)), Value::Int),
             _ => Value::Float(-val.to_number()),
         }
@@ -3615,6 +3690,11 @@ impl Vm {
             ),
             (Value::Null | Value::Undefined, _) => Got::Value(Value::Undefined),
             // (subnet patch) A symbol key (`o[Symbol.iterator]`).
+            // (0022) An async generator has `[Symbol.asyncIterator]`, not `[Symbol.iterator]`.
+            (Value::Generator(g), Value::Symbol(sym)) if self.is_async_gen(g) => Got::Value(match sym.as_ref() {
+                builtins::ASYNC_ITERATOR => builtin_method("__generator__", "@@asyncIterator"),
+                _ => Value::Undefined,
+            }),
             (_, Value::Symbol(sym)) => Got::Value(symbol_property(&obj, sym)),
             (_, Value::String(k)) => self.get_property(&obj, k)?,
             _ => self.get_property(&obj, &index.to_js_string())?,

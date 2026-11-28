@@ -239,7 +239,16 @@ async fn an_agent_upgraded_while_a_hook_runs_doesnt_wait_for_it_forever() {
     let newer = cluster(&hooks, &["slow"]).replace(WORKER, "You are a worker, now upgraded.").replace("{llm}", &n.llm.url);
     n.hub.apply_cluster(vec![subnet::hub::db::ClusterFile { name: "c.hcl".into(), text: newer }], false, &Addr::root()).await.unwrap();
     n.llm.push("You are a worker, now upgraded.", |_| text(&["went on"]));
-    let copy = n.hub.upgrade(&Addr::root(), id, false, None).await.unwrap();
+    // The node reports the new version a moment after the apply: until then
+    // nothing offers it to upgrade onto.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let copy = loop {
+        match n.hub.upgrade(&Addr::root(), id, false, None).await {
+            Ok(c) => break c,
+            Err(e) if e.to_string().contains("no live node") && tokio::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) => panic!("upgrade: {e}"),
+        }
+    };
     // The copy's own hook run was lost with the move: on_lost lets the call go on.
     assert_eq!(n.mail().await["content"], "went on");
     assert!(n.hub.list_agents().await.iter().any(|a| a.id == copy.id && a.hooks.is_empty()));

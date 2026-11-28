@@ -241,7 +241,7 @@ impl Task {
                 }
             }
             Task::Iter(t) => match &**t {
-                IterTask::Get(v) => out.push(v.clone()),
+                IterTask::Get(v) | IterTask::GetAsync(v) => out.push(v.clone()),
                 IterTask::Next(o) => out.push(Value::Object(o.clone())),
                 IterTask::Step(o, source, next) => out.extend([Value::Object(o.clone()), source.clone(), next.clone()]),
             },
@@ -789,6 +789,8 @@ impl Json {
 pub(crate) enum IterTask {
     /// Call `[Symbol.iterator]` of this.
     Get(Value),
+    /// (0022) Call `[Symbol.asyncIterator]` of this (`for await`).
+    GetAsync(Value),
     /// Step this wrapper (a custom `IterState`).
     Next(ObjectRef),
     /// (0021) Step an array pattern's iterator: this wrapper's source (taken
@@ -808,6 +810,38 @@ pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
         },
         _ => None,
     }
+}
+
+/// (0022) The function a script's object has as `[Symbol.asyncIterator]`.
+pub(crate) fn script_async_iterator_fn(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ASYNC_ITERATOR) {
+            Some(f @ Value::Function(_)) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// (0022) The result of `[Symbol.asyncIterator]()` as what `for await`
+/// steps: an async generator as it is, another generator or an object with
+/// `next()` in a wrapper that calls it (its results awaited), a built-in
+/// iterator as it is (stepped as a sync one).
+fn as_async_iterator(vm: &Vm, r: Value) -> Result<Value> {
+    let next = match &r {
+        Value::Generator(g) if vm.is_async_gen(g) => return Ok(r),
+        Value::Generator(_) => generator_next(),
+        Value::Object(o) if o.borrow().is_iterator() => return Ok(r),
+        Value::Object(o) => match super::lookup(o, "next") {
+            super::Found::Data(f) => f,
+            _ => Value::Undefined,
+        },
+        other => return Err(ZapcodeError::TypeError(format!("Result of the Symbol.asyncIterator method is not an object ({})", other.to_js_string()))),
+    };
+    Ok(Value::Object(ObjectRef::new(ObjectData::with_kind(
+        IndexMap::new(),
+        ObjectKind::Iterator(Box::new(IterState::custom_async(r, next))),
+    ))))
 }
 
 /// The result of `[Symbol.iterator]()` as what `for … of` steps: a
@@ -868,6 +902,17 @@ impl IterTask {
                     let it = as_iterator(r)?;
                     vm.tracker.track_allocation(&vm.limits)?;
                     Ok(Step::Done(vec![vm.loop_iterator(it)?]))
+                }
+            },
+            IterTask::GetAsync(v) => match input {
+                None => match script_async_iterator_fn(v) {
+                    Some(f) => Ok(Step::Call(Pending::new(f, v.clone(), Vec::new()))),
+                    None => Err(ZapcodeError::TypeError(format!("{} is not async iterable", v.type_name()))),
+                },
+                Some(r) => {
+                    let it = as_async_iterator(vm, r)?;
+                    vm.tracker.track_allocation(&vm.limits)?;
+                    Ok(Step::Done(vec![it]))
                 }
             },
             IterTask::Step(o, source, next) => match input {
@@ -935,6 +980,11 @@ pub(crate) struct Collect {
 impl Task {
     pub(crate) fn iter_get(v: Value) -> Task {
         Task::Iter(Box::new(IterTask::Get(v)))
+    }
+
+    /// (0022) `v[Symbol.asyncIterator]()`, for `for await`.
+    pub(crate) fn iter_get_async(v: Value) -> Task {
+        Task::Iter(Box::new(IterTask::GetAsync(v)))
     }
 
     pub(crate) fn iter_next(o: ObjectRef) -> Task {
@@ -1018,7 +1068,7 @@ impl Collect {
             match source {
                 // (0021) An `async` generator is iterated by `for await`.
                 Value::Generator(ref g) if vm.is_async_gen(g) => {
-                    return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
+                    return Err(ZapcodeError::TypeError("object is not iterable (cannot read property Symbol(Symbol.iterator))".to_string()));
                 }
                 // (subnet patch) A generator: its `next()` called (its body
                 // a frame of the loop).

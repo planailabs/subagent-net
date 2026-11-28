@@ -140,8 +140,9 @@ There: `let`/`const` (block-scoped, as are functions declared in a block; assign
 or a named function expression's own name is a `TypeError`), functions (also nested), \
 arrow functions, closures, classes with `extends`, `super(…)`, `super.method()`, `super.x = v` and `instanceof`, getters and \
 setters (in classes and object literals; they may call tools), `async`/`await`, generators, `async` generators \
-(`async function*`, `for await`, `next()` giving a promise; they may await pending promises and call tools), `&&=`/`||=`/`??=`, \
-destructuring (nested, with defaults and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`, \
+(`async function*`, `for await`, `next()` giving a promise; they may await pending promises and call tools), \
+`Symbol.asyncIterator` (an object with `[Symbol.asyncIterator]()` works in `for await`, which falls back to `Symbol.iterator`), \
+`&&=`/`||=`/`??=`, destructuring (nested, with defaults, computed keys and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`, \
 in JavaScript's order), spread (in arrays, objects and calls), optional \
 chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` are iterators), `Object.fromEntries`, \
 `Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
@@ -182,11 +183,9 @@ setter, `toString()` or `next()`, and a generator's body.\n\
 \
 Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
 `TypeError`); an `async` callback gives a promise, as in JavaScript (`await Promise.all(xs.map(async (x) => …))`); \
-there is no `Symbol.asyncIterator` (`for await` takes `async` generators and sync iterables); a declaration's array pattern \
-(`const [a = f(), b] = it`) takes the items it needs before it assigns them (assignment patterns go item by item); \
 `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
 `console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
-not `writable`.";
+not `writable`; `{ ...o }` and object rest leave out symbol-keyed properties.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {

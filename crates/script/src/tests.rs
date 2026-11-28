@@ -268,3 +268,10 @@ fn a_date_converts_as_in_javascript() {
     let (step, _) = run_all(&prog("const a = new Date(1000), b = new Date(4000); return ['' + a, `${a}`, b - a, a < b];"), |n, _| panic!("{n}"));
     assert_eq!(done_value(&step), &json!(["1970-01-01T00:00:01.000Z", "1970-01-01T00:00:01.000Z", 3000, true]));
 }
+
+#[test]
+fn for_await_works_at_a_scripts_top_level() {
+    let code = "async function* g() { yield JSON.parse(await tools.web.search({ q: 'a' })).n; yield 2; } let s = 0; for await (const x of g()) s += x; return s;";
+    let (step, journal) = run_all(&prog(code), |_, _| (json!({"n": 40}).to_string(), false));
+    assert_eq!((done_value(&step), journal.len()), (&json!(42), 1));
+}

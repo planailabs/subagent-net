@@ -69,6 +69,10 @@ pub struct DestructureField {
     /// (subnet patch) `...rest` (named by `key`): the properties not taken.
     #[serde(default)]
     pub rest: bool,
+    /// (0022) A computed key's expression (`{ [k]: v }`), evaluated in its
+    /// turn (`key` is then unused, the binding is `alias` or `pattern`).
+    #[serde(default)]
+    pub key_expr: Option<Box<Expr>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

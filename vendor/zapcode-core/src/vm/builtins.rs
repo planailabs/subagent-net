@@ -19,9 +19,10 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
     }
     // (subnet patch) `Symbol`, with its well-known `Symbol.iterator` and
-    // `Symbol.toPrimitive`.
+    // `Symbol.toPrimitive` (and (0022) `Symbol.asyncIterator`).
     let mut symbol = IndexMap::new();
     symbol.insert(Arc::from("iterator"), Value::Symbol(Arc::from(ITERATOR)));
+    symbol.insert(Arc::from("asyncIterator"), Value::Symbol(Arc::from(ASYNC_ITERATOR)));
     symbol.insert(Arc::from("toPrimitive"), Value::Symbol(Arc::from(TO_PRIMITIVE)));
     globals.insert("Symbol".to_string(), builtin("Symbol", symbol));
     // (subnet patch) The built-in global functions, as values
@@ -53,6 +54,8 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
 
 /// (subnet patch) The well-known symbol `Symbol.iterator`, by its description.
 pub(crate) const ITERATOR: &str = "Symbol.iterator";
+/// (0022) `Symbol.asyncIterator`.
+pub(crate) const ASYNC_ITERATOR: &str = "Symbol.asyncIterator";
 /// (subnet patch) And `Symbol.toPrimitive`.
 pub(crate) const TO_PRIMITIVE: &str = "Symbol.toPrimitive";
 

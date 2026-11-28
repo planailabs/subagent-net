@@ -576,6 +576,17 @@ impl Vm {
         self.program.functions.get(g.func_id.0).is_some_and(|f| f.is_async)
     }
 
+    /// (0022) Whether `for await` (or an async generator's `yield*`) steps
+    /// `v` as an async iterator: an async generator, or a script's async
+    /// iterator (its `next()` gives promises).
+    pub(crate) fn is_async_iter(&self, v: &Value) -> bool {
+        match v {
+            Value::Generator(g) => self.is_async_gen(g),
+            Value::Object(o) => matches!(o.borrow().kind(), ObjectKind::Iterator(st) if st.is_async()),
+            _ => false,
+        }
+    }
+
     /// (0021) `next(v)`, `return(v)` or `throw(v)` of the `async` generator
     /// `id`: a promise of its result, pushed. A busy generator (running a
     /// request, or waiting at an `await` in one) queues it; an idle one

@@ -166,6 +166,9 @@ pub enum Instruction {
     /// (subnet patch) `{ a, ...rest }`: pops an object, pushes a copy of its
     /// own properties without these keys.
     ObjectRest(Vec<String>),
+    /// (0022) As `ObjectRest`, without the `n` computed keys popped first
+    /// (above the object) too.
+    ObjectRestExcept(Vec<String>, usize),
 
     /// (subnet patch) `super.name` (`None`: `super[key]`, the key popped):
     /// the property of the running method's home object's prototype, read
@@ -187,8 +190,13 @@ pub enum Instruction {
     TypeOfGlobal(String),
     /// (subnet patch) `...v` in an array or a call's arguments: as `Spread`,
     /// an iterable a script made (`[Symbol.iterator]()`) or a generator
-    /// iterated first, into an array.
-    SpreadIter,
+    /// iterated first, into an array. (0022) What is not iterable is a
+    /// `TypeError`: this message (as JavaScript words it for the spread's
+    /// source), or one naming the value.
+    SpreadIter(Option<String>),
+    /// (0022) `x` as a number (`x++` gives it): an object's
+    /// `[Symbol.toPrimitive]`/`valueOf`/`toString` called (a call of the loop).
+    ToNumber,
     /// (subnet patch) Before an array pattern: the value on top, if it is an
     /// iterable that is not an array, iterated into one (`Some(n)`: at most
     /// `n` items are taken).

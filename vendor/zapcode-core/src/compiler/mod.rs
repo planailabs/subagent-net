@@ -451,6 +451,21 @@ impl Compiler {
         Ok(())
     }
 
+    /// A call's arguments. (0022) A spread one that is not iterable is a
+    /// `TypeError` as JavaScript words it.
+    fn compile_args(&mut self, args: &[Expr]) -> Result<()> {
+        for arg in args {
+            match arg {
+                Expr::Spread(inner) => {
+                    self.compile_expr(inner)?;
+                    self.emit(Instruction::SpreadIter(Some("Spread syntax requires ...iterable[Symbol.iterator] to be a function".to_string())));
+                }
+                other => self.compile_expr(other)?,
+            }
+        }
+        Ok(())
+    }
+
     /// (subnet patch) If the value on top is `undefined`, replace it with `default`.
     fn emit_default(&mut self, default: &Expr) -> Result<()> {
         self.emit(Instruction::Dup);
@@ -476,8 +491,37 @@ impl Compiler {
             ParamPattern::ObjectDestructure(fields) => {
                 self.compile_fields_store(fields)?;
             }
+            // (0022) With defaults or nested patterns, in JavaScript's order:
+            // the iterator stepped one item at a time, each item's default
+            // and pattern done before the next item is taken, and closed if
+            // it is not done (also when something in the pattern throws).
+            ParamPattern::ArrayDestructure(elems) if !elems.iter().all(|e| matches!(e, None | Some(ParamPattern::Ident(_) | ParamPattern::Rest(_)))) => {
+                self.emit(Instruction::PatternIter);
+                let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
+                self.emit(Instruction::InitLocal(slot));
+                let setup = self.emit(Instruction::SetupFinally(0));
+                for elem in elems {
+                    match elem {
+                        Some(ParamPattern::Rest(name)) => {
+                            self.emit(Instruction::IterRest(slot));
+                            self.emit_init(name);
+                        }
+                        Some(p) => {
+                            self.emit(Instruction::IterStep(slot));
+                            self.compile_pattern_store(p)?;
+                        }
+                        None => {
+                            self.emit(Instruction::IterStep(slot));
+                            self.emit(Instruction::Pop);
+                        }
+                    }
+                }
+                self.emit_pattern_close(slot, setup);
+            }
             ParamPattern::ArrayDestructure(elems) => {
                 // (subnet patch) An iterable that is not an array is iterated.
+                // (0022) Names only: taking the items first is the same as
+                // stepping for each.
                 let rest = elems.iter().any(|e| matches!(e, Some(ParamPattern::Rest(_))));
                 self.emit(Instruction::ToArray((!rest).then_some(elems.len())));
                 for (i, elem) in elems.iter().enumerate() {
@@ -501,6 +545,36 @@ impl Compiler {
         Ok(())
     }
 
+    /// (subnet patch) The end of an array pattern stepping the iterator in
+    /// `slot` under the handler `setup`: it is closed (if not done), also
+    /// when a throw (or a generator's `return()`) leaves the pattern.
+    fn emit_pattern_close(&mut self, slot: usize, setup: usize) {
+        self.emit(Instruction::EndTry);
+        self.emit(Instruction::LoadLocal(slot));
+        self.emit(Instruction::IterClose);
+        let jump_after = self.emit(Instruction::Jump(0));
+        let on_throw = self.current_offset();
+        self.patch_jump(setup, on_throw);
+        self.emit(Instruction::LoadLocal(slot));
+        self.emit(Instruction::IterClose);
+        self.emit(Instruction::EndFinally);
+        let after = self.current_offset();
+        self.patch_jump(jump_after, after);
+    }
+
+    /// The rest of an object pattern of the value on top (consumed): without
+    /// the `taken` keys and (0022) the computed ones kept in `computed`.
+    fn emit_object_rest(&mut self, taken: &[String], computed: &[usize]) {
+        if computed.is_empty() {
+            self.emit(Instruction::ObjectRest(taken.to_vec()));
+            return;
+        }
+        for &slot in computed {
+            self.emit(Instruction::LoadLocal(slot));
+        }
+        self.emit(Instruction::ObjectRestExcept(taken.to_vec(), computed.len()));
+    }
+
     /// `xs.slice(i)` of the value on top, keeping it.
     fn emit_rest_of(&mut self, i: usize) {
         self.emit(Instruction::Dup);
@@ -514,16 +588,33 @@ impl Compiler {
     /// `{ a, b: c, d = 1, e: { f }, ...g }` of the value on top, consuming it.
     fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
         let mut taken = Vec::new();
+        let mut computed = Vec::new();
+        let has_rest = fields.iter().any(|f| f.rest);
         for field in fields {
             self.emit(Instruction::Dup);
             if field.rest {
                 // (subnet patch) The properties the others did not take.
-                self.emit(Instruction::ObjectRest(taken.clone()));
+                self.emit_object_rest(&taken, &computed);
                 self.emit_init(&field.key);
                 continue;
             }
-            taken.push(field.key.clone());
-            self.emit(Instruction::GetProperty(field.key.clone()));
+            match &field.key_expr {
+                // (0022) A computed key, evaluated in its turn (and kept for a rest).
+                Some(key) => {
+                    self.compile_expr(key)?;
+                    if has_rest {
+                        let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
+                        self.emit(Instruction::Dup);
+                        self.emit(Instruction::InitLocal(slot));
+                        computed.push(slot);
+                    }
+                    self.emit(Instruction::GetIndex);
+                }
+                None => {
+                    taken.push(field.key.clone());
+                    self.emit(Instruction::GetProperty(field.key.clone()));
+                }
+            }
             if let Some(default) = &field.default {
                 self.emit_default(default)?;
             }
@@ -576,23 +667,13 @@ impl Compiler {
                         Ok(())
                     })?;
                 }
-                self.emit(Instruction::EndTry);
-                self.emit(Instruction::LoadLocal(slot));
-                self.emit(Instruction::IterClose);
-                let jump_after = self.emit(Instruction::Jump(0));
-                // A throw (or a generator's `return()`) closes it, then goes on.
-                let on_throw = self.current_offset();
-                self.patch_jump(setup, on_throw);
-                self.emit(Instruction::LoadLocal(slot));
-                self.emit(Instruction::IterClose);
-                self.emit(Instruction::EndFinally);
-                let after = self.current_offset();
-                self.patch_jump(jump_after, after);
+                self.emit_pattern_close(slot, setup);
             }
             AssignPattern::Object { props, rest } => {
                 let source = self.declare_local(&format!("%pat{}", self.locals.len()));
                 self.emit(Instruction::InitLocal(source));
                 let mut taken = Vec::new();
+                let mut computed = Vec::new();
                 for (key, p) in props {
                     match key {
                         AssignKey::Static(k) => {
@@ -608,6 +689,7 @@ impl Compiler {
                             self.compile_expr(e)?;
                             let key = self.declare_local(&format!("%pat{}", self.locals.len()));
                             self.emit(Instruction::InitLocal(key));
+                            computed.push(key);
                             self.compile_assign_element(p, &mut |c| {
                                 c.emit(Instruction::LoadLocal(source));
                                 c.emit(Instruction::LoadLocal(key));
@@ -620,7 +702,7 @@ impl Compiler {
                 if let Some(rest) = rest {
                     self.compile_assign_element(rest, &mut |c| {
                         c.emit(Instruction::LoadLocal(source));
-                        c.emit(Instruction::ObjectRest(taken.clone()));
+                        c.emit_object_rest(&taken, &computed);
                         Ok(())
                     })?;
                 }
@@ -1506,7 +1588,14 @@ impl Compiler {
             }
             Expr::Spread(expr) => {
                 self.compile_expr(expr)?;
-                self.emit(Instruction::SpreadIter);
+                // (0022) Its source named, as JavaScript does when it is not iterable.
+                let msg = match expr.as_ref() {
+                    Expr::Call { callee, .. } => {
+                        Some(format!("{} is not a function or its return value is not iterable", source_text(callee).unwrap_or_else(|| "(intermediate value)".to_string())))
+                    }
+                    other => source_text(other).map(|t| format!("{t} is not iterable")),
+                };
+                self.emit(Instruction::SpreadIter(msg));
             }
             Expr::Binary { op, left, right } => {
                 self.compile_expr(left)?;
@@ -1564,6 +1653,8 @@ impl Compiler {
                 let r = self.compile_ref(operand)?;
                 self.compile_get_ref(&r)?;
                 if !prefix {
+                    // (0022) The old value, as a number.
+                    self.emit(Instruction::ToNumber);
                     self.emit(Instruction::Dup); // keep pre-value
                 }
                 match op {
@@ -1769,9 +1860,7 @@ impl Compiler {
                 // Check if this is a super() call
                 if let Expr::Ident(name) = callee.as_ref() {
                     if name == "super" {
-                        for arg in args {
-                            self.compile_expr(arg)?;
-                        }
+                        self.compile_args(args)?;
                         self.emit(Instruction::CallSuper(args.len()));
                         return Ok(());
                     }
@@ -1781,9 +1870,7 @@ impl Compiler {
                 if let Expr::Ident(name) = callee.as_ref() {
                     if self.external_functions.contains(name) && !self.binds(name) {
                         // Emit args then CallExternal (no callee push needed)
-                        for arg in args {
-                            self.compile_expr(arg)?;
-                        }
+                        self.compile_args(args)?;
                         self.emit(Instruction::CallExternal(name.clone(), args.len()));
                         return Ok(());
                     }
@@ -1792,9 +1879,7 @@ impl Compiler {
                 // unless shadowed by a local of the same name.
                 if let Expr::Ident(name) = callee.as_ref() {
                     if is_global_builtin_fn(name) && !self.binds(name) {
-                        for arg in args {
-                            self.compile_expr(arg)?;
-                        }
+                        self.compile_args(args)?;
                         self.emit(Instruction::CallBuiltin(name.clone(), args.len()));
                         return Ok(());
                     }
@@ -1826,9 +1911,7 @@ impl Compiler {
                 if method {
                     self.emit(Instruction::SaveReceiver);
                 }
-                for arg in args {
-                    self.compile_expr(arg)?;
-                }
+                self.compile_args(args)?;
                 if method {
                     self.emit(Instruction::RestoreReceiver);
                 } else {
@@ -1852,9 +1935,7 @@ impl Compiler {
             }
             Expr::New { callee, args } => {
                 self.compile_expr(callee)?;
-                for arg in args {
-                    self.compile_expr(arg)?;
-                }
+                self.compile_args(args)?;
                 self.emit(Instruction::Construct(args.len()));
             }
             Expr::ArrowFunction { func_index } => {
@@ -2204,6 +2285,29 @@ enum Ref {
 }
 
 /// (subnet patch) `super`, as the object of a member expression.
+/// (0022) An expression as JavaScript writes it in an error's message (a
+/// name, a member chain of names and literal keys), if it is that simple.
+fn source_text(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ident(n) => Some(n.clone()),
+        Expr::UndefinedLit => Some("undefined".to_string()),
+        Expr::NullLit => Some("null".to_string()),
+        Expr::BoolLit(b) => Some(b.to_string()),
+        Expr::NumberLit(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(format!("{}", *n as i64)),
+        Expr::Object(props) if props.is_empty() => Some("{}".to_string()),
+        Expr::Member { object, property, optional: false } => Some(format!("{}.{property}", source_text(object)?)),
+        Expr::ComputedMember { object, property, optional: false } => {
+            let object = source_text(object)?;
+            match property.as_ref() {
+                Expr::StringLit(k) => Some(format!("{object}.{k}")),
+                p @ (Expr::Ident(_) | Expr::NumberLit(_)) => Some(format!("{object}[{}]", source_text(p)?)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn is_super(e: &Expr) -> bool {
     matches!(e, Expr::Ident(n) if n == "super")
 }

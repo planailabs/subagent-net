@@ -323,6 +323,10 @@ enum IterOf {
     Map,
     Array,
     Custom,
+    /// (0022) A script's async iterator (from `[Symbol.asyncIterator]()`),
+    /// stepped by `for await` and `yield*` in an async generator: its
+    /// `next()` gives a promise of the result.
+    AsyncCustom,
 }
 
 /// (subnet patch) What an iterator gives.
@@ -350,7 +354,17 @@ impl IterState {
 
     /// (subnet patch) Whether it steps a script's iterator (its `next()` a call).
     pub fn is_custom(&self) -> bool {
-        matches!(self.of, IterOf::Custom)
+        matches!(self.of, IterOf::Custom | IterOf::AsyncCustom)
+    }
+
+    /// (0022) A script's async iterator `source`, stepped by calling `next` on it.
+    pub fn custom_async(source: Value, next: Value) -> Self {
+        IterState { source, kind: IterKind::Values, of: IterOf::AsyncCustom, cursor: 0, next: Some(next) }
+    }
+
+    /// (0022) Whether it steps a script's async iterator.
+    pub fn is_async(&self) -> bool {
+        matches!(self.of, IterOf::AsyncCustom)
     }
 
     /// The next item, or `None` (for good: it is done).
@@ -411,7 +425,7 @@ impl IterState {
             IterOf::Set => "[object Set Iterator]",
             IterOf::Map => "[object Map Iterator]",
             IterOf::Array => "[object Array Iterator]",
-            IterOf::Custom => "[object Object]",
+            IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
         }
     }
 }
@@ -2280,6 +2294,8 @@ impl Value {
             (Value::Object(a), Value::Object(b)) => a.same(b),
             (Value::Map(a), Value::Map(b)) => a.ptr_eq(b),
             (Value::Function(a), Value::Function(b)) => a.ptr_eq(b),
+            // (0022) A generator is itself (`g[Symbol.iterator]() === g`).
+            (Value::Generator(a), Value::Generator(b)) => a.id == b.id,
             (Value::Symbol(a), Value::Symbol(b)) => a == b,
             (
                 Value::BuiltinMethod { object_name: o1, method_name: m1 },

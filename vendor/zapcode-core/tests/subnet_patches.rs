@@ -735,8 +735,9 @@ fn spread_in_call_arguments() {
     assert_eq!(int("function f(...r) { return r.length; } f(...new Set([1, 2, 2]), ...'ab')"), 4);
     assert_eq!(int("class A { constructor(a, b) { this.v = a * b; } } class B extends A { constructor(...xs) { super(...xs); } } new B(6, 7).v"), 42);
     assert_eq!(text("const o = { f(a, b) { return a + b; } }; o.f(...['x', 'y'])"), "xy");
+    // (0022: as JavaScript words it; it said "not iterable" before.)
     let e = eval_ts("function f() {} f(...5)").unwrap_err().to_string();
-    assert!(e.contains("not iterable"), "{e}");
+    assert!(e.contains("Spread syntax requires ...iterable[Symbol.iterator] to be a function"), "{e}");
     // Into an external call, and across its suspension.
     let (v, calls) = run_ext("const xs = [4]; const r = ext(...xs); [r, Math.max(...xs, ext(...[1])) | 0]");
     assert_eq!((ints(&v), calls), (vec![40, 10], 2));
@@ -2660,4 +2661,186 @@ fn async_generators_suspend_through_bytes() {
 "#,
     );
     assert_eq!((v.to_js_string(), calls), (r#"[["a 10","fin 40"],[{"value":70,"done":false},{"value":30,"done":false},{"value":"R","done":true}],"Assignment to constant variable. 70",1,[10,20]]"#.to_string(), 9));
+}
+
+// ── 0022: asyncIterator, async generators in Array.from and spread, pattern defaults in order, postfix numbers, rest without computed keys ──
+
+#[test]
+fn for_await_takes_symbol_async_iterator() {
+    // An object's (and a class's async generator method's)
+    // `[Symbol.asyncIterator]()`, preferred to `[Symbol.iterator]`, which is
+    // the fallback; `break` and a throw call its `return()`; `yield*` of
+    // one; an async generator is its own async iterator and has no
+    // `[Symbol.iterator]`; what isn't an object is a TypeError.
+    as_node(
+        r#"
+        const log = [];
+        const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; log.push('n' + i); return Promise.resolve({ value: i, done: i > 2 }); }, return() { log.push('ret'); return Promise.resolve({ done: true }); } }; } };
+        async function main() {
+          for await (const v of ai) log.push(v);
+          for await (const v of ai) { log.push(v); break; }
+          class C { async *[Symbol.asyncIterator]() { yield 'c1'; yield 'c2'; } }
+          for await (const v of new C()) log.push(v);
+          const both = { [Symbol.iterator]() { return [9][Symbol.iterator](); }, [Symbol.asyncIterator]() { return { next: () => ({ value: 'async', done: (this.d = !this.d) === false }) }; } };
+          for await (const v of both) log.push(v);
+          for await (const v of { [Symbol.iterator]() { return [Promise.resolve('sync')][Symbol.iterator](); } }) log.push(v);
+          async function* dg() { yield* ai; yield* new C(); }
+          for await (const v of dg()) log.push('d' + v);
+          try { for await (const v of ai) { throw 'boom'; } } catch (e) { log.push('caught ' + e); }
+          try { for await (const v of { [Symbol.asyncIterator]() { return 5; } }) {} } catch (e) { log.push(e.constructor.name); }
+          try { for await (const v of { [Symbol.asyncIterator]() { return { next() { return Promise.resolve(3); } }; } }) {} } catch (e) { log.push(e.constructor.name); }
+          async function* g() { yield 1; }
+          const x = g();
+          function* sg() {}
+          const s = sg();
+          log.push(x[Symbol.asyncIterator]() === x, typeof x[Symbol.iterator], typeof Symbol.asyncIterator, String(Symbol.asyncIterator), s[Symbol.iterator]() === s, typeof s[Symbol.asyncIterator]);
+        }
+        await main();
+        JSON.stringify(log)
+"#,
+        r#"["n1",1,"n2",2,"n3","n1",1,"ret","c1","c2","async","sync","n1","d1","n2","d2","n3","dc1","dc2","n1","ret","caught boom","TypeError","TypeError",true,"undefined","symbol","Symbol(Symbol.asyncIterator)",true,"undefined"]"#,
+    );
+    // A custom async iterator's turns, interleaved with a `.then` chain as
+    // node interleaves them (a result's value that is a promise is not
+    // awaited); `yield*` of one passes `return()` on.
+    as_node(
+        r#"
+        const log = [];
+        const ai = { [Symbol.asyncIterator]() { let i = 0; log.push('get'); return { next(v) { i++; log.push('next' + i); return i === 2 ? { value: Promise.resolve('p'), done: false } : Promise.resolve({ value: i, done: i > 3 }); } }; } };
+        Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3')).then(() => log.push('t4')).then(() => log.push('t5')).then(() => log.push('t6')).then(() => log.push('t7'));
+        (async () => { for await (const v of ai) log.push('v ' + (v instanceof Promise ? 'promise' : v)); log.push('end'); })();
+        log.push('sync');
+        for (let i = 0; i < 12; i++) await null;
+        const r = { [Symbol.asyncIterator]() { return { i: 0, next() { this.i++; return Promise.resolve({ value: this.i, done: this.i > 2 }); }, return() { log.push('ret'); return Promise.resolve({ done: true }); } }; } };
+        async function* dg() { const x = yield* r; log.push('r ' + x); }
+        const out = [];
+        for await (const v of dg()) out.push(v);
+        const it = dg();
+        const a = await it.next(), b = await it.return('R');
+        JSON.stringify([log, out, a, b])
+"#,
+        r#"[["get","next1","sync","t1","v 1","next2","t2","v promise","next3","t3","v 3","next4","t4","end","t5","t6","t7","r 3","ret"],[1,2],{"value":1,"done":false},{"done":true}]"#,
+    );
+}
+
+#[test]
+fn async_generators_in_array_from_and_spread() {
+    // Not iterable: `Array.from` takes it as an array-like without a
+    // length, spreading it (or any other non-iterable) is a TypeError
+    // worded as node words it.
+    as_node(
+        r#"
+        async function* g() { yield 1; yield 2; }
+        const r = [];
+        r.push(JSON.stringify(Array.from(g())), JSON.stringify(Array.from(g(), (x) => x * 2)));
+        const x = g(); const o = { m: g, p: g() };
+        for (const f of [() => [...g()], () => [...x], () => [...o.m()], () => [...o.p], () => [...o['p']], () => Math.max(...x), () => [...5], () => [...{}], () => new Set(x), () => [...null], () => [...o[0]]]) {
+          try { f(); r.push('ok'); } catch (e) { r.push(e.name + ': ' + e.message); }
+        }
+        JSON.stringify(r)
+"#,
+        r#"["[]","[]","TypeError: g is not a function or its return value is not iterable","TypeError: x is not iterable","TypeError: o.m is not a function or its return value is not iterable","TypeError: o.p is not iterable","TypeError: o.p is not iterable","TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function","TypeError: 5 is not iterable","TypeError: {} is not iterable","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: null is not iterable","TypeError: o[0] is not iterable"]"#,
+    );
+}
+
+#[test]
+fn array_pattern_defaults_run_in_order() {
+    // Declarations, parameters and `for … of` bindings: each item taken,
+    // its default (or nested pattern) done, then the next item; the
+    // iterator closed when not exhausted, and when a default throws.
+    as_node(
+        r#"
+        const log = [];
+        function* gen(n) { try { for (let i = 1; i <= n; i++) { log.push('y' + i); yield i === 2 || i === 3 ? undefined : i; } } finally { log.push('fin'); } }
+        const f = (s) => (log.push(s), s);
+        const [a, b = f('b'), [c, d = f('d')] = f(['c']), , ...r] = gen(6);
+        log.push('|');
+        let [p = f('p')] = gen(1);
+        log.push('|');
+        try { const [q, w = (() => { throw 'bad'; })()] = gen(5); } catch (e) { log.push('caught ' + e); }
+        log.push('|');
+        function params(x, [y = f('y'), z] = f([]), { k = f('k') } = {}) { return [x, y, z, k]; }
+        const pr = params(1, gen(3));
+        log.push('|');
+        const fs = []; for (const [i, j = f('j' + i)] of [[1], [2, 3]]) fs.push(i, j);
+        const [h1, , h3 = 'h'] = 'ab';
+        const [{ m } = { m: f('m') }] = [];
+        JSON.stringify([log, a, b, c, d, r, p, pr, fs, h1, h3, m])
+"#,
+        r#"[["y1","y2","b","y3",["c"],"d","y4","y5","y6","fin","|","y1","fin","|","y1","y2","fin","caught bad","|","y1","y2","fin","k","|","j1","m"],1,"b","c","d",[5,6],1,[1,1,null,"k"],[1,"j1",2,3],"a","h","m"]"#,
+    );
+}
+
+#[test]
+fn postfix_gives_the_old_value_as_a_number() {
+    // Names and members; strings, booleans, `null`, `undefined`, objects
+    // (`valueOf`, `[Symbol.toPrimitive]` with the hint "number"), prefix too.
+    as_node(
+        r#"
+        const r = [];
+        let s = '1'; r.push(s++, s, s--, s);
+        const o = { valueOf() { r.push('vo'); return 7; } }; let u = o; r.push(u++, u);
+        let w = o; r.push(++w, w);
+        const tp = { [Symbol.toPrimitive](h) { r.push(h); return '3'; } }; let t = tp; r.push(t--, t);
+        const m = { x: '3', y: { z: true } }; r.push(m.x++, m.x, m.y.z--, m.y.z, m['x']--, m.x);
+        const arr = ['9', null]; r.push(arr[0]++, arr[0], arr[1]++, arr[1]);
+        let b = false; r.push(b++, b); let un; r.push(String(un++)); let nl = null; r.push(nl--, nl);
+        let big = 9007199254740991; r.push(big++, big);
+        let i = 0; for (let k = 0; k < 3; k++) i++; r.push(i);
+        JSON.stringify(r)
+"#,
+        r#"[1,2,2,1,"vo",7,8,"vo",8,8,"number",3,2,3,4,1,0,4,3,9,10,0,1,0,1,"NaN",0,-1,9007199254740991,9007199254740992,3]"#,
+    );
+}
+
+#[test]
+fn object_rest_leaves_out_computed_keys() {
+    // Declarations, assignments, parameters, `for … of` bindings: the
+    // computed key evaluated in its turn, its property left out of the
+    // rest; with defaults and nested patterns; symbol keys.
+    as_node(
+        r#"
+        const log = [];
+        const k = () => (log.push('key'), 'b');
+        const sym = Symbol('s');
+        const o = { a: 1, b: 2, c: 3, get g() { log.push('get g'); return 5; } };
+        const { [k()]: v, ...rest } = o;
+        let v2, rest2; ({ [k()]: v2, ...rest2 } = o);
+        function f({ [k()]: v3 = 'dflt', a: { x } = { x: 'xx' }, ...r3 }) { return [v3, x, r3]; }
+        const { [sym]: sv, ['a']: av, [1 + 1]: nv, ...r4 } = { [sym]: 4, a: 1, 2: 'two', b: 2 };
+        const { [k()]: { deep } } = { b: { deep: 'D' } };
+        for (const { [k()]: lv, ...lr } of [{ a: 9, b: 8 }]) log.push(lv, JSON.stringify(lr));
+        const n = 'c'; const { [n]: cc } = o;
+        JSON.stringify([log, v, rest, v2, rest2, f(o), f({ c: 1 }), sv, av, nv, r4, deep, cc])
+"#,
+        r#"[["key","get g","key","get g","key","key",8,"{\"a\":9}","key","get g","key"],2,{"a":1,"c":3,"g":5},2,{"a":1,"c":3,"g":5},[2,null,{"c":3,"g":5}],["dflt","xx",{"c":1}],4,1,"two",{"b":2},"D",3]"#,
+    );
+}
+
+#[test]
+fn for_await_and_pattern_defaults_suspend_through_bytes() {
+    // Tool calls in a custom async iterator's `next()` and `return()`, in
+    // the loop's body, in a declaration's and a parameter's default (the
+    // generator stepped around them, closed after), in a computed key and
+    // in a `valueOf` that `c++` calls. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+        const log = [];
+        const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve({ value: ext(i), done: i > 3 }); }, return() { log.push('ret ' + ext(9)); return Promise.resolve({ done: true }); } }; } };
+        async function main() {
+          const out = [];
+          for await (const v of ai) { out.push(v + ext(1)); }
+          for await (const v of ai) { if (v === ext(2)) break; out.push(v); }
+          function* g() { try { yield undefined; log.push('g2'); yield 5; log.push('g3'); yield 6; } finally { log.push('g fin ' + ext(3)); } }
+          const [a = ext(4), b = ext(5)] = g();
+          const { [`k${ext(1)}`]: kv, ...kr } = { k10: 1, k20: 2 };
+          let c = { valueOf() { return ext(7); } }; const old = c++;
+          function p([x = ext(8)] = []) { return x; }
+          return [out, a, b, kv, kr, old, c, p()];
+        }
+        const r = await main();
+        JSON.stringify([log, r])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[["ret 90","g2","g fin 30"],[[20,30,40,10],40,5,1,{"k20":2},70,71,80]]"#.to_string(), 17));
 }
