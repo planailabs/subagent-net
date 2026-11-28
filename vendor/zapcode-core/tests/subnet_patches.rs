@@ -552,8 +552,17 @@ fn a_scripts_own_error_class_is_usable() {
 
 #[test]
 fn a_long_loop_does_not_hit_the_allocation_cap() {
-    assert_eq!(int("let s = 0; for (let i = 0; i < 200000; i++) s += i; s"), 19999900000);
-    assert_eq!(int("let n = 0; const xs = [1, 2, 3]; for (let i = 0; i < 100000; i++) { n += xs[i % 3]; } n"), 199999);
+    // The default allocation cap, but time to spare: an unoptimised build on a
+    // busy machine takes seconds over these loops, and time isn't what's tested.
+    let run = |code: &str| -> Value {
+        let limits = ResourceLimits { time_limit_ms: 60_000, ..ResourceLimits::default() };
+        match ZapcodeRun::new(code.to_string(), vec![], vec![], limits).unwrap().run(vec![]).unwrap().state {
+            VmState::Complete(v) => v,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(run("let s = 0; for (let i = 0; i < 200000; i++) s += i; s"), Value::Int(19999900000));
+    assert_eq!(run("let n = 0; const xs = [1, 2, 3]; for (let i = 0; i < 100000; i++) { n += xs[i % 3]; } n"), Value::Int(199999));
 }
 
 #[test]
@@ -2322,4 +2331,333 @@ fn a_promise_nothing_settles_is_a_deadlock() {
     assert!(e.to_string().contains("deadlock"), "{e}");
     // What nothing waits for may stay pending.
     assert_eq!(int("new Promise(() => {}); async function f() { await new Promise(() => {}); } f(); 1"), 1);
+}
+
+// ── 0021: const, pending awaits in async generators, JS ordering ─────────
+
+/// Runs `code` as `eval_ts_text` does, its value (a string) checked against
+/// what node prints for it (the expected values come from node).
+fn as_node(code: &str, want: &str) {
+    assert_eq!(eval_ts_text(code), want, "{code}");
+}
+
+#[test]
+fn assigning_a_const_is_a_type_error() {
+    // Plain, compound, update, destructuring and `for … of` targets, in a
+    // closure, a `for` header, a `for (const …)` binding; when the
+    // assignment runs (not before: `never` is not called; an empty loop
+    // assigns nothing), after the temporal dead zone's check.
+    as_node(
+        r#"
+        const r = [];
+        const c = 1;
+        try { c = 2; } catch (e) { r.push(e.name + ': ' + e.message); }
+        try { c += 1; } catch (e) { r.push(e.message); }
+        try { c++; } catch (e) { r.push(e.message); }
+        try { [c] = [5]; } catch (e) { r.push(e.message); }
+        try { ({ c } = { c: 5 }); } catch (e) { r.push(e.message); }
+        try { for (c of [1]) {} } catch (e) { r.push(e.message); }
+        for (c of []) {}
+        function never() { c = 3; }
+        const f = () => { c = 4; };
+        try { f(); } catch (e) { r.push('closure ' + e.message); }
+        try { for (const i = 0; i < 2; i++) {} } catch (e) { r.push('for ' + e.message); }
+        try { for (const x of [1, 2]) { x = 3; } } catch (e) { r.push('forof ' + e.message); }
+        try { d = 1; } catch (e) { r.push('tdz ' + e.name); }
+        const d = 2;
+        let l = 1; l = 2;
+        const o = { x: 1 }; o.x = 2;
+        JSON.stringify([r, c, l, o])
+"#,
+        r#"[["TypeError: Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","closure Assignment to constant variable.","for Assignment to constant variable.","forof Assignment to constant variable.","tdz ReferenceError"],1,2,{"x":2}]"#,
+    );
+    // Compound, logical and update assignments evaluate the target's object
+    // and key once, first; a logical assignment that doesn't assign a
+    // `const` doesn't throw, one that does does (its right side first).
+    as_node(
+        r#"
+        const r = [];
+        let i = 0;
+        const arr = [1, 2, 3];
+        arr[i++] += 10;
+        const o = { get k() { r.push('get k'); return 'v'; } };
+        const t = {};
+        t[o.k] = (r.push('rhs'), 1);
+        t[o.k] ||= 5; t.z ??= 6; t.v &&= 7; let n = null; n ??= 'n'; let f = 0; f ||= 'f'; let g = 1; g &&= 'g';
+        const cst = 1; cst ||= 2; try { cst &&= 3; } catch (e) { r.push(e.message); }
+        let p = { q: { n: 1 } }; p.q.n++; ++p.q.n; const pre = ++p.q.n; const post = p.q.n--;
+        JSON.stringify([r, arr, i, t, n, f, g, cst, p, pre, post])
+"#,
+        r#"[["get k","rhs","get k","Assignment to constant variable."],[11,2,3],1,{"v":7,"z":6},"n","f","g",1,{"q":{"n":3}},4,4]"#,
+    );
+    // A class's name inside it, a named function expression's own name (it
+    // is now bound: recursion works). Strict: sloppy JavaScript ignores the
+    // assignment to a function expression's name, here it is a TypeError,
+    // as in strict mode (node in a module prints this too).
+    assert_eq!(
+        eval_ts_text(
+            r#"
+        const r = [];
+        const g = function h() { try { h = 1; } catch (e) { r.push('fn ' + e.message); } return typeof h; };
+        r.push(g());
+        class A { static m() { try { A = 1; } catch (e) { r.push('class ' + e.message); } } }
+        A.m();
+        let B = class C { static m() { try { C = 1; } catch (e) { r.push('classexpr ' + e.message); } return typeof C; } };
+        r.push(B.m());
+        class D {} D = 5; r.push(D);
+        JSON.stringify(r)
+"#
+        ),
+        r#"["fn Assignment to constant variable.","function","class Assignment to constant variable.","classexpr Assignment to constant variable.","function",5]"#
+    );
+    as_node(
+        r#"
+        const fact = function f(n) { return n <= 1 ? 1 : n * f(n - 1); };
+        const K = class Q { static make() { return new Q(); } m() { return typeof Q; } };
+        const r = [fact(5), typeof f, K.make().m()];
+        JSON.stringify(r)
+"#,
+        r#"[120,"undefined","function"]"#,
+    );
+}
+
+#[test]
+fn async_generators_await_pending_promises() {
+    // `await` of a pending promise in an async generator, `for await`, and
+    // `next()` giving promises (requests queued while it is busy).
+    as_node(
+        r#"
+        const log = [];
+        let res; const p = new Promise((r) => { res = r; });
+        async function* ag() { log.push('start'); const v = await p; log.push('got ' + v); yield v; yield await Promise.resolve(v + 1); return 'end'; }
+        async function main() { const out = []; for await (const x of ag()) out.push(x); return out; }
+        const m = main();
+        log.push('sync');
+        res(5);
+        const out = await m;
+        const it = ag();
+        const a = it.next(), b = it.next(), c = it.next(), d = it.next();
+        const all = await Promise.all([a, b, c, d]);
+        JSON.stringify([log, out, all])
+"#,
+        r#"[["start","sync","got 5","start","got 5"],[5,6],[{"value":5,"done":false},{"value":6,"done":false},{"value":"end","done":true},{"done":true}]]"#,
+    );
+    // Breaking out of `for await` awaits the generator's `return()` (its
+    // `finally` runs, awaiting too); requests queued; a throw rejects the
+    // request (the generator is done after); `next(v)`, `throw()`,
+    // `return()`; `yield*` of an async generator (its return value) and of
+    // a sync iterable (its values awaited); `for await` of a sync iterable.
+    as_node(
+        r#"
+        const log = [];
+        async function* ag(n) {
+          try {
+            for (let i = 0; i < n; i++) { log.push('before ' + i); const v = await new Promise((r) => Promise.resolve().then(() => r(i * 10))); yield v; log.push('after ' + i); }
+            return 'ret';
+          } finally { log.push('finally'); await null; log.push('finally2'); }
+        }
+        const out = [];
+        for await (const x of ag(3)) { out.push(x); if (x === 10) break; }
+        log.push('after break');
+        const it = ag(2);
+        const reqs = [it.next(), it.next(), it.next(), it.next()];
+        log.push('requested');
+        const res = await Promise.all(reqs);
+        async function* thrower() { yield 1; throw new Error('bad'); }
+        const t = thrower();
+        const t1 = await t.next();
+        let caught; try { await t.next(); } catch (e) { caught = e.message; }
+        const t3 = await t.next();
+        async function* g3() { const x = yield 1; log.push('got ' + x); try { yield 2; } catch (e) { log.push('inner ' + e); yield 3; } }
+        const it3 = g3();
+        const s = [await it3.next(), await it3.next('X'), await it3.throw('T'), await it3.return('R'), await it3.next()];
+        async function* deleg() { const r = yield* ag(1); log.push('deleg ' + r); yield* [7, Promise.resolve(8)]; }
+        const d = [];
+        for await (const v of deleg()) d.push(v);
+        const fa = [];
+        for await (const v of [1, Promise.resolve(2), 3]) fa.push(v);
+        JSON.stringify([log, out, res, t1, caught, t3, s, d, fa])
+"#,
+        r#"[["before 0","after 0","before 1","finally","finally2","after break","before 0","requested","after 0","before 1","after 1","finally","finally2","got X","inner T","before 0","after 0","finally","finally2","deleg ret"],[0,10],[{"value":0,"done":false},{"value":10,"done":false},{"value":"ret","done":true},{"done":true}],{"value":1,"done":false},"bad",{"done":true},[{"value":1,"done":false},{"value":2,"done":false},{"value":3,"done":false},{"value":"R","done":true},{"done":true}],[0,7,8],[1,2,3]]"#,
+    );
+    // Interleaved with a `.then` chain as node interleaves them; a sync
+    // `for … of` of an async generator is a TypeError.
+    as_node(
+        r#"
+        const log = [];
+        async function* ag() { log.push('a'); yield 1; log.push('b'); yield 2; log.push('c'); }
+        const it = ag();
+        it.next().then((r) => log.push('r1 ' + r.value));
+        it.next().then((r) => log.push('r2 ' + r.value));
+        it.next().then((r) => log.push('r3 ' + r.done));
+        Promise.resolve().then(() => log.push('p1')).then(() => log.push('p2')).then(() => log.push('p3')).then(() => log.push('p4')).then(() => log.push('p5')).then(() => log.push('p6'));
+        log.push('sync');
+        (async () => { for await (const v of ag()) log.push('fa ' + v); })();
+        for (let i = 0; i < 15; i++) await null;
+        let threw; try { for (const x of ag()) {} } catch (e) { threw = e instanceof TypeError; }
+        JSON.stringify([log, threw, typeof ag().next])
+"#,
+        r#"[["a","sync","a","b","p1","r1 1","c","p2","fa 1","b","r2 2","r3 true","p3","p4","fa 2","c","p5","p6"],true,"function"]"#,
+    );
+}
+
+#[test]
+fn promise_adoption_takes_javascripts_turns() {
+    // Resolving with a promise (`new Promise(r => r(p))`, an async
+    // function's `return p`, a `.then` callback's), `.finally`, `Promise.all`
+    // of values, a thenable, `await` of a native promise: each takes the
+    // microtask turns it takes in JavaScript.
+    as_node(
+        r#"
+        const log = [];
+        const p = Promise.resolve(1);
+        async function f() { return p; }
+        f().then(() => log.push('f'));
+        p.then(() => log.push('a')).then(() => log.push('b')).then(() => log.push('c')).then(() => log.push('d'));
+        new Promise((r) => r(p)).then(() => log.push('np'));
+        Promise.resolve().then(() => p).then(() => log.push('tp'));
+        Promise.resolve(2).finally(() => {}).then(() => log.push('fin'));
+        Promise.all([1, 2]).then(() => log.push('all'));
+        (async () => { await p; log.push('aw1'); await p; log.push('aw2'); })();
+        (async () => { await { then(r) { r(1); } }; log.push('thenable'); })();
+        await null; await null; await null; await null; await null; await null; await null;
+        JSON.stringify(log)
+"#,
+        r#"["a","aw1","b","all","aw2","thenable","f","c","np","d","tp","fin"]"#,
+    );
+    as_node(
+        r#"
+        const log = [];
+        const t = (s) => () => log.push(s);
+        const p = Promise.resolve('v');
+        const rej = Promise.reject('r'); rej.catch(t('c0'));
+        async function a1() { log.push('a1 start'); await p; log.push('a1 mid'); return p; }
+        async function a2() { try { await rej; } catch (e) { log.push('a2 caught'); } return 1; }
+        a1().then(t('a1 done'));
+        a2().then(t('a2 done'));
+        p.then(t('t1')).then(t('t2')).then(t('t3')).then(t('t4')).then(t('t5')).then(t('t6'));
+        Promise.resolve().then(() => { log.push('r1'); return Promise.resolve('x'); }).then(t('r2'));
+        p.finally(t('f1')).then(t('f2'));
+        rej.finally(t('rf1')).catch(t('rf2'));
+        Promise.all([p, 1, Promise.resolve(2)]).then(t('all'));
+        Promise.allSettled([rej, 3]).then(t('settled'));
+        Promise.race([p, 4]).then(t('race'));
+        Promise.resolve({ then(r) { log.push('then called'); r(1); } }).then(t('thenable'));
+        (async () => { for (const v of [1, 2]) { await v; log.push('loop ' + v); } })();
+        for (let i = 0; i < 12; i++) await null;
+        JSON.stringify(log)
+"#,
+        r#"["a1 start","c0","a1 mid","a2 caught","t1","r1","f1","rf1","then called","loop 1","a2 done","t2","all","settled","race","thenable","loop 2","t3","a1 done","t4","r2","f2","rf2","t5","t6"]"#,
+    );
+    as_node(
+        r#"
+        const log = [];
+        let res; const pend = new Promise((r) => { res = r; });
+        async function w() { const v = await pend; log.push('w ' + v); }
+        w();
+        pend.then((v) => log.push('then ' + v));
+        const chained = new Promise((r) => r(pend));
+        chained.then((v) => log.push('chained ' + v));
+        async function ret() { return pend; }
+        ret().then((v) => log.push('ret ' + v));
+        Promise.resolve().then(() => { log.push('resolving'); res('P'); });
+        Promise.resolve().then(() => log.push('n1')).then(() => log.push('n2')).then(() => log.push('n3')).then(() => log.push('n4')).then(() => log.push('n5'));
+        for (let i = 0; i < 10; i++) await null;
+        JSON.stringify(log)
+"#,
+        r#"["resolving","n1","w P","then P","n2","chained P","ret P","n3","n4","n5"]"#,
+    );
+}
+
+#[test]
+fn destructuring_assignment_evaluates_in_javascripts_order() {
+    // Array patterns: each target's object and key, then the next item;
+    // object patterns: the key, the target, then the property read.
+    as_node(
+        r#"
+        const log = [];
+        const it = { [Symbol.iterator]() { let i = 0; log.push('iter'); return { next() { i++; log.push('next' + i); return { value: i, done: i > 3 }; }, return() { log.push('ret'); return {}; } }; } };
+        const o = { get t() { log.push('get t'); return { set x(v) { log.push('set x ' + v); } }; } };
+        function k() { log.push('key'); return 'y'; }
+        const t2 = { set y(v) { log.push('set y ' + v); } };
+        let a;
+        [o.t.x, a = (log.push('dflt'), 5), (log.push('obj'), t2)[k()]] = it;
+        const src = { get p() { log.push('get p'); return 1; }, get q() { log.push('get q'); return undefined; } };
+        ({ p: o.t.x, [k()]: a, q: t2.y = (log.push('qd'), 7) } = Object.assign(src, { y: 2 }));
+        JSON.stringify([log, a])
+"#,
+        r#"[["iter","get t","next1","set x 1","next2","obj","key","next3","set y 3","ret","get t","get p","set x 1","key","get q","qd","set y 7"],2]"#,
+    );
+    // A generator stepped item by item; closed when not exhausted (and when
+    // a target throws); strings, Maps; nested patterns with defaults.
+    as_node(
+        r#"
+        const log = [];
+        function* g() { try { log.push('g start'); yield (log.push('y1'), 1); log.push('after 1'); yield 2; log.push('after 2'); yield 3; } finally { log.push('g closed'); } }
+        const o = {};
+        let a, b, c, rest;
+        [o[(log.push('k1'), 'x')], , o[(log.push('k2'), 'y')] = (log.push('dflt'), 9)] = g();
+        [a, ...rest] = g();
+        const arr = [1, 2, 3];
+        [a, b] = arr;
+        let s1, s2; [s1, s2] = 'hi';
+        let m1; [m1] = new Map([[1, 2]]);
+        try { [a, (() => { throw 'boom'; })().x] = g(); } catch (e) { log.push('caught ' + e); }
+        let x1, x2;
+        ({ a: x1, b: { c: x2 } = { c: 'cd' } } = { a: 1 });
+        JSON.stringify([log, o, a, rest, b, s1, s2, m1, x1, x2])
+"#,
+        r#"[["k1","g start","y1","after 1","k2","after 2","g closed","g start","y1","after 1","after 2","g closed","g start","y1","g closed","caught boom"],{"x":1,"y":3},1,[2,3],2,"h","i",[1,2],1,"cd"]"#,
+    );
+}
+
+#[test]
+fn a_const_stays_one_through_a_suspension() {
+    // Captured `const`s (a closure's, a class's name, a named function
+    // expression's own name, a `for (const …)` binding) assigned after a
+    // tool call: the run went through bytes in between. The right side
+    // runs (its tool call made) before the TypeError.
+    let (v, calls) = run_ext(
+        r#"
+        const k = ext(1);
+        const bump = () => { k += ext(2); };
+        class C { static re() { const v = ext(3); C = v; } }
+        const fe = function me(n) { 'use strict'; const v = ext(n); try { me = v; } catch (e) { return e.name + ' ' + v; } };
+        const r = [];
+        try { bump(); } catch (e) { r.push(e.message + ' ' + k); }
+        try { C.re(); } catch (e) { r.push(e.name); }
+        r.push(fe(4));
+        let ok = 0; for (const x of [ext(5)]) { ok = x; }
+        try { for (const y of [1]) { const z = ext(6); y = z; } } catch (e) { r.push(e.message); }
+        JSON.stringify([r, ok])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[["Assignment to constant variable. 10","TypeError","TypeError 40","Assignment to constant variable."],50]"#.to_string(), 6));
+}
+
+#[test]
+fn async_generators_suspend_through_bytes() {
+    // An async generator waiting for a pending promise, with tool calls
+    // before and after it and in its `finally`; requests queued while it
+    // waits (a `return()` among them) answered in order; `for await` of one
+    // making tool calls. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+        const log = [];
+        let res; const gate = new Promise((r) => { res = r; });
+        async function* ag() { const a = ext(1); log.push('a ' + a); const v = await gate; yield v + ext(2); try { yield await Promise.resolve(ext(3)); } finally { log.push('fin ' + ext(4)); } }
+        const it = ag();
+        const p1 = it.next(), p2 = it.next(), p3 = it.return('R');
+        res(ext(5));
+        const rs = await Promise.all([p1, p2, p3]);
+        const k = 1;
+        function setK() { k = ext(6); }
+        let err; try { setK(); } catch (e) { err = e.message + ' ' + ext(7); }
+        const out = [];
+        async function* nums() { for (let i = 1; i <= 2; i++) yield ext(i); }
+        for await (const n of nums()) out.push(n);
+        JSON.stringify([log, rs, err, k, out])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[["a 10","fin 40"],[{"value":70,"done":false},{"value":30,"done":false},{"value":"R","done":true}],"Assignment to constant variable. 70",1,[10,20]]"#.to_string(), 9));
 }

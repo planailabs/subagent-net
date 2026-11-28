@@ -16,9 +16,9 @@ use indexmap::IndexMap;
 
 use super::builtins::{self, promise_state, PromiseState};
 use super::tasks::{Pending, Task};
-use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, TryInfo, Vm};
+use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, Resume, Resumed, TryInfo, Vm};
 use crate::error::{Result, ZapcodeError};
-use crate::value::{Closure, FunctionId, ObjectData, ObjectKind, ObjectRef, Value};
+use crate::value::{Closure, FunctionId, GeneratorObject, ObjectData, ObjectKind, ObjectRef, Value};
 
 /// A `try` handler of a frame waiting at `await`, relative to the frame.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -70,6 +70,43 @@ pub(crate) enum Job {
     React { reaction: Reaction, settled: Value },
     /// A promise resolved with a thenable: `then.call(thenable, resolve, reject)`.
     Thenable { promise: Value, thenable: Value, then: Value },
+    /// (0021) A promise resolved with a promise the VM made: it waits for
+    /// that (its `then`, as JavaScript's PromiseResolveThenableJob calls it).
+    Adopt { promise: Value, source: Value },
+}
+
+/// (subnet patch) A request made of an `async` generator while it was busy:
+/// `how` (0 `next`, 1 `return`, 2 `throw`) with `value`, and the promise it
+/// was given.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AsyncRequest {
+    how: u8,
+    value: Value,
+    promise: Value,
+}
+
+impl AsyncRequest {
+    fn new(how: Resume, promise: Value) -> Self {
+        let (how, value) = match how {
+            Resume::Next(v) => (0, v),
+            Resume::Return(v) => (1, v),
+            Resume::Throw(v) => (2, v),
+        };
+        AsyncRequest { how, value, promise }
+    }
+
+    fn take(self) -> (Resume, Value) {
+        let how = match self.how {
+            1 => Resume::Return(self.value),
+            2 => Resume::Throw(self.value),
+            _ => Resume::Next(self.value),
+        };
+        (how, self.promise)
+    }
+
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        out.extend([self.value.clone(), self.promise.clone()]);
+    }
 }
 
 /// Where the top level is while microtasks run.
@@ -175,10 +212,13 @@ impl Vm {
             return self.settle_with(p, PromiseState::Rejected(e, false));
         }
         match promise_state(&v) {
-            Some(PromiseState::Pending) => self.react(&v, Reaction::Adopt(p.clone())),
-            Some(state) => {
-                self.handle_promise(&v);
-                self.settle_with(p, state)
+            // (0021) A promise is adopted as JavaScript adopts it: a job
+            // (its PromiseResolveThenableJob) waits for it, so its reaction
+            // runs a turn after that (it settled at once, before).
+            Some(_) => {
+                self.tracker.track_allocation(&self.limits)?;
+                self.jobs.push_back(Job::Adopt { promise: p.clone(), source: v });
+                Ok(())
             }
             None => match thenable(&v) {
                 Some(then) => {
@@ -243,13 +283,20 @@ impl Vm {
     /// What an `async` function that never waited gives for `v`, its
     /// return value: a promise.
     pub(crate) fn async_result(&mut self, v: Value) -> Result<Value> {
-        self.promise_of(v)
+        // (0021) A new promise, resolved with it (a promise returned is
+        // adopted, not given back itself).
+        let p = self.new_pending()?;
+        self.resolve_promise(&p, v)?;
+        Ok(p)
     }
 
     /// The frame on top, an `async` function's, ends with `v` (`None`: it
     /// threw `reason`): its promise settles, if it waited before (then
     /// nothing waits for its frame: `true`).
     pub(crate) fn async_frame_ended(&mut self, frame: &CallFrame, outcome: std::result::Result<Value, (Value, bool)>) -> Result<bool> {
+        if frame.generator.is_some() {
+            return Ok(false);
+        }
         let Some(p) = frame.async_promise.clone() else { return Ok(false) };
         match outcome {
             Ok(v) => self.resolve_promise(&p, v)?,
@@ -262,7 +309,8 @@ impl Vm {
     /// `async` function on top waits off the frame stack (its caller, the
     /// first time, gets its promise); either goes on as a microtask once
     /// `v` settles. (An `async` generator's `await` takes a settled
-    /// promise's value at once, as before.)
+    /// promise's value at once, as before; 0021: it waits as an `async`
+    /// function does.)
     pub(crate) fn await_value(&mut self, v: Value) -> Result<()> {
         let frame = self.current_frame();
         let func = frame.func_index.map(|i| &self.program.functions[i]);
@@ -273,7 +321,7 @@ impl Vm {
                 self.idle = Some(Idle::Waiting { base: self.stack.len() });
                 Ok(())
             }
-            Some(f) if f.is_async && !f.is_generator && frame.generator.is_none() => {
+            Some(f) if f.is_async && (!f.is_generator && frame.generator.is_none() || f.is_generator && frame.generator.is_some()) => {
                 let p = self.promise_of(v)?;
                 self.suspend_async(p)
             }
@@ -317,8 +365,11 @@ impl Vm {
         frame.receiver_source = None;
         self.last_receiver = None;
         self.last_receiver_source = None;
-        let first = frame.async_promise.is_none();
-        if first {
+        // (0021) An `async` generator's frame has its request's promise.
+        let first = if frame.generator.is_some() { !frame.handed } else { frame.async_promise.is_none() };
+        if frame.generator.is_some() {
+            frame.handed = true;
+        } else if first {
             frame.async_promise = Some(self.new_pending()?);
         }
         let result = frame.async_promise.clone().unwrap_or_default();
@@ -398,6 +449,7 @@ impl Vm {
                 return self.drive_task(Task::executor(Pending::new(then, thenable, vec![resolve, reject]), promise, pair), None);
             }
             Job::React { reaction, settled } => (reaction, settled),
+            Job::Adopt { promise, source } => return self.react(&source, Reaction::Adopt(promise)),
         };
         let state = promise_state(&settled).unwrap_or(PromiseState::Pending);
         match reaction {
@@ -449,15 +501,12 @@ impl Vm {
         self.tracker.track_allocations(&self.limits, 2)?;
         let all = Value::array(vec![Value::Array(values.clone()), Value::Int(0), derived.clone()]);
         let mut remaining = 0;
+        // (0021) Each item as a promise, waited for (a value too, as
+        // JavaScript's `Promise.resolve(item).then(…)` takes a turn).
         for (index, item) in items.into_iter().enumerate() {
-            if builtins::is_promise(&item) || thenable(&item).is_some() {
-                let p = self.promise_of(item)?;
-                remaining += 1;
-                self.react(&p, Reaction::All { state: all.clone(), index, settled })?;
-            } else {
-                let v = if settled { self.settled_record(PromiseState::Resolved(item))? } else { item };
-                values.borrow_mut()[index] = v;
-            }
+            let p = self.promise_of(item)?;
+            remaining += 1;
+            self.react(&p, Reaction::All { state: all.clone(), index, settled })?;
         }
         if let Value::Array(a) = &all {
             a.borrow_mut()[1] = Value::Int(remaining);
@@ -522,6 +571,123 @@ impl Vm {
         Ok(derived)
     }
 
+    /// (subnet patch) Whether `g` is an `async` generator.
+    pub(crate) fn is_async_gen(&self, g: &GeneratorObject) -> bool {
+        self.program.functions.get(g.func_id.0).is_some_and(|f| f.is_async)
+    }
+
+    /// (0021) `next(v)`, `return(v)` or `throw(v)` of the `async` generator
+    /// `id`: a promise of its result, pushed. A busy generator (running a
+    /// request, or waiting at an `await` in one) queues it; an idle one
+    /// runs it, its body a frame of the loop that settles the promise when
+    /// it yields, returns or throws, pushing it then, or when it first waits
+    /// at an `await` (whichever comes first). What it gives back: an error
+    /// to raise in the frame it pushed (a `throw()` or `return()` at its
+    /// `yield`).
+    pub(crate) fn async_gen_request(&mut self, id: u64, how: Resume) -> Result<Option<ZapcodeError>> {
+        let p = self.new_pending()?;
+        if let Some(q) = self.async_gens.get_mut(&id) {
+            q.push_back(AsyncRequest::new(how, p.clone()));
+            self.tracker.track_allocation(&self.limits)?;
+            self.push(p)?;
+            return Ok(None);
+        }
+        self.async_gens.insert(id, std::collections::VecDeque::new());
+        match self.async_gen_run(id, how, p, false)? {
+            Some(raise) => Ok(raise),
+            None => self.async_gen_drain(id).map(|_| None),
+        }
+    }
+
+    /// Run a request of the idle `async` generator `id` (`handed`: its
+    /// promise was given out already): `Some` if its frame runs it (with
+    /// what to raise there), `None` if it was answered at once (its promise
+    /// pushed, unless handed).
+    fn async_gen_run(&mut self, id: u64, how: Resume, p: Value, handed: bool) -> Result<Option<Option<ZapcodeError>>> {
+        let key = format!("__gen_{id}");
+        let (live, started) = match self.globals.get(&key) {
+            Some(Value::Generator(g)) if !g.done => (true, g.suspended.is_some()),
+            _ => (false, false),
+        };
+        // A `throw()` of one not started (it is done then) or done: rejected.
+        if let Resume::Throw(v) = &how {
+            if !started {
+                if live {
+                    if let Some(Value::Generator(g)) = self.globals.remove(&key) {
+                        self.finish_generator(g, Value::Undefined)?;
+                    }
+                }
+                self.settle_with(&p, PromiseState::Rejected(v.clone(), false))?;
+                if !handed {
+                    self.push(p)?;
+                }
+                return Ok(None);
+            }
+        }
+        match self.resume_generator(id, how, true)? {
+            Resumed::Done(r) => {
+                self.settle_with(&p, PromiseState::Resolved(r))?;
+                if !handed {
+                    self.push(p)?;
+                }
+                Ok(None)
+            }
+            Resumed::Running(raise) => {
+                let frame = self.current_frame_mut();
+                frame.async_promise = Some(p);
+                frame.handed = handed;
+                Ok(Some(raise))
+            }
+        }
+    }
+
+    /// The `async` generator `id` is idle again: the next request queued
+    /// runs (each answered at once until one runs a frame); with none left,
+    /// it is no longer busy. A `throw()`/`return()` run at its `yield` is
+    /// raised (its frame is on top).
+    pub(crate) fn async_gen_drain(&mut self, id: u64) -> Result<()> {
+        loop {
+            let Some(q) = self.async_gens.get_mut(&id) else { return Ok(()) };
+            let Some(req) = q.pop_front() else {
+                self.async_gens.remove(&id);
+                return Ok(());
+            };
+            let (how, p) = req.take();
+            match self.async_gen_run(id, how, p, true)? {
+                Some(Some(e)) => return Err(e),
+                Some(None) => return Ok(()),
+                None => {}
+            }
+        }
+    }
+
+    /// An `async` generator's frame (popped, its generator parked or done)
+    /// ended the request it ran with `state`: a `{ value, done }` fulfilling
+    /// its promise, or a throw rejecting it. Whoever asked gets the promise,
+    /// if it has not, and the next request queued runs.
+    pub(crate) fn async_gen_step(&mut self, frame: &mut CallFrame, id: u64, state: PromiseState) -> Result<()> {
+        let p = frame.async_promise.take().unwrap_or_default();
+        self.settle_with(&p, state)?;
+        if !frame.handed {
+            self.push(p)?;
+        }
+        self.async_gen_drain(id)
+    }
+
+    /// An `async` generator's frame (popped) returned `v` (`Ok`) or threw:
+    /// it is done.
+    pub(crate) fn async_gen_ended(&mut self, frame: &mut CallFrame, g: GeneratorObject, outcome: std::result::Result<Value, (Value, bool)>) -> Result<()> {
+        let id = g.id;
+        let state = match outcome {
+            Ok(v) => PromiseState::Resolved(self.finish_generator(g, v)?),
+            Err((r, vm)) => {
+                self.finish_generator(g, Value::Undefined)?;
+                PromiseState::Rejected(r, vm)
+            }
+        };
+        self.async_gen_step(frame, id, state)
+    }
+
     /// The values the queue and the reactions hold (for the memory audit).
     pub(crate) fn collect_jobs(&self, out: &mut Vec<Value>) {
         fn frame(f: &AsyncFrame, out: &mut Vec<Value>) {
@@ -529,6 +695,7 @@ impl Vm {
             out.extend(f.frame.this_value.iter().cloned());
             out.extend(f.frame.home.iter().cloned());
             out.extend(f.frame.async_promise.iter().cloned());
+            out.extend(f.frame.generator.iter().map(|g| Value::Generator((**g).clone())));
             out.extend(f.stack.iter().cloned());
             out.extend(f.receivers.iter().flatten().cloned());
             let cells = f.frame.cells.iter().flatten().chain(f.frame.upvalues.iter()).cloned().collect();
@@ -552,6 +719,7 @@ impl Vm {
                     out.push(settled.clone());
                 }
                 Job::Thenable { promise, thenable, then } => out.extend([promise.clone(), thenable.clone(), then.clone()]),
+                Job::Adopt { promise, source } => out.extend([promise.clone(), source.clone()]),
             }
         }
         for (p, r) in &self.reactions {

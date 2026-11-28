@@ -904,6 +904,7 @@ impl<'a> AstLowerer<'a> {
     fn lower_for_of(&mut self, for_of: &ast::ForOfStatement<'_>) -> Result<Statement> {
         let span = self.span(for_of.span);
         let is_var = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Var);
+        let is_const = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Const);
         let binding = match &for_of.left {
             ast::ForStatementLeft::VariableDeclaration(decl) => {
                 if let Some(declarator) = decl.declarations.first() {
@@ -934,6 +935,8 @@ impl<'a> AstLowerer<'a> {
             body,
             span,
             is_var,
+            is_const,
+            is_await: for_of.r#await,
         })
     }
 

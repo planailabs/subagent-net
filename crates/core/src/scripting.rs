@@ -136,10 +136,13 @@ const LANGUAGE: &str = "\
 
 Scripts are TypeScript, run by a small interpreter (types are stripped, not checked).
 
-There: `let`/`const` (block-scoped, as are functions declared in a block), functions (also nested), \
+There: `let`/`const` (block-scoped, as are functions declared in a block; assigning a `const`, a class's name inside it \
+or a named function expression's own name is a `TypeError`), functions (also nested), \
 arrow functions, closures, classes with `extends`, `super(…)`, `super.method()`, `super.x = v` and `instanceof`, getters and \
-setters (in classes and object literals; they may call tools), `async`/`await`, generators, \
-destructuring (nested, with defaults and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`), spread (in arrays, objects and calls), optional \
+setters (in classes and object literals; they may call tools), `async`/`await`, generators, `async` generators \
+(`async function*`, `for await`, `next()` giving a promise; they may await pending promises and call tools), `&&=`/`||=`/`??=`, \
+destructuring (nested, with defaults and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`, \
+in JavaScript's order), spread (in arrays, objects and calls), optional \
 chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` are iterators), `Object.fromEntries`, \
 `Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
 template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
@@ -155,7 +158,7 @@ with `[Symbol.iterator]()` returning `{ next() }`, or a generator, works in `for
 labelled `break`/`continue` (`outer: for (…)`), promises (`new Promise((resolve, reject) => …)`, `Promise.reject`, \
 `Promise.all`/`allSettled`/`race`; `.then`/`.catch`/`.finally` callbacks and the code after an `await` run as microtasks, after \
 the synchronous code, in order, as in JavaScript; a pending promise can be awaited, and resolving it later, from anywhere, \
-resumes what waits; a thenable is adopted; a callback or an `async` function that throws rejects its promise, which `.catch` \
+resumes what waits; a thenable is adopted, a promise too in as many turns as in JavaScript; a callback or an `async` function that throws rejects its promise, which `.catch` \
 or `await` in a `try` catches, and one nothing handles by the end fails the run, as does waiting for a promise nothing can \
 settle any more), `Function` (`f instanceof Function`, `Function.prototype`; not \
 `new Function(src)`), `Symbol('desc')` (unique property keys, not in `Object.keys` or JSON), and destructuring that \
@@ -178,8 +181,9 @@ other: use `tools.parallel` for calls at once. A tool call may be made anywhere,
 setter, `toString()` or `next()`, and a generator's body.\n\
 \
 Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
-`TypeError`); an `async` callback gives a promise, as in JavaScript (`await Promise.all(xs.map(async (x) => …))`); adopting a \
-promise takes fewer microtask turns than in JavaScript; an `async` generator's `await` can't wait for a pending promise; \
+`TypeError`); an `async` callback gives a promise, as in JavaScript (`await Promise.all(xs.map(async (x) => …))`); \
+there is no `Symbol.asyncIterator` (`for await` takes `async` generators and sync iterables); a declaration's array pattern \
+(`const [a = f(), b] = it`) takes the items it needs before it assigns them (assignment patterns go item by item); \
 `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
 `console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
 not `writable`.";

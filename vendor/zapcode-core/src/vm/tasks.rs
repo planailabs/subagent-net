@@ -157,24 +157,15 @@ impl Task {
             Task::Finally { call, promise, derived } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => {
+                    // (0021) As JavaScript's `finally`: what the callback gave
+                    // as a promise, a promise of it that settles as `promise`
+                    // did once that is fulfilled (rejected: as it was), and
+                    // `derived` resolved with that (so adopting it).
                     let r = input.unwrap_or_default();
-                    match promise_state(&r) {
-                        Some(state @ PromiseState::Rejected(..)) => {
-                            vm.handle_promise(&r);
-                            vm.settle_with(derived, state)?;
-                        }
-                        Some(PromiseState::Pending) => {
-                            vm.react(&r, super::Reaction::FinallyPass { original: promise.clone(), derived: derived.clone() })?;
-                        }
-                        _ if super::jobs::thenable(&r).is_some() => {
-                            let q = vm.promise_of(r)?;
-                            vm.react(&q, super::Reaction::FinallyPass { original: promise.clone(), derived: derived.clone() })?;
-                        }
-                        _ => {
-                            let state = promise_state(promise).unwrap_or(PromiseState::Pending);
-                            vm.settle_with(derived, state)?;
-                        }
-                    }
+                    let q = vm.promise_of(r)?;
+                    let pass = vm.new_pending()?;
+                    vm.react(&q, super::Reaction::FinallyPass { original: promise.clone(), derived: pass.clone() })?;
+                    vm.resolve_promise(derived, pass)?;
                     Ok(Step::Done(Vec::new()))
                 }
             },
@@ -249,10 +240,11 @@ impl Task {
                     }
                 }
             }
-            Task::Iter(t) => out.push(match &**t {
-                IterTask::Get(v) => v.clone(),
-                IterTask::Next(o) => Value::Object(o.clone()),
-            }),
+            Task::Iter(t) => match &**t {
+                IterTask::Get(v) => out.push(v.clone()),
+                IterTask::Next(o) => out.push(Value::Object(o.clone())),
+                IterTask::Step(o, source, next) => out.extend([Value::Object(o.clone()), source.clone(), next.clone()]),
+            },
             Task::Collect(t) => {
                 out.extend(t.source.iter().cloned());
                 out.extend(t.iter.iter().cloned());
@@ -335,10 +327,30 @@ impl Vm {
                 // (subnet patch) A generator stepped (`next()`, `return()`):
                 // its body runs as a frame of the loop, the task waiting for
                 // what its `yield` (or its return) gives.
+                // (0021) An `async` generator's: a promise of its result
+                // (pushed by its frame, if one runs it, which is waited for).
+                (Value::BuiltinMethod { object_name, method_name }, Value::Generator(g)) if object_name.as_ref() == "__generator__" && self.is_async_gen(&g) => {
+                    let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+                    let caller_frame_depth = self.frames.len();
+                    let raise = self.async_gen_request(g.id, super::Resume::of(&method_name, arg))?;
+                    if self.frames.len() == caller_frame_depth {
+                        input = Some(self.pop()?);
+                    } else {
+                        self.continuations.push(super::Continuation::Task {
+                            task: Box::new(task),
+                            caller_frame_depth,
+                            callback_frame_index: caller_frame_depth,
+                        });
+                        return match raise {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        };
+                    }
+                }
                 (Value::BuiltinMethod { object_name, method_name }, Value::Generator(g)) if object_name.as_ref() == "__generator__" => {
                     let arg = args.into_iter().next().unwrap_or(Value::Undefined);
                     let caller_frame_depth = self.frames.len();
-                    match self.resume_generator(g.id, super::Resume::of(&method_name, arg))? {
+                    match self.resume_generator(g.id, super::Resume::of(&method_name, arg), false)? {
                         super::Resumed::Done(r) => input = Some(r),
                         super::Resumed::Running(raise) => {
                             self.continuations.push(super::Continuation::Task {
@@ -779,6 +791,10 @@ pub(crate) enum IterTask {
     Get(Value),
     /// Step this wrapper (a custom `IterState`).
     Next(ObjectRef),
+    /// (0021) Step an array pattern's iterator: this wrapper's source (taken
+    /// out of it meanwhile, so a throw of its `next` leaves it done, not to
+    /// be closed) and `next`; once done, the item is `undefined`.
+    Step(ObjectRef, Value, Value),
 }
 
 /// (subnet patch) The function a script's iterable has as `[Symbol.iterator]`
@@ -854,6 +870,18 @@ impl IterTask {
                     Ok(Step::Done(vec![vm.loop_iterator(it)?]))
                 }
             },
+            IterTask::Step(o, source, next) => match input {
+                None => Ok(Step::Call(Pending::new(next.clone(), source.clone(), Vec::new()))),
+                Some(r) => match iter_result(&r)? {
+                    Some(v) => {
+                        if let Some(it) = o.borrow_mut().iterator_mut() {
+                            it.source = std::mem::take(source);
+                        }
+                        Ok(Step::Done(vec![v]))
+                    }
+                    None => Ok(Step::Done(vec![Value::Undefined])),
+                },
+            },
             IterTask::Next(o) => match input {
                 None => Ok(next_call(o)),
                 Some(r) => match iter_result(&r)? {
@@ -911,6 +939,17 @@ impl Task {
 
     pub(crate) fn iter_next(o: ObjectRef) -> Task {
         Task::Iter(Box::new(IterTask::Next(o)))
+    }
+
+    /// (0021) An array pattern's step of `o`, whose source and `next` these are.
+    pub(crate) fn iter_step(o: ObjectRef, source: Value, next: Value) -> Task {
+        Task::Iter(Box::new(IterTask::Step(o, source, next)))
+    }
+
+    /// (0021) What is left of a script's iterator (`source`, with `next`),
+    /// as an array (an array pattern's `...rest`).
+    pub(crate) fn collect_rest(source: Value, next: Value) -> Task {
+        Task::Collect(Box::new(Collect { source: None, iter: Some(source), next: Some(next), out: Vec::new(), limit: None, after: After::Array, closing: false }))
     }
 
     pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
@@ -977,6 +1016,10 @@ impl Collect {
         }
         if let Some(source) = self.source.take() {
             match source {
+                // (0021) An `async` generator is iterated by `for await`.
+                Value::Generator(ref g) if vm.is_async_gen(g) => {
+                    return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
+                }
                 // (subnet patch) A generator: its `next()` called (its body
                 // a frame of the loop).
                 Value::Generator(_) => {

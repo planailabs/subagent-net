@@ -219,6 +219,40 @@ pub enum Instruction {
     /// `yield*`'s (jumping here), or returned, if it was a `return()`; not
     /// done: its value is pushed, to be yielded.
     DelegateResult(usize),
+    /// (subnet patch) An assignment to a `const` (or to a class's or a named
+    /// function expression's own name): a `TypeError`.
+    ConstAssign,
+    /// (subnet patch) Move the value on top down under the `n - 1` below it.
+    Rotate(usize),
+    /// (subnet patch) Push the two values on top again (in their order).
+    Dup2,
+    /// (subnet patch) Before an array assignment pattern: the iterable on
+    /// top (popped), its iterator pushed (an object the pattern steps).
+    PatternIter,
+    /// (subnet patch) The next item of the pattern's iterator in this local
+    /// (`undefined` once it is done), pushed: its `next()` a call of the loop.
+    IterStep(usize),
+    /// (subnet patch) What is left of the pattern's iterator in this local,
+    /// as an array, pushed.
+    IterRest(usize),
+    /// (subnet patch) `for await`: an async generator kept as it is, any
+    /// other iterable's iterator, pushed (as `GetIterator`).
+    GetAsyncIterator,
+    /// (subnet patch) Whether the iterator on top (kept) is an async one.
+    IsAsyncIter,
+    /// (subnet patch) The async iterator on top (popped): its `next()` (a
+    /// promise of its result) pushed.
+    AsyncIterNext,
+    /// (subnet patch) An iterator result on top (popped): its value (if
+    /// not done) and whether it is done, pushed (as `IteratorDone` does).
+    IterResultDone,
+    /// (subnet patch) Close the iterator on top (popped) as `IterClose`
+    /// does, pushing what to await: an async generator's `return()`'s
+    /// promise (`undefined` for any other).
+    AsyncIterClose,
+    /// (subnet patch) An async generator's `yield*` of a sync iterator
+    /// (under the value on top): the value awaited.
+    AwaitUnlessAsync,
 }
 
 /// (subnet patch) An entry of `CreateObjectWith`.

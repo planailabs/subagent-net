@@ -17,7 +17,7 @@ mod builtins;
 mod jobs;
 mod tasks;
 
-pub(crate) use jobs::{Idle, Job, Reaction};
+pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
 use tasks::{Pending, Task};
 
 /// The result of VM execution.
@@ -100,6 +100,11 @@ pub(crate) struct CallFrame {
     /// settles.
     #[serde(default)]
     pub(crate) async_promise: Option<Value>,
+    /// (subnet patch) An `async` generator's frame: whoever made the request
+    /// it runs (`async_promise`) has its promise already (the frame waited
+    /// at an `await` since, or runs a request queued while it was busy).
+    #[serde(default)]
+    pub(crate) handed: bool,
 }
 
 impl CallFrame {
@@ -118,6 +123,7 @@ impl CallFrame {
             home: None,
             generator: None,
             async_promise: None,
+            handed: false,
         }
     }
 
@@ -282,6 +288,10 @@ pub struct Vm {
     /// (subnet patch) The top level waits at `await`, or has ended:
     /// microtasks run.
     pub(crate) idle: Option<Idle>,
+    /// (subnet patch) The `async` generators running a request (or waiting
+    /// at an `await` in one), by id, with the requests (`next`, `return`,
+    /// `throw`) made of them meanwhile, in order.
+    pub(crate) async_gens: HashMap<u64, std::collections::VecDeque<AsyncRequest>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -314,6 +324,7 @@ pub(crate) struct SuspendedTryHandler {
 }
 
 /// (subnet patch) How a generator is resumed.
+#[derive(Debug, Clone)]
 pub(crate) enum Resume {
     Next(Value),
     Return(Value),
@@ -321,7 +332,7 @@ pub(crate) enum Resume {
 }
 
 impl Resume {
-    fn of(method: &str, arg: Value) -> Resume {
+    pub(crate) fn of(method: &str, arg: Value) -> Resume {
         match method {
             "return" => Resume::Return(arg),
             "throw" => Resume::Throw(arg),
@@ -378,6 +389,7 @@ impl Vm {
             jobs: std::collections::VecDeque::new(),
             reactions: Vec::new(),
             idle: None,
+            async_gens: HashMap::new(),
         }
     }
 
@@ -432,6 +444,7 @@ impl Vm {
             jobs: std::collections::VecDeque::new(),
             reactions: Vec::new(),
             idle: None,
+            async_gens: HashMap::new(),
         }
     }
 
@@ -585,6 +598,11 @@ impl Vm {
                 }
             }
             self.collect_jobs(&mut held);
+            for q in self.async_gens.values() {
+                for r in q {
+                    r.collect(&mut held);
+                }
+            }
             held.extend(self.frames.iter().filter_map(|f| f.async_promise.clone()));
             let held = Value::array(held);
             roots.push(&held);
@@ -821,8 +839,17 @@ impl Vm {
         // frame: what is thrown out of it is its result, a rejected promise.
         if try_info.reject {
             self.unwind_to(&try_info);
-            let frame = self.pop_call_frame().expect("the frame the throw rejects");
+            let mut frame = self.pop_call_frame().expect("the frame the throw rejects");
             self.stack.truncate(frame.stack_base);
+            // (0021) An `async` generator's: its request's promise is
+            // rejected, and it is done.
+            if let Some(g) = frame.generator.take() {
+                let r = self.async_gen_ended(&mut frame, *g, Err((caught, kind == CAUGHT_VM_ERROR)));
+                if let Err(e) = r.and_then(|_| self.process_continuation()) {
+                    return self.try_handle_error(&e, min_frame_depth);
+                }
+                return Ok(true);
+            }
             // (subnet patch) One that waited before: its promise is rejected
             // (nothing waits for its frame).
             if self.async_frame_ended(&frame, Err((caught.clone(), kind == CAUGHT_VM_ERROR)))? {
@@ -913,13 +940,24 @@ impl Vm {
         while self.frames.len() > depth {
             self.pop_call_frame();
         }
-        let frame = self.pop_call_frame().expect("the generator's frame");
+        let mut frame = self.pop_call_frame().expect("the generator's frame");
         self.stack.truncate(frame.stack_base);
-        let result = match frame.generator {
-            Some(g) => self.finish_generator(*g, v)?,
-            None => self.make_iterator_result(v, true),
-        };
-        self.push_new(result)?;
+        match frame.generator.take() {
+            // (0021) An `async` generator's request is answered.
+            Some(g) if self.is_async_gen(&g) => {
+                if let Err(e) = self.async_gen_ended(&mut frame, *g, Ok(v)) {
+                    return self.try_handle_error(&e, min_frame_depth);
+                }
+            }
+            Some(g) => {
+                let result = self.finish_generator(*g, v)?;
+                self.push_new(result)?;
+            }
+            None => {
+                let result = self.make_iterator_result(v, true);
+                self.push_new(result)?;
+            }
+        }
         // A task may wait for it.
         if let Err(e) = self.process_continuation() {
             return self.try_handle_error(&e, min_frame_depth);
@@ -1165,6 +1203,9 @@ impl Vm {
         let mut frame = self.pop_call_frame().expect("a frame");
         self.stack.truncate(frame.stack_base);
         if let Some(g) = frame.generator.take() {
+            if self.is_async_gen(&g) {
+                return self.async_gen_ended(&mut frame, *g, Ok(Value::Undefined));
+            }
             let result = self.finish_generator(*g, Value::Undefined)?;
             return self.push_new(result);
         }
@@ -1571,20 +1612,33 @@ impl Vm {
     /// the loop, what it returns dropped), a generator is returned (its
     /// `finally` blocks run); a built-in iterator has nothing to close.
     fn iter_close(&mut self, it: Value) -> Result<()> {
-        let Value::Object(o) = &it else { return Ok(()) };
-        let source = match o.borrow_mut().iterator_mut() {
-            Some(state) if state.is_custom() => std::mem::take(&mut state.source),
-            _ => return Ok(()),
+        self.iter_close_then(it, Vec::new())
+    }
+
+    /// (subnet patch) As `iter_close`, then `then` pushed.
+    fn iter_close_then(&mut self, it: Value, then: Vec<Value>) -> Result<()> {
+        let source = match &it {
+            Value::Object(o) => match o.borrow_mut().iterator_mut() {
+                Some(state) if state.is_custom() => std::mem::take(&mut state.source),
+                _ => Value::Undefined,
+            },
+            _ => Value::Undefined,
         };
         let ret = match &source {
             Value::Generator(_) => builtin_method("__generator__", "return"),
             Value::Object(src) => match lookup(src, "return") {
                 Found::Data(f) if is_callable(&f) => f,
-                _ => return Ok(()),
+                _ => Value::Undefined,
             },
-            _ => return Ok(()),
+            _ => Value::Undefined,
         };
-        self.drive_task(Task::call(Pending::new(ret, source, Vec::new()), Vec::new()), None)
+        if matches!(ret, Value::Undefined) {
+            for v in then {
+                self.push(v)?;
+            }
+            return Ok(());
+        }
+        self.drive_task(Task::call(Pending::new(ret, source, Vec::new()), then), None)
     }
 
     /// `.then()`, `.catch()`, `.finally()` on a promise.
@@ -1675,6 +1729,10 @@ impl Vm {
             }
             // (subnet patch) An iterator is its own.
             Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
+            // (0021) An `async` generator is iterated by `for await`.
+            Value::Generator(ref g) if self.is_async_gen(g) => {
+                return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
+            }
             Value::Generator(_) => {
                 let iter_obj = self.loop_iterator(val)?;
                 self.push_new(iter_obj)?;
@@ -1698,6 +1756,17 @@ impl Vm {
     /// `return()`, the outer generator returns `v`; without a `throw()`, the
     /// inner iterator is closed and a `TypeError` thrown.
     fn delegate_call(&mut self, it: Value, how: &str, v: Value) -> Result<()> {
+        // (0021) An async generator's `yield*` keeps an async generator as it is.
+        let it = match it {
+            g @ Value::Generator(_) => {
+                self.tracker.track_allocation(&self.limits)?;
+                Value::Object(ObjectRef::new(ObjectData::with_kind(
+                    IndexMap::new(),
+                    ObjectKind::Iterator(Box::new(IterState::custom(g, builtin_method("__generator__", "next")))),
+                )))
+            }
+            other => other,
+        };
         let Value::Object(o) = &it else {
             return Err(ZapcodeError::TypeError(format!("{} is not an iterator", it.to_js_string())));
         };
@@ -1761,7 +1830,9 @@ impl Vm {
     /// loop of its own; its `yield` (or its return) gives the frame's result,
     /// `{ value, done }`, to whoever resumed it. While it runs it is out of
     /// the registry (in its frame), so resuming it from inside reads as done.
-    fn resume_generator(&mut self, id: u64, how: Resume) -> Result<Resumed> {
+    /// (0021) `boundary`: an `async` generator's, whose frame rejects its
+    /// request's promise with what is thrown out of it.
+    fn resume_generator(&mut self, id: u64, how: Resume, boundary: bool) -> Result<Resumed> {
         let gen_key = format!("__gen_{}", id);
         let gen_obj = match self.globals.remove(&gen_key) {
             Some(Value::Generator(g)) if !g.done => g,
@@ -1795,6 +1866,9 @@ impl Vm {
                 frame.upvalues = gen_obj.captured.clone();
                 frame.generator = Some(Box::new(gen_obj));
                 self.frames.push(frame);
+                if boundary {
+                    self.push_reject_boundary()?;
+                }
                 Ok(Resumed::Running(None))
             }
             (Some(suspended), how) => {
@@ -1820,6 +1894,9 @@ impl Vm {
                 frame.upvalues = gen_obj.captured.clone();
                 frame.generator = Some(Box::new(gen_obj));
                 self.frames.push(frame);
+                if boundary {
+                    self.push_reject_boundary()?;
+                }
                 let frame_depth = self.frames.len();
                 if let Some(handlers) = self.generator_try_handlers.remove(&gen_id) {
                     let receivers_depth = self.receivers.len();
@@ -1846,7 +1923,7 @@ impl Vm {
         };
         let frame_depth = self.frames.len();
         let frame_stack_base = self.current_frame().stack_base;
-        let handler_count = self.try_stack.iter().filter(|t| t.frame_depth == frame_depth).count();
+        let handler_count = self.try_stack.iter().filter(|t| t.frame_depth == frame_depth && !t.reject).count();
         let frame_stack_len = self.stack.len().saturating_sub(frame_stack_base + 1);
         let map_entry_count = usize::from(handler_count > 0);
         self.tracker.track_allocations(&self.limits, handler_count.saturating_add(frame_stack_len).saturating_add(map_entry_count))?;
@@ -1854,15 +1931,18 @@ impl Vm {
         let try_handlers: Vec<SuspendedTryHandler> = self
             .try_stack
             .iter()
-            .filter(|t| t.frame_depth == frame_depth)
+            // (0021) An `async` generator's boundary is pushed anew each time.
+            .filter(|t| t.frame_depth == frame_depth && !t.reject)
             .map(|t| SuspendedTryHandler {
                 catch_ip: t.catch_ip,
                 stack_offset: t.stack_depth.saturating_sub(frame_stack_base),
                 finally: t.finally,
             })
             .collect();
-        let frame = self.pop_call_frame().expect("the generator's frame");
+        let mut frame = self.pop_call_frame().expect("the generator's frame");
         let frame_stack: Vec<Value> = self.stack.drain(frame.stack_base..).collect();
+        let async_gen = self.is_async_gen(&gen_obj);
+        let gen_id = gen_obj.id;
         if try_handlers.is_empty() {
             self.generator_try_handlers.remove(&gen_obj.id);
         } else {
@@ -1870,13 +1950,18 @@ impl Vm {
         }
         gen_obj.suspended = Some(SuspendedFrame {
             ip: frame.ip,
-            locals: frame.locals,
-            cells: frame.cells,
+            locals: std::mem::take(&mut frame.locals),
+            cells: std::mem::take(&mut frame.cells),
             stack: frame_stack,
         });
         gen_obj.done = false;
         self.store_generator(*gen_obj)?;
         let result = self.make_iterator_result(yielded_value, false);
+        // (0021) An `async` generator's request is answered.
+        if async_gen {
+            self.tracker.track_allocation(&self.limits)?;
+            return self.async_gen_step(&mut frame, gen_id, builtins::PromiseState::Resolved(result));
+        }
         self.push_new(result)
     }
 
@@ -2328,6 +2413,10 @@ impl Vm {
                 // frame gives `{ value, done: true }`.
                 if let Some(g) = frame.generator.take() {
                     self.stack.truncate(frame.stack_base);
+                    if self.is_async_gen(&g) {
+                        self.async_gen_ended(&mut frame, *g, Ok(return_val))?;
+                        return Ok(None);
+                    }
                     let result = self.finish_generator(*g, return_val)?;
                     self.push_new(result)?;
                     return Ok(None);
@@ -2490,6 +2579,139 @@ impl Vm {
                 } else {
                     self.push(value)?;
                 }
+            }
+            // (0021) A `const`.
+            Instruction::ConstAssign => return Err(ZapcodeError::TypeError("Assignment to constant variable.".to_string())),
+            Instruction::Rotate(n) => {
+                let len = self.stack.len();
+                if n >= 2 {
+                    if len < self.current_frame().stack_base + n {
+                        return Err(ZapcodeError::RuntimeError("stack underflow".to_string()));
+                    }
+                    let v = self.stack.pop().expect("a value");
+                    self.stack.insert(len - n, v);
+                }
+                // What was recorded of the values moved no longer matches.
+                self.last_load_sources = [None, None];
+            }
+            Instruction::Dup2 => {
+                let len = self.stack.len();
+                if len < self.current_frame().stack_base + 2 {
+                    return Err(ZapcodeError::RuntimeError("stack underflow".to_string()));
+                }
+                let (a, b) = (self.stack[len - 2].clone(), self.stack[len - 1].clone());
+                self.push(a)?;
+                self.push(b)?;
+            }
+            Instruction::PatternIter => {
+                let v = self.pop()?;
+                match v {
+                    Value::Array(_) => self.push_new(Value::iterator(v, IterKind::Values))?,
+                    Value::String(_) => {
+                        let chars = Value::array(v.iterable_items().unwrap_or_default());
+                        self.push_new(Value::iterator(chars, IterKind::Values))?
+                    }
+                    Value::Map(_) | Value::Generator(_) => self.op_get_iterator(v)?,
+                    Value::Object(ref o) if o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some() => self.op_get_iterator(v)?,
+                    other => {
+                        let what = match &other {
+                            Value::Undefined | Value::Null => other.to_js_string(),
+                            o => o.type_name().to_string(),
+                        };
+                        return Err(ZapcodeError::TypeError(format!("{what} is not iterable")));
+                    }
+                }
+            }
+            Instruction::IterStep(slot) => {
+                let it = self.current_frame().local(slot);
+                let Value::Object(o) = &it else { return self.push(Value::Undefined).map(|_| None) };
+                let custom = matches!(o.borrow().kind(), ObjectKind::Iterator(st) if st.is_custom());
+                if custom {
+                    let (source, next) = match o.borrow_mut().iterator_mut() {
+                        Some(st) => (std::mem::take(&mut st.source), st.next.clone().unwrap_or_default()),
+                        None => (Value::Undefined, Value::Undefined),
+                    };
+                    if matches!(source, Value::Undefined) {
+                        return self.push(Value::Undefined).map(|_| None);
+                    }
+                    return self.drive_task(Task::iter_step(o.clone(), source, next), None).map(|_| None);
+                }
+                let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                self.push(item.unwrap_or(Value::Undefined))?;
+            }
+            Instruction::IterRest(slot) => {
+                let it = self.current_frame().local(slot);
+                let custom = matches!(&it, Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Iterator(st) if st.is_custom()));
+                match &it {
+                    Value::Object(o) if custom => {
+                        let (source, next) = match o.borrow_mut().iterator_mut() {
+                            Some(st) => (std::mem::take(&mut st.source), st.next.clone().unwrap_or_default()),
+                            None => (Value::Undefined, Value::Undefined),
+                        };
+                        if matches!(source, Value::Undefined) {
+                            self.push_new(Value::array(Vec::new()))?;
+                        } else {
+                            return self.drive_task(Task::collect_rest(source, next), None).map(|_| None);
+                        }
+                    }
+                    Value::Object(_) => return self.drive_task(Task::collecting(it, None, tasks::After::Array), None).map(|_| None),
+                    _ => self.push_new(Value::array(Vec::new()))?,
+                }
+            }
+            // (0021) `for await`.
+            Instruction::GetAsyncIterator => {
+                let val = self.pop()?;
+                match val {
+                    Value::Generator(ref g) if self.is_async_gen(g) => self.push(val)?,
+                    Value::Array(_) => self.push_new(Value::iterator(val, IterKind::Values))?,
+                    Value::String(_) => {
+                        let chars = Value::array(val.iterable_items().unwrap_or_default());
+                        self.push_new(Value::iterator(chars, IterKind::Values))?
+                    }
+                    other => self.op_get_iterator(other)?,
+                }
+            }
+            Instruction::IsAsyncIter => {
+                let is = matches!(self.peek()?, Value::Generator(g) if self.is_async_gen(g));
+                self.push(Value::Bool(is))?;
+            }
+            Instruction::AsyncIterNext => {
+                let it = self.pop()?;
+                let Value::Generator(g) = it else {
+                    return Err(ZapcodeError::TypeError("not an async iterator".to_string()));
+                };
+                if let Some(e) = self.async_gen_request(g.id, Resume::Next(Value::Undefined))? {
+                    return Err(e);
+                }
+            }
+            Instruction::AsyncIterClose => {
+                let it = self.pop()?;
+                match it {
+                    Value::Generator(ref g) if self.is_async_gen(g) => {
+                        if let Some(e) = self.async_gen_request(g.id, Resume::Return(Value::Undefined))? {
+                            return Err(e);
+                        }
+                    }
+                    other => self.iter_close_then(other, vec![Value::Undefined])?,
+                }
+            }
+            Instruction::AwaitUnlessAsync => {
+                let below = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i));
+                if !matches!(below, Some(Value::Generator(g)) if self.is_async_gen(g)) {
+                    let v = self.pop()?;
+                    self.await_value(v)?;
+                }
+            }
+            Instruction::IterResultDone => {
+                let r = self.pop()?;
+                let Value::Object(o) = &r else {
+                    return Err(ZapcodeError::TypeError(format!("Iterator result {} is not an object", r.to_js_string())));
+                };
+                let done = o.lookup_data("done").is_some_and(|d| d.is_truthy());
+                if !done {
+                    self.push(o.lookup_data("value").unwrap_or_default())?;
+                }
+                self.push(Value::Bool(done))?;
             }
             Instruction::IteratorNext => {
                 let iter = self.pop()?;
@@ -2951,6 +3173,19 @@ impl Vm {
                     }
                     "__generator__" => {
                         if let Some(Value::Generator(gen_obj)) = receiver {
+                            // (0021) An `async` generator's requests give promises.
+                            if self.is_async_gen(&gen_obj) {
+                                return match method_name.as_ref() {
+                                    "next" | "return" | "throw" => {
+                                        let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+                                        match self.async_gen_request(gen_obj.id, Resume::of(&method_name, arg))? {
+                                            Some(e) => Err(e),
+                                            None => Ok(None),
+                                        }
+                                    }
+                                    _ => Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string())),
+                                };
+                            }
                             match method_name.as_ref() {
                                 // (subnet patch) A generator is its own iterator.
                                 "@@iterator" => {
@@ -2961,7 +3196,7 @@ impl Vm {
                                 // the loop, which pushes the result.
                                 "next" | "return" | "throw" => {
                                     let arg = args.into_iter().next().unwrap_or(Value::Undefined);
-                                    match self.resume_generator(gen_obj.id, Resume::of(&method_name, arg))? {
+                                    match self.resume_generator(gen_obj.id, Resume::of(&method_name, arg), false)? {
                                         Resumed::Done(v) => Some(v),
                                         Resumed::Running(None) => return Ok(None),
                                         Resumed::Running(Some(e)) => return Err(e),

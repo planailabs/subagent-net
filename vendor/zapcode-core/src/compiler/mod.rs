@@ -70,6 +70,13 @@ struct Compiler {
     /// their slots. A function's (or the program's) own top level is
     /// `local_indices`.
     scopes: Vec<HashMap<String, usize>>,
+    /// (subnet patch) The `const` names of each of `scopes` (and of the
+    /// function's own top level): assigning them is a `TypeError`.
+    scope_consts: Vec<HashSet<String>>,
+    top_consts: HashSet<String>,
+    /// (subnet patch) The function compiled is an `async` generator: its
+    /// `yield`, `yield*`'s steps and `return` await.
+    async_gen: bool,
     loop_stack: Vec<LoopInfo>,
     /// (subnet patch) What leaving the code being compiled early (`return`,
     /// `break`, `continue`) has to do on the way out, innermost last: end a
@@ -127,6 +134,8 @@ enum Exit {
     /// A `for … of` loop's iterator (in this local), closed: its
     /// `return()` called.
     Iter(usize),
+    /// (subnet patch) A `for await` loop's: its `return()` awaited.
+    AsyncIter(usize),
     /// A value the statement keeps on the stack (a `switch`'s discriminant,
     /// a `for … of` loop's iterator), popped: a `break` or `continue` to a
     /// statement outside leaves nothing behind. (`return` drops the frame's
@@ -146,6 +155,9 @@ impl Compiler {
             captures: Vec::new(),
             capture_names: HashMap::new(),
             scopes: Vec::new(),
+            scope_consts: Vec::new(),
+            top_consts: HashSet::new(),
+            async_gen: false,
             loop_stack: Vec::new(),
             exits: Vec::new(),
             pending_labels: Vec::new(),
@@ -209,6 +221,11 @@ impl Compiler {
     /// new bindings each time the block is entered, so closures made in
     /// one pass keep theirs. Returns the slots.
     fn open_scope(&mut self, names: Vec<String>) -> Vec<usize> {
+        self.open_scope_with(names, HashSet::new())
+    }
+
+    /// (subnet patch) As `open_scope`, `consts` among the names `const`.
+    fn open_scope_with(&mut self, names: Vec<String>, consts: HashSet<String>) -> Vec<usize> {
         let mut scope = HashMap::new();
         let mut slots = Vec::new();
         for n in names {
@@ -221,6 +238,7 @@ impl Compiler {
             slots.push(idx);
         }
         self.scopes.push(scope);
+        self.scope_consts.push(consts);
         // (subnet patch) Uninitialized until their declarations run.
         for &slot in &slots {
             self.emit(Instruction::Uninit(slot));
@@ -250,6 +268,38 @@ impl Compiler {
 
     fn close_scope(&mut self) {
         self.scopes.pop();
+        self.scope_consts.pop();
+    }
+
+    /// (subnet patch) Whether `name`, where it is used, is a `const` (or a
+    /// class's or a named function expression's own name, which are too):
+    /// the binding it resolves to, here or in a function around.
+    fn is_const(&self, name: &str) -> bool {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains_key(name) {
+                return self.scope_consts.get(i).is_some_and(|c| c.contains(name));
+            }
+        }
+        if self.local_indices.contains_key(name) {
+            return self.top_consts.contains(name);
+        }
+        self.parent.as_deref().is_some_and(|p| p.is_const(name))
+    }
+
+    /// (subnet patch) `f` compiled with a binding of its own for `name` (a
+    /// class's, a named function expression's): what `f` leaves on top
+    /// initializes it, so the functions made in `f` see that, and can't
+    /// assign it.
+    fn with_own_name(&mut self, name: Option<&str>, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let Some(name) = name else { return f(self) };
+        let slots = self.open_scope_with(vec![name.to_string()], HashSet::from([name.to_string()]));
+        let r = f(self);
+        if r.is_ok() {
+            self.emit(Instruction::Dup);
+            self.emit(Instruction::InitLocal(slots[0]));
+        }
+        self.close_scope();
+        r
     }
 
     /// (subnet patch) Open a block for `stmts`: its scope, and its function
@@ -258,15 +308,17 @@ impl Compiler {
     /// its name is undefined or means an outer binding again.
     fn open_block(&mut self, stmts: &[&Statement]) -> Result<()> {
         let mut names = Vec::new();
+        let mut consts = Vec::new();
         for s in stmts {
             lexical_names(s, &mut names);
+            const_names(s, &mut consts);
             if let Statement::FunctionDecl { func_index, .. } = s {
                 if let Some(name) = self.defs.get(*func_index).and_then(|f| f.name.clone()) {
                     names.push(name);
                 }
             }
         }
-        self.open_scope(names);
+        self.open_scope_with(names, consts.into_iter().collect());
         for s in stmts {
             if let Statement::FunctionDecl { func_index, .. } = s {
                 self.compile_function_decl(*func_index)?;
@@ -323,6 +375,15 @@ impl Compiler {
     }
 
     fn emit_store(&mut self, name: &str) {
+        // (subnet patch) A `const`: a `TypeError` when the assignment runs
+        // (after a read of it, so its temporal dead zone comes first).
+        if self.is_const(name) {
+            self.emit(Instruction::Pop);
+            self.emit_load(name);
+            self.emit(Instruction::Pop);
+            self.emit(Instruction::ConstAssign);
+            return;
+        }
         if let Some(idx) = self.resolve_local(name) {
             self.emit(Instruction::StoreLocal(idx));
         } else if let Some(i) = self.resolve_upvalue(name) {
@@ -338,12 +399,15 @@ impl Compiler {
     /// later, and refer to a function declared after it.
     fn predeclare(&mut self, stmts: &[Statement]) {
         let mut names = Vec::new();
+        let mut consts = Vec::new();
         for s in stmts {
             function_scope_names(s, &self.defs, true, &mut names);
+            const_names(s, &mut consts);
         }
         for n in names {
             self.declare_local(&n);
         }
+        self.top_consts.extend(consts);
     }
 
     fn emit_fresh(&mut self, slots: &[usize]) {
@@ -476,9 +540,12 @@ impl Compiler {
     }
 
     /// (subnet patch) Assign the value on top (consuming it) to an
-    /// assignment pattern: each target stored as an assignment stores it,
-    /// an array pattern taking what it needs of an iterable (closing it if
-    /// it is not done), an object pattern reading properties (getters run).
+    /// assignment pattern. (0021) In JavaScript's order: an array pattern
+    /// steps its iterable's iterator one element at a time, each target's
+    /// object (and key) evaluated before its item is taken, and closes it
+    /// if it is not done (also when something in the pattern throws); an
+    /// object pattern evaluates each key, then the target's object (and
+    /// key), then reads the property (getters run) and assigns it.
     fn compile_assign_pattern(&mut self, pat: &AssignPattern) -> Result<()> {
         match pat {
             AssignPattern::Target(target) => self.compile_store(target)?,
@@ -487,46 +554,101 @@ impl Compiler {
                 self.compile_assign_pattern(target)?;
             }
             AssignPattern::Array { elems, rest } => {
-                self.emit(Instruction::ToArray(rest.is_none().then_some(elems.len())));
-                for (i, elem) in elems.iter().enumerate() {
-                    if let Some(p) = elem {
-                        self.emit(Instruction::Dup);
-                        self.emit(Instruction::Push(Constant::Int(i as i64)));
-                        self.emit(Instruction::GetIndex);
-                        self.compile_assign_pattern(p)?;
+                self.emit(Instruction::PatternIter);
+                let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
+                self.emit(Instruction::InitLocal(slot));
+                let setup = self.emit(Instruction::SetupFinally(0));
+                for elem in elems {
+                    match elem {
+                        Some(p) => self.compile_assign_element(p, &mut |c| {
+                            c.emit(Instruction::IterStep(slot));
+                            Ok(())
+                        })?,
+                        None => {
+                            self.emit(Instruction::IterStep(slot));
+                            self.emit(Instruction::Pop);
+                        }
                     }
                 }
                 if let Some(rest) = rest {
-                    self.emit_rest_of(elems.len());
-                    self.compile_assign_pattern(rest)?;
+                    self.compile_assign_element(rest, &mut |c| {
+                        c.emit(Instruction::IterRest(slot));
+                        Ok(())
+                    })?;
                 }
-                self.emit(Instruction::Pop);
+                self.emit(Instruction::EndTry);
+                self.emit(Instruction::LoadLocal(slot));
+                self.emit(Instruction::IterClose);
+                let jump_after = self.emit(Instruction::Jump(0));
+                // A throw (or a generator's `return()`) closes it, then goes on.
+                let on_throw = self.current_offset();
+                self.patch_jump(setup, on_throw);
+                self.emit(Instruction::LoadLocal(slot));
+                self.emit(Instruction::IterClose);
+                self.emit(Instruction::EndFinally);
+                let after = self.current_offset();
+                self.patch_jump(jump_after, after);
             }
             AssignPattern::Object { props, rest } => {
+                let source = self.declare_local(&format!("%pat{}", self.locals.len()));
+                self.emit(Instruction::InitLocal(source));
                 let mut taken = Vec::new();
                 for (key, p) in props {
-                    self.emit(Instruction::Dup);
                     match key {
                         AssignKey::Static(k) => {
                             taken.push(k.clone());
-                            self.emit(Instruction::GetProperty(k.clone()));
+                            let k = k.clone();
+                            self.compile_assign_element(p, &mut |c| {
+                                c.emit(Instruction::LoadLocal(source));
+                                c.emit(Instruction::GetProperty(k.clone()));
+                                Ok(())
+                            })?;
                         }
                         AssignKey::Computed(e) => {
                             self.compile_expr(e)?;
-                            self.emit(Instruction::GetIndex);
+                            let key = self.declare_local(&format!("%pat{}", self.locals.len()));
+                            self.emit(Instruction::InitLocal(key));
+                            self.compile_assign_element(p, &mut |c| {
+                                c.emit(Instruction::LoadLocal(source));
+                                c.emit(Instruction::LoadLocal(key));
+                                c.emit(Instruction::GetIndex);
+                                Ok(())
+                            })?;
                         }
                     }
-                    self.compile_assign_pattern(p)?;
                 }
                 if let Some(rest) = rest {
-                    self.emit(Instruction::Dup);
-                    self.emit(Instruction::ObjectRest(taken));
-                    self.compile_assign_pattern(rest)?;
+                    self.compile_assign_element(rest, &mut |c| {
+                        c.emit(Instruction::LoadLocal(source));
+                        c.emit(Instruction::ObjectRest(taken.clone()));
+                        Ok(())
+                    })?;
                 }
-                self.emit(Instruction::Pop);
             }
         }
         Ok(())
+    }
+
+    /// (subnet patch) An element of an assignment pattern: a target's
+    /// reference evaluated, then its value fetched (`fetch` pushes it), its
+    /// default applied, and assigned; a nested pattern destructures it.
+    fn compile_assign_element(&mut self, p: &AssignPattern, fetch: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        let (target, default) = match p {
+            AssignPattern::Default { target, default } => (target.as_ref(), Some(default)),
+            other => (other, None),
+        };
+        let r = match target {
+            AssignPattern::Target(e) => Some(self.compile_ref(e)?),
+            _ => None,
+        };
+        fetch(self)?;
+        if let Some(d) = default {
+            self.emit_default(d)?;
+        }
+        match r {
+            Some(r) => self.compile_put(r),
+            None => self.compile_assign_pattern(target),
+        }
     }
 
     /// (subnet patch) As `compile_pattern_store`, for a declaration's pattern.
@@ -608,6 +730,7 @@ impl Compiler {
         child.functions = self.functions.clone();
         child.defs = self.defs.clone();
         child.depth = self.depth;
+        child.async_gen = func.is_async && func.is_generator;
         let parent = std::mem::replace(self, child);
         self.parent = Some(Box::new(parent));
         let body = self.compile_function_body(func);
@@ -712,6 +835,12 @@ impl Compiler {
                     self.emit(Instruction::LoadLocal(slot));
                     self.emit(Instruction::IterClose);
                 }
+                Exit::AsyncIter(slot) => {
+                    self.emit(Instruction::LoadLocal(slot));
+                    self.emit(Instruction::AsyncIterClose);
+                    self.emit(Instruction::Await);
+                    self.emit(Instruction::Pop);
+                }
                 Exit::Finally(body) => {
                     let inner = self.exits.split_off(i);
                     let r = self.compile_block(&body);
@@ -743,6 +872,11 @@ impl Compiler {
             }
             Statement::Return { value, .. } => {
                 match value {
+                    // (subnet patch) An async generator's `return v` awaits `v`.
+                    Some(expr) if self.async_gen => {
+                        self.compile_expr(expr)?;
+                        self.emit(Instruction::Await);
+                    }
                     Some(expr) => self.compile_expr(expr)?,
                     None => {
                         self.emit(Instruction::Push(Constant::Undefined));
@@ -831,10 +965,12 @@ impl Compiler {
                 // the update runs.
                 let labels = std::mem::take(&mut self.pending_labels);
                 let mut names = Vec::new();
+                let mut consts = Vec::new();
                 if let Some(init) = init {
                     lexical_names(init, &mut names);
+                    const_names(init, &mut consts);
                 }
-                let header = self.open_scope(names);
+                let header = self.open_scope_with(names, consts.into_iter().collect());
                 if let Some(init) = init {
                     self.compile_statement(init)?;
                 }
@@ -879,11 +1015,14 @@ impl Compiler {
                 iterable,
                 body,
                 is_var,
+                is_const,
+                is_await,
                 ..
             } => {
                 let labels = std::mem::take(&mut self.pending_labels);
                 self.compile_expr(iterable)?;
-                self.emit(Instruction::GetIterator);
+                // (subnet patch) `for await`: an async generator as it is.
+                self.emit(if *is_await { Instruction::GetAsyncIterator } else { Instruction::GetIterator });
                 // (subnet patch) The iterator is kept in a local too, so
                 // leaving the loop early closes it (calls its `return()`):
                 // `break` and `return` on their way out, a throw through a
@@ -896,17 +1035,43 @@ impl Compiler {
                 let outside = self.exits.len();
                 self.exits.push(Exit::Pop);
                 let break_exits = self.exits.len();
-                self.exits.push(Exit::Iter(slot));
+                self.exits.push(if *is_await { Exit::AsyncIter(slot) } else { Exit::Iter(slot) });
                 let setup = self.emit(Instruction::SetupFinally(0));
                 self.exits.push(Exit::Handler);
 
                 let loop_start = self.current_offset();
                 self.loop_stack.push(LoopInfo::new(labels, break_exits, self.exits.len()));
 
+                let mut exit_jumps = Vec::new();
+                let mut to_bind = None;
+                // (subnet patch) `for await`: an async iterator's `next()`
+                // gives a promise of its result, awaited; a sync iterator's
+                // values are awaited (twice: the turns JavaScript's async
+                // wrapper of a sync iterator takes).
+                if *is_await {
+                    self.emit(Instruction::IsAsyncIter);
+                    let sync = self.emit(Instruction::JumpIfFalse(0));
+                    self.emit(Instruction::Dup);
+                    self.emit(Instruction::AsyncIterNext);
+                    self.emit(Instruction::Await);
+                    self.emit(Instruction::IterResultDone);
+                    exit_jumps.push(self.emit(Instruction::JumpIfTrue(0)));
+                    to_bind = Some(self.emit(Instruction::Jump(0)));
+                    let here = self.current_offset();
+                    self.patch_jump(sync, here);
+                }
                 self.emit(Instruction::Dup);
                 self.emit(Instruction::IteratorNext);
                 self.emit(Instruction::IteratorDone);
-                let exit_jump = self.emit(Instruction::JumpIfTrue(0));
+                exit_jumps.push(self.emit(Instruction::JumpIfTrue(0)));
+                if *is_await {
+                    self.emit(Instruction::Await);
+                    self.emit(Instruction::Await);
+                    let here = self.current_offset();
+                    if let Some(j) = to_bind {
+                        self.patch_jump(j, here);
+                    }
+                }
 
                 // Bind the value: (subnet patch) a new binding each iteration,
                 // destructured if it is a pattern.
@@ -927,7 +1092,8 @@ impl Compiler {
                         if !is_var {
                             param_pattern_names(&pattern, &mut names);
                         }
-                        self.open_scope(names);
+                        let consts = if *is_const { names.iter().cloned().collect() } else { HashSet::new() };
+                        self.open_scope_with(names, consts);
                         self.compile_pattern_store(&pattern)?;
                     }
                 }
@@ -939,7 +1105,9 @@ impl Compiler {
                 // Done: the handler ends (a `break` ended it and closed the
                 // iterator on its way).
                 let loop_end = self.current_offset();
-                self.patch_jump(exit_jump, loop_end);
+                for j in exit_jumps {
+                    self.patch_jump(j, loop_end);
+                }
                 self.emit(Instruction::EndTry);
                 let after_break = self.current_offset();
                 self.emit(Instruction::Pop); // pop iterator
@@ -948,7 +1116,13 @@ impl Compiler {
                 let on_throw = self.current_offset();
                 self.patch_jump(setup, on_throw);
                 self.emit(Instruction::LoadLocal(slot));
-                self.emit(Instruction::IterClose);
+                if *is_await {
+                    self.emit(Instruction::AsyncIterClose);
+                    self.emit(Instruction::Await);
+                    self.emit(Instruction::Pop);
+                } else {
+                    self.emit(Instruction::IterClose);
+                }
                 self.emit(Instruction::EndFinally);
                 let after = self.current_offset();
                 self.patch_jump(jump_after, after);
@@ -1120,13 +1294,11 @@ impl Compiler {
                 static_methods,
                 ..
             } => {
-                self.compile_class(
-                    Some(name),
-                    super_class.as_deref(),
-                    constructor.as_deref(),
-                    methods,
-                    static_methods,
-                )?;
+                // (subnet patch) Inside the class its name is a binding of
+                // its own, a `const` (outside it can be assigned).
+                self.with_own_name(Some(name), |c| {
+                    c.compile_class(Some(name), super_class.as_deref(), constructor.as_deref(), methods, static_methods)
+                })?;
                 // (subnet patch) A local, captured where it is used.
                 self.emit_init(name);
             }
@@ -1387,13 +1559,13 @@ impl Compiler {
                 prefix,
                 operand,
             } => {
-                // Load current value
-                self.compile_expr(operand)?;
-
+                // (subnet patch) The operand's object (and key) evaluated
+                // once, before it is read.
+                let r = self.compile_ref(operand)?;
+                self.compile_get_ref(&r)?;
                 if !prefix {
                     self.emit(Instruction::Dup); // keep pre-value
                 }
-
                 match op {
                     UpdateOp::Increment => {
                         self.emit(Instruction::Increment);
@@ -1402,17 +1574,10 @@ impl Compiler {
                         self.emit(Instruction::Decrement);
                     }
                 }
-
                 if *prefix {
-                    self.emit(Instruction::Dup); // keep post-value
-                }
-
-                // Store back
-                self.compile_store(operand)?;
-
-                if !prefix {
-                    // Swap to get pre-value on top
-                    // Actually the dup before increment already has it
+                    self.compile_put_keep(r)?;
+                } else {
+                    self.compile_put_under(r)?;
                 }
             }
             Expr::Logical { op, left, right } => match op {
@@ -1463,58 +1628,72 @@ impl Compiler {
                 let end = self.current_offset();
                 self.patch_jump(jump_end, end);
             }
+            // (subnet patch) The target's object (and key) evaluated first,
+            // once, as JavaScript does (`a[i()] = j()` calls `i` first).
             Expr::Assignment { op, target, value } => {
+                let r = self.compile_ref(target)?;
                 match op {
                     AssignOp::Assign => {
                         self.compile_expr(value)?;
-                        self.emit(Instruction::Dup);
-                        self.compile_store(target)?;
+                        self.compile_put_keep(r)?;
+                    }
+                    // (subnet patch) `a &&= b`, `a ||= b`, `a ??= b`: `b`
+                    // evaluated and assigned only when `a` says so.
+                    AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                        self.compile_get_ref(&r)?;
+                        let short = match op {
+                            AssignOp::AndAssign => {
+                                self.emit(Instruction::Dup);
+                                self.emit(Instruction::JumpIfFalse(0))
+                            }
+                            AssignOp::OrAssign => {
+                                self.emit(Instruction::Dup);
+                                self.emit(Instruction::JumpIfTrue(0))
+                            }
+                            _ => {
+                                let nullish = self.emit(Instruction::JumpIfNullish(0));
+                                let short = self.emit(Instruction::Jump(0));
+                                let here = self.current_offset();
+                                self.patch_jump(nullish, here);
+                                short
+                            }
+                        };
+                        self.emit(Instruction::Pop);
+                        self.compile_expr(value)?;
+                        let dropped = match &r {
+                            Ref::Prop(_) => Ref::Prop(String::new()),
+                            Ref::Index => Ref::Index,
+                            _ => Ref::Name(String::new()),
+                        };
+                        self.compile_put_keep(r)?;
+                        let end = self.emit(Instruction::Jump(0));
+                        let here = self.current_offset();
+                        self.patch_jump(short, here);
+                        self.drop_ref(&dropped);
+                        let after = self.current_offset();
+                        self.patch_jump(end, after);
                     }
                     _ => {
                         // Compound assignment: load, operate, store
-                        self.compile_expr(target)?;
+                        self.compile_get_ref(&r)?;
                         self.compile_expr(value)?;
-                        match op {
-                            AssignOp::AddAssign => {
-                                self.emit(Instruction::Add);
-                            }
-                            AssignOp::SubAssign => {
-                                self.emit(Instruction::Sub);
-                            }
-                            AssignOp::MulAssign => {
-                                self.emit(Instruction::Mul);
-                            }
-                            AssignOp::DivAssign => {
-                                self.emit(Instruction::Div);
-                            }
-                            AssignOp::RemAssign => {
-                                self.emit(Instruction::Rem);
-                            }
-                            AssignOp::PowAssign => {
-                                self.emit(Instruction::Pow);
-                            }
-                            AssignOp::BitAndAssign => {
-                                self.emit(Instruction::BitAnd);
-                            }
-                            AssignOp::BitOrAssign => {
-                                self.emit(Instruction::BitOr);
-                            }
-                            AssignOp::BitXorAssign => {
-                                self.emit(Instruction::BitXor);
-                            }
-                            AssignOp::ShlAssign => {
-                                self.emit(Instruction::Shl);
-                            }
-                            AssignOp::ShrAssign => {
-                                self.emit(Instruction::Shr);
-                            }
-                            AssignOp::UshrAssign => {
-                                self.emit(Instruction::Ushr);
-                            }
-                            _ => {}
-                        }
-                        self.emit(Instruction::Dup);
-                        self.compile_store(target)?;
+                        let instr = match op {
+                            AssignOp::AddAssign => Instruction::Add,
+                            AssignOp::SubAssign => Instruction::Sub,
+                            AssignOp::MulAssign => Instruction::Mul,
+                            AssignOp::DivAssign => Instruction::Div,
+                            AssignOp::RemAssign => Instruction::Rem,
+                            AssignOp::PowAssign => Instruction::Pow,
+                            AssignOp::BitAndAssign => Instruction::BitAnd,
+                            AssignOp::BitOrAssign => Instruction::BitOr,
+                            AssignOp::BitXorAssign => Instruction::BitXor,
+                            AssignOp::ShlAssign => Instruction::Shl,
+                            AssignOp::ShrAssign => Instruction::Shr,
+                            AssignOp::UshrAssign => Instruction::Ushr,
+                            _ => Instruction::Nop,
+                        };
+                        self.emit(instr);
+                        self.compile_put_keep(r)?;
                     }
                 }
             }
@@ -1678,8 +1857,14 @@ impl Compiler {
                 }
                 self.emit(Instruction::Construct(args.len()));
             }
-            Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
+            Expr::ArrowFunction { func_index } => {
                 self.compile_closure(*func_index)?;
+            }
+            // (subnet patch) A named function expression's name is its own
+            // (`const`) binding inside it.
+            Expr::FunctionExpr { func_index } => {
+                let name = self.defs.get(*func_index).and_then(|f| f.name.clone());
+                self.with_own_name(name.as_deref(), |c| c.compile_closure(*func_index))?;
             }
             Expr::Await(expr) => {
                 self.compile_expr(expr)?;
@@ -1697,12 +1882,24 @@ impl Compiler {
             // `yield*` is what the inner one returned.
             Expr::Yield { value: Some(expr), delegate: true } => {
                 self.compile_expr(expr)?;
-                self.emit(Instruction::DelegateIter);
+                // (subnet patch) An async generator delegates to an async
+                // generator as it is (its `next()` gives promises).
+                self.emit(if self.async_gen { Instruction::GetAsyncIterator } else { Instruction::DelegateIter });
                 self.emit(Instruction::Push(Constant::Undefined));
                 self.emit(Instruction::Push(Constant::Int(-1)));
                 let loop_start = self.current_offset();
                 self.emit(Instruction::DelegateCall);
+                // (subnet patch) An async generator awaits each result of
+                // the inner (async) iterator.
+                if self.async_gen {
+                    self.emit(Instruction::Await);
+                }
                 let result = self.emit(Instruction::DelegateResult(0));
+                // (subnet patch) A sync iterator's values awaited, as
+                // JavaScript's async wrapper of it does.
+                if self.async_gen {
+                    self.emit(Instruction::AwaitUnlessAsync);
+                }
                 let setup = self.emit(Instruction::SetupFinally(0));
                 self.emit(Instruction::Yield);
                 self.emit(Instruction::EndTry);
@@ -1723,6 +1920,10 @@ impl Compiler {
                         self.emit(Instruction::Push(Constant::Undefined));
                     }
                 }
+                // (subnet patch) An async generator awaits what it yields.
+                if self.async_gen {
+                    self.emit(Instruction::Await);
+                }
                 // Yield instruction: suspends the generator, pops value, pushes received value on resume
                 self.emit(Instruction::Yield);
             }
@@ -1742,13 +1943,10 @@ impl Compiler {
                 methods,
                 static_methods,
             } => {
-                self.compile_class(
-                    name.as_deref(),
-                    super_class.as_deref(),
-                    constructor.as_deref(),
-                    methods,
-                    static_methods,
-                )?;
+                // (subnet patch) Its name is its own (`const`) binding inside.
+                self.with_own_name(name.as_deref(), |c| {
+                    c.compile_class(name.as_deref(), super_class.as_deref(), constructor.as_deref(), methods, static_methods)
+                })?;
             }
         }
         Ok(())
@@ -1828,17 +2026,127 @@ impl Compiler {
         Ok(())
     }
 
-    /// (subnet patch) Store a member assignment's object back where it came
-    /// from. Arrays, objects and (0015) functions are references, so this
-    /// stores the same reference back; an object that came from anywhere
-    /// else (`f().x = 1`) has already been changed in place.
-    fn compile_store_parent(&mut self, object: &Expr) -> Result<()> {
-        match object {
-            Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. } => self.compile_store(object),
-            _ => {
-                self.emit(Instruction::Pop);
-                Ok(())
+    /// (subnet patch) A member assignment's object, which `SetProperty`
+    /// and `SetIndex` push back. (0021) Dropped: it was stored back where it
+    /// came from (`o.a.b = 1` assigned `o.a` again, running a setter, or
+    /// failing for a getter, or a `const`); arrays, objects and functions
+    /// are references, changed in place.
+    fn compile_store_parent(&mut self, _object: &Expr) -> Result<()> {
+        self.emit(Instruction::Pop);
+        Ok(())
+    }
+
+    /// (subnet patch) Evaluate what an assignment's target refers to before
+    /// its value is: a member's object (and key) pushed.
+    fn compile_ref(&mut self, target: &Expr) -> Result<Ref> {
+        Ok(match target {
+            Expr::Ident(name) if name != "this" => Ref::Name(name.clone()),
+            Expr::Member { object, property, .. } if !is_super(object) => {
+                self.compile_expr(object)?;
+                Ref::Prop(property.clone())
             }
+            Expr::ComputedMember { object, property, .. } if !is_super(object) => {
+                self.compile_expr(object)?;
+                self.compile_expr(property)?;
+                Ref::Index
+            }
+            other => Ref::Other(other.clone()),
+        })
+    }
+
+    /// (subnet patch) The current value of the reference (kept under it).
+    fn compile_get_ref(&mut self, r: &Ref) -> Result<()> {
+        match r {
+            Ref::Name(n) => self.emit_load(n),
+            Ref::Prop(p) => {
+                self.emit(Instruction::Dup);
+                self.emit(Instruction::GetProperty(p.clone()));
+            }
+            Ref::Index => {
+                self.emit(Instruction::Dup2);
+                self.emit(Instruction::GetIndex);
+            }
+            Ref::Other(e) => self.compile_expr(e)?,
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) Assign the value on top to the reference under it
+    /// (consuming both).
+    fn compile_put(&mut self, r: Ref) -> Result<()> {
+        match r {
+            Ref::Name(n) => self.emit_store(&n),
+            Ref::Prop(p) => {
+                self.emit(Instruction::Rotate(2));
+                self.emit(Instruction::SetProperty(p));
+                self.emit(Instruction::Pop);
+            }
+            Ref::Index => {
+                self.emit(Instruction::Rotate(3));
+                self.emit(Instruction::SetIndex);
+                self.emit(Instruction::Pop);
+            }
+            Ref::Other(e) => self.compile_store(&e)?,
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) As `compile_put`, the value staying on top.
+    fn compile_put_keep(&mut self, r: Ref) -> Result<()> {
+        self.emit(Instruction::Dup);
+        match r {
+            Ref::Prop(_) => {
+                self.emit(Instruction::Rotate(3));
+            }
+            Ref::Index => {
+                self.emit(Instruction::Rotate(4));
+            }
+            _ => {}
+        }
+        self.compile_put(r)
+    }
+
+    /// (subnet patch) As `compile_put`, for the value on top, with one
+    /// between it and the reference staying (a postfix update's old value).
+    fn compile_put_under(&mut self, r: Ref) -> Result<()> {
+        match r {
+            Ref::Prop(_) => {
+                self.emit(Instruction::Rotate(3));
+                self.emit(Instruction::Rotate(3));
+            }
+            Ref::Index => {
+                self.emit(Instruction::Rotate(4));
+                self.emit(Instruction::Rotate(4));
+            }
+            _ => {}
+        }
+        match r {
+            Ref::Prop(p) => {
+                self.emit(Instruction::SetProperty(p));
+                self.emit(Instruction::Pop);
+            }
+            Ref::Index => {
+                self.emit(Instruction::SetIndex);
+                self.emit(Instruction::Pop);
+            }
+            Ref::Name(n) => self.emit_store(&n),
+            Ref::Other(e) => self.compile_store(&e)?,
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) Drop the reference under the value on top.
+    fn drop_ref(&mut self, r: &Ref) {
+        let n = match r {
+            Ref::Prop(_) => 1,
+            Ref::Index => 2,
+            _ => 0,
+        };
+        if n > 0 {
+            self.emit(Instruction::Rotate(n + 1));
+        }
+        for _ in 0..n {
+            self.emit(Instruction::Pop);
         }
     }
 
@@ -1883,6 +2191,16 @@ impl Compiler {
         }
         Ok(())
     }
+}
+
+/// (subnet patch) What an assignment's target refers to, its object (and
+/// key) evaluated onto the stack first, as JavaScript evaluates them.
+enum Ref {
+    Name(String),
+    Prop(String),
+    Index,
+    /// `this`, `super.x`: assigned as before (`compile_store`).
+    Other(Expr),
 }
 
 /// (subnet patch) `super`, as the object of a member expression.
@@ -1978,6 +2296,16 @@ fn lexical_names(stmt: &Statement, out: &mut Vec<String>) {
         }
         Statement::ClassDecl { name, .. } => out.push(name.clone()),
         _ => {}
+    }
+}
+
+/// (subnet patch) The names a `const` declaration (directly in a block)
+/// declares.
+fn const_names(stmt: &Statement, out: &mut Vec<String>) {
+    if let Statement::VariableDecl { kind: VarKind::Const, declarations, .. } = stmt {
+        for d in declarations {
+            assign_target_names(&d.pattern, out);
+        }
     }
 }
 

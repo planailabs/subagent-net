@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 01:46:10 +0100
-Subject: [PATCH 19/20] labels, promise rejection, Function and Symbol(),
+Subject: [PATCH 19/21] labels, promise rejection, Function and Symbol(),
  return() on early destructuring
 
 Labelled statements keep their label. break label and continue label go to

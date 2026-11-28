@@ -1,0 +1,2299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subnet <subnet@localhost>
+Date: Sat, 28 Nov 2026 02:54:56 +0100
+Subject: [PATCH 21/21] const, pending awaits in async generators, JS ordering
+
+Assigning a const is a TypeError when the assignment runs: plain,
+compound, update, destructuring and for-of targets, in closures too. The
+compiler knows which bindings are const (also through captures), so the
+check is in the bytecode and snapshots keep it. A class's name inside the
+class and a named function expression's own name are const bindings of
+their own; the latter was not bound at all before, so such a function can
+now call itself by name. Logical assignment (&&=, ||=, ??=) works.
+
+Async generators run like async functions: their body waits off the
+frame stack at an await, so it can wait for a pending promise, and a job
+resumes it. next(), return() and throw() give promises; requests made while
+the generator is busy are queued and run in order. yield and return await
+their value, yield* takes an async generator, for await steps async
+generators and awaits a sync iterable's values, and leaving it early awaits
+the generator's return(). A sync for-of of an async generator is a
+TypeError.
+
+Ordering follows JavaScript: resolving a promise with a promise goes
+through a job that waits for it, an async function's return of a promise
+is adopted rather than handed back, finally and Promise.all of plain values
+take their turns. Assignment targets evaluate their object and key before
+the value (once, for compound and update ones), array assignment patterns
+step their iterator item by item after each target, and object patterns
+evaluate key, target and then the property. A member assignment no longer
+writes its object back where it came from, which ran setters and broke
+getter-only properties.
+---
+ .../zapcode-core/src/compiler/instruction.rs  |  34 ++
+ crates/zapcode-core/src/compiler/mod.rs       | 552 ++++++++++++++----
+ crates/zapcode-core/src/parser/ir.rs          |   7 +
+ crates/zapcode-core/src/parser/mod.rs         |   3 +
+ crates/zapcode-core/src/snapshot.rs           |   8 +-
+ crates/zapcode-core/src/vm/jobs.rs            | 206 ++++++-
+ crates/zapcode-core/src/vm/mod.rs             | 281 ++++++++-
+ crates/zapcode-core/src/vm/tasks.rs           |  87 ++-
+ crates/zapcode-core/tests/subnet_patches.rs   | 342 ++++++++++-
+ 9 files changed, 1341 insertions(+), 179 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index de16633..8562558 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -219,6 +219,40 @@ pub enum Instruction {
+     /// `yield*`'s (jumping here), or returned, if it was a `return()`; not
+     /// done: its value is pushed, to be yielded.
+     DelegateResult(usize),
++    /// (subnet patch) An assignment to a `const` (or to a class's or a named
++    /// function expression's own name): a `TypeError`.
++    ConstAssign,
++    /// (subnet patch) Move the value on top down under the `n - 1` below it.
++    Rotate(usize),
++    /// (subnet patch) Push the two values on top again (in their order).
++    Dup2,
++    /// (subnet patch) Before an array assignment pattern: the iterable on
++    /// top (popped), its iterator pushed (an object the pattern steps).
++    PatternIter,
++    /// (subnet patch) The next item of the pattern's iterator in this local
++    /// (`undefined` once it is done), pushed: its `next()` a call of the loop.
++    IterStep(usize),
++    /// (subnet patch) What is left of the pattern's iterator in this local,
++    /// as an array, pushed.
++    IterRest(usize),
++    /// (subnet patch) `for await`: an async generator kept as it is, any
++    /// other iterable's iterator, pushed (as `GetIterator`).
++    GetAsyncIterator,
++    /// (subnet patch) Whether the iterator on top (kept) is an async one.
++    IsAsyncIter,
++    /// (subnet patch) The async iterator on top (popped): its `next()` (a
++    /// promise of its result) pushed.
++    AsyncIterNext,
++    /// (subnet patch) An iterator result on top (popped): its value (if
++    /// not done) and whether it is done, pushed (as `IteratorDone` does).
++    IterResultDone,
++    /// (subnet patch) Close the iterator on top (popped) as `IterClose`
++    /// does, pushing what to await: an async generator's `return()`'s
++    /// promise (`undefined` for any other).
++    AsyncIterClose,
++    /// (subnet patch) An async generator's `yield*` of a sync iterator
++    /// (under the value on top): the value awaited.
++    AwaitUnlessAsync,
+ }
+ 
+ /// (subnet patch) An entry of `CreateObjectWith`.
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index fbaf88e..c9b4963 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -70,6 +70,13 @@ struct Compiler {
+     /// their slots. A function's (or the program's) own top level is
+     /// `local_indices`.
+     scopes: Vec<HashMap<String, usize>>,
++    /// (subnet patch) The `const` names of each of `scopes` (and of the
++    /// function's own top level): assigning them is a `TypeError`.
++    scope_consts: Vec<HashSet<String>>,
++    top_consts: HashSet<String>,
++    /// (subnet patch) The function compiled is an `async` generator: its
++    /// `yield`, `yield*`'s steps and `return` await.
++    async_gen: bool,
+     loop_stack: Vec<LoopInfo>,
+     /// (subnet patch) What leaving the code being compiled early (`return`,
+     /// `break`, `continue`) has to do on the way out, innermost last: end a
+@@ -127,6 +134,8 @@ enum Exit {
+     /// A `for … of` loop's iterator (in this local), closed: its
+     /// `return()` called.
+     Iter(usize),
++    /// (subnet patch) A `for await` loop's: its `return()` awaited.
++    AsyncIter(usize),
+     /// A value the statement keeps on the stack (a `switch`'s discriminant,
+     /// a `for … of` loop's iterator), popped: a `break` or `continue` to a
+     /// statement outside leaves nothing behind. (`return` drops the frame's
+@@ -146,6 +155,9 @@ impl Compiler {
+             captures: Vec::new(),
+             capture_names: HashMap::new(),
+             scopes: Vec::new(),
++            scope_consts: Vec::new(),
++            top_consts: HashSet::new(),
++            async_gen: false,
+             loop_stack: Vec::new(),
+             exits: Vec::new(),
+             pending_labels: Vec::new(),
+@@ -209,6 +221,11 @@ impl Compiler {
+     /// new bindings each time the block is entered, so closures made in
+     /// one pass keep theirs. Returns the slots.
+     fn open_scope(&mut self, names: Vec<String>) -> Vec<usize> {
++        self.open_scope_with(names, HashSet::new())
++    }
++
++    /// (subnet patch) As `open_scope`, `consts` among the names `const`.
++    fn open_scope_with(&mut self, names: Vec<String>, consts: HashSet<String>) -> Vec<usize> {
+         let mut scope = HashMap::new();
+         let mut slots = Vec::new();
+         for n in names {
+@@ -221,6 +238,7 @@ impl Compiler {
+             slots.push(idx);
+         }
+         self.scopes.push(scope);
++        self.scope_consts.push(consts);
+         // (subnet patch) Uninitialized until their declarations run.
+         for &slot in &slots {
+             self.emit(Instruction::Uninit(slot));
+@@ -250,6 +268,38 @@ impl Compiler {
+ 
+     fn close_scope(&mut self) {
+         self.scopes.pop();
++        self.scope_consts.pop();
++    }
++
++    /// (subnet patch) Whether `name`, where it is used, is a `const` (or a
++    /// class's or a named function expression's own name, which are too):
++    /// the binding it resolves to, here or in a function around.
++    fn is_const(&self, name: &str) -> bool {
++        for (i, scope) in self.scopes.iter().enumerate().rev() {
++            if scope.contains_key(name) {
++                return self.scope_consts.get(i).is_some_and(|c| c.contains(name));
++            }
++        }
++        if self.local_indices.contains_key(name) {
++            return self.top_consts.contains(name);
++        }
++        self.parent.as_deref().is_some_and(|p| p.is_const(name))
++    }
++
++    /// (subnet patch) `f` compiled with a binding of its own for `name` (a
++    /// class's, a named function expression's): what `f` leaves on top
++    /// initializes it, so the functions made in `f` see that, and can't
++    /// assign it.
++    fn with_own_name(&mut self, name: Option<&str>, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
++        let Some(name) = name else { return f(self) };
++        let slots = self.open_scope_with(vec![name.to_string()], HashSet::from([name.to_string()]));
++        let r = f(self);
++        if r.is_ok() {
++            self.emit(Instruction::Dup);
++            self.emit(Instruction::InitLocal(slots[0]));
++        }
++        self.close_scope();
++        r
+     }
+ 
+     /// (subnet patch) Open a block for `stmts`: its scope, and its function
+@@ -258,15 +308,17 @@ impl Compiler {
+     /// its name is undefined or means an outer binding again.
+     fn open_block(&mut self, stmts: &[&Statement]) -> Result<()> {
+         let mut names = Vec::new();
++        let mut consts = Vec::new();
+         for s in stmts {
+             lexical_names(s, &mut names);
++            const_names(s, &mut consts);
+             if let Statement::FunctionDecl { func_index, .. } = s {
+                 if let Some(name) = self.defs.get(*func_index).and_then(|f| f.name.clone()) {
+                     names.push(name);
+                 }
+             }
+         }
+-        self.open_scope(names);
++        self.open_scope_with(names, consts.into_iter().collect());
+         for s in stmts {
+             if let Statement::FunctionDecl { func_index, .. } = s {
+                 self.compile_function_decl(*func_index)?;
+@@ -323,6 +375,15 @@ impl Compiler {
+     }
+ 
+     fn emit_store(&mut self, name: &str) {
++        // (subnet patch) A `const`: a `TypeError` when the assignment runs
++        // (after a read of it, so its temporal dead zone comes first).
++        if self.is_const(name) {
++            self.emit(Instruction::Pop);
++            self.emit_load(name);
++            self.emit(Instruction::Pop);
++            self.emit(Instruction::ConstAssign);
++            return;
++        }
+         if let Some(idx) = self.resolve_local(name) {
+             self.emit(Instruction::StoreLocal(idx));
+         } else if let Some(i) = self.resolve_upvalue(name) {
+@@ -338,12 +399,15 @@ impl Compiler {
+     /// later, and refer to a function declared after it.
+     fn predeclare(&mut self, stmts: &[Statement]) {
+         let mut names = Vec::new();
++        let mut consts = Vec::new();
+         for s in stmts {
+             function_scope_names(s, &self.defs, true, &mut names);
++            const_names(s, &mut consts);
+         }
+         for n in names {
+             self.declare_local(&n);
+         }
++        self.top_consts.extend(consts);
+     }
+ 
+     fn emit_fresh(&mut self, slots: &[usize]) {
+@@ -476,9 +540,12 @@ impl Compiler {
+     }
+ 
+     /// (subnet patch) Assign the value on top (consuming it) to an
+-    /// assignment pattern: each target stored as an assignment stores it,
+-    /// an array pattern taking what it needs of an iterable (closing it if
+-    /// it is not done), an object pattern reading properties (getters run).
++    /// assignment pattern. (0021) In JavaScript's order: an array pattern
++    /// steps its iterable's iterator one element at a time, each target's
++    /// object (and key) evaluated before its item is taken, and closes it
++    /// if it is not done (also when something in the pattern throws); an
++    /// object pattern evaluates each key, then the target's object (and
++    /// key), then reads the property (getters run) and assigns it.
+     fn compile_assign_pattern(&mut self, pat: &AssignPattern) -> Result<()> {
+         match pat {
+             AssignPattern::Target(target) => self.compile_store(target)?,
+@@ -487,48 +554,103 @@ impl Compiler {
+                 self.compile_assign_pattern(target)?;
+             }
+             AssignPattern::Array { elems, rest } => {
+-                self.emit(Instruction::ToArray(rest.is_none().then_some(elems.len())));
+-                for (i, elem) in elems.iter().enumerate() {
+-                    if let Some(p) = elem {
+-                        self.emit(Instruction::Dup);
+-                        self.emit(Instruction::Push(Constant::Int(i as i64)));
+-                        self.emit(Instruction::GetIndex);
+-                        self.compile_assign_pattern(p)?;
++                self.emit(Instruction::PatternIter);
++                let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
++                self.emit(Instruction::InitLocal(slot));
++                let setup = self.emit(Instruction::SetupFinally(0));
++                for elem in elems {
++                    match elem {
++                        Some(p) => self.compile_assign_element(p, &mut |c| {
++                            c.emit(Instruction::IterStep(slot));
++                            Ok(())
++                        })?,
++                        None => {
++                            self.emit(Instruction::IterStep(slot));
++                            self.emit(Instruction::Pop);
++                        }
+                     }
+                 }
+                 if let Some(rest) = rest {
+-                    self.emit_rest_of(elems.len());
+-                    self.compile_assign_pattern(rest)?;
++                    self.compile_assign_element(rest, &mut |c| {
++                        c.emit(Instruction::IterRest(slot));
++                        Ok(())
++                    })?;
+                 }
+-                self.emit(Instruction::Pop);
++                self.emit(Instruction::EndTry);
++                self.emit(Instruction::LoadLocal(slot));
++                self.emit(Instruction::IterClose);
++                let jump_after = self.emit(Instruction::Jump(0));
++                // A throw (or a generator's `return()`) closes it, then goes on.
++                let on_throw = self.current_offset();
++                self.patch_jump(setup, on_throw);
++                self.emit(Instruction::LoadLocal(slot));
++                self.emit(Instruction::IterClose);
++                self.emit(Instruction::EndFinally);
++                let after = self.current_offset();
++                self.patch_jump(jump_after, after);
+             }
+             AssignPattern::Object { props, rest } => {
++                let source = self.declare_local(&format!("%pat{}", self.locals.len()));
++                self.emit(Instruction::InitLocal(source));
+                 let mut taken = Vec::new();
+                 for (key, p) in props {
+-                    self.emit(Instruction::Dup);
+                     match key {
+                         AssignKey::Static(k) => {
+                             taken.push(k.clone());
+-                            self.emit(Instruction::GetProperty(k.clone()));
++                            let k = k.clone();
++                            self.compile_assign_element(p, &mut |c| {
++                                c.emit(Instruction::LoadLocal(source));
++                                c.emit(Instruction::GetProperty(k.clone()));
++                                Ok(())
++                            })?;
+                         }
+                         AssignKey::Computed(e) => {
+                             self.compile_expr(e)?;
+-                            self.emit(Instruction::GetIndex);
++                            let key = self.declare_local(&format!("%pat{}", self.locals.len()));
++                            self.emit(Instruction::InitLocal(key));
++                            self.compile_assign_element(p, &mut |c| {
++                                c.emit(Instruction::LoadLocal(source));
++                                c.emit(Instruction::LoadLocal(key));
++                                c.emit(Instruction::GetIndex);
++                                Ok(())
++                            })?;
+                         }
+                     }
+-                    self.compile_assign_pattern(p)?;
+                 }
+                 if let Some(rest) = rest {
+-                    self.emit(Instruction::Dup);
+-                    self.emit(Instruction::ObjectRest(taken));
+-                    self.compile_assign_pattern(rest)?;
++                    self.compile_assign_element(rest, &mut |c| {
++                        c.emit(Instruction::LoadLocal(source));
++                        c.emit(Instruction::ObjectRest(taken.clone()));
++                        Ok(())
++                    })?;
+                 }
+-                self.emit(Instruction::Pop);
+             }
+         }
+         Ok(())
+     }
+ 
++    /// (subnet patch) An element of an assignment pattern: a target's
++    /// reference evaluated, then its value fetched (`fetch` pushes it), its
++    /// default applied, and assigned; a nested pattern destructures it.
++    fn compile_assign_element(&mut self, p: &AssignPattern, fetch: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
++        let (target, default) = match p {
++            AssignPattern::Default { target, default } => (target.as_ref(), Some(default)),
++            other => (other, None),
++        };
++        let r = match target {
++            AssignPattern::Target(e) => Some(self.compile_ref(e)?),
++            _ => None,
++        };
++        fetch(self)?;
++        if let Some(d) = default {
++            self.emit_default(d)?;
++        }
++        match r {
++            Some(r) => self.compile_put(r),
++            None => self.compile_assign_pattern(target),
++        }
++    }
++
+     /// (subnet patch) As `compile_pattern_store`, for a declaration's pattern.
+     fn compile_target_store(&mut self, target: &AssignTarget) -> Result<()> {
+         match target {
+@@ -608,6 +730,7 @@ impl Compiler {
+         child.functions = self.functions.clone();
+         child.defs = self.defs.clone();
+         child.depth = self.depth;
++        child.async_gen = func.is_async && func.is_generator;
+         let parent = std::mem::replace(self, child);
+         self.parent = Some(Box::new(parent));
+         let body = self.compile_function_body(func);
+@@ -712,6 +835,12 @@ impl Compiler {
+                     self.emit(Instruction::LoadLocal(slot));
+                     self.emit(Instruction::IterClose);
+                 }
++                Exit::AsyncIter(slot) => {
++                    self.emit(Instruction::LoadLocal(slot));
++                    self.emit(Instruction::AsyncIterClose);
++                    self.emit(Instruction::Await);
++                    self.emit(Instruction::Pop);
++                }
+                 Exit::Finally(body) => {
+                     let inner = self.exits.split_off(i);
+                     let r = self.compile_block(&body);
+@@ -743,6 +872,11 @@ impl Compiler {
+             }
+             Statement::Return { value, .. } => {
+                 match value {
++                    // (subnet patch) An async generator's `return v` awaits `v`.
++                    Some(expr) if self.async_gen => {
++                        self.compile_expr(expr)?;
++                        self.emit(Instruction::Await);
++                    }
+                     Some(expr) => self.compile_expr(expr)?,
+                     None => {
+                         self.emit(Instruction::Push(Constant::Undefined));
+@@ -831,10 +965,12 @@ impl Compiler {
+                 // the update runs.
+                 let labels = std::mem::take(&mut self.pending_labels);
+                 let mut names = Vec::new();
++                let mut consts = Vec::new();
+                 if let Some(init) = init {
+                     lexical_names(init, &mut names);
++                    const_names(init, &mut consts);
+                 }
+-                let header = self.open_scope(names);
++                let header = self.open_scope_with(names, consts.into_iter().collect());
+                 if let Some(init) = init {
+                     self.compile_statement(init)?;
+                 }
+@@ -879,11 +1015,14 @@ impl Compiler {
+                 iterable,
+                 body,
+                 is_var,
++                is_const,
++                is_await,
+                 ..
+             } => {
+                 let labels = std::mem::take(&mut self.pending_labels);
+                 self.compile_expr(iterable)?;
+-                self.emit(Instruction::GetIterator);
++                // (subnet patch) `for await`: an async generator as it is.
++                self.emit(if *is_await { Instruction::GetAsyncIterator } else { Instruction::GetIterator });
+                 // (subnet patch) The iterator is kept in a local too, so
+                 // leaving the loop early closes it (calls its `return()`):
+                 // `break` and `return` on their way out, a throw through a
+@@ -896,17 +1035,43 @@ impl Compiler {
+                 let outside = self.exits.len();
+                 self.exits.push(Exit::Pop);
+                 let break_exits = self.exits.len();
+-                self.exits.push(Exit::Iter(slot));
++                self.exits.push(if *is_await { Exit::AsyncIter(slot) } else { Exit::Iter(slot) });
+                 let setup = self.emit(Instruction::SetupFinally(0));
+                 self.exits.push(Exit::Handler);
+ 
+                 let loop_start = self.current_offset();
+                 self.loop_stack.push(LoopInfo::new(labels, break_exits, self.exits.len()));
+ 
++                let mut exit_jumps = Vec::new();
++                let mut to_bind = None;
++                // (subnet patch) `for await`: an async iterator's `next()`
++                // gives a promise of its result, awaited; a sync iterator's
++                // values are awaited (twice: the turns JavaScript's async
++                // wrapper of a sync iterator takes).
++                if *is_await {
++                    self.emit(Instruction::IsAsyncIter);
++                    let sync = self.emit(Instruction::JumpIfFalse(0));
++                    self.emit(Instruction::Dup);
++                    self.emit(Instruction::AsyncIterNext);
++                    self.emit(Instruction::Await);
++                    self.emit(Instruction::IterResultDone);
++                    exit_jumps.push(self.emit(Instruction::JumpIfTrue(0)));
++                    to_bind = Some(self.emit(Instruction::Jump(0)));
++                    let here = self.current_offset();
++                    self.patch_jump(sync, here);
++                }
+                 self.emit(Instruction::Dup);
+                 self.emit(Instruction::IteratorNext);
+                 self.emit(Instruction::IteratorDone);
+-                let exit_jump = self.emit(Instruction::JumpIfTrue(0));
++                exit_jumps.push(self.emit(Instruction::JumpIfTrue(0)));
++                if *is_await {
++                    self.emit(Instruction::Await);
++                    self.emit(Instruction::Await);
++                    let here = self.current_offset();
++                    if let Some(j) = to_bind {
++                        self.patch_jump(j, here);
++                    }
++                }
+ 
+                 // Bind the value: (subnet patch) a new binding each iteration,
+                 // destructured if it is a pattern.
+@@ -927,7 +1092,8 @@ impl Compiler {
+                         if !is_var {
+                             param_pattern_names(&pattern, &mut names);
+                         }
+-                        self.open_scope(names);
++                        let consts = if *is_const { names.iter().cloned().collect() } else { HashSet::new() };
++                        self.open_scope_with(names, consts);
+                         self.compile_pattern_store(&pattern)?;
+                     }
+                 }
+@@ -939,7 +1105,9 @@ impl Compiler {
+                 // Done: the handler ends (a `break` ended it and closed the
+                 // iterator on its way).
+                 let loop_end = self.current_offset();
+-                self.patch_jump(exit_jump, loop_end);
++                for j in exit_jumps {
++                    self.patch_jump(j, loop_end);
++                }
+                 self.emit(Instruction::EndTry);
+                 let after_break = self.current_offset();
+                 self.emit(Instruction::Pop); // pop iterator
+@@ -948,7 +1116,13 @@ impl Compiler {
+                 let on_throw = self.current_offset();
+                 self.patch_jump(setup, on_throw);
+                 self.emit(Instruction::LoadLocal(slot));
+-                self.emit(Instruction::IterClose);
++                if *is_await {
++                    self.emit(Instruction::AsyncIterClose);
++                    self.emit(Instruction::Await);
++                    self.emit(Instruction::Pop);
++                } else {
++                    self.emit(Instruction::IterClose);
++                }
+                 self.emit(Instruction::EndFinally);
+                 let after = self.current_offset();
+                 self.patch_jump(jump_after, after);
+@@ -1120,13 +1294,11 @@ impl Compiler {
+                 static_methods,
+                 ..
+             } => {
+-                self.compile_class(
+-                    Some(name),
+-                    super_class.as_deref(),
+-                    constructor.as_deref(),
+-                    methods,
+-                    static_methods,
+-                )?;
++                // (subnet patch) Inside the class its name is a binding of
++                // its own, a `const` (outside it can be assigned).
++                self.with_own_name(Some(name), |c| {
++                    c.compile_class(Some(name), super_class.as_deref(), constructor.as_deref(), methods, static_methods)
++                })?;
+                 // (subnet patch) A local, captured where it is used.
+                 self.emit_init(name);
+             }
+@@ -1387,13 +1559,13 @@ impl Compiler {
+                 prefix,
+                 operand,
+             } => {
+-                // Load current value
+-                self.compile_expr(operand)?;
+-
++                // (subnet patch) The operand's object (and key) evaluated
++                // once, before it is read.
++                let r = self.compile_ref(operand)?;
++                self.compile_get_ref(&r)?;
+                 if !prefix {
+                     self.emit(Instruction::Dup); // keep pre-value
+                 }
+-
+                 match op {
+                     UpdateOp::Increment => {
+                         self.emit(Instruction::Increment);
+@@ -1402,17 +1574,10 @@ impl Compiler {
+                         self.emit(Instruction::Decrement);
+                     }
+                 }
+-
+                 if *prefix {
+-                    self.emit(Instruction::Dup); // keep post-value
+-                }
+-
+-                // Store back
+-                self.compile_store(operand)?;
+-
+-                if !prefix {
+-                    // Swap to get pre-value on top
+-                    // Actually the dup before increment already has it
++                    self.compile_put_keep(r)?;
++                } else {
++                    self.compile_put_under(r)?;
+                 }
+             }
+             Expr::Logical { op, left, right } => match op {
+@@ -1463,58 +1628,72 @@ impl Compiler {
+                 let end = self.current_offset();
+                 self.patch_jump(jump_end, end);
+             }
++            // (subnet patch) The target's object (and key) evaluated first,
++            // once, as JavaScript does (`a[i()] = j()` calls `i` first).
+             Expr::Assignment { op, target, value } => {
++                let r = self.compile_ref(target)?;
+                 match op {
+                     AssignOp::Assign => {
+                         self.compile_expr(value)?;
+-                        self.emit(Instruction::Dup);
+-                        self.compile_store(target)?;
++                        self.compile_put_keep(r)?;
+                     }
+-                    _ => {
+-                        // Compound assignment: load, operate, store
+-                        self.compile_expr(target)?;
+-                        self.compile_expr(value)?;
+-                        match op {
+-                            AssignOp::AddAssign => {
+-                                self.emit(Instruction::Add);
+-                            }
+-                            AssignOp::SubAssign => {
+-                                self.emit(Instruction::Sub);
+-                            }
+-                            AssignOp::MulAssign => {
+-                                self.emit(Instruction::Mul);
+-                            }
+-                            AssignOp::DivAssign => {
+-                                self.emit(Instruction::Div);
++                    // (subnet patch) `a &&= b`, `a ||= b`, `a ??= b`: `b`
++                    // evaluated and assigned only when `a` says so.
++                    AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
++                        self.compile_get_ref(&r)?;
++                        let short = match op {
++                            AssignOp::AndAssign => {
++                                self.emit(Instruction::Dup);
++                                self.emit(Instruction::JumpIfFalse(0))
+                             }
+-                            AssignOp::RemAssign => {
+-                                self.emit(Instruction::Rem);
++                            AssignOp::OrAssign => {
++                                self.emit(Instruction::Dup);
++                                self.emit(Instruction::JumpIfTrue(0))
+                             }
+-                            AssignOp::PowAssign => {
+-                                self.emit(Instruction::Pow);
++                            _ => {
++                                let nullish = self.emit(Instruction::JumpIfNullish(0));
++                                let short = self.emit(Instruction::Jump(0));
++                                let here = self.current_offset();
++                                self.patch_jump(nullish, here);
++                                short
+                             }
+-                            AssignOp::BitAndAssign => {
+-                                self.emit(Instruction::BitAnd);
+-                            }
+-                            AssignOp::BitOrAssign => {
+-                                self.emit(Instruction::BitOr);
+-                            }
+-                            AssignOp::BitXorAssign => {
+-                                self.emit(Instruction::BitXor);
+-                            }
+-                            AssignOp::ShlAssign => {
+-                                self.emit(Instruction::Shl);
+-                            }
+-                            AssignOp::ShrAssign => {
+-                                self.emit(Instruction::Shr);
+-                            }
+-                            AssignOp::UshrAssign => {
+-                                self.emit(Instruction::Ushr);
+-                            }
+-                            _ => {}
+-                        }
+-                        self.emit(Instruction::Dup);
+-                        self.compile_store(target)?;
++                        };
++                        self.emit(Instruction::Pop);
++                        self.compile_expr(value)?;
++                        let dropped = match &r {
++                            Ref::Prop(_) => Ref::Prop(String::new()),
++                            Ref::Index => Ref::Index,
++                            _ => Ref::Name(String::new()),
++                        };
++                        self.compile_put_keep(r)?;
++                        let end = self.emit(Instruction::Jump(0));
++                        let here = self.current_offset();
++                        self.patch_jump(short, here);
++                        self.drop_ref(&dropped);
++                        let after = self.current_offset();
++                        self.patch_jump(end, after);
++                    }
++                    _ => {
++                        // Compound assignment: load, operate, store
++                        self.compile_get_ref(&r)?;
++                        self.compile_expr(value)?;
++                        let instr = match op {
++                            AssignOp::AddAssign => Instruction::Add,
++                            AssignOp::SubAssign => Instruction::Sub,
++                            AssignOp::MulAssign => Instruction::Mul,
++                            AssignOp::DivAssign => Instruction::Div,
++                            AssignOp::RemAssign => Instruction::Rem,
++                            AssignOp::PowAssign => Instruction::Pow,
++                            AssignOp::BitAndAssign => Instruction::BitAnd,
++                            AssignOp::BitOrAssign => Instruction::BitOr,
++                            AssignOp::BitXorAssign => Instruction::BitXor,
++                            AssignOp::ShlAssign => Instruction::Shl,
++                            AssignOp::ShrAssign => Instruction::Shr,
++                            AssignOp::UshrAssign => Instruction::Ushr,
++                            _ => Instruction::Nop,
++                        };
++                        self.emit(instr);
++                        self.compile_put_keep(r)?;
+                     }
+                 }
+             }
+@@ -1678,9 +1857,15 @@ impl Compiler {
+                 }
+                 self.emit(Instruction::Construct(args.len()));
+             }
+-            Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
++            Expr::ArrowFunction { func_index } => {
+                 self.compile_closure(*func_index)?;
+             }
++            // (subnet patch) A named function expression's name is its own
++            // (`const`) binding inside it.
++            Expr::FunctionExpr { func_index } => {
++                let name = self.defs.get(*func_index).and_then(|f| f.name.clone());
++                self.with_own_name(name.as_deref(), |c| c.compile_closure(*func_index))?;
++            }
+             Expr::Await(expr) => {
+                 self.compile_expr(expr)?;
+                 // Emit Await instruction to unwrap Promise objects.
+@@ -1697,12 +1882,24 @@ impl Compiler {
+             // `yield*` is what the inner one returned.
+             Expr::Yield { value: Some(expr), delegate: true } => {
+                 self.compile_expr(expr)?;
+-                self.emit(Instruction::DelegateIter);
++                // (subnet patch) An async generator delegates to an async
++                // generator as it is (its `next()` gives promises).
++                self.emit(if self.async_gen { Instruction::GetAsyncIterator } else { Instruction::DelegateIter });
+                 self.emit(Instruction::Push(Constant::Undefined));
+                 self.emit(Instruction::Push(Constant::Int(-1)));
+                 let loop_start = self.current_offset();
+                 self.emit(Instruction::DelegateCall);
++                // (subnet patch) An async generator awaits each result of
++                // the inner (async) iterator.
++                if self.async_gen {
++                    self.emit(Instruction::Await);
++                }
+                 let result = self.emit(Instruction::DelegateResult(0));
++                // (subnet patch) A sync iterator's values awaited, as
++                // JavaScript's async wrapper of it does.
++                if self.async_gen {
++                    self.emit(Instruction::AwaitUnlessAsync);
++                }
+                 let setup = self.emit(Instruction::SetupFinally(0));
+                 self.emit(Instruction::Yield);
+                 self.emit(Instruction::EndTry);
+@@ -1723,6 +1920,10 @@ impl Compiler {
+                         self.emit(Instruction::Push(Constant::Undefined));
+                     }
+                 }
++                // (subnet patch) An async generator awaits what it yields.
++                if self.async_gen {
++                    self.emit(Instruction::Await);
++                }
+                 // Yield instruction: suspends the generator, pops value, pushes received value on resume
+                 self.emit(Instruction::Yield);
+             }
+@@ -1742,13 +1943,10 @@ impl Compiler {
+                 methods,
+                 static_methods,
+             } => {
+-                self.compile_class(
+-                    name.as_deref(),
+-                    super_class.as_deref(),
+-                    constructor.as_deref(),
+-                    methods,
+-                    static_methods,
+-                )?;
++                // (subnet patch) Its name is its own (`const`) binding inside.
++                self.with_own_name(name.as_deref(), |c| {
++                    c.compile_class(name.as_deref(), super_class.as_deref(), constructor.as_deref(), methods, static_methods)
++                })?;
+             }
+         }
+         Ok(())
+@@ -1828,17 +2026,127 @@ impl Compiler {
+         Ok(())
+     }
+ 
+-    /// (subnet patch) Store a member assignment's object back where it came
+-    /// from. Arrays, objects and (0015) functions are references, so this
+-    /// stores the same reference back; an object that came from anywhere
+-    /// else (`f().x = 1`) has already been changed in place.
+-    fn compile_store_parent(&mut self, object: &Expr) -> Result<()> {
+-        match object {
+-            Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. } => self.compile_store(object),
+-            _ => {
++    /// (subnet patch) A member assignment's object, which `SetProperty`
++    /// and `SetIndex` push back. (0021) Dropped: it was stored back where it
++    /// came from (`o.a.b = 1` assigned `o.a` again, running a setter, or
++    /// failing for a getter, or a `const`); arrays, objects and functions
++    /// are references, changed in place.
++    fn compile_store_parent(&mut self, _object: &Expr) -> Result<()> {
++        self.emit(Instruction::Pop);
++        Ok(())
++    }
++
++    /// (subnet patch) Evaluate what an assignment's target refers to before
++    /// its value is: a member's object (and key) pushed.
++    fn compile_ref(&mut self, target: &Expr) -> Result<Ref> {
++        Ok(match target {
++            Expr::Ident(name) if name != "this" => Ref::Name(name.clone()),
++            Expr::Member { object, property, .. } if !is_super(object) => {
++                self.compile_expr(object)?;
++                Ref::Prop(property.clone())
++            }
++            Expr::ComputedMember { object, property, .. } if !is_super(object) => {
++                self.compile_expr(object)?;
++                self.compile_expr(property)?;
++                Ref::Index
++            }
++            other => Ref::Other(other.clone()),
++        })
++    }
++
++    /// (subnet patch) The current value of the reference (kept under it).
++    fn compile_get_ref(&mut self, r: &Ref) -> Result<()> {
++        match r {
++            Ref::Name(n) => self.emit_load(n),
++            Ref::Prop(p) => {
++                self.emit(Instruction::Dup);
++                self.emit(Instruction::GetProperty(p.clone()));
++            }
++            Ref::Index => {
++                self.emit(Instruction::Dup2);
++                self.emit(Instruction::GetIndex);
++            }
++            Ref::Other(e) => self.compile_expr(e)?,
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) Assign the value on top to the reference under it
++    /// (consuming both).
++    fn compile_put(&mut self, r: Ref) -> Result<()> {
++        match r {
++            Ref::Name(n) => self.emit_store(&n),
++            Ref::Prop(p) => {
++                self.emit(Instruction::Rotate(2));
++                self.emit(Instruction::SetProperty(p));
++                self.emit(Instruction::Pop);
++            }
++            Ref::Index => {
++                self.emit(Instruction::Rotate(3));
++                self.emit(Instruction::SetIndex);
++                self.emit(Instruction::Pop);
++            }
++            Ref::Other(e) => self.compile_store(&e)?,
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) As `compile_put`, the value staying on top.
++    fn compile_put_keep(&mut self, r: Ref) -> Result<()> {
++        self.emit(Instruction::Dup);
++        match r {
++            Ref::Prop(_) => {
++                self.emit(Instruction::Rotate(3));
++            }
++            Ref::Index => {
++                self.emit(Instruction::Rotate(4));
++            }
++            _ => {}
++        }
++        self.compile_put(r)
++    }
++
++    /// (subnet patch) As `compile_put`, for the value on top, with one
++    /// between it and the reference staying (a postfix update's old value).
++    fn compile_put_under(&mut self, r: Ref) -> Result<()> {
++        match r {
++            Ref::Prop(_) => {
++                self.emit(Instruction::Rotate(3));
++                self.emit(Instruction::Rotate(3));
++            }
++            Ref::Index => {
++                self.emit(Instruction::Rotate(4));
++                self.emit(Instruction::Rotate(4));
++            }
++            _ => {}
++        }
++        match r {
++            Ref::Prop(p) => {
++                self.emit(Instruction::SetProperty(p));
++                self.emit(Instruction::Pop);
++            }
++            Ref::Index => {
++                self.emit(Instruction::SetIndex);
+                 self.emit(Instruction::Pop);
+-                Ok(())
+             }
++            Ref::Name(n) => self.emit_store(&n),
++            Ref::Other(e) => self.compile_store(&e)?,
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) Drop the reference under the value on top.
++    fn drop_ref(&mut self, r: &Ref) {
++        let n = match r {
++            Ref::Prop(_) => 1,
++            Ref::Index => 2,
++            _ => 0,
++        };
++        if n > 0 {
++            self.emit(Instruction::Rotate(n + 1));
++        }
++        for _ in 0..n {
++            self.emit(Instruction::Pop);
+         }
+     }
+ 
+@@ -1885,6 +2193,16 @@ impl Compiler {
+     }
+ }
+ 
++/// (subnet patch) What an assignment's target refers to, its object (and
++/// key) evaluated onto the stack first, as JavaScript evaluates them.
++enum Ref {
++    Name(String),
++    Prop(String),
++    Index,
++    /// `this`, `super.x`: assigned as before (`compile_store`).
++    Other(Expr),
++}
++
+ /// (subnet patch) `super`, as the object of a member expression.
+ fn is_super(e: &Expr) -> bool {
+     matches!(e, Expr::Ident(n) if n == "super")
+@@ -1981,6 +2299,16 @@ fn lexical_names(stmt: &Statement, out: &mut Vec<String>) {
+     }
+ }
+ 
++/// (subnet patch) The names a `const` declaration (directly in a block)
++/// declares.
++fn const_names(stmt: &Statement, out: &mut Vec<String>) {
++    if let Statement::VariableDecl { kind: VarKind::Const, declarations, .. } = stmt {
++        for d in declarations {
++            assign_target_names(&d.pattern, out);
++        }
++    }
++}
++
+ fn assign_target_names(t: &AssignTarget, out: &mut Vec<String>) {
+     match t {
+         AssignTarget::Ident(name) | AssignTarget::Rest(name) => out.push(name.clone()),
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index 7f5cffe..7783357 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -106,6 +106,13 @@ pub enum Statement {
+         /// not the loop's.
+         #[serde(default)]
+         is_var: bool,
++        /// (subnet patch) `for (const x of …)`: the binding can't be assigned.
++        #[serde(default)]
++        is_const: bool,
++        /// (subnet patch) `for await (… of …)`: an async iterator's results
++        /// (an async generator's), or a sync iterator's values, awaited.
++        #[serde(default)]
++        is_await: bool,
+     },
+     For {
+         init: Option<Box<Statement>>,
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index 61a8628..541c8dd 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -904,6 +904,7 @@ impl<'a> AstLowerer<'a> {
+     fn lower_for_of(&mut self, for_of: &ast::ForOfStatement<'_>) -> Result<Statement> {
+         let span = self.span(for_of.span);
+         let is_var = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Var);
++        let is_const = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Const);
+         let binding = match &for_of.left {
+             ast::ForStatementLeft::VariableDeclaration(decl) => {
+                 if let Some(declarator) = decl.declarations.first() {
+@@ -934,6 +935,8 @@ impl<'a> AstLowerer<'a> {
+             body,
+             span,
+             is_var,
++            is_const,
++            is_await: for_of.r#await,
+         })
+     }
+ 
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index 5eeb8eb..7e5587d 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -6,7 +6,7 @@ use crate::compiler::CompiledProgram;
+ use crate::error::{Result, ZapcodeError};
+ use crate::sandbox::ResourceLimits;
+ use crate::value::{Collector, Value};
+-use crate::vm::{CallFrame, Continuation, Idle, Job, Reaction, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
++use crate::vm::{AsyncRequest, CallFrame, Continuation, Idle, Job, Reaction, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
+ 
+ /// Internal serializable representation of VM state at a suspension point.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -52,6 +52,10 @@ struct VmSnapshot {
+     reactions: Vec<(Value, Reaction)>,
+     #[serde(default)]
+     idle: Option<Idle>,
++    /// (subnet patch) The `async` generators that are busy, and the
++    /// requests queued for them.
++    #[serde(default)]
++    async_gens: Vec<(u64, Vec<AsyncRequest>)>,
+ }
+ 
+ /// A snapshot of VM state at a suspension point.
+@@ -102,6 +106,7 @@ impl ZapcodeSnapshot {
+             jobs: vm.jobs.iter().cloned().collect(),
+             reactions: vm.reactions.clone(),
+             idle: vm.idle.clone(),
++            async_gens: vm.async_gens.iter().map(|(k, q)| (*k, q.iter().cloned().collect())).collect(),
+         };
+ 
+         // (subnet patch) Arrays and objects are written once each, by id, so
+@@ -173,6 +178,7 @@ impl ZapcodeSnapshot {
+         vm.jobs = vm_snap.jobs.into_iter().collect();
+         vm.reactions = vm_snap.reactions;
+         vm.idle = vm_snap.idle;
++        vm.async_gens = vm_snap.async_gens.into_iter().map(|(k, q)| (k, q.into_iter().collect())).collect();
+ 
+         // Push the return value onto the stack — this is the result the
+         // `CallExternal` instruction was waiting for.
+diff --git a/crates/zapcode-core/src/vm/jobs.rs b/crates/zapcode-core/src/vm/jobs.rs
+index 0185c80..02688c7 100644
+--- a/crates/zapcode-core/src/vm/jobs.rs
++++ b/crates/zapcode-core/src/vm/jobs.rs
+@@ -16,9 +16,9 @@ use indexmap::IndexMap;
+ 
+ use super::builtins::{self, promise_state, PromiseState};
+ use super::tasks::{Pending, Task};
+-use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, TryInfo, Vm};
++use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, Resume, Resumed, TryInfo, Vm};
+ use crate::error::{Result, ZapcodeError};
+-use crate::value::{Closure, FunctionId, ObjectData, ObjectKind, ObjectRef, Value};
++use crate::value::{Closure, FunctionId, GeneratorObject, ObjectData, ObjectKind, ObjectRef, Value};
+ 
+ /// A `try` handler of a frame waiting at `await`, relative to the frame.
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -70,6 +70,43 @@ pub(crate) enum Job {
+     React { reaction: Reaction, settled: Value },
+     /// A promise resolved with a thenable: `then.call(thenable, resolve, reject)`.
+     Thenable { promise: Value, thenable: Value, then: Value },
++    /// (0021) A promise resolved with a promise the VM made: it waits for
++    /// that (its `then`, as JavaScript's PromiseResolveThenableJob calls it).
++    Adopt { promise: Value, source: Value },
++}
++
++/// (subnet patch) A request made of an `async` generator while it was busy:
++/// `how` (0 `next`, 1 `return`, 2 `throw`) with `value`, and the promise it
++/// was given.
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++pub(crate) struct AsyncRequest {
++    how: u8,
++    value: Value,
++    promise: Value,
++}
++
++impl AsyncRequest {
++    fn new(how: Resume, promise: Value) -> Self {
++        let (how, value) = match how {
++            Resume::Next(v) => (0, v),
++            Resume::Return(v) => (1, v),
++            Resume::Throw(v) => (2, v),
++        };
++        AsyncRequest { how, value, promise }
++    }
++
++    fn take(self) -> (Resume, Value) {
++        let how = match self.how {
++            1 => Resume::Return(self.value),
++            2 => Resume::Throw(self.value),
++            _ => Resume::Next(self.value),
++        };
++        (how, self.promise)
++    }
++
++    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
++        out.extend([self.value.clone(), self.promise.clone()]);
++    }
+ }
+ 
+ /// Where the top level is while microtasks run.
+@@ -175,10 +212,13 @@ impl Vm {
+             return self.settle_with(p, PromiseState::Rejected(e, false));
+         }
+         match promise_state(&v) {
+-            Some(PromiseState::Pending) => self.react(&v, Reaction::Adopt(p.clone())),
+-            Some(state) => {
+-                self.handle_promise(&v);
+-                self.settle_with(p, state)
++            // (0021) A promise is adopted as JavaScript adopts it: a job
++            // (its PromiseResolveThenableJob) waits for it, so its reaction
++            // runs a turn after that (it settled at once, before).
++            Some(_) => {
++                self.tracker.track_allocation(&self.limits)?;
++                self.jobs.push_back(Job::Adopt { promise: p.clone(), source: v });
++                Ok(())
+             }
+             None => match thenable(&v) {
+                 Some(then) => {
+@@ -243,13 +283,20 @@ impl Vm {
+     /// What an `async` function that never waited gives for `v`, its
+     /// return value: a promise.
+     pub(crate) fn async_result(&mut self, v: Value) -> Result<Value> {
+-        self.promise_of(v)
++        // (0021) A new promise, resolved with it (a promise returned is
++        // adopted, not given back itself).
++        let p = self.new_pending()?;
++        self.resolve_promise(&p, v)?;
++        Ok(p)
+     }
+ 
+     /// The frame on top, an `async` function's, ends with `v` (`None`: it
+     /// threw `reason`): its promise settles, if it waited before (then
+     /// nothing waits for its frame: `true`).
+     pub(crate) fn async_frame_ended(&mut self, frame: &CallFrame, outcome: std::result::Result<Value, (Value, bool)>) -> Result<bool> {
++        if frame.generator.is_some() {
++            return Ok(false);
++        }
+         let Some(p) = frame.async_promise.clone() else { return Ok(false) };
+         match outcome {
+             Ok(v) => self.resolve_promise(&p, v)?,
+@@ -262,7 +309,8 @@ impl Vm {
+     /// `async` function on top waits off the frame stack (its caller, the
+     /// first time, gets its promise); either goes on as a microtask once
+     /// `v` settles. (An `async` generator's `await` takes a settled
+-    /// promise's value at once, as before.)
++    /// promise's value at once, as before; 0021: it waits as an `async`
++    /// function does.)
+     pub(crate) fn await_value(&mut self, v: Value) -> Result<()> {
+         let frame = self.current_frame();
+         let func = frame.func_index.map(|i| &self.program.functions[i]);
+@@ -273,7 +321,7 @@ impl Vm {
+                 self.idle = Some(Idle::Waiting { base: self.stack.len() });
+                 Ok(())
+             }
+-            Some(f) if f.is_async && !f.is_generator && frame.generator.is_none() => {
++            Some(f) if f.is_async && (!f.is_generator && frame.generator.is_none() || f.is_generator && frame.generator.is_some()) => {
+                 let p = self.promise_of(v)?;
+                 self.suspend_async(p)
+             }
+@@ -317,8 +365,11 @@ impl Vm {
+         frame.receiver_source = None;
+         self.last_receiver = None;
+         self.last_receiver_source = None;
+-        let first = frame.async_promise.is_none();
+-        if first {
++        // (0021) An `async` generator's frame has its request's promise.
++        let first = if frame.generator.is_some() { !frame.handed } else { frame.async_promise.is_none() };
++        if frame.generator.is_some() {
++            frame.handed = true;
++        } else if first {
+             frame.async_promise = Some(self.new_pending()?);
+         }
+         let result = frame.async_promise.clone().unwrap_or_default();
+@@ -398,6 +449,7 @@ impl Vm {
+                 return self.drive_task(Task::executor(Pending::new(then, thenable, vec![resolve, reject]), promise, pair), None);
+             }
+             Job::React { reaction, settled } => (reaction, settled),
++            Job::Adopt { promise, source } => return self.react(&source, Reaction::Adopt(promise)),
+         };
+         let state = promise_state(&settled).unwrap_or(PromiseState::Pending);
+         match reaction {
+@@ -449,15 +501,12 @@ impl Vm {
+         self.tracker.track_allocations(&self.limits, 2)?;
+         let all = Value::array(vec![Value::Array(values.clone()), Value::Int(0), derived.clone()]);
+         let mut remaining = 0;
++        // (0021) Each item as a promise, waited for (a value too, as
++        // JavaScript's `Promise.resolve(item).then(…)` takes a turn).
+         for (index, item) in items.into_iter().enumerate() {
+-            if builtins::is_promise(&item) || thenable(&item).is_some() {
+-                let p = self.promise_of(item)?;
+-                remaining += 1;
+-                self.react(&p, Reaction::All { state: all.clone(), index, settled })?;
+-            } else {
+-                let v = if settled { self.settled_record(PromiseState::Resolved(item))? } else { item };
+-                values.borrow_mut()[index] = v;
+-            }
++            let p = self.promise_of(item)?;
++            remaining += 1;
++            self.react(&p, Reaction::All { state: all.clone(), index, settled })?;
+         }
+         if let Value::Array(a) = &all {
+             a.borrow_mut()[1] = Value::Int(remaining);
+@@ -522,6 +571,123 @@ impl Vm {
+         Ok(derived)
+     }
+ 
++    /// (subnet patch) Whether `g` is an `async` generator.
++    pub(crate) fn is_async_gen(&self, g: &GeneratorObject) -> bool {
++        self.program.functions.get(g.func_id.0).is_some_and(|f| f.is_async)
++    }
++
++    /// (0021) `next(v)`, `return(v)` or `throw(v)` of the `async` generator
++    /// `id`: a promise of its result, pushed. A busy generator (running a
++    /// request, or waiting at an `await` in one) queues it; an idle one
++    /// runs it, its body a frame of the loop that settles the promise when
++    /// it yields, returns or throws, pushing it then, or when it first waits
++    /// at an `await` (whichever comes first). What it gives back: an error
++    /// to raise in the frame it pushed (a `throw()` or `return()` at its
++    /// `yield`).
++    pub(crate) fn async_gen_request(&mut self, id: u64, how: Resume) -> Result<Option<ZapcodeError>> {
++        let p = self.new_pending()?;
++        if let Some(q) = self.async_gens.get_mut(&id) {
++            q.push_back(AsyncRequest::new(how, p.clone()));
++            self.tracker.track_allocation(&self.limits)?;
++            self.push(p)?;
++            return Ok(None);
++        }
++        self.async_gens.insert(id, std::collections::VecDeque::new());
++        match self.async_gen_run(id, how, p, false)? {
++            Some(raise) => Ok(raise),
++            None => self.async_gen_drain(id).map(|_| None),
++        }
++    }
++
++    /// Run a request of the idle `async` generator `id` (`handed`: its
++    /// promise was given out already): `Some` if its frame runs it (with
++    /// what to raise there), `None` if it was answered at once (its promise
++    /// pushed, unless handed).
++    fn async_gen_run(&mut self, id: u64, how: Resume, p: Value, handed: bool) -> Result<Option<Option<ZapcodeError>>> {
++        let key = format!("__gen_{id}");
++        let (live, started) = match self.globals.get(&key) {
++            Some(Value::Generator(g)) if !g.done => (true, g.suspended.is_some()),
++            _ => (false, false),
++        };
++        // A `throw()` of one not started (it is done then) or done: rejected.
++        if let Resume::Throw(v) = &how {
++            if !started {
++                if live {
++                    if let Some(Value::Generator(g)) = self.globals.remove(&key) {
++                        self.finish_generator(g, Value::Undefined)?;
++                    }
++                }
++                self.settle_with(&p, PromiseState::Rejected(v.clone(), false))?;
++                if !handed {
++                    self.push(p)?;
++                }
++                return Ok(None);
++            }
++        }
++        match self.resume_generator(id, how, true)? {
++            Resumed::Done(r) => {
++                self.settle_with(&p, PromiseState::Resolved(r))?;
++                if !handed {
++                    self.push(p)?;
++                }
++                Ok(None)
++            }
++            Resumed::Running(raise) => {
++                let frame = self.current_frame_mut();
++                frame.async_promise = Some(p);
++                frame.handed = handed;
++                Ok(Some(raise))
++            }
++        }
++    }
++
++    /// The `async` generator `id` is idle again: the next request queued
++    /// runs (each answered at once until one runs a frame); with none left,
++    /// it is no longer busy. A `throw()`/`return()` run at its `yield` is
++    /// raised (its frame is on top).
++    pub(crate) fn async_gen_drain(&mut self, id: u64) -> Result<()> {
++        loop {
++            let Some(q) = self.async_gens.get_mut(&id) else { return Ok(()) };
++            let Some(req) = q.pop_front() else {
++                self.async_gens.remove(&id);
++                return Ok(());
++            };
++            let (how, p) = req.take();
++            match self.async_gen_run(id, how, p, true)? {
++                Some(Some(e)) => return Err(e),
++                Some(None) => return Ok(()),
++                None => {}
++            }
++        }
++    }
++
++    /// An `async` generator's frame (popped, its generator parked or done)
++    /// ended the request it ran with `state`: a `{ value, done }` fulfilling
++    /// its promise, or a throw rejecting it. Whoever asked gets the promise,
++    /// if it has not, and the next request queued runs.
++    pub(crate) fn async_gen_step(&mut self, frame: &mut CallFrame, id: u64, state: PromiseState) -> Result<()> {
++        let p = frame.async_promise.take().unwrap_or_default();
++        self.settle_with(&p, state)?;
++        if !frame.handed {
++            self.push(p)?;
++        }
++        self.async_gen_drain(id)
++    }
++
++    /// An `async` generator's frame (popped) returned `v` (`Ok`) or threw:
++    /// it is done.
++    pub(crate) fn async_gen_ended(&mut self, frame: &mut CallFrame, g: GeneratorObject, outcome: std::result::Result<Value, (Value, bool)>) -> Result<()> {
++        let id = g.id;
++        let state = match outcome {
++            Ok(v) => PromiseState::Resolved(self.finish_generator(g, v)?),
++            Err((r, vm)) => {
++                self.finish_generator(g, Value::Undefined)?;
++                PromiseState::Rejected(r, vm)
++            }
++        };
++        self.async_gen_step(frame, id, state)
++    }
++
+     /// The values the queue and the reactions hold (for the memory audit).
+     pub(crate) fn collect_jobs(&self, out: &mut Vec<Value>) {
+         fn frame(f: &AsyncFrame, out: &mut Vec<Value>) {
+@@ -529,6 +695,7 @@ impl Vm {
+             out.extend(f.frame.this_value.iter().cloned());
+             out.extend(f.frame.home.iter().cloned());
+             out.extend(f.frame.async_promise.iter().cloned());
++            out.extend(f.frame.generator.iter().map(|g| Value::Generator((**g).clone())));
+             out.extend(f.stack.iter().cloned());
+             out.extend(f.receivers.iter().flatten().cloned());
+             let cells = f.frame.cells.iter().flatten().chain(f.frame.upvalues.iter()).cloned().collect();
+@@ -552,6 +719,7 @@ impl Vm {
+                     out.push(settled.clone());
+                 }
+                 Job::Thenable { promise, thenable, then } => out.extend([promise.clone(), thenable.clone(), then.clone()]),
++                Job::Adopt { promise, source } => out.extend([promise.clone(), source.clone()]),
+             }
+         }
+         for (p, r) in &self.reactions {
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index e373fdd..c5d29c3 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -17,7 +17,7 @@ mod builtins;
+ mod jobs;
+ mod tasks;
+ 
+-pub(crate) use jobs::{Idle, Job, Reaction};
++pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
+ use tasks::{Pending, Task};
+ 
+ /// The result of VM execution.
+@@ -100,6 +100,11 @@ pub(crate) struct CallFrame {
+     /// settles.
+     #[serde(default)]
+     pub(crate) async_promise: Option<Value>,
++    /// (subnet patch) An `async` generator's frame: whoever made the request
++    /// it runs (`async_promise`) has its promise already (the frame waited
++    /// at an `await` since, or runs a request queued while it was busy).
++    #[serde(default)]
++    pub(crate) handed: bool,
+ }
+ 
+ impl CallFrame {
+@@ -118,6 +123,7 @@ impl CallFrame {
+             home: None,
+             generator: None,
+             async_promise: None,
++            handed: false,
+         }
+     }
+ 
+@@ -282,6 +288,10 @@ pub struct Vm {
+     /// (subnet patch) The top level waits at `await`, or has ended:
+     /// microtasks run.
+     pub(crate) idle: Option<Idle>,
++    /// (subnet patch) The `async` generators running a request (or waiting
++    /// at an `await` in one), by id, with the requests (`next`, `return`,
++    /// `throw`) made of them meanwhile, in order.
++    pub(crate) async_gens: HashMap<u64, std::collections::VecDeque<AsyncRequest>>,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -314,6 +324,7 @@ pub(crate) struct SuspendedTryHandler {
+ }
+ 
+ /// (subnet patch) How a generator is resumed.
++#[derive(Debug, Clone)]
+ pub(crate) enum Resume {
+     Next(Value),
+     Return(Value),
+@@ -321,7 +332,7 @@ pub(crate) enum Resume {
+ }
+ 
+ impl Resume {
+-    fn of(method: &str, arg: Value) -> Resume {
++    pub(crate) fn of(method: &str, arg: Value) -> Resume {
+         match method {
+             "return" => Resume::Return(arg),
+             "throw" => Resume::Throw(arg),
+@@ -378,6 +389,7 @@ impl Vm {
+             jobs: std::collections::VecDeque::new(),
+             reactions: Vec::new(),
+             idle: None,
++            async_gens: HashMap::new(),
+         }
+     }
+ 
+@@ -432,6 +444,7 @@ impl Vm {
+             jobs: std::collections::VecDeque::new(),
+             reactions: Vec::new(),
+             idle: None,
++            async_gens: HashMap::new(),
+         }
+     }
+ 
+@@ -585,6 +598,11 @@ impl Vm {
+                 }
+             }
+             self.collect_jobs(&mut held);
++            for q in self.async_gens.values() {
++                for r in q {
++                    r.collect(&mut held);
++                }
++            }
+             held.extend(self.frames.iter().filter_map(|f| f.async_promise.clone()));
+             let held = Value::array(held);
+             roots.push(&held);
+@@ -821,8 +839,17 @@ impl Vm {
+         // frame: what is thrown out of it is its result, a rejected promise.
+         if try_info.reject {
+             self.unwind_to(&try_info);
+-            let frame = self.pop_call_frame().expect("the frame the throw rejects");
++            let mut frame = self.pop_call_frame().expect("the frame the throw rejects");
+             self.stack.truncate(frame.stack_base);
++            // (0021) An `async` generator's: its request's promise is
++            // rejected, and it is done.
++            if let Some(g) = frame.generator.take() {
++                let r = self.async_gen_ended(&mut frame, *g, Err((caught, kind == CAUGHT_VM_ERROR)));
++                if let Err(e) = r.and_then(|_| self.process_continuation()) {
++                    return self.try_handle_error(&e, min_frame_depth);
++                }
++                return Ok(true);
++            }
+             // (subnet patch) One that waited before: its promise is rejected
+             // (nothing waits for its frame).
+             if self.async_frame_ended(&frame, Err((caught.clone(), kind == CAUGHT_VM_ERROR)))? {
+@@ -913,13 +940,24 @@ impl Vm {
+         while self.frames.len() > depth {
+             self.pop_call_frame();
+         }
+-        let frame = self.pop_call_frame().expect("the generator's frame");
++        let mut frame = self.pop_call_frame().expect("the generator's frame");
+         self.stack.truncate(frame.stack_base);
+-        let result = match frame.generator {
+-            Some(g) => self.finish_generator(*g, v)?,
+-            None => self.make_iterator_result(v, true),
+-        };
+-        self.push_new(result)?;
++        match frame.generator.take() {
++            // (0021) An `async` generator's request is answered.
++            Some(g) if self.is_async_gen(&g) => {
++                if let Err(e) = self.async_gen_ended(&mut frame, *g, Ok(v)) {
++                    return self.try_handle_error(&e, min_frame_depth);
++                }
++            }
++            Some(g) => {
++                let result = self.finish_generator(*g, v)?;
++                self.push_new(result)?;
++            }
++            None => {
++                let result = self.make_iterator_result(v, true);
++                self.push_new(result)?;
++            }
++        }
+         // A task may wait for it.
+         if let Err(e) = self.process_continuation() {
+             return self.try_handle_error(&e, min_frame_depth);
+@@ -1165,6 +1203,9 @@ impl Vm {
+         let mut frame = self.pop_call_frame().expect("a frame");
+         self.stack.truncate(frame.stack_base);
+         if let Some(g) = frame.generator.take() {
++            if self.is_async_gen(&g) {
++                return self.async_gen_ended(&mut frame, *g, Ok(Value::Undefined));
++            }
+             let result = self.finish_generator(*g, Value::Undefined)?;
+             return self.push_new(result);
+         }
+@@ -1571,20 +1612,33 @@ impl Vm {
+     /// the loop, what it returns dropped), a generator is returned (its
+     /// `finally` blocks run); a built-in iterator has nothing to close.
+     fn iter_close(&mut self, it: Value) -> Result<()> {
+-        let Value::Object(o) = &it else { return Ok(()) };
+-        let source = match o.borrow_mut().iterator_mut() {
+-            Some(state) if state.is_custom() => std::mem::take(&mut state.source),
+-            _ => return Ok(()),
++        self.iter_close_then(it, Vec::new())
++    }
++
++    /// (subnet patch) As `iter_close`, then `then` pushed.
++    fn iter_close_then(&mut self, it: Value, then: Vec<Value>) -> Result<()> {
++        let source = match &it {
++            Value::Object(o) => match o.borrow_mut().iterator_mut() {
++                Some(state) if state.is_custom() => std::mem::take(&mut state.source),
++                _ => Value::Undefined,
++            },
++            _ => Value::Undefined,
+         };
+         let ret = match &source {
+             Value::Generator(_) => builtin_method("__generator__", "return"),
+             Value::Object(src) => match lookup(src, "return") {
+                 Found::Data(f) if is_callable(&f) => f,
+-                _ => return Ok(()),
++                _ => Value::Undefined,
+             },
+-            _ => return Ok(()),
++            _ => Value::Undefined,
+         };
+-        self.drive_task(Task::call(Pending::new(ret, source, Vec::new()), Vec::new()), None)
++        if matches!(ret, Value::Undefined) {
++            for v in then {
++                self.push(v)?;
++            }
++            return Ok(());
++        }
++        self.drive_task(Task::call(Pending::new(ret, source, Vec::new()), then), None)
+     }
+ 
+     /// `.then()`, `.catch()`, `.finally()` on a promise.
+@@ -1675,6 +1729,10 @@ impl Vm {
+             }
+             // (subnet patch) An iterator is its own.
+             Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
++            // (0021) An `async` generator is iterated by `for await`.
++            Value::Generator(ref g) if self.is_async_gen(g) => {
++                return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
++            }
+             Value::Generator(_) => {
+                 let iter_obj = self.loop_iterator(val)?;
+                 self.push_new(iter_obj)?;
+@@ -1698,6 +1756,17 @@ impl Vm {
+     /// `return()`, the outer generator returns `v`; without a `throw()`, the
+     /// inner iterator is closed and a `TypeError` thrown.
+     fn delegate_call(&mut self, it: Value, how: &str, v: Value) -> Result<()> {
++        // (0021) An async generator's `yield*` keeps an async generator as it is.
++        let it = match it {
++            g @ Value::Generator(_) => {
++                self.tracker.track_allocation(&self.limits)?;
++                Value::Object(ObjectRef::new(ObjectData::with_kind(
++                    IndexMap::new(),
++                    ObjectKind::Iterator(Box::new(IterState::custom(g, builtin_method("__generator__", "next")))),
++                )))
++            }
++            other => other,
++        };
+         let Value::Object(o) = &it else {
+             return Err(ZapcodeError::TypeError(format!("{} is not an iterator", it.to_js_string())));
+         };
+@@ -1761,7 +1830,9 @@ impl Vm {
+     /// loop of its own; its `yield` (or its return) gives the frame's result,
+     /// `{ value, done }`, to whoever resumed it. While it runs it is out of
+     /// the registry (in its frame), so resuming it from inside reads as done.
+-    fn resume_generator(&mut self, id: u64, how: Resume) -> Result<Resumed> {
++    /// (0021) `boundary`: an `async` generator's, whose frame rejects its
++    /// request's promise with what is thrown out of it.
++    fn resume_generator(&mut self, id: u64, how: Resume, boundary: bool) -> Result<Resumed> {
+         let gen_key = format!("__gen_{}", id);
+         let gen_obj = match self.globals.remove(&gen_key) {
+             Some(Value::Generator(g)) if !g.done => g,
+@@ -1795,6 +1866,9 @@ impl Vm {
+                 frame.upvalues = gen_obj.captured.clone();
+                 frame.generator = Some(Box::new(gen_obj));
+                 self.frames.push(frame);
++                if boundary {
++                    self.push_reject_boundary()?;
++                }
+                 Ok(Resumed::Running(None))
+             }
+             (Some(suspended), how) => {
+@@ -1820,6 +1894,9 @@ impl Vm {
+                 frame.upvalues = gen_obj.captured.clone();
+                 frame.generator = Some(Box::new(gen_obj));
+                 self.frames.push(frame);
++                if boundary {
++                    self.push_reject_boundary()?;
++                }
+                 let frame_depth = self.frames.len();
+                 if let Some(handlers) = self.generator_try_handlers.remove(&gen_id) {
+                     let receivers_depth = self.receivers.len();
+@@ -1846,7 +1923,7 @@ impl Vm {
+         };
+         let frame_depth = self.frames.len();
+         let frame_stack_base = self.current_frame().stack_base;
+-        let handler_count = self.try_stack.iter().filter(|t| t.frame_depth == frame_depth).count();
++        let handler_count = self.try_stack.iter().filter(|t| t.frame_depth == frame_depth && !t.reject).count();
+         let frame_stack_len = self.stack.len().saturating_sub(frame_stack_base + 1);
+         let map_entry_count = usize::from(handler_count > 0);
+         self.tracker.track_allocations(&self.limits, handler_count.saturating_add(frame_stack_len).saturating_add(map_entry_count))?;
+@@ -1854,15 +1931,18 @@ impl Vm {
+         let try_handlers: Vec<SuspendedTryHandler> = self
+             .try_stack
+             .iter()
+-            .filter(|t| t.frame_depth == frame_depth)
++            // (0021) An `async` generator's boundary is pushed anew each time.
++            .filter(|t| t.frame_depth == frame_depth && !t.reject)
+             .map(|t| SuspendedTryHandler {
+                 catch_ip: t.catch_ip,
+                 stack_offset: t.stack_depth.saturating_sub(frame_stack_base),
+                 finally: t.finally,
+             })
+             .collect();
+-        let frame = self.pop_call_frame().expect("the generator's frame");
++        let mut frame = self.pop_call_frame().expect("the generator's frame");
+         let frame_stack: Vec<Value> = self.stack.drain(frame.stack_base..).collect();
++        let async_gen = self.is_async_gen(&gen_obj);
++        let gen_id = gen_obj.id;
+         if try_handlers.is_empty() {
+             self.generator_try_handlers.remove(&gen_obj.id);
+         } else {
+@@ -1870,13 +1950,18 @@ impl Vm {
+         }
+         gen_obj.suspended = Some(SuspendedFrame {
+             ip: frame.ip,
+-            locals: frame.locals,
+-            cells: frame.cells,
++            locals: std::mem::take(&mut frame.locals),
++            cells: std::mem::take(&mut frame.cells),
+             stack: frame_stack,
+         });
+         gen_obj.done = false;
+         self.store_generator(*gen_obj)?;
+         let result = self.make_iterator_result(yielded_value, false);
++        // (0021) An `async` generator's request is answered.
++        if async_gen {
++            self.tracker.track_allocation(&self.limits)?;
++            return self.async_gen_step(&mut frame, gen_id, builtins::PromiseState::Resolved(result));
++        }
+         self.push_new(result)
+     }
+ 
+@@ -2328,6 +2413,10 @@ impl Vm {
+                 // frame gives `{ value, done: true }`.
+                 if let Some(g) = frame.generator.take() {
+                     self.stack.truncate(frame.stack_base);
++                    if self.is_async_gen(&g) {
++                        self.async_gen_ended(&mut frame, *g, Ok(return_val))?;
++                        return Ok(None);
++                    }
+                     let result = self.finish_generator(*g, return_val)?;
+                     self.push_new(result)?;
+                     return Ok(None);
+@@ -2491,6 +2580,139 @@ impl Vm {
+                     self.push(value)?;
+                 }
+             }
++            // (0021) A `const`.
++            Instruction::ConstAssign => return Err(ZapcodeError::TypeError("Assignment to constant variable.".to_string())),
++            Instruction::Rotate(n) => {
++                let len = self.stack.len();
++                if n >= 2 {
++                    if len < self.current_frame().stack_base + n {
++                        return Err(ZapcodeError::RuntimeError("stack underflow".to_string()));
++                    }
++                    let v = self.stack.pop().expect("a value");
++                    self.stack.insert(len - n, v);
++                }
++                // What was recorded of the values moved no longer matches.
++                self.last_load_sources = [None, None];
++            }
++            Instruction::Dup2 => {
++                let len = self.stack.len();
++                if len < self.current_frame().stack_base + 2 {
++                    return Err(ZapcodeError::RuntimeError("stack underflow".to_string()));
++                }
++                let (a, b) = (self.stack[len - 2].clone(), self.stack[len - 1].clone());
++                self.push(a)?;
++                self.push(b)?;
++            }
++            Instruction::PatternIter => {
++                let v = self.pop()?;
++                match v {
++                    Value::Array(_) => self.push_new(Value::iterator(v, IterKind::Values))?,
++                    Value::String(_) => {
++                        let chars = Value::array(v.iterable_items().unwrap_or_default());
++                        self.push_new(Value::iterator(chars, IterKind::Values))?
++                    }
++                    Value::Map(_) | Value::Generator(_) => self.op_get_iterator(v)?,
++                    Value::Object(ref o) if o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some() => self.op_get_iterator(v)?,
++                    other => {
++                        let what = match &other {
++                            Value::Undefined | Value::Null => other.to_js_string(),
++                            o => o.type_name().to_string(),
++                        };
++                        return Err(ZapcodeError::TypeError(format!("{what} is not iterable")));
++                    }
++                }
++            }
++            Instruction::IterStep(slot) => {
++                let it = self.current_frame().local(slot);
++                let Value::Object(o) = &it else { return self.push(Value::Undefined).map(|_| None) };
++                let custom = matches!(o.borrow().kind(), ObjectKind::Iterator(st) if st.is_custom());
++                if custom {
++                    let (source, next) = match o.borrow_mut().iterator_mut() {
++                        Some(st) => (std::mem::take(&mut st.source), st.next.clone().unwrap_or_default()),
++                        None => (Value::Undefined, Value::Undefined),
++                    };
++                    if matches!(source, Value::Undefined) {
++                        return self.push(Value::Undefined).map(|_| None);
++                    }
++                    return self.drive_task(Task::iter_step(o.clone(), source, next), None).map(|_| None);
++                }
++                let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
++                self.push(item.unwrap_or(Value::Undefined))?;
++            }
++            Instruction::IterRest(slot) => {
++                let it = self.current_frame().local(slot);
++                let custom = matches!(&it, Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Iterator(st) if st.is_custom()));
++                match &it {
++                    Value::Object(o) if custom => {
++                        let (source, next) = match o.borrow_mut().iterator_mut() {
++                            Some(st) => (std::mem::take(&mut st.source), st.next.clone().unwrap_or_default()),
++                            None => (Value::Undefined, Value::Undefined),
++                        };
++                        if matches!(source, Value::Undefined) {
++                            self.push_new(Value::array(Vec::new()))?;
++                        } else {
++                            return self.drive_task(Task::collect_rest(source, next), None).map(|_| None);
++                        }
++                    }
++                    Value::Object(_) => return self.drive_task(Task::collecting(it, None, tasks::After::Array), None).map(|_| None),
++                    _ => self.push_new(Value::array(Vec::new()))?,
++                }
++            }
++            // (0021) `for await`.
++            Instruction::GetAsyncIterator => {
++                let val = self.pop()?;
++                match val {
++                    Value::Generator(ref g) if self.is_async_gen(g) => self.push(val)?,
++                    Value::Array(_) => self.push_new(Value::iterator(val, IterKind::Values))?,
++                    Value::String(_) => {
++                        let chars = Value::array(val.iterable_items().unwrap_or_default());
++                        self.push_new(Value::iterator(chars, IterKind::Values))?
++                    }
++                    other => self.op_get_iterator(other)?,
++                }
++            }
++            Instruction::IsAsyncIter => {
++                let is = matches!(self.peek()?, Value::Generator(g) if self.is_async_gen(g));
++                self.push(Value::Bool(is))?;
++            }
++            Instruction::AsyncIterNext => {
++                let it = self.pop()?;
++                let Value::Generator(g) = it else {
++                    return Err(ZapcodeError::TypeError("not an async iterator".to_string()));
++                };
++                if let Some(e) = self.async_gen_request(g.id, Resume::Next(Value::Undefined))? {
++                    return Err(e);
++                }
++            }
++            Instruction::AsyncIterClose => {
++                let it = self.pop()?;
++                match it {
++                    Value::Generator(ref g) if self.is_async_gen(g) => {
++                        if let Some(e) = self.async_gen_request(g.id, Resume::Return(Value::Undefined))? {
++                            return Err(e);
++                        }
++                    }
++                    other => self.iter_close_then(other, vec![Value::Undefined])?,
++                }
++            }
++            Instruction::AwaitUnlessAsync => {
++                let below = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i));
++                if !matches!(below, Some(Value::Generator(g)) if self.is_async_gen(g)) {
++                    let v = self.pop()?;
++                    self.await_value(v)?;
++                }
++            }
++            Instruction::IterResultDone => {
++                let r = self.pop()?;
++                let Value::Object(o) = &r else {
++                    return Err(ZapcodeError::TypeError(format!("Iterator result {} is not an object", r.to_js_string())));
++                };
++                let done = o.lookup_data("done").is_some_and(|d| d.is_truthy());
++                if !done {
++                    self.push(o.lookup_data("value").unwrap_or_default())?;
++                }
++                self.push(Value::Bool(done))?;
++            }
+             Instruction::IteratorNext => {
+                 let iter = self.pop()?;
+                 // (subnet patch) The loop's copy goes too: what is pushed
+@@ -2951,6 +3173,19 @@ impl Vm {
+                     }
+                     "__generator__" => {
+                         if let Some(Value::Generator(gen_obj)) = receiver {
++                            // (0021) An `async` generator's requests give promises.
++                            if self.is_async_gen(&gen_obj) {
++                                return match method_name.as_ref() {
++                                    "next" | "return" | "throw" => {
++                                        let arg = args.into_iter().next().unwrap_or(Value::Undefined);
++                                        match self.async_gen_request(gen_obj.id, Resume::of(&method_name, arg))? {
++                                            Some(e) => Err(e),
++                                            None => Ok(None),
++                                        }
++                                    }
++                                    _ => Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string())),
++                                };
++                            }
+                             match method_name.as_ref() {
+                                 // (subnet patch) A generator is its own iterator.
+                                 "@@iterator" => {
+@@ -2961,7 +3196,7 @@ impl Vm {
+                                 // the loop, which pushes the result.
+                                 "next" | "return" | "throw" => {
+                                     let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+-                                    match self.resume_generator(gen_obj.id, Resume::of(&method_name, arg))? {
++                                    match self.resume_generator(gen_obj.id, Resume::of(&method_name, arg), false)? {
+                                         Resumed::Done(v) => Some(v),
+                                         Resumed::Running(None) => return Ok(None),
+                                         Resumed::Running(Some(e)) => return Err(e),
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index 34c2b49..0aaad88 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -157,24 +157,15 @@ impl Task {
+             Task::Finally { call, promise, derived } => match call.take() {
+                 Some(c) => Ok(Step::Call(*c)),
+                 None => {
++                    // (0021) As JavaScript's `finally`: what the callback gave
++                    // as a promise, a promise of it that settles as `promise`
++                    // did once that is fulfilled (rejected: as it was), and
++                    // `derived` resolved with that (so adopting it).
+                     let r = input.unwrap_or_default();
+-                    match promise_state(&r) {
+-                        Some(state @ PromiseState::Rejected(..)) => {
+-                            vm.handle_promise(&r);
+-                            vm.settle_with(derived, state)?;
+-                        }
+-                        Some(PromiseState::Pending) => {
+-                            vm.react(&r, super::Reaction::FinallyPass { original: promise.clone(), derived: derived.clone() })?;
+-                        }
+-                        _ if super::jobs::thenable(&r).is_some() => {
+-                            let q = vm.promise_of(r)?;
+-                            vm.react(&q, super::Reaction::FinallyPass { original: promise.clone(), derived: derived.clone() })?;
+-                        }
+-                        _ => {
+-                            let state = promise_state(promise).unwrap_or(PromiseState::Pending);
+-                            vm.settle_with(derived, state)?;
+-                        }
+-                    }
++                    let q = vm.promise_of(r)?;
++                    let pass = vm.new_pending()?;
++                    vm.react(&q, super::Reaction::FinallyPass { original: promise.clone(), derived: pass.clone() })?;
++                    vm.resolve_promise(derived, pass)?;
+                     Ok(Step::Done(Vec::new()))
+                 }
+             },
+@@ -249,10 +240,11 @@ impl Task {
+                     }
+                 }
+             }
+-            Task::Iter(t) => out.push(match &**t {
+-                IterTask::Get(v) => v.clone(),
+-                IterTask::Next(o) => Value::Object(o.clone()),
+-            }),
++            Task::Iter(t) => match &**t {
++                IterTask::Get(v) => out.push(v.clone()),
++                IterTask::Next(o) => out.push(Value::Object(o.clone())),
++                IterTask::Step(o, source, next) => out.extend([Value::Object(o.clone()), source.clone(), next.clone()]),
++            },
+             Task::Collect(t) => {
+                 out.extend(t.source.iter().cloned());
+                 out.extend(t.iter.iter().cloned());
+@@ -335,10 +327,30 @@ impl Vm {
+                 // (subnet patch) A generator stepped (`next()`, `return()`):
+                 // its body runs as a frame of the loop, the task waiting for
+                 // what its `yield` (or its return) gives.
++                // (0021) An `async` generator's: a promise of its result
++                // (pushed by its frame, if one runs it, which is waited for).
++                (Value::BuiltinMethod { object_name, method_name }, Value::Generator(g)) if object_name.as_ref() == "__generator__" && self.is_async_gen(&g) => {
++                    let arg = args.into_iter().next().unwrap_or(Value::Undefined);
++                    let caller_frame_depth = self.frames.len();
++                    let raise = self.async_gen_request(g.id, super::Resume::of(&method_name, arg))?;
++                    if self.frames.len() == caller_frame_depth {
++                        input = Some(self.pop()?);
++                    } else {
++                        self.continuations.push(super::Continuation::Task {
++                            task: Box::new(task),
++                            caller_frame_depth,
++                            callback_frame_index: caller_frame_depth,
++                        });
++                        return match raise {
++                            Some(e) => Err(e),
++                            None => Ok(()),
++                        };
++                    }
++                }
+                 (Value::BuiltinMethod { object_name, method_name }, Value::Generator(g)) if object_name.as_ref() == "__generator__" => {
+                     let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+                     let caller_frame_depth = self.frames.len();
+-                    match self.resume_generator(g.id, super::Resume::of(&method_name, arg))? {
++                    match self.resume_generator(g.id, super::Resume::of(&method_name, arg), false)? {
+                         super::Resumed::Done(r) => input = Some(r),
+                         super::Resumed::Running(raise) => {
+                             self.continuations.push(super::Continuation::Task {
+@@ -779,6 +791,10 @@ pub(crate) enum IterTask {
+     Get(Value),
+     /// Step this wrapper (a custom `IterState`).
+     Next(ObjectRef),
++    /// (0021) Step an array pattern's iterator: this wrapper's source (taken
++    /// out of it meanwhile, so a throw of its `next` leaves it done, not to
++    /// be closed) and `next`; once done, the item is `undefined`.
++    Step(ObjectRef, Value, Value),
+ }
+ 
+ /// (subnet patch) The function a script's iterable has as `[Symbol.iterator]`
+@@ -854,6 +870,18 @@ impl IterTask {
+                     Ok(Step::Done(vec![vm.loop_iterator(it)?]))
+                 }
+             },
++            IterTask::Step(o, source, next) => match input {
++                None => Ok(Step::Call(Pending::new(next.clone(), source.clone(), Vec::new()))),
++                Some(r) => match iter_result(&r)? {
++                    Some(v) => {
++                        if let Some(it) = o.borrow_mut().iterator_mut() {
++                            it.source = std::mem::take(source);
++                        }
++                        Ok(Step::Done(vec![v]))
++                    }
++                    None => Ok(Step::Done(vec![Value::Undefined])),
++                },
++            },
+             IterTask::Next(o) => match input {
+                 None => Ok(next_call(o)),
+                 Some(r) => match iter_result(&r)? {
+@@ -913,6 +941,17 @@ impl Task {
+         Task::Iter(Box::new(IterTask::Next(o)))
+     }
+ 
++    /// (0021) An array pattern's step of `o`, whose source and `next` these are.
++    pub(crate) fn iter_step(o: ObjectRef, source: Value, next: Value) -> Task {
++        Task::Iter(Box::new(IterTask::Step(o, source, next)))
++    }
++
++    /// (0021) What is left of a script's iterator (`source`, with `next`),
++    /// as an array (an array pattern's `...rest`).
++    pub(crate) fn collect_rest(source: Value, next: Value) -> Task {
++        Task::Collect(Box::new(Collect { source: None, iter: Some(source), next: Some(next), out: Vec::new(), limit: None, after: After::Array, closing: false }))
++    }
++
+     pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
+         Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false }))
+     }
+@@ -977,6 +1016,10 @@ impl Collect {
+         }
+         if let Some(source) = self.source.take() {
+             match source {
++                // (0021) An `async` generator is iterated by `for await`.
++                Value::Generator(ref g) if vm.is_async_gen(g) => {
++                    return Err(ZapcodeError::TypeError("object is not iterable (an async generator is iterated with for await)".to_string()));
++                }
+                 // (subnet patch) A generator: its `next()` called (its body
+                 // a frame of the loop).
+                 Value::Generator(_) => {
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index e42c11a..18bc8ec 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -552,8 +552,17 @@ fn a_scripts_own_error_class_is_usable() {
+ 
+ #[test]
+ fn a_long_loop_does_not_hit_the_allocation_cap() {
+-    assert_eq!(int("let s = 0; for (let i = 0; i < 200000; i++) s += i; s"), 19999900000);
+-    assert_eq!(int("let n = 0; const xs = [1, 2, 3]; for (let i = 0; i < 100000; i++) { n += xs[i % 3]; } n"), 199999);
++    // The default allocation cap, but time to spare: an unoptimised build on a
++    // busy machine takes seconds over these loops, and time isn't what's tested.
++    let run = |code: &str| -> Value {
++        let limits = ResourceLimits { time_limit_ms: 60_000, ..ResourceLimits::default() };
++        match ZapcodeRun::new(code.to_string(), vec![], vec![], limits).unwrap().run(vec![]).unwrap().state {
++            VmState::Complete(v) => v,
++            other => panic!("{other:?}"),
++        }
++    };
++    assert_eq!(run("let s = 0; for (let i = 0; i < 200000; i++) s += i; s"), Value::Int(19999900000));
++    assert_eq!(run("let n = 0; const xs = [1, 2, 3]; for (let i = 0; i < 100000; i++) { n += xs[i % 3]; } n"), Value::Int(199999));
+ }
+ 
+ #[test]
+@@ -2323,3 +2332,332 @@ fn a_promise_nothing_settles_is_a_deadlock() {
+     // What nothing waits for may stay pending.
+     assert_eq!(int("new Promise(() => {}); async function f() { await new Promise(() => {}); } f(); 1"), 1);
+ }
++
++// ── 0021: const, pending awaits in async generators, JS ordering ─────────
++
++/// Runs `code` as `eval_ts_text` does, its value (a string) checked against
++/// what node prints for it (the expected values come from node).
++fn as_node(code: &str, want: &str) {
++    assert_eq!(eval_ts_text(code), want, "{code}");
++}
++
++#[test]
++fn assigning_a_const_is_a_type_error() {
++    // Plain, compound, update, destructuring and `for … of` targets, in a
++    // closure, a `for` header, a `for (const …)` binding; when the
++    // assignment runs (not before: `never` is not called; an empty loop
++    // assigns nothing), after the temporal dead zone's check.
++    as_node(
++        r#"
++        const r = [];
++        const c = 1;
++        try { c = 2; } catch (e) { r.push(e.name + ': ' + e.message); }
++        try { c += 1; } catch (e) { r.push(e.message); }
++        try { c++; } catch (e) { r.push(e.message); }
++        try { [c] = [5]; } catch (e) { r.push(e.message); }
++        try { ({ c } = { c: 5 }); } catch (e) { r.push(e.message); }
++        try { for (c of [1]) {} } catch (e) { r.push(e.message); }
++        for (c of []) {}
++        function never() { c = 3; }
++        const f = () => { c = 4; };
++        try { f(); } catch (e) { r.push('closure ' + e.message); }
++        try { for (const i = 0; i < 2; i++) {} } catch (e) { r.push('for ' + e.message); }
++        try { for (const x of [1, 2]) { x = 3; } } catch (e) { r.push('forof ' + e.message); }
++        try { d = 1; } catch (e) { r.push('tdz ' + e.name); }
++        const d = 2;
++        let l = 1; l = 2;
++        const o = { x: 1 }; o.x = 2;
++        JSON.stringify([r, c, l, o])
++"#,
++        r#"[["TypeError: Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","Assignment to constant variable.","closure Assignment to constant variable.","for Assignment to constant variable.","forof Assignment to constant variable.","tdz ReferenceError"],1,2,{"x":2}]"#,
++    );
++    // Compound, logical and update assignments evaluate the target's object
++    // and key once, first; a logical assignment that doesn't assign a
++    // `const` doesn't throw, one that does does (its right side first).
++    as_node(
++        r#"
++        const r = [];
++        let i = 0;
++        const arr = [1, 2, 3];
++        arr[i++] += 10;
++        const o = { get k() { r.push('get k'); return 'v'; } };
++        const t = {};
++        t[o.k] = (r.push('rhs'), 1);
++        t[o.k] ||= 5; t.z ??= 6; t.v &&= 7; let n = null; n ??= 'n'; let f = 0; f ||= 'f'; let g = 1; g &&= 'g';
++        const cst = 1; cst ||= 2; try { cst &&= 3; } catch (e) { r.push(e.message); }
++        let p = { q: { n: 1 } }; p.q.n++; ++p.q.n; const pre = ++p.q.n; const post = p.q.n--;
++        JSON.stringify([r, arr, i, t, n, f, g, cst, p, pre, post])
++"#,
++        r#"[["get k","rhs","get k","Assignment to constant variable."],[11,2,3],1,{"v":7,"z":6},"n","f","g",1,{"q":{"n":3}},4,4]"#,
++    );
++    // A class's name inside it, a named function expression's own name (it
++    // is now bound: recursion works). Strict: sloppy JavaScript ignores the
++    // assignment to a function expression's name, here it is a TypeError,
++    // as in strict mode (node in a module prints this too).
++    assert_eq!(
++        eval_ts_text(
++            r#"
++        const r = [];
++        const g = function h() { try { h = 1; } catch (e) { r.push('fn ' + e.message); } return typeof h; };
++        r.push(g());
++        class A { static m() { try { A = 1; } catch (e) { r.push('class ' + e.message); } } }
++        A.m();
++        let B = class C { static m() { try { C = 1; } catch (e) { r.push('classexpr ' + e.message); } return typeof C; } };
++        r.push(B.m());
++        class D {} D = 5; r.push(D);
++        JSON.stringify(r)
++"#
++        ),
++        r#"["fn Assignment to constant variable.","function","class Assignment to constant variable.","classexpr Assignment to constant variable.","function",5]"#
++    );
++    as_node(
++        r#"
++        const fact = function f(n) { return n <= 1 ? 1 : n * f(n - 1); };
++        const K = class Q { static make() { return new Q(); } m() { return typeof Q; } };
++        const r = [fact(5), typeof f, K.make().m()];
++        JSON.stringify(r)
++"#,
++        r#"[120,"undefined","function"]"#,
++    );
++}
++
++#[test]
++fn async_generators_await_pending_promises() {
++    // `await` of a pending promise in an async generator, `for await`, and
++    // `next()` giving promises (requests queued while it is busy).
++    as_node(
++        r#"
++        const log = [];
++        let res; const p = new Promise((r) => { res = r; });
++        async function* ag() { log.push('start'); const v = await p; log.push('got ' + v); yield v; yield await Promise.resolve(v + 1); return 'end'; }
++        async function main() { const out = []; for await (const x of ag()) out.push(x); return out; }
++        const m = main();
++        log.push('sync');
++        res(5);
++        const out = await m;
++        const it = ag();
++        const a = it.next(), b = it.next(), c = it.next(), d = it.next();
++        const all = await Promise.all([a, b, c, d]);
++        JSON.stringify([log, out, all])
++"#,
++        r#"[["start","sync","got 5","start","got 5"],[5,6],[{"value":5,"done":false},{"value":6,"done":false},{"value":"end","done":true},{"done":true}]]"#,
++    );
++    // Breaking out of `for await` awaits the generator's `return()` (its
++    // `finally` runs, awaiting too); requests queued; a throw rejects the
++    // request (the generator is done after); `next(v)`, `throw()`,
++    // `return()`; `yield*` of an async generator (its return value) and of
++    // a sync iterable (its values awaited); `for await` of a sync iterable.
++    as_node(
++        r#"
++        const log = [];
++        async function* ag(n) {
++          try {
++            for (let i = 0; i < n; i++) { log.push('before ' + i); const v = await new Promise((r) => Promise.resolve().then(() => r(i * 10))); yield v; log.push('after ' + i); }
++            return 'ret';
++          } finally { log.push('finally'); await null; log.push('finally2'); }
++        }
++        const out = [];
++        for await (const x of ag(3)) { out.push(x); if (x === 10) break; }
++        log.push('after break');
++        const it = ag(2);
++        const reqs = [it.next(), it.next(), it.next(), it.next()];
++        log.push('requested');
++        const res = await Promise.all(reqs);
++        async function* thrower() { yield 1; throw new Error('bad'); }
++        const t = thrower();
++        const t1 = await t.next();
++        let caught; try { await t.next(); } catch (e) { caught = e.message; }
++        const t3 = await t.next();
++        async function* g3() { const x = yield 1; log.push('got ' + x); try { yield 2; } catch (e) { log.push('inner ' + e); yield 3; } }
++        const it3 = g3();
++        const s = [await it3.next(), await it3.next('X'), await it3.throw('T'), await it3.return('R'), await it3.next()];
++        async function* deleg() { const r = yield* ag(1); log.push('deleg ' + r); yield* [7, Promise.resolve(8)]; }
++        const d = [];
++        for await (const v of deleg()) d.push(v);
++        const fa = [];
++        for await (const v of [1, Promise.resolve(2), 3]) fa.push(v);
++        JSON.stringify([log, out, res, t1, caught, t3, s, d, fa])
++"#,
++        r#"[["before 0","after 0","before 1","finally","finally2","after break","before 0","requested","after 0","before 1","after 1","finally","finally2","got X","inner T","before 0","after 0","finally","finally2","deleg ret"],[0,10],[{"value":0,"done":false},{"value":10,"done":false},{"value":"ret","done":true},{"done":true}],{"value":1,"done":false},"bad",{"done":true},[{"value":1,"done":false},{"value":2,"done":false},{"value":3,"done":false},{"value":"R","done":true},{"done":true}],[0,7,8],[1,2,3]]"#,
++    );
++    // Interleaved with a `.then` chain as node interleaves them; a sync
++    // `for … of` of an async generator is a TypeError.
++    as_node(
++        r#"
++        const log = [];
++        async function* ag() { log.push('a'); yield 1; log.push('b'); yield 2; log.push('c'); }
++        const it = ag();
++        it.next().then((r) => log.push('r1 ' + r.value));
++        it.next().then((r) => log.push('r2 ' + r.value));
++        it.next().then((r) => log.push('r3 ' + r.done));
++        Promise.resolve().then(() => log.push('p1')).then(() => log.push('p2')).then(() => log.push('p3')).then(() => log.push('p4')).then(() => log.push('p5')).then(() => log.push('p6'));
++        log.push('sync');
++        (async () => { for await (const v of ag()) log.push('fa ' + v); })();
++        for (let i = 0; i < 15; i++) await null;
++        let threw; try { for (const x of ag()) {} } catch (e) { threw = e instanceof TypeError; }
++        JSON.stringify([log, threw, typeof ag().next])
++"#,
++        r#"[["a","sync","a","b","p1","r1 1","c","p2","fa 1","b","r2 2","r3 true","p3","p4","fa 2","c","p5","p6"],true,"function"]"#,
++    );
++}
++
++#[test]
++fn promise_adoption_takes_javascripts_turns() {
++    // Resolving with a promise (`new Promise(r => r(p))`, an async
++    // function's `return p`, a `.then` callback's), `.finally`, `Promise.all`
++    // of values, a thenable, `await` of a native promise: each takes the
++    // microtask turns it takes in JavaScript.
++    as_node(
++        r#"
++        const log = [];
++        const p = Promise.resolve(1);
++        async function f() { return p; }
++        f().then(() => log.push('f'));
++        p.then(() => log.push('a')).then(() => log.push('b')).then(() => log.push('c')).then(() => log.push('d'));
++        new Promise((r) => r(p)).then(() => log.push('np'));
++        Promise.resolve().then(() => p).then(() => log.push('tp'));
++        Promise.resolve(2).finally(() => {}).then(() => log.push('fin'));
++        Promise.all([1, 2]).then(() => log.push('all'));
++        (async () => { await p; log.push('aw1'); await p; log.push('aw2'); })();
++        (async () => { await { then(r) { r(1); } }; log.push('thenable'); })();
++        await null; await null; await null; await null; await null; await null; await null;
++        JSON.stringify(log)
++"#,
++        r#"["a","aw1","b","all","aw2","thenable","f","c","np","d","tp","fin"]"#,
++    );
++    as_node(
++        r#"
++        const log = [];
++        const t = (s) => () => log.push(s);
++        const p = Promise.resolve('v');
++        const rej = Promise.reject('r'); rej.catch(t('c0'));
++        async function a1() { log.push('a1 start'); await p; log.push('a1 mid'); return p; }
++        async function a2() { try { await rej; } catch (e) { log.push('a2 caught'); } return 1; }
++        a1().then(t('a1 done'));
++        a2().then(t('a2 done'));
++        p.then(t('t1')).then(t('t2')).then(t('t3')).then(t('t4')).then(t('t5')).then(t('t6'));
++        Promise.resolve().then(() => { log.push('r1'); return Promise.resolve('x'); }).then(t('r2'));
++        p.finally(t('f1')).then(t('f2'));
++        rej.finally(t('rf1')).catch(t('rf2'));
++        Promise.all([p, 1, Promise.resolve(2)]).then(t('all'));
++        Promise.allSettled([rej, 3]).then(t('settled'));
++        Promise.race([p, 4]).then(t('race'));
++        Promise.resolve({ then(r) { log.push('then called'); r(1); } }).then(t('thenable'));
++        (async () => { for (const v of [1, 2]) { await v; log.push('loop ' + v); } })();
++        for (let i = 0; i < 12; i++) await null;
++        JSON.stringify(log)
++"#,
++        r#"["a1 start","c0","a1 mid","a2 caught","t1","r1","f1","rf1","then called","loop 1","a2 done","t2","all","settled","race","thenable","loop 2","t3","a1 done","t4","r2","f2","rf2","t5","t6"]"#,
++    );
++    as_node(
++        r#"
++        const log = [];
++        let res; const pend = new Promise((r) => { res = r; });
++        async function w() { const v = await pend; log.push('w ' + v); }
++        w();
++        pend.then((v) => log.push('then ' + v));
++        const chained = new Promise((r) => r(pend));
++        chained.then((v) => log.push('chained ' + v));
++        async function ret() { return pend; }
++        ret().then((v) => log.push('ret ' + v));
++        Promise.resolve().then(() => { log.push('resolving'); res('P'); });
++        Promise.resolve().then(() => log.push('n1')).then(() => log.push('n2')).then(() => log.push('n3')).then(() => log.push('n4')).then(() => log.push('n5'));
++        for (let i = 0; i < 10; i++) await null;
++        JSON.stringify(log)
++"#,
++        r#"["resolving","n1","w P","then P","n2","chained P","ret P","n3","n4","n5"]"#,
++    );
++}
++
++#[test]
++fn destructuring_assignment_evaluates_in_javascripts_order() {
++    // Array patterns: each target's object and key, then the next item;
++    // object patterns: the key, the target, then the property read.
++    as_node(
++        r#"
++        const log = [];
++        const it = { [Symbol.iterator]() { let i = 0; log.push('iter'); return { next() { i++; log.push('next' + i); return { value: i, done: i > 3 }; }, return() { log.push('ret'); return {}; } }; } };
++        const o = { get t() { log.push('get t'); return { set x(v) { log.push('set x ' + v); } }; } };
++        function k() { log.push('key'); return 'y'; }
++        const t2 = { set y(v) { log.push('set y ' + v); } };
++        let a;
++        [o.t.x, a = (log.push('dflt'), 5), (log.push('obj'), t2)[k()]] = it;
++        const src = { get p() { log.push('get p'); return 1; }, get q() { log.push('get q'); return undefined; } };
++        ({ p: o.t.x, [k()]: a, q: t2.y = (log.push('qd'), 7) } = Object.assign(src, { y: 2 }));
++        JSON.stringify([log, a])
++"#,
++        r#"[["iter","get t","next1","set x 1","next2","obj","key","next3","set y 3","ret","get t","get p","set x 1","key","get q","qd","set y 7"],2]"#,
++    );
++    // A generator stepped item by item; closed when not exhausted (and when
++    // a target throws); strings, Maps; nested patterns with defaults.
++    as_node(
++        r#"
++        const log = [];
++        function* g() { try { log.push('g start'); yield (log.push('y1'), 1); log.push('after 1'); yield 2; log.push('after 2'); yield 3; } finally { log.push('g closed'); } }
++        const o = {};
++        let a, b, c, rest;
++        [o[(log.push('k1'), 'x')], , o[(log.push('k2'), 'y')] = (log.push('dflt'), 9)] = g();
++        [a, ...rest] = g();
++        const arr = [1, 2, 3];
++        [a, b] = arr;
++        let s1, s2; [s1, s2] = 'hi';
++        let m1; [m1] = new Map([[1, 2]]);
++        try { [a, (() => { throw 'boom'; })().x] = g(); } catch (e) { log.push('caught ' + e); }
++        let x1, x2;
++        ({ a: x1, b: { c: x2 } = { c: 'cd' } } = { a: 1 });
++        JSON.stringify([log, o, a, rest, b, s1, s2, m1, x1, x2])
++"#,
++        r#"[["k1","g start","y1","after 1","k2","after 2","g closed","g start","y1","after 1","after 2","g closed","g start","y1","g closed","caught boom"],{"x":1,"y":3},1,[2,3],2,"h","i",[1,2],1,"cd"]"#,
++    );
++}
++
++#[test]
++fn a_const_stays_one_through_a_suspension() {
++    // Captured `const`s (a closure's, a class's name, a named function
++    // expression's own name, a `for (const …)` binding) assigned after a
++    // tool call: the run went through bytes in between. The right side
++    // runs (its tool call made) before the TypeError.
++    let (v, calls) = run_ext(
++        r#"
++        const k = ext(1);
++        const bump = () => { k += ext(2); };
++        class C { static re() { const v = ext(3); C = v; } }
++        const fe = function me(n) { 'use strict'; const v = ext(n); try { me = v; } catch (e) { return e.name + ' ' + v; } };
++        const r = [];
++        try { bump(); } catch (e) { r.push(e.message + ' ' + k); }
++        try { C.re(); } catch (e) { r.push(e.name); }
++        r.push(fe(4));
++        let ok = 0; for (const x of [ext(5)]) { ok = x; }
++        try { for (const y of [1]) { const z = ext(6); y = z; } } catch (e) { r.push(e.message); }
++        JSON.stringify([r, ok])
++"#,
++    );
++    assert_eq!((v.to_js_string(), calls), (r#"[["Assignment to constant variable. 10","TypeError","TypeError 40","Assignment to constant variable."],50]"#.to_string(), 6));
++}
++
++#[test]
++fn async_generators_suspend_through_bytes() {
++    // An async generator waiting for a pending promise, with tool calls
++    // before and after it and in its `finally`; requests queued while it
++    // waits (a `return()` among them) answered in order; `for await` of one
++    // making tool calls. Every suspension goes through bytes.
++    let (v, calls) = run_ext(
++        r#"
++        const log = [];
++        let res; const gate = new Promise((r) => { res = r; });
++        async function* ag() { const a = ext(1); log.push('a ' + a); const v = await gate; yield v + ext(2); try { yield await Promise.resolve(ext(3)); } finally { log.push('fin ' + ext(4)); } }
++        const it = ag();
++        const p1 = it.next(), p2 = it.next(), p3 = it.return('R');
++        res(ext(5));
++        const rs = await Promise.all([p1, p2, p3]);
++        const k = 1;
++        function setK() { k = ext(6); }
++        let err; try { setK(); } catch (e) { err = e.message + ' ' + ext(7); }
++        const out = [];
++        async function* nums() { for (let i = 1; i <= 2; i++) yield ext(i); }
++        for await (const n of nums()) out.push(n);
++        JSON.stringify([log, rs, err, k, out])
++"#,
++    );
++    assert_eq!((v.to_js_string(), calls), (r#"[["a 10","fin 40"],[{"value":70,"done":false},{"value":30,"done":false},{"value":"R","done":true}],"Assignment to constant variable. 70",1,[10,20]]"#.to_string(), 9));
++}

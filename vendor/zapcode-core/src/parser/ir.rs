@@ -106,6 +106,13 @@ pub enum Statement {
         /// not the loop's.
         #[serde(default)]
         is_var: bool,
+        /// (subnet patch) `for (const x of …)`: the binding can't be assigned.
+        #[serde(default)]
+        is_const: bool,
+        /// (subnet patch) `for await (… of …)`: an async iterator's results
+        /// (an async generator's), or a sync iterator's values, awaited.
+        #[serde(default)]
+        is_await: bool,
     },
     For {
         init: Option<Box<Statement>>,

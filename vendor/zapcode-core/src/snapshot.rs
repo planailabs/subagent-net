@@ -6,7 +6,7 @@ use crate::compiler::CompiledProgram;
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::ResourceLimits;
 use crate::value::{Collector, Value};
-use crate::vm::{CallFrame, Continuation, Idle, Job, Reaction, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
+use crate::vm::{AsyncRequest, CallFrame, Continuation, Idle, Job, Reaction, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
 
 /// Internal serializable representation of VM state at a suspension point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +52,10 @@ struct VmSnapshot {
     reactions: Vec<(Value, Reaction)>,
     #[serde(default)]
     idle: Option<Idle>,
+    /// (subnet patch) The `async` generators that are busy, and the
+    /// requests queued for them.
+    #[serde(default)]
+    async_gens: Vec<(u64, Vec<AsyncRequest>)>,
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -102,6 +106,7 @@ impl ZapcodeSnapshot {
             jobs: vm.jobs.iter().cloned().collect(),
             reactions: vm.reactions.clone(),
             idle: vm.idle.clone(),
+            async_gens: vm.async_gens.iter().map(|(k, q)| (*k, q.iter().cloned().collect())).collect(),
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -173,6 +178,7 @@ impl ZapcodeSnapshot {
         vm.jobs = vm_snap.jobs.into_iter().collect();
         vm.reactions = vm_snap.reactions;
         vm.idle = vm_snap.idle;
+        vm.async_gens = vm_snap.async_gens.into_iter().map(|(k, q)| (k, q.into_iter().collect())).collect();
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.
