@@ -37,6 +37,12 @@ struct VmSnapshot {
     next_generator_id: u64,
     #[serde(default)]
     generator_try_handlers: Vec<(u64, Vec<SuspendedTryHandler>)>,
+    /// (subnet patch) Rejected promises not handled yet, and the next
+    /// `Symbol()`'s number (symbols keep their identity).
+    #[serde(default)]
+    unhandled: Vec<Value>,
+    #[serde(default)]
+    next_symbol_id: u64,
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -82,6 +88,8 @@ impl ZapcodeSnapshot {
             receivers: vm.receivers.clone(),
             next_generator_id: vm.next_generator_id,
             generator_try_handlers: vm.generator_try_handlers.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            unhandled: vm.unhandled.clone(),
+            next_symbol_id: vm.next_symbol_id,
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -148,6 +156,8 @@ impl ZapcodeSnapshot {
         vm.receivers = vm_snap.receivers;
         vm.next_generator_id = vm_snap.next_generator_id;
         vm.generator_try_handlers = vm_snap.generator_try_handlers.into_iter().collect();
+        vm.unhandled = vm_snap.unhandled;
+        vm.next_symbol_id = vm_snap.next_symbol_id;
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.

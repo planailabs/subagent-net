@@ -67,6 +67,34 @@ pub enum Value {
     Generator(GeneratorObject),
 }
 
+/// (subnet patch) The built-in globals that are functions (constructors):
+/// `typeof` gives `"function"`, their `constructor` is `Function`.
+pub fn is_builtin_function(name: &str) -> bool {
+    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function")
+}
+
+/// (subnet patch) What marks a symbol `Symbol(…)` made (its key starts with
+/// it); a well-known symbol's key is its description (`Symbol.iterator`).
+const SYMBOL_MARK: char = '\u{1}';
+
+/// (subnet patch) The key of the `id`th symbol `Symbol(description)` made:
+/// unique by its number, so two symbols with one description differ, and
+/// the same after a snapshot (the key is what is kept).
+pub fn new_symbol_key(id: u64, description: Option<&str>) -> Arc<str> {
+    match description {
+        Some(d) => Arc::from(format!("{SYMBOL_MARK}{id}{SYMBOL_MARK}{d}").as_str()),
+        None => Arc::from(format!("{SYMBOL_MARK}{id}").as_str()),
+    }
+}
+
+/// (subnet patch) A symbol's `description` (`None`: `undefined`).
+pub fn symbol_description(key: &str) -> Option<&str> {
+    match key.strip_prefix(SYMBOL_MARK) {
+        Some(rest) => rest.split_once(SYMBOL_MARK).map(|(_, d)| d),
+        None => Some(key),
+    }
+}
+
 /// Identifies a function in the compiled program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FunctionId(pub usize);
@@ -2108,7 +2136,7 @@ impl Value {
             // constructors.
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Class(_) | ObjectKind::Bound(_) => "function",
-                ObjectKind::Builtin(n) if matches!(n.as_ref(), "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol") => "function",
+                ObjectKind::Builtin(n) if is_builtin_function(n) => "function",
                 _ => "object",
             },
             Value::Map(_) => "object",
@@ -2213,7 +2241,7 @@ impl Value {
             },
             Value::Symbol(s) => {
                 out.push_str("Symbol(");
-                out.push_str(s);
+                out.push_str(symbol_description(s).unwrap_or(""));
                 out.push(')');
             }
             Value::Uninit => out.push_str("undefined"),

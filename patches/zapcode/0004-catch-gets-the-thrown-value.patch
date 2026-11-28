@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Fri, 27 Nov 2026 07:22:30 +0100
-Subject: [PATCH 04/18] catch gets the thrown value
+Subject: [PATCH 04/19] catch gets the thrown value
 
 `throw x` became a RuntimeError holding `x` as text, so `catch (e)` got a
 string: `e instanceof ToolError` and `e.message` never worked. A thrown

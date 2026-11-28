@@ -637,9 +637,11 @@ impl<'a> AstLowerer<'a> {
             }
             ast::Statement::TryStatement(try_stmt) => self.lower_try(try_stmt),
             ast::Statement::BreakStatement(s) => Ok(Statement::Break {
+                label: s.label.as_ref().map(|l| l.name.to_string()),
                 span: self.span(s.span),
             }),
             ast::Statement::ContinueStatement(s) => Ok(Statement::Continue {
+                label: s.label.as_ref().map(|l| l.name.to_string()),
                 span: self.span(s.span),
             }),
             ast::Statement::FunctionDeclaration(func) => self.lower_func_decl(func),
@@ -649,7 +651,20 @@ impl<'a> AstLowerer<'a> {
                 expr: Expr::UndefinedLit,
                 span: Span { start: 0, end: 0 },
             }),
-            ast::Statement::LabeledStatement(labeled) => self.lower_statement(&labeled.body),
+            // (subnet patch) The label is kept: `break label` and `continue
+            // label` go to the statement it labels. A declaration labelled
+            // (sloppy JavaScript only) is the declaration.
+            ast::Statement::LabeledStatement(labeled) => {
+                let body = self.lower_statement(&labeled.body)?;
+                if matches!(body, Statement::FunctionDecl { .. } | Statement::ClassDecl { .. } | Statement::VariableDecl { .. }) {
+                    return Ok(body);
+                }
+                Ok(Statement::Labeled {
+                    label: labeled.label.name.to_string(),
+                    body: Box::new(body),
+                    span: self.span(labeled.span),
+                })
+            }
             ast::Statement::TSTypeAliasDeclaration(s) => Ok(Statement::Expression {
                 expr: Expr::UndefinedLit,
                 span: self.span(s.span),
@@ -1210,9 +1225,9 @@ impl<'a> AstLowerer<'a> {
                     "eval" => Err(ZapcodeError::SandboxViolation(
                         "eval is forbidden in the sandbox".to_string(),
                     )),
-                    "Function" => Err(ZapcodeError::SandboxViolation(
-                        "Function constructor is forbidden in the sandbox".to_string(),
-                    )),
+                    // (subnet patch) `Function` is a value (`f.constructor`,
+                    // `instanceof Function`); calling it, which would be
+                    // eval, is refused where it is called.
                     "process" => Err(ZapcodeError::SandboxViolation(
                         "process is forbidden in the sandbox".to_string(),
                     )),

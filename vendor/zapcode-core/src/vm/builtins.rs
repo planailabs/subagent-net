@@ -15,7 +15,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // a built-in method, so a script's own `console` (or a `Math` passed
     // around) is what it is.
     let builtin = builtin_with;
-    for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
+    for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map", "Function"] {
         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
     }
     // (subnet patch) `Symbol`, with its well-known `Symbol.iterator` and
@@ -156,15 +156,26 @@ pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
 /// (subnet patch) What `Object.getPrototypeOf(v)` and `v.__proto__` give.
 pub(crate) fn proto_value(v: &Value) -> Value {
     match v {
+        // (subnet patch 0019) A class, a bound function and a built-in
+        // constructor inherit from `Function.prototype`.
         Value::Object(o) => match o.proto_of() {
+            Proto::Default if is_function_object(o) => builtin_proto("Function.prototype"),
             Proto::Default => builtin_proto("Object.prototype"),
             Proto::Null => Value::Null,
             Proto::Object(p) => Value::Object(p),
         },
         Value::Array(_) => builtin_proto("Array.prototype"),
+        Value::Function(_) | Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
         Value::Null | Value::Undefined => Value::Null,
         _ => builtin_proto("Object.prototype"),
     }
+}
+
+/// (subnet patch) Whether the object is a function: a class, a bound
+/// function, a built-in constructor.
+fn is_function_object(o: &ObjectRef) -> bool {
+    let o = o.borrow();
+    o.class().is_some() || o.bound().is_some() || matches!(o.kind(), ObjectKind::Builtin(n) if crate::value::is_builtin_function(n))
 }
 
 /// (subnet patch) `Object.prototype`'s methods, called on `this`.
@@ -1502,10 +1513,75 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
 /// properties (so no data can pass for one), which are not enumerable.
 fn promise(props: IndexMap<Arc<str>, Value>) -> Value {
     let mut data = ObjectData::with_kind(props, ObjectKind::Promise);
-    for k in ["status", "value", "reason"] {
+    for k in ["status", "value", "reason", "vmerror"] {
         data.hide(Arc::from(k));
     }
     Value::Object(ObjectRef::new(data))
+}
+
+/// (subnet patch) Where a promise the VM made is.
+pub(crate) enum PromiseState {
+    /// Made by `new Promise(…)`, its `resolve`/`reject` not called (yet).
+    Pending,
+    Resolved(Value),
+    /// Its reason, and whether that is an error the VM raised (a
+    /// `TypeError` of its own, say: raised again as that error).
+    Rejected(Value, bool),
+}
+
+/// (subnet patch) The state of `v`, if it is a promise the VM made.
+pub(crate) fn promise_state(v: &Value) -> Option<PromiseState> {
+    if !is_promise(v) {
+        return None;
+    }
+    let Value::Object(o) = v else { return None };
+    let o = o.borrow();
+    Some(match o.get("status") {
+        Some(Value::String(s)) if s.as_ref() == "resolved" => PromiseState::Resolved(o.get("value").cloned().unwrap_or_default()),
+        Some(Value::String(s)) if s.as_ref() == "rejected" => {
+            PromiseState::Rejected(o.get("reason").cloned().unwrap_or_default(), o.get("vmerror").is_some_and(Value::is_truthy))
+        }
+        _ => PromiseState::Pending,
+    })
+}
+
+/// (subnet patch) A new rejected promise (`vm_error`: its reason is an
+/// error the VM raised).
+pub(crate) fn rejected_promise(reason: Value, vm_error: bool) -> Value {
+    let mut obj = IndexMap::new();
+    obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
+    obj.insert(Arc::from("reason"), reason);
+    if vm_error {
+        obj.insert(Arc::from("vmerror"), Value::Bool(true));
+    }
+    promise(obj)
+}
+
+/// (subnet patch) A new promise, pending (`new Promise(…)`, before its
+/// executor settles it).
+pub(crate) fn pending_promise() -> Value {
+    let mut obj = IndexMap::new();
+    obj.insert(Arc::from("status"), Value::String(Arc::from("pending")));
+    promise(obj)
+}
+
+/// (subnet patch) Settle the pending promise `p`: resolved with `value`,
+/// or rejected with `reason`.
+pub(crate) fn settle_promise(p: &Value, outcome: PromiseState) {
+    let Value::Object(o) = p else { return };
+    let mut o = o.borrow_mut();
+    let (status, key, v, vm_error) = match outcome {
+        PromiseState::Resolved(v) => ("resolved", "value", v, false),
+        PromiseState::Rejected(r, vm) => ("rejected", "reason", r, vm),
+        PromiseState::Pending => return,
+    };
+    o.insert(Arc::from("status"), Value::String(Arc::from(status)));
+    o.insert(Arc::from(key), v);
+    o.hide(Arc::from(key));
+    if vm_error {
+        o.insert(Arc::from("vmerror"), Value::Bool(true));
+        o.hide(Arc::from("vmerror"));
+    }
 }
 
 /// Check if a value is a promise object (subnet patch: one the VM made).

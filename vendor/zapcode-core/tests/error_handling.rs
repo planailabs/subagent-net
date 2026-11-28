@@ -264,15 +264,20 @@ fn test_async_callback_throw_cancels_continuation() {
         r#"
         let caught = false;
         try {
-            [1].map(async () => { throw "failure"; });
+            await Promise.all([1].map(async () => { throw "failure"; }));
         } catch (e) {
-            caught = true;
+            caught = e === "failure";
         }
         caught
         "#,
     )
     .unwrap();
     assert_eq!(result, Value::Bool(true));
+    // (subnet patch) An async callback's throw rejects its promise, as in
+    // JavaScript: not caught where `map` is called, and failing the run when
+    // nothing handles it.
+    let err = eval_ts(r#"let caught = false; try { [1].map(async () => { throw "failure"; }); } catch (e) { caught = true; } caught"#).unwrap_err();
+    assert_eq!(err.to_string(), "runtime error: failure");
 }
 
 #[test]
@@ -312,7 +317,8 @@ fn test_nested_async_callback_throw_preserves_outer_continuation() {
         const output = [1].map(async () => {
             let marker = 0;
             try {
-                [1].map(async () => { throw "inner"; });
+                // (subnet patch) The throw rejects the callback's promise.
+                await Promise.all([1].map(async () => { throw "inner"; }));
             } catch (e) {
                 marker = 7;
             }

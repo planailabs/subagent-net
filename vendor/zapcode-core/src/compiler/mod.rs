@@ -75,6 +75,9 @@ struct Compiler {
     /// `break`, `continue`) has to do on the way out, innermost last: end a
     /// `try` handler, run a `finally` block, close a `for … of` iterator.
     exits: Vec<Exit>,
+    /// (subnet patch) The labels of the statement about to be compiled
+    /// (`a: b: for …`), which the loop (or `switch`) takes as its own.
+    pending_labels: Vec<String>,
     external_functions: HashSet<String>,
     /// Recursion depth of `compile_statement` / `compile_expr`. The IR reaching
     /// the compiler is already depth-bounded by the parser, but this is the
@@ -97,10 +100,21 @@ struct LoopInfo {
     // A `switch` participates in `break` targeting (break exits the switch) but
     // NOT `continue` — a `continue` inside a switch targets the enclosing loop.
     is_switch: bool,
+    /// (subnet patch) A labelled statement that is no loop (`l: { … }`):
+    /// only `break l` leaves it.
+    is_block: bool,
+    /// (subnet patch) Its labels: `break l`/`continue l` go to it.
+    labels: Vec<String>,
     /// (subnet patch) How many `exits` are open outside the loop (`break`
     /// runs those above), and outside its body (`continue` runs those).
     break_exits: usize,
     continue_exits: usize,
+}
+
+impl LoopInfo {
+    fn new(labels: Vec<String>, break_exits: usize, continue_exits: usize) -> Self {
+        LoopInfo { break_patches: Vec::new(), continue_patches: Vec::new(), is_switch: false, is_block: false, labels, break_exits, continue_exits }
+    }
 }
 
 /// (subnet patch) Something an early exit passes on its way out.
@@ -113,6 +127,11 @@ enum Exit {
     /// A `for … of` loop's iterator (in this local), closed: its
     /// `return()` called.
     Iter(usize),
+    /// A value the statement keeps on the stack (a `switch`'s discriminant,
+    /// a `for … of` loop's iterator), popped: a `break` or `continue` to a
+    /// statement outside leaves nothing behind. (`return` drops the frame's
+    /// stack anyway, its value on top.)
+    Pop,
 }
 
 impl Compiler {
@@ -129,6 +148,7 @@ impl Compiler {
             scopes: Vec::new(),
             loop_stack: Vec::new(),
             exits: Vec::new(),
+            pending_labels: Vec::new(),
             external_functions,
             depth: 0,
         }
@@ -150,6 +170,9 @@ impl Compiler {
             | Instruction::JumpIfFalse(t)
             | Instruction::JumpIfTrue(t)
             | Instruction::JumpIfNullish(t) => {
+                *t = target;
+            }
+            Instruction::DelegateResult(t) => {
                 *t = target;
             }
             Instruction::SetupTry(catch_target, _) | Instruction::SetupFinally(catch_target) => {
@@ -621,11 +644,15 @@ impl Compiler {
     /// `down_to`, innermost first: their handlers ended, their `finally`
     /// blocks run (each compiled where it is left, with only the exits
     /// outside it open), their iterators closed.
-    fn emit_exits(&mut self, down_to: usize) -> Result<()> {
+    fn emit_exits(&mut self, down_to: usize, returning: bool) -> Result<()> {
         for i in (down_to..self.exits.len()).rev() {
             match self.exits[i].clone() {
                 Exit::Handler => {
                     self.emit(Instruction::EndTry);
+                }
+                Exit::Pop if returning => {}
+                Exit::Pop => {
+                    self.emit(Instruction::Pop);
                 }
                 Exit::Iter(slot) => {
                     self.emit(Instruction::LoadLocal(slot));
@@ -669,7 +696,7 @@ impl Compiler {
                 }
                 // (subnet patch) On the way out: `finally` blocks run,
                 // `for … of` iterators closed.
-                self.emit_exits(0)?;
+                self.emit_exits(0, true)?;
                 self.emit(Instruction::Return);
             }
             Statement::If {
@@ -697,14 +724,9 @@ impl Compiler {
                 }
             }
             Statement::While { test, body, .. } => {
+                let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.current_offset();
-                self.loop_stack.push(LoopInfo {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_switch: false,
-                    break_exits: self.exits.len(),
-                    continue_exits: self.exits.len(),
-                });
+                self.loop_stack.push(LoopInfo::new(labels, self.exits.len(), self.exits.len()));
 
                 self.compile_expr(test)?;
                 let exit_jump = self.emit(Instruction::JumpIfFalse(0));
@@ -724,14 +746,9 @@ impl Compiler {
                 }
             }
             Statement::DoWhile { body, test, .. } => {
+                let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.current_offset();
-                self.loop_stack.push(LoopInfo {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_switch: false,
-                    break_exits: self.exits.len(),
-                    continue_exits: self.exits.len(),
-                });
+                self.loop_stack.push(LoopInfo::new(labels, self.exits.len(), self.exits.len()));
 
                 self.compile_block(body)?;
 
@@ -758,6 +775,7 @@ impl Compiler {
                 // (subnet patch) `for (let i …)`: the loop's own `i`, and
                 // each iteration has its own, its value carried over before
                 // the update runs.
+                let labels = std::mem::take(&mut self.pending_labels);
                 let mut names = Vec::new();
                 if let Some(init) = init {
                     lexical_names(init, &mut names);
@@ -768,13 +786,7 @@ impl Compiler {
                 }
 
                 let loop_start = self.current_offset();
-                self.loop_stack.push(LoopInfo {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_switch: false,
-                    break_exits: self.exits.len(),
-                    continue_exits: self.exits.len(),
-                });
+                self.loop_stack.push(LoopInfo::new(labels, self.exits.len(), self.exits.len()));
 
                 let exit_jump = if let Some(test) = test {
                     self.compile_expr(test)?;
@@ -815,6 +827,7 @@ impl Compiler {
                 is_var,
                 ..
             } => {
+                let labels = std::mem::take(&mut self.pending_labels);
                 self.compile_expr(iterable)?;
                 self.emit(Instruction::GetIterator);
                 // (subnet patch) The iterator is kept in a local too, so
@@ -824,19 +837,17 @@ impl Compiler {
                 let slot = self.declare_local(&format!("%iter{}", self.locals.len()));
                 self.emit(Instruction::Dup);
                 self.emit(Instruction::InitLocal(slot));
+                // (subnet patch) The iterator on the stack: a `break` or
+                // `continue` to a loop outside pops it.
+                let outside = self.exits.len();
+                self.exits.push(Exit::Pop);
                 let break_exits = self.exits.len();
                 self.exits.push(Exit::Iter(slot));
                 let setup = self.emit(Instruction::SetupFinally(0));
                 self.exits.push(Exit::Handler);
 
                 let loop_start = self.current_offset();
-                self.loop_stack.push(LoopInfo {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_switch: false,
-                    break_exits,
-                    continue_exits: self.exits.len(),
-                });
+                self.loop_stack.push(LoopInfo::new(labels, break_exits, self.exits.len()));
 
                 self.emit(Instruction::Dup);
                 self.emit(Instruction::IteratorNext);
@@ -877,7 +888,7 @@ impl Compiler {
                 self.emit(Instruction::EndFinally);
                 let after = self.current_offset();
                 self.patch_jump(jump_after, after);
-                self.exits.truncate(break_exits);
+                self.exits.truncate(outside);
 
                 let loop_info = self.loop_stack.pop().unwrap();
                 for patch in loop_info.break_patches {
@@ -961,31 +972,76 @@ impl Compiler {
                     self.patch_jump(jump_end, end);
                 }
             }
-            Statement::Break { .. } => {
+            Statement::Break { label, .. } => {
                 // `break` exits the nearest loop OR switch, leaving the try
                 // blocks it's inside first (subnet patch: running their
                 // `finally` blocks, closing the iterators of the `for … of`
-                // loops it leaves).
-                let Some(target) = self.loop_stack.last().map(|info| info.break_exits) else {
-                    return Err(ZapcodeError::CompileError(
-                        "illegal break statement (not inside a loop or switch)".to_string(),
-                    ));
+                // loops it leaves). (subnet patch) `break l`: the statement
+                // labelled `l`, however far out.
+                let found = match label {
+                    Some(l) => self.loop_stack.iter().rposition(|info| info.labels.contains(l)).ok_or_else(|| {
+                        ZapcodeError::CompileError(format!("undefined label '{l}'"))
+                    })?,
+                    None => self.loop_stack.iter().rposition(|info| !info.is_block).ok_or_else(|| {
+                        ZapcodeError::CompileError("illegal break statement (not inside a loop or switch)".to_string())
+                    })?,
                 };
-                self.emit_exits(target)?;
+                self.emit_exits(self.loop_stack[found].break_exits, false)?;
                 let idx = self.emit(Instruction::Jump(0));
-                self.loop_stack.last_mut().unwrap().break_patches.push(idx);
+                self.loop_stack[found].break_patches.push(idx);
             }
-            Statement::Continue { .. } => {
+            Statement::Continue { label, .. } => {
                 // `continue` targets the nearest enclosing *loop*, skipping any
                 // switch frames in between (a switch is break-only).
-                let Some(target) = self.loop_stack.iter().rev().find(|l| !l.is_switch).map(|info| info.continue_exits) else {
-                    return Err(ZapcodeError::CompileError(
-                        "illegal continue statement (not inside a loop)".to_string(),
-                    ));
+                // (subnet patch) `continue l`: the loop labelled `l`.
+                let found = match label {
+                    Some(l) => {
+                        let at = self.loop_stack.iter().rposition(|info| info.labels.contains(l)).ok_or_else(|| {
+                            ZapcodeError::CompileError(format!("undefined label '{l}'"))
+                        })?;
+                        if self.loop_stack[at].is_switch || self.loop_stack[at].is_block {
+                            return Err(ZapcodeError::CompileError(format!(
+                                "illegal continue statement: '{l}' does not denote an iteration statement"
+                            )));
+                        }
+                        at
+                    }
+                    None => self.loop_stack.iter().rposition(|l| !l.is_switch && !l.is_block).ok_or_else(|| {
+                        ZapcodeError::CompileError("illegal continue statement (not inside a loop)".to_string())
+                    })?,
                 };
-                self.emit_exits(target)?;
+                self.emit_exits(self.loop_stack[found].continue_exits, false)?;
                 let idx = self.emit(Instruction::Jump(0));
-                self.loop_stack.iter_mut().rev().find(|l| !l.is_switch).unwrap().continue_patches.push(idx);
+                self.loop_stack[found].continue_patches.push(idx);
+            }
+            // (subnet patch) `l: stmt`. A loop (or `switch`) takes the
+            // labels as its own; anything else is a statement `break l`
+            // leaves.
+            Statement::Labeled { label, body, .. } => {
+                if self.loop_stack.iter().any(|info| info.labels.contains(label)) || self.pending_labels.contains(label) {
+                    return Err(ZapcodeError::CompileError(format!("label '{label}' has already been declared")));
+                }
+                self.pending_labels.push(label.clone());
+                match body.as_ref() {
+                    Statement::Labeled { .. }
+                    | Statement::While { .. }
+                    | Statement::DoWhile { .. }
+                    | Statement::For { .. }
+                    | Statement::ForOf { .. }
+                    | Statement::Switch { .. } => self.compile_statement(body)?,
+                    other => {
+                        let labels = std::mem::take(&mut self.pending_labels);
+                        let mut info = LoopInfo::new(labels, self.exits.len(), self.exits.len());
+                        info.is_block = true;
+                        self.loop_stack.push(info);
+                        self.compile_statement(other)?;
+                        let end = self.current_offset();
+                        let info = self.loop_stack.pop().expect("the label's frame");
+                        for patch in info.break_patches {
+                            self.patch_jump(patch, end);
+                        }
+                    }
+                }
             }
             Statement::FunctionDecl { func_index, .. } => {
                 // (subnet patch) A local, which the functions that use it
@@ -1015,7 +1071,12 @@ impl Compiler {
                 cases,
                 ..
             } => {
+                let labels = std::mem::take(&mut self.pending_labels);
                 self.compile_expr(discriminant)?;
+                // (subnet patch) The discriminant on the stack: a `break`
+                // or `continue` to a statement outside pops it.
+                let outside = self.exits.len();
+                self.exits.push(Exit::Pop);
                 // (subnet patch) The cases share one block.
                 let all: Vec<&Statement> = cases.iter().flat_map(|c| c.consequent.iter()).collect();
                 self.open_block(&all)?;
@@ -1040,13 +1101,9 @@ impl Compiler {
 
                 // A `break` inside a case must exit the switch. Register a
                 // switch frame so `break` jumps here (and `continue` skips it).
-                self.loop_stack.push(LoopInfo {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_switch: true,
-                    break_exits: self.exits.len(),
-                    continue_exits: self.exits.len(),
-                });
+                let mut info = LoopInfo::new(labels, self.exits.len(), self.exits.len());
+                info.is_switch = true;
+                self.loop_stack.push(info);
 
                 // Compile case bodies
                 let mut body_starts = Vec::new();
@@ -1065,6 +1122,7 @@ impl Compiler {
 
                 // `break` targets the Pop, so it also cleans up the discriminant.
                 let switch_frame = self.loop_stack.pop().expect("switch frame present");
+                self.exits.truncate(outside);
                 for patch in switch_frame.break_patches {
                     self.patch_jump(patch, end);
                 }
@@ -1562,21 +1620,30 @@ impl Compiler {
             }
             // (subnet patch) `yield* it`: each of the iterable's values
             // yielded in turn (it was a plain `yield` of the iterable).
+            // (0019) As in JavaScript: what the outer generator is resumed
+            // with goes to the inner iterator, a `next(v)` as its `next(v)`,
+            // a `throw(e)` (caught by a handler around the `yield`) as its
+            // `throw(e)`, a `return(v)` as its `return(v)`; the value of
+            // `yield*` is what the inner one returned.
             Expr::Yield { value: Some(expr), delegate: true } => {
                 self.compile_expr(expr)?;
-                self.emit(Instruction::GetIterator);
-                let loop_start = self.current_offset();
-                self.emit(Instruction::Dup);
-                self.emit(Instruction::IteratorNext);
-                self.emit(Instruction::IteratorDone);
-                let exit_jump = self.emit(Instruction::JumpIfTrue(0));
-                self.emit(Instruction::Yield);
-                self.emit(Instruction::Pop);
-                self.emit(Instruction::Jump(loop_start));
-                let loop_end = self.current_offset();
-                self.patch_jump(exit_jump, loop_end);
-                self.emit(Instruction::Pop);
+                self.emit(Instruction::DelegateIter);
                 self.emit(Instruction::Push(Constant::Undefined));
+                self.emit(Instruction::Push(Constant::Int(-1)));
+                let loop_start = self.current_offset();
+                self.emit(Instruction::DelegateCall);
+                let result = self.emit(Instruction::DelegateResult(0));
+                let setup = self.emit(Instruction::SetupFinally(0));
+                self.emit(Instruction::Yield);
+                self.emit(Instruction::EndTry);
+                self.emit(Instruction::Push(Constant::Int(-1)));
+                self.emit(Instruction::Jump(loop_start));
+                // A `throw()` or `return()` at the `yield`: the value, and how.
+                let handler = self.current_offset();
+                self.patch_jump(setup, handler);
+                self.emit(Instruction::Jump(loop_start));
+                let end = self.current_offset();
+                self.patch_jump(result, end);
             }
             Expr::Yield { value, delegate: _ } => {
                 // Compile the yielded value (or undefined if none)
@@ -1793,6 +1860,7 @@ fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out: 
         Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => {
             nested(body, out)
         }
+        Statement::Labeled { body, .. } => function_scope_names(body, defs, false, out),
         Statement::For { init, body, .. } => {
             if let Some(init) = init {
                 function_scope_names(init, defs, false, out);

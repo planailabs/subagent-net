@@ -151,11 +151,16 @@ like reading a property of `null` or a name declared nowhere, is caught as one o
 `f.call`/`f.apply`/`f.bind`, `constructor` (an instance's class, `Object`, `Array`, …), `Symbol.iterator` (an object \
 with `[Symbol.iterator]()` returning `{ next() }`, or a generator, works in `for…of`, spread, destructuring, `Array.from`, \
 `new Set`/`new Map`; leaving a `for…of` early calls its `return()`, so a generator's `finally` runs), an object's own \
-`toString`/`valueOf`/`[Symbol.toPrimitive]` in `String(x)`, template literals, `+` and the like, and an error's `stack`.
+`toString`/`valueOf`/`[Symbol.toPrimitive]` in `String(x)`, template literals, `+` and the like, an error's `stack`, \
+labelled `break`/`continue` (`outer: for (…)`), promises (`new Promise((resolve, reject) => …)`, `Promise.reject`; a \
+`.then`/`.catch`/`.finally` callback or an `async` function that throws rejects its promise, which `.catch` or `await` in a \
+`try` catches, and one nothing handles fails the run), `Function` (`f instanceof Function`, `Function.prototype`; not \
+`new Function(src)`), `Symbol('desc')` (unique property keys, not in `Object.keys` or JSON), and destructuring that \
+stops early and `yield*` call an iterator's `return()`.
 
 `Date` is there, in UTC, on the logged clock (`now()`, unix ms); `Math.random()` is `random()`, logged.
 
-Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `Symbol`, `WeakMap`, `Promise.race`, decorators, and \
+Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `WeakMap`, `Promise.race`, decorators, and \
 **regular expressions**: a regex literal is an error. Use
 
 - `re.test(pattern, text, flags?)` → boolean
@@ -170,12 +175,10 @@ other: use `tools.parallel` for calls at once. A tool call may be made anywhere,
 setter, `toString()` or `next()`, and a generator's body.\n\
 \
 Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
-`TypeError`); there's no `Function` (a function's `constructor` is `undefined`); `Symbol()` can't make \
-symbols (only `Symbol.iterator` and `Symbol.toPrimitive` are there); destructuring that stops early and \
-`yield*` don't call an iterator's `return()`; a `.then` callback that throws throws there (it doesn't make a \
-rejected promise); `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
+`TypeError`); a `.then` callback runs when it is attached, not later, and a promise whose `resolve`/`reject` \
+wasn't called yet can't be awaited; `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
 `console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
-not `writable`; a labelled `break`/`continue` goes to the innermost loop, not the labelled one (use a flag).";
+not `writable`.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {

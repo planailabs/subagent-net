@@ -261,6 +261,12 @@ pub struct Vm {
     pub(crate) generator_try_handlers: HashMap<u64, Vec<SuspendedTryHandler>>,
     /// (subnet patch) Receivers of method calls whose arguments are running.
     pub(crate) receivers: Vec<(Option<Value>, Option<ReceiverSource>)>,
+    /// (subnet patch) Rejected promises nothing has handled yet (no
+    /// `.then`/`.catch`/`.finally`, no `await`): one still unhandled when
+    /// the run ends fails it with its reason.
+    pub(crate) unhandled: Vec<Value>,
+    /// (subnet patch) The next `Symbol()`'s number: what makes it unique.
+    pub(crate) next_symbol_id: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -276,6 +282,12 @@ pub(crate) struct TryInfo {
     /// at it.
     #[serde(default)]
     pub(crate) finally: bool,
+    /// (subnet patch) Not a `try`: the frame `frame_depth` is an `async`
+    /// function's, or a promise callback's (`.then`, `.catch`, `.finally`,
+    /// `new Promise`'s executor), and what is thrown out of it becomes its
+    /// result, a rejected promise.
+    #[serde(default)]
+    pub(crate) reject: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -346,12 +358,14 @@ impl Vm {
             native_call_depth: 0,
             generator_try_handlers: HashMap::new(),
             receivers: Vec::new(),
+            unhandled: Vec::new(),
+            next_symbol_id: 0,
         }
     }
 
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
-        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
+        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
           "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];
 
     /// Restore a VM from snapshot state and continue execution.
@@ -395,6 +409,8 @@ impl Vm {
             native_call_depth: 0,
             generator_try_handlers: HashMap::new(),
             receivers: Vec::new(),
+            unhandled: Vec::new(),
+            next_symbol_id: 0,
         }
     }
 
@@ -572,6 +588,7 @@ impl Vm {
             }
             roots.extend(self.last_receiver.iter());
             roots.extend(self.receivers.iter().filter_map(|(r, _)| r.as_ref()));
+            roots.extend(self.unhandled.iter());
             // A huge live set makes the walk itself long; honour the
             // wall-clock limit inside it.
             match crate::value::retained_size(roots, &|| {
@@ -777,6 +794,20 @@ impl Vm {
                 (made, CAUGHT_VM_ERROR)
             }
         };
+        // (subnet patch) An `async` function's (or a promise callback's)
+        // frame: what is thrown out of it is its result, a rejected promise.
+        if try_info.reject {
+            self.unwind_to(&try_info);
+            let frame = self.pop_call_frame().expect("the frame the throw rejects");
+            self.stack.truncate(frame.stack_base);
+            let p = self.reject_promise(caught, kind == CAUGHT_VM_ERROR)?;
+            self.push_new(p)?;
+            // A task may wait for it.
+            if let Err(e) = self.process_continuation() {
+                return self.try_handle_error(&e, min_frame_depth);
+            }
+            return Ok(true);
+        }
         self.unwind_to(&try_info);
         self.push(caught)?;
         if try_info.finally {
@@ -924,6 +955,7 @@ impl Vm {
         let closure = closure.borrow();
         let func = &self.program.functions[closure.func_id.0];
         let locals = Self::bind_params(&func.params, args, func.local_count);
+        let is_async = func.is_async && !func.is_generator;
 
         // (subnet patch) An arrow's `this` is the one it was made with,
         // whatever it is called on.
@@ -950,7 +982,100 @@ impl Vm {
         frame.home = closure.home.clone();
         drop(closure);
         self.frames.push(frame);
+        // (subnet patch) An `async` function gives a promise: rejected with
+        // what is thrown out of it.
+        if is_async {
+            self.push_reject_boundary()?;
+        }
         Ok(())
+    }
+
+    /// (subnet patch) What is thrown out of the frame on top becomes its
+    /// result, a rejected promise (an `async` function's frame, a promise
+    /// callback's).
+    pub(crate) fn push_reject_boundary(&mut self) -> Result<()> {
+        self.tracker.track_allocation(&self.limits)?;
+        let stack_depth = self.current_frame().stack_base;
+        self.try_stack.push(TryInfo {
+            catch_ip: 0,
+            frame_depth: self.frames.len(),
+            stack_depth,
+            receivers_depth: self.receivers.len(),
+            finally: false,
+            reject: true,
+        });
+        Ok(())
+    }
+
+    /// (subnet patch) A new rejected promise, unhandled until something
+    /// handles it (`vm_error`: the reason is an error the VM raised).
+    pub(crate) fn reject_promise(&mut self, reason: Value, vm_error: bool) -> Result<Value> {
+        self.tracker.track_allocation(&self.limits)?;
+        let p = builtins::rejected_promise(reason, vm_error);
+        self.unhandled.push(p.clone());
+        Ok(p)
+    }
+
+    /// (subnet patch) `p` is handled (a `.then`, `.catch`, `.finally` or
+    /// `await` took it): it no longer fails the run.
+    pub(crate) fn handle_promise(&mut self, p: &Value) {
+        if let Value::Object(o) = p {
+            self.unhandled.retain(|u| !matches!(u, Value::Object(x) if x.ptr_eq(o)));
+        }
+    }
+
+    /// (subnet patch) Settle the pending promise `p` (its `resolve(v)` or
+    /// `reject(v)` called); a settled one stays as it is.
+    pub(crate) fn settle(&mut self, p: &Value, reject: bool, v: Value) -> Result<()> {
+        if !matches!(builtins::promise_state(p), Some(builtins::PromiseState::Pending)) {
+            return Ok(());
+        }
+        let outcome = if reject {
+            builtins::PromiseState::Rejected(v, false)
+        } else if matches!((p, &v), (Value::Object(a), Value::Object(b)) if a.ptr_eq(b)) {
+            builtins::PromiseState::Rejected(builtins::make_error("TypeError", "Chaining cycle detected for promise"), false)
+        } else {
+            // A promise it is resolved with is taken as it is.
+            match builtins::promise_state(&v) {
+                Some(builtins::PromiseState::Pending) => return Ok(()),
+                Some(state) => {
+                    self.handle_promise(&v);
+                    state
+                }
+                None => builtins::PromiseState::Resolved(v),
+            }
+        };
+        let rejected = matches!(outcome, builtins::PromiseState::Rejected(..));
+        builtins::settle_promise(p, outcome);
+        if rejected {
+            self.unhandled.push(p.clone());
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) What a rejected promise raises where it is awaited:
+    /// its reason, thrown (or the VM's own error it was, again). It is handled.
+    pub(crate) fn rejection(&mut self, p: &Value) -> ZapcodeError {
+        self.handle_promise(p);
+        match builtins::promise_state(p) {
+            Some(builtins::PromiseState::Rejected(reason, vm_error)) => rejection_error(reason, vm_error),
+            _ => ZapcodeError::RuntimeError("not a rejected promise".to_string()),
+        }
+    }
+
+    /// (subnet patch) The end of the run, with `v`: a promise is what it
+    /// settled to (the host gets the value of `main()`, not a promise); a
+    /// rejected promise nothing handled fails the run with its reason.
+    fn complete(&mut self, v: Value) -> Result<VmState> {
+        let v = match builtins::promise_state(&v) {
+            Some(builtins::PromiseState::Resolved(inner)) => inner,
+            Some(builtins::PromiseState::Rejected(..)) => return Err(self.rejection(&v)),
+            _ => v,
+        };
+        if let Some(p) = self.unhandled.first().cloned() {
+            return Err(self.rejection(&p));
+        }
+        Ok(VmState::Complete(v))
     }
 
     fn run(&mut self) -> Result<VmState> {
@@ -986,7 +1111,7 @@ impl Vm {
                     } else {
                         self.stack.pop().unwrap_or(Value::Undefined)
                     };
-                    return Ok(VmState::Complete(result));
+                    return self.complete(result);
                 } else {
                     // Return from function
                     self.fall_off()?;
@@ -1031,6 +1156,9 @@ impl Vm {
         if let Some(g) = frame.generator.take() {
             let result = self.finish_generator(*g, Value::Undefined)?;
             return self.push_new(result);
+        }
+        if frame.func_index.is_some_and(|i| self.program.functions[i].is_async) {
+            return self.push_new(builtins::make_resolved_promise(Value::Undefined));
         }
         match frame.this_value {
             Some(this_val) if frame.construct != Construct::No => self.push(this_val),
@@ -1089,15 +1217,10 @@ impl Vm {
                     Some(Value::String(s)) if s.as_ref() == "resolved" => {
                         map.get("value").unwrap_or(Value::Undefined)
                     }
-                    Some(Value::String(s)) if s.as_ref() == "rejected" => {
-                        let reason = map.get("reason").unwrap_or(Value::Undefined);
-                        // Clean up the continuation before returning error
-                        self.continuations.pop();
-                        return Err(ZapcodeError::RuntimeError(format!(
-                            "Unhandled promise rejection: {}",
-                            reason.to_js_string()
-                        )));
-                    }
+                    // (subnet patch) A rejected one stays a promise (for
+                    // `Promise.all`, or the run's end, to find), as in
+                    // JavaScript; it was thrown on the spot, as text.
+                    Some(Value::String(s)) if s.as_ref() == "rejected" => callback_result,
                     _ => callback_result,
                 }
             }
@@ -1284,6 +1407,11 @@ impl Vm {
                     if !self.try_handle_error(&err, target_frame_depth)? {
                         return Err(err);
                     }
+                    // (subnet patch) The function's frame itself may have
+                    // ended so (an `async` one's throw, its rejected promise).
+                    if self.frames.len() == target_frame_depth {
+                        return Ok(self.pop().unwrap_or(Value::Undefined));
+                    }
                 }
             }
         }
@@ -1469,48 +1597,215 @@ impl Vm {
 
     /// Execute .then(), .catch(), or .finally() on a resolved/rejected promise.
     /// (subnet patch) The callback runs as a call of the loop (a task), so
-    /// it may make a tool call; its result is the new promise's value.
+    /// it may make a tool call; its result is the new promise's value. What
+    /// it throws rejects the new promise (it is not thrown on the spot), and
+    /// the promise it was called on is handled.
     fn execute_promise_method(
         &mut self,
         promise: Value,
         method: &str,
         args: Vec<Value>,
     ) -> Result<Option<Value>> {
-        let (status, value, reason) = if let Value::Object(ref map) = promise {
-            let status = match map.get("status") {
-                Some(Value::String(s)) => s.to_string(),
-                _ => "pending".to_string(),
-            };
-            let value = map.get("value").unwrap_or(Value::Undefined);
-            let reason = map.get("reason").unwrap_or(Value::Undefined);
-            (status, value, reason)
-        } else {
+        let Some(state) = builtins::promise_state(&promise) else {
             return Err(ZapcodeError::TypeError(format!("{method} called on a value that is not a promise")));
         };
-
+        if !matches!(method, "then" | "catch" | "finally") {
+            return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function")));
+        }
+        self.handle_promise(&promise);
         let first = args.first().cloned().unwrap_or(Value::Undefined);
-        let (handler, arg) = match (method, status.as_str()) {
-            ("then", "resolved") => (first, Some(value)),
-            ("then", "rejected") => (args.get(1).cloned().unwrap_or(Value::Undefined), Some(reason)),
-            ("catch", "rejected") => (first, Some(reason)),
+        let (handler, arg) = match (method, state) {
+            (_, builtins::PromiseState::Pending) => return Err(never_settled()),
             // finally callback receives no arguments, and passes the
             // original promise through.
-            ("finally", _) => {
+            ("finally", state) => {
                 if is_callable(&first) {
-                    self.drive_task(Task::call(Pending::new(first, Value::Undefined, Vec::new()), vec![promise]), None)?;
+                    self.drive_task(Task::finally(Pending::new(first, Value::Undefined, Vec::new()), promise), None)?;
                     return Ok(None);
                 }
-                return Ok(Some(promise));
+                return self.passed_on(promise, state).map(Some);
             }
-            ("then" | "catch", _) => return Ok(Some(promise)),
-            _ => return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function"))),
+            ("then", builtins::PromiseState::Resolved(v)) => (first, v),
+            ("then", builtins::PromiseState::Rejected(r, vm)) => match args.get(1) {
+                Some(h) if is_callable(h) => (h.clone(), r),
+                _ => return self.passed_on(promise, builtins::PromiseState::Rejected(r, vm)).map(Some),
+            },
+            ("catch", builtins::PromiseState::Rejected(r, vm)) => match is_callable(&first) {
+                true => (first, r),
+                false => return self.passed_on(promise, builtins::PromiseState::Rejected(r, vm)).map(Some),
+            },
+            (_, state) => return self.passed_on(promise, state).map(Some),
         };
         if !is_callable(&handler) {
             // No callback — pass through the promise
             return Ok(Some(promise));
         }
-        self.drive_task(Task::then(Pending::new(handler, Value::Undefined, arg.into_iter().collect())), None)?;
+        self.drive_task(Task::then(Pending::new(handler, Value::Undefined, vec![arg])), None)?;
         Ok(None)
+    }
+
+    /// (subnet patch) The promise a `.then`/`.catch`/`.finally` without a
+    /// callback for its state gives: the same, if it is resolved; a new
+    /// rejected one (unhandled, as the old one is handled now), if not.
+    pub(crate) fn passed_on(&mut self, promise: Value, state: builtins::PromiseState) -> Result<Value> {
+        match state {
+            builtins::PromiseState::Rejected(r, vm) => self.reject_promise(r, vm),
+            _ => Ok(promise),
+        }
+    }
+
+    /// (subnet patch) `Promise.resolve`, `Promise.reject`, `Promise.all`.
+    fn promise_static(&mut self, method: &str, args: Vec<Value>) -> Result<Option<Value>> {
+        let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+        Ok(Some(match method {
+            "resolve" => builtins::make_resolved_promise(arg),
+            "reject" => self.reject_promise(arg, false)?,
+            "all" => {
+                let items = match &arg {
+                    Value::Array(a) => a.to_vec(),
+                    other => other.iterable_items().ok_or_else(|| ZapcodeError::TypeError(format!("{} is not iterable", other.type_name())))?,
+                };
+                // Each promise is handled; the first rejected one rejects it.
+                let mut values = Vec::with_capacity(items.len());
+                let mut rejected = None;
+                for item in &items {
+                    match builtins::promise_state(item) {
+                        Some(builtins::PromiseState::Resolved(v)) => values.push(v),
+                        Some(builtins::PromiseState::Rejected(r, vm)) => {
+                            self.handle_promise(item);
+                            rejected.get_or_insert((r, vm));
+                        }
+                        Some(builtins::PromiseState::Pending) => return Err(never_settled()),
+                        None => values.push(item.clone()),
+                    }
+                }
+                match rejected {
+                    Some((r, vm)) => self.reject_promise(r, vm)?,
+                    None => builtins::make_resolved_promise(Value::array(values)),
+                }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// (subnet patch) `new Promise(executor)`: the executor is called at
+    /// once with the promise's `resolve` and `reject` (a call of the loop:
+    /// it may make a tool call); what it throws rejects the promise.
+    fn construct_promise(&mut self, args: Vec<Value>) -> Result<()> {
+        let executor = args.into_iter().next().unwrap_or(Value::Undefined);
+        if !is_callable(&executor) {
+            return Err(ZapcodeError::TypeError(format!("Promise resolver {} is not a function", executor.to_js_string())));
+        }
+        self.tracker.track_allocations(&self.limits, 3)?;
+        let p = builtins::pending_promise();
+        let settler = |how: &str| {
+            let bound = value::Bound::new(builtin_method("__settle__", how), p.clone(), Vec::new());
+            Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(bound)))))
+        };
+        let (resolve, reject) = (settler("resolve"), settler("reject"));
+        self.last_receiver = None;
+        self.drive_task(Task::executor(Pending::new(executor, Value::Undefined, vec![resolve, reject]), p), None)
+    }
+
+    /// What `for … of` iterates `val` with, pushed.
+    fn op_get_iterator(&mut self, val: Value) -> Result<()> {
+        match val {
+            Value::Array(arr) => {
+                // Push an iterator object: [array, index]. It holds
+                // the array by reference and deepens nothing the
+                // guest can reach, so it is not re-measured.
+                let iter_obj = Value::array(vec![Value::Array(arr), Value::Int(0)]);
+                self.push(iter_obj)?;
+            }
+            Value::String(s) => {
+                let chars: Vec<Value> = s
+                    .chars()
+                    .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+                    .collect();
+                let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
+                self.push_new(iter_obj)?;
+            }
+            // (subnet patch) A Set's values, a Map's [key, value]
+            // pairs, live (entries added in the loop are visited).
+            Value::Map(m) => {
+                let is_set = m.borrow().is_set;
+                let kind = if is_set { IterKind::Values } else { IterKind::Entries };
+                self.push_new(Value::iterator(Value::Map(m), kind))?;
+            }
+            // (subnet patch) An iterator is its own.
+            Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
+            Value::Generator(_) => {
+                let iter_obj = self.loop_iterator(val)?;
+                self.push_new(iter_obj)?;
+            }
+            // (subnet patch) A script's iterable: `[Symbol.iterator]()`,
+            // a call of the loop.
+            Value::Object(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
+            _ => {
+                return Err(ZapcodeError::TypeError(format!(
+                    "{} is not iterable",
+                    val.type_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// (subnet patch) `yield*`: the inner iterator `it`'s `next(v)`,
+    /// `throw(v)` or `return(v)` (`how`), its result pushed (a call of the
+    /// loop, where it is a script's iterator or a generator). Without a
+    /// `return()`, the outer generator returns `v`; without a `throw()`, the
+    /// inner iterator is closed and a `TypeError` thrown.
+    fn delegate_call(&mut self, it: Value, how: &str, v: Value) -> Result<()> {
+        let Value::Object(o) = &it else {
+            return Err(ZapcodeError::TypeError(format!("{} is not an iterator", it.to_js_string())));
+        };
+        let (custom, source, next) = match o.borrow().kind() {
+            ObjectKind::Iterator(st) => (st.is_custom(), st.source.clone(), st.next.clone()),
+            _ => return Err(ZapcodeError::TypeError(format!("{} is not an iterator", it.to_js_string()))),
+        };
+        let no_throw = || builtins::make_error("TypeError", "The iterator does not provide a 'throw' method");
+        if !custom {
+            return match how {
+                "next" => {
+                    let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                    let done = item.is_none();
+                    let r = self.make_iterator_result(item.unwrap_or_default(), done);
+                    self.push_new(r)
+                }
+                "return" => {
+                    let r = self.make_iterator_result(v, true);
+                    self.push_new(r)
+                }
+                _ => Err(ZapcodeError::Thrown(no_throw())),
+            };
+        }
+        let method = |name: &str| match &source {
+            Value::Generator(_) => builtin_method("__generator__", name),
+            Value::Object(src) => match lookup(src, name) {
+                Found::Data(f) if is_callable(&f) => f,
+                _ => Value::Undefined,
+            },
+            _ => Value::Undefined,
+        };
+        let f = match how {
+            "next" => next.unwrap_or_default(),
+            _ => method(how),
+        };
+        if matches!(f, Value::Undefined) {
+            return match how {
+                "return" => {
+                    let r = self.make_iterator_result(v, true);
+                    self.push_new(r)
+                }
+                "throw" => match method("return") {
+                    Value::Undefined => Err(ZapcodeError::Thrown(no_throw())),
+                    ret => self.drive_task(Task::raise(Pending::new(ret, source, Vec::new()), no_throw()), None),
+                },
+                _ => Err(ZapcodeError::TypeError("the iterator's next is not a function".to_string())),
+            };
+        }
+        self.drive_task(Task::get(Pending::new(f, source, vec![v])), None)
     }
 
     fn alloc_generator_id(&mut self) -> u64 {
@@ -1593,6 +1888,7 @@ impl Vm {
                         stack_depth: stack_base + handler.stack_offset,
                         receivers_depth,
                         finally: handler.finally,
+                        reject: false,
                     }));
                 }
                 Ok(Resumed::Running(raise))
@@ -2072,7 +2368,7 @@ impl Vm {
                 let return_val = self.pop().unwrap_or(Value::Undefined);
 
                 if self.frames.len() <= 1 {
-                    return Ok(Some(VmState::Complete(return_val)));
+                    return self.complete(return_val).map(Some);
                 }
 
                 let mut frame = self.pop_call_frame().unwrap();
@@ -2123,6 +2419,12 @@ impl Vm {
                 };
 
                 self.stack.truncate(frame.stack_base);
+                // (subnet patch) An `async` function gives a promise.
+                if frame.func_index.is_some_and(|i| self.program.functions[i].is_async) {
+                    self.tracker.track_allocation(&self.limits)?;
+                    self.push_new(builtins::make_resolved_promise(actual_return))?;
+                    return Ok(None);
+                }
                 self.push(actual_return)?;
             }
             Instruction::CallExternal(name, arg_count) => {
@@ -2189,44 +2491,48 @@ impl Vm {
             // Iterators
             Instruction::GetIterator => {
                 let val = self.pop()?;
+                self.op_get_iterator(val)?;
+            }
+            // (subnet patch) `yield*`'s iterator.
+            Instruction::DelegateIter => {
+                let val = self.pop()?;
                 match val {
-                    Value::Array(arr) => {
-                        // Push an iterator object: [array, index]. It holds
-                        // the array by reference and deepens nothing the
-                        // guest can reach, so it is not re-measured.
-                        let iter_obj = Value::array(vec![Value::Array(arr), Value::Int(0)]);
-                        self.push(iter_obj)?;
+                    Value::Array(_) => self.push_new(Value::iterator(val, IterKind::Values))?,
+                    Value::String(_) => {
+                        let chars = Value::array(val.iterable_items().unwrap_or_default());
+                        self.push_new(Value::iterator(chars, IterKind::Values))?
                     }
-                    Value::String(s) => {
-                        let chars: Vec<Value> = s
-                            .chars()
-                            .map(|c| Value::String(Arc::from(c.to_string().as_str())))
-                            .collect();
-                        let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
-                        self.push_new(iter_obj)?;
+                    other => self.op_get_iterator(other)?,
+                }
+            }
+            Instruction::DelegateCall => {
+                let mode = self.pop()?;
+                let recv = self.pop()?;
+                let it = self.peek()?.clone();
+                self.push(mode.clone())?;
+                let how = match mode {
+                    Value::Int(CAUGHT_THROW) => "throw",
+                    Value::Int(CAUGHT_RETURN) => "return",
+                    _ => "next",
+                };
+                self.delegate_call(it, how, recv)?;
+            }
+            Instruction::DelegateResult(end) => {
+                let r = self.pop()?;
+                let mode = self.pop()?;
+                let Value::Object(o) = &r else {
+                    return Err(ZapcodeError::TypeError(format!("Iterator result {} is not an object", r.to_js_string())));
+                };
+                let value = o.lookup_data("value").unwrap_or_default();
+                if o.lookup_data("done").is_some_and(|d| d.is_truthy()) {
+                    self.pop()?;
+                    if matches!(mode, Value::Int(CAUGHT_RETURN)) {
+                        return Err(ZapcodeError::GeneratorReturn(value));
                     }
-                    // (subnet patch) A Set's values, a Map's [key, value]
-                    // pairs, live (entries added in the loop are visited).
-                    Value::Map(m) => {
-                        let is_set = m.borrow().is_set;
-                        let kind = if is_set { IterKind::Values } else { IterKind::Entries };
-                        self.push_new(Value::iterator(Value::Map(m), kind))?;
-                    }
-                    // (subnet patch) An iterator is its own.
-                    Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
-                    Value::Generator(_) => {
-                        let iter_obj = self.loop_iterator(val)?;
-                        self.push_new(iter_obj)?;
-                    }
-                    // (subnet patch) A script's iterable: `[Symbol.iterator]()`,
-                    // a call of the loop.
-                    Value::Object(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
-                    _ => {
-                        return Err(ZapcodeError::TypeError(format!(
-                            "{} is not iterable",
-                            val.type_name()
-                        )));
-                    }
+                    self.push(value)?;
+                    self.current_frame_mut().ip = end;
+                } else {
+                    self.push(value)?;
                 }
             }
             Instruction::IteratorNext => {
@@ -2345,6 +2651,7 @@ impl Vm {
                     stack_depth: self.stack.len(),
                     receivers_depth: self.receivers.len(),
                     finally: false,
+                    reject: false,
                 });
             }
             Instruction::SetupFinally(catch_ip) => {
@@ -2355,6 +2662,7 @@ impl Vm {
                     stack_depth: self.stack.len(),
                     receivers_depth: self.receivers.len(),
                     finally: true,
+                    reject: false,
                 });
             }
             // (subnet patch) What the `finally` handler caught goes on.
@@ -2487,33 +2795,16 @@ impl Vm {
                 // Check if the value on the stack is a Promise object.
                 // If resolved, unwrap its value. If rejected, throw its reason.
                 // If it's a regular (non-promise) value, leave it as-is.
+                // (subnet patch) A rejected promise throws its reason (it is
+                // handled), as in JavaScript; a pending one can't be waited
+                // for (nothing else runs meanwhile that could settle it).
                 let val = self.pop()?;
-                if builtins::is_promise(&val) {
-                    if let Value::Object(map) = &val {
-                        let status = map.get("status").unwrap_or(Value::Undefined);
-                        match status {
-                            Value::String(s) if s.as_ref() == "resolved" => {
-                                let inner = map.get("value").unwrap_or(Value::Undefined);
-                                self.push(inner)?;
-                            }
-                            Value::String(s) if s.as_ref() == "rejected" => {
-                                let reason = map.get("reason").unwrap_or(Value::Undefined);
-                                return Err(ZapcodeError::RuntimeError(format!(
-                                    "Unhandled promise rejection: {}",
-                                    reason.to_js_string()
-                                )));
-                            }
-                            _ => {
-                                // Unknown status — pass through
-                                self.push(val)?;
-                            }
-                        }
-                    } else {
-                        self.push(val)?;
-                    }
-                } else {
+                match builtins::promise_state(&val) {
+                    Some(builtins::PromiseState::Resolved(inner)) => self.push(inner)?,
+                    Some(builtins::PromiseState::Rejected(..)) => return Err(self.rejection(&val)),
+                    Some(builtins::PromiseState::Pending) => return Err(never_settled()),
                     // Not a promise — pass through (await on non-promise returns the value)
-                    self.push(val)?;
+                    None => self.push(val)?,
                 }
             }
 
@@ -2759,6 +3050,20 @@ impl Vm {
                             None => return Ok(None),
                         }
                     }
+                    // (subnet patch) A symbol's `toString()`, `valueOf()`.
+                    "__symbol__" => match receiver {
+                        Some(Value::Symbol(s)) if method_name.as_ref() == "valueOf" => Some(Value::Symbol(s)),
+                        Some(sym @ Value::Symbol(_)) => Some(Value::String(Arc::from(sym.to_js_string().as_str()))),
+                        _ => None,
+                    },
+                    // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
+                    "__settle__" => {
+                        let p = receiver.unwrap_or_default();
+                        self.settle(&p, method_name.as_ref() == "reject", args.into_iter().next().unwrap_or_default())?;
+                        Some(Value::Undefined)
+                    }
+                    // (subnet patch) Rejected promises are kept track of.
+                    "Promise" => self.promise_static(&method_name, args)?,
                     "__promise__" => {
                         if let Some(promise) = receiver {
                             match self.execute_promise_method(promise, &method_name, args)? {
@@ -2885,6 +3190,20 @@ impl Vm {
                 self.tracker.track_allocation(&self.limits)?;
                 self.push_new(Value::Object(o))?;
             }
+            // (subnet patch) `Symbol(description)`: a new symbol, unique.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Symbol") => {
+                self.last_receiver = None;
+                let description = match args.first() {
+                    None | Some(Value::Undefined) => None,
+                    Some(v) => Some(v.to_js_string()),
+                };
+                let key = value::new_symbol_key(self.next_symbol_id, description.as_deref());
+                self.next_symbol_id += 1;
+                self.tracker.track_allocation(&self.limits)?;
+                self.push(Value::Symbol(key))?;
+            }
+            // (subnet patch) `Function(source)` would be eval.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => return Err(function_constructor()),
             // (subnet patch) A bound function: its target, called with its
             // `this` and its arguments first.
             Value::Object(o) if o.borrow().bound().is_some() => {
@@ -2912,6 +3231,10 @@ impl Vm {
     /// objects without conversions of their own).
     fn binary_value(&mut self, instr: &Instruction, left: Value, right: Value) -> Result<Value> {
         let int_or = |r: Option<i64>, f: f64| r.map_or(Value::Float(f), Value::Int);
+        // (subnet patch) A symbol is not converted implicitly.
+        if matches!(instr, Instruction::Add) && (matches!(left, Value::Symbol(_)) || matches!(right, Value::Symbol(_))) {
+            return Err(ZapcodeError::TypeError("Cannot convert a Symbol value to a string".to_string()));
+        }
         Ok(match instr {
             Instruction::Add => match (&left, &right) {
                 (Value::Int(a), Value::Int(b)) => int_or(a.checked_add(*b), *a as f64 + *b as f64),
@@ -2981,6 +3304,10 @@ impl Vm {
 
     /// (subnet patch) A template literal's parts, written and joined.
     fn concat_value(&mut self, parts: &[Value]) -> Result<Value> {
+        // (subnet patch) A symbol is not converted implicitly.
+        if parts.iter().any(|v| matches!(v, Value::Symbol(_))) {
+            return Err(ZapcodeError::TypeError("Cannot convert a Symbol value to a string".to_string()));
+        }
         let rendered: Vec<String> = parts.iter().map(|v| v.to_js_string()).collect();
         // Size the result *before* building it. `s = `${s}${s}`` doubles
         // a string every iteration; without this the join happens first
@@ -3527,6 +3854,11 @@ impl Vm {
                     _ => self.push_new(instance_val),
                 }
             }
+            // (subnet patch) `new Function(source)` would be eval; `Symbol` makes no objects.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => Err(function_constructor()),
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Symbol") => Err(ZapcodeError::TypeError("Symbol is not a constructor".to_string())),
+            // (subnet patch) `new Promise((resolve, reject) => …)`.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Promise") => self.construct_promise(args),
             // (subnet patch) `new Set(…)`, `new Map(…)`.
             Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
                 let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
@@ -3759,15 +4091,17 @@ impl Vm {
                 // (subnet patch) A bound function's, a class's `bind` (and
                 // `call`, `apply`); what they have as `constructor`: no
                 // `Function` here.
-                let (bound, class) = {
+                let (bound, class, builtin_fn) = {
                     let o = map.borrow();
-                    (o.bound().map(|b| b.target.clone()), o.class().is_some())
+                    let builtin_fn = matches!(o.kind(), ObjectKind::Builtin(n) if value::is_builtin_function(n));
+                    (o.bound().map(|b| b.target.clone()), o.class().is_some(), builtin_fn)
                 };
-                if bound.is_some() || class {
+                if bound.is_some() || class || builtin_fn {
                     match name {
-                        "bind" => return Ok(Got::Value(builtin_method("__fn__", name))),
+                        "bind" if !builtin_fn => return Ok(Got::Value(builtin_method("__fn__", name))),
                         "call" | "apply" if bound.is_some() => return Ok(Got::Value(builtin_method("__fn__", name))),
-                        "constructor" if !map.borrow().has_own(name) => return Ok(Got::Value(Value::Undefined)),
+                        // (subnet patch 0019) A function's is `Function`.
+                        "constructor" if !map.borrow().has_own(name) => return Ok(Got::Value(builtins::builtin_constructor("Function"))),
                         _ => {}
                     }
                 }
@@ -3832,7 +4166,7 @@ impl Vm {
                 }
                 // (subnet patch) `Object.prototype`, `Array.prototype`.
                 if let Some(global_name) = builtins::builtin_name(obj) {
-                    if name == "prototype" && matches!(global_name.as_ref(), "Object" | "Array") {
+                    if name == "prototype" && matches!(global_name.as_ref(), "Object" | "Array" | "Function") {
                         return Ok(Got::Value(builtins::builtin_proto(&format!("{global_name}.prototype"))));
                     }
                     // A built-in prototype has what `lookup` found.
@@ -3905,10 +4239,17 @@ impl Vm {
             // `Number`'s statics.
             Value::BuiltinMethod { object_name, method_name } => match name {
                 "call" | "apply" | "bind" => builtin_method("__fn__", name),
+                "constructor" => builtins::builtin_constructor("Function"),
                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
                 _ => Value::Undefined,
             },
-            Value::Symbol(s) if name == "description" => Value::String(s.clone()),
+            // (subnet patch) A symbol's `description`, `toString()`, `valueOf()`.
+            Value::Symbol(s) => match name {
+                "description" => value::symbol_description(s).map_or(Value::Undefined, |d| Value::String(Arc::from(d))),
+                "toString" | "valueOf" => builtin_method("__symbol__", name),
+                "constructor" => builtins::builtin_constructor("Symbol"),
+                _ => inherited(name),
+            },
             Value::Int(_) | Value::Float(_) if name == "constructor" => builtins::builtin_constructor("Number"),
             Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
             Value::Function(closure) => {
@@ -3920,8 +4261,8 @@ impl Vm {
                     // (subnet patch) `f.call(this, …)`, `f.apply(this, args)`,
                     // `f.bind(this, …)`.
                     "call" | "apply" | "bind" => builtin_method("__fn__", name),
-                    // (subnet patch) No `Function` here.
-                    "constructor" => Value::Undefined,
+                    // (subnet patch) `Function`.
+                    "constructor" => builtins::builtin_constructor("Function"),
                     // (subnet patch) `prototype` is made the first time it
                     // is read, and kept: the same object every time. An
                     // arrow has none.
@@ -3941,6 +4282,33 @@ impl Vm {
 /// (subnet patch) What JavaScript throws for a binding used in its temporal
 /// dead zone: a `ReferenceError` (as an object with its `name` and
 /// `message`, so `catch` reads it as it would one).
+/// (subnet patch) `Function(source)`, `new Function(source)`: making a
+/// function from a string is eval, which the sandbox has not.
+fn function_constructor() -> ZapcodeError {
+    ZapcodeError::SandboxViolation("the Function constructor is forbidden in the sandbox: making a function from a string is eval".to_string())
+}
+
+/// (subnet patch) What a rejection's reason is raised as: thrown, or the
+/// VM's own error it was (a `TypeError` of the VM's, say), again.
+fn rejection_error(reason: Value, vm_error: bool) -> ZapcodeError {
+    match &reason {
+        Value::Object(o) if vm_error => {
+            let text = |k: &str| o.lookup_data(k).map(|v| v.to_js_string()).unwrap_or_default();
+            ZapcodeError::from_js_error(&text("name"), text("message"))
+        }
+        _ => ZapcodeError::Thrown(reason),
+    }
+}
+
+/// (subnet patch) A pending promise (one `new Promise(…)` made whose
+/// `resolve`/`reject` were not called yet) waited for: nothing else runs
+/// meanwhile that could settle it.
+fn never_settled() -> ZapcodeError {
+    ZapcodeError::TypeError(
+        "this promise is still pending, and nothing could settle it while it is waited for: call its resolve or reject first".to_string(),
+    )
+}
+
 fn tdz_error(name: &str) -> ZapcodeError {
     ZapcodeError::Thrown(builtins::make_error("ReferenceError", &format!("Cannot access '{name}' before initialization")))
 }
@@ -4069,6 +4437,8 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         }
         "Array.prototype" if is_array_method(key) => Some(builtin_method("__array__", key)),
         "Error.prototype" if key == "toString" => Some(builtin_method("Error.prototype", key)),
+        // (subnet patch) `Function.prototype.call`, `apply`, `bind`.
+        "Function.prototype" if matches!(key, "call" | "apply" | "bind") => Some(builtin_method("__fn__", key)),
         _ => None,
     }
 }
@@ -4302,6 +4672,12 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
         ("Set", Value::Map(m)) => m.borrow().is_set,
         ("Map", Value::Map(m)) => !m.borrow().is_set,
         ("Array", Value::Array(_)) => true,
+        ("Promise", _) => builtins::is_promise(v),
+        ("Function", Value::Function(_) | Value::BuiltinMethod { .. }) => true,
+        ("Function", Value::Object(o)) => {
+            let o = o.borrow();
+            o.class().is_some() || o.bound().is_some() || matches!(o.kind(), ObjectKind::Builtin(n) if value::is_builtin_function(n))
+        }
         ("Object", Value::Array(_) | Value::Map(_) | Value::Function(_)) => true,
         // Unless its chain ends without `Object.prototype` (`Object.create(null)`).
         ("Object", Value::Object(_)) => match builtins::builtin_proto("Object.prototype") {

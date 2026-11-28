@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Fri, 27 Nov 2026 08:06:56 +0100
-Subject: [PATCH 09/18] closures capture variables; scripts' bindings shadow
+Subject: [PATCH 09/19] closures capture variables; scripts' bindings shadow
  built-ins
 
 A closure copied every local of every active frame and every global into

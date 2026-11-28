@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Fri, 27 Nov 2026 20:41:08 +0100
-Subject: [PATCH 14/18] arrows take this lexically; methods live on prototypes
+Subject: [PATCH 14/19] arrows take this lexically; methods live on prototypes
 
 `this` was the nearest one up the call stack, so an arrow function got
 the `this` of whoever called it, not of where it was written: an arrow

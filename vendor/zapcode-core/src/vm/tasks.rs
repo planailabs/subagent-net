@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use super::builtins::json_quote;
+use super::builtins::{json_quote, promise_state, PromiseState};
 use super::Vm;
 use crate::compiler::instruction::PropTag;
 use crate::error::{Result, ZapcodeError};
@@ -60,8 +60,20 @@ pub(crate) enum Task {
     /// (subnet patch) An array method's callback run on each element.
     Each(Box<Each>),
     /// (subnet patch) A promise's `.then`/`.catch` callback: a call, whose
-    /// result is the new promise's value.
+    /// result is the new promise's value (what it throws rejects it).
     Then { call: Option<Box<Pending>> },
+    /// (subnet patch) A promise's `.finally` callback: a call; the new
+    /// promise settles as `promise` did, unless the callback throws (or
+    /// gives a rejected promise), which rejects it.
+    Finally { call: Option<Box<Pending>>, promise: Value },
+    /// (subnet patch) `new Promise(executor)`: the executor called with the
+    /// promise's `resolve` and `reject`, then the promise pushed; what the
+    /// executor throws rejects it (if it is still pending).
+    Executor { call: Option<Box<Pending>>, promise: Value },
+    /// (subnet patch) A call whose result is pushed as it is.
+    Get { call: Option<Box<Pending>> },
+    /// (subnet patch) A call (closing an iterator), then this thrown.
+    Raise { call: Option<Box<Pending>>, raise: Value },
     /// (subnet patch) Values converted to primitives (an object's
     /// `[Symbol.toPrimitive]`, `valueOf`, `toString` called, as calls of the
     /// loop), then an operation on them.
@@ -75,6 +87,28 @@ impl Task {
 
     pub(crate) fn then(call: Pending) -> Task {
         Task::Then { call: Some(Box::new(call)) }
+    }
+
+    pub(crate) fn finally(call: Pending, promise: Value) -> Task {
+        Task::Finally { call: Some(Box::new(call)), promise }
+    }
+
+    pub(crate) fn executor(call: Pending, promise: Value) -> Task {
+        Task::Executor { call: Some(Box::new(call)), promise }
+    }
+
+    pub(crate) fn get(call: Pending) -> Task {
+        Task::Get { call: Some(Box::new(call)) }
+    }
+
+    pub(crate) fn raise(call: Pending, raise: Value) -> Task {
+        Task::Raise { call: Some(Box::new(call)), raise }
+    }
+
+    /// (subnet patch) Whether what its call throws rejects a promise (a
+    /// promise callback's).
+    fn rejects(&self) -> bool {
+        matches!(self, Task::Then { .. } | Task::Finally { .. } | Task::Executor { .. })
     }
 
     pub(crate) fn prim(values: Vec<Value>, hint: Hint, op: PrimOp) -> Task {
@@ -114,6 +148,42 @@ impl Task {
             Task::Then { call } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => Ok(Step::New(super::builtins::make_resolved_promise(input.unwrap_or(Value::Undefined)))),
+            },
+            Task::Finally { call, promise } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => {
+                    let r = input.unwrap_or_default();
+                    if matches!(promise_state(&r), Some(PromiseState::Rejected(..))) {
+                        return Ok(Step::Done(vec![r]));
+                    }
+                    let promise = std::mem::take(promise);
+                    let state = promise_state(&promise).unwrap_or(PromiseState::Pending);
+                    Ok(Step::Done(vec![vm.passed_on(promise, state)?]))
+                }
+            },
+            Task::Executor { call, promise } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => {
+                    let r = input.unwrap_or_default();
+                    let promise = std::mem::take(promise);
+                    // It threw (or, being `async`, gave a rejected promise).
+                    if let Some(PromiseState::Rejected(reason, vm_error)) = promise_state(&r) {
+                        vm.handle_promise(&r);
+                        if matches!(promise_state(&promise), Some(PromiseState::Pending)) {
+                            super::builtins::settle_promise(&promise, PromiseState::Rejected(reason, vm_error));
+                            vm.unhandled.push(promise.clone());
+                        }
+                    }
+                    Ok(Step::Done(vec![promise]))
+                }
+            },
+            Task::Get { call } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => Ok(Step::Done(vec![input.unwrap_or_default()])),
+            },
+            Task::Raise { call, raise } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => Err(ZapcodeError::Thrown(std::mem::take(raise))),
             },
             Task::Prim(t) => t.step(vm, input),
         }
@@ -176,7 +246,15 @@ impl Task {
                     out.push(f.clone());
                 }
             }
-            Task::Then { call } => pending(call, out),
+            Task::Then { call } | Task::Get { call } => pending(call, out),
+            Task::Finally { call, promise } | Task::Executor { call, promise } => {
+                pending(call, out);
+                out.push(promise.clone());
+            }
+            Task::Raise { call, raise } => {
+                pending(call, out);
+                out.push(raise.clone());
+            }
             Task::Prim(t) => out.extend(t.values.iter().cloned()),
             Task::Each(t) => {
                 out.extend([t.callback.clone(), t.this.clone(), t.source.clone()]);
@@ -228,6 +306,11 @@ impl Vm {
                 (Value::BuiltinMethod { object_name, method_name }, _) if object_name.as_ref() == "__global__" => {
                     input = super::builtins::call_global_function(&method_name, &args);
                 }
+                // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
+                (Value::BuiltinMethod { object_name, method_name }, p) if object_name.as_ref() == "__settle__" => {
+                    self.settle(&p, method_name.as_ref() == "reject", args.into_iter().next().unwrap_or_default())?;
+                    input = Some(Value::Undefined);
+                }
                 // (subnet patch) A generator stepped (`next()`, `return()`):
                 // its body runs as a frame of the loop, the task waiting for
                 // what its `yield` (or its return) gives.
@@ -258,7 +341,13 @@ impl Vm {
                     let caller_frame_depth = self.frames.len();
                     self.last_receiver = None;
                     self.last_receiver_source = None;
+                    let is_async = self.program.functions[c.func_id().0].is_async;
                     self.push_call_frame(&c, &args, Some(this))?;
+                    // (subnet patch) A promise callback's throw rejects (an
+                    // `async` one's frame does so itself).
+                    if task.rejects() && !is_async {
+                        self.push_reject_boundary()?;
+                    }
                     self.continuations.push(super::Continuation::Task {
                         task: Box::new(task),
                         caller_frame_depth,
@@ -787,6 +876,11 @@ pub(crate) struct Collect {
     /// At most this many items (an array pattern without `...rest`).
     limit: Option<usize>,
     after: After,
+    /// (subnet patch) It stopped before the iterator was done (an array
+    /// pattern took what it needs): its `return()` was called, and what
+    /// that returns is not wanted.
+    #[serde(default)]
+    closing: bool,
 }
 
 impl Task {
@@ -799,7 +893,7 @@ impl Task {
     }
 
     pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
-        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after }))
+        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false }))
     }
 
     pub(crate) fn each(each: Each) -> Task {
@@ -835,7 +929,31 @@ impl Collect {
         }
     }
 
+    /// (subnet patch) Stop before the iterator is done: a generator returned
+    /// (its `finally` blocks run), a script's iterator's `return()` called
+    /// (if it has one), as JavaScript closes what an array pattern leaves.
+    fn close(&mut self, vm: &mut Vm) -> Result<Step> {
+        let ret = match self.iter.take() {
+            Some(g @ Value::Generator(_)) => Some((Value::BuiltinMethod { object_name: Arc::from("__generator__"), method_name: Arc::from("return") }, g)),
+            Some(Value::Object(o)) => match super::lookup(&o, "return") {
+                super::Found::Data(f) if super::is_callable(&f) => Some((f, Value::Object(o))),
+                _ => None,
+            },
+            _ => None,
+        };
+        match ret {
+            Some((f, target)) => {
+                self.closing = true;
+                Ok(Step::Call(Pending::new(f, target, Vec::new())))
+            }
+            None => self.finish(vm),
+        }
+    }
+
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
+        if self.closing {
+            return self.finish(vm);
+        }
         if let Some(source) = self.source.take() {
             match source {
                 // (subnet patch) A generator: its `next()` called (its body
@@ -843,6 +961,9 @@ impl Collect {
                 Value::Generator(_) => {
                     self.iter = Some(source);
                     self.next = Some(generator_next());
+                    if self.full() {
+                        return self.close(vm);
+                    }
                     return Ok(Step::Call(Pending::new(generator_next(), self.iter.clone().unwrap_or_default(), Vec::new())));
                 }
                 Value::Object(ref o) if o.borrow().is_iterator() => self.drain(vm, source)?,
@@ -891,7 +1012,7 @@ impl Collect {
             (_, None) => {}
         }
         if self.full() {
-            return self.finish(vm);
+            return self.close(vm);
         }
         let (Some(target), next) = (self.iter.clone(), self.next.clone()) else {
             return self.finish(vm);

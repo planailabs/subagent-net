@@ -472,11 +472,17 @@ fn test_promise_resolve_creates_object() {
     let result = eval_ts(
         r#"
         const p = Promise.resolve(42);
-        p
+        [p]
     "#,
     )
     .unwrap();
-    // Should be a promise object (not unwrapped)
+    // Should be a promise object (not unwrapped). (subnet patch) The run's
+    // own result is what a promise settled to, so it is looked at in an array.
+    let result = match result {
+        Value::Array(a) => a.get(0).unwrap(),
+        other => panic!("expected array, got {:?}", other),
+    };
+    assert_eq!(eval_ts("Promise.resolve(42)").unwrap(), Value::Int(42));
     match result {
         Value::Object(map) => {
             let map = map.borrow();

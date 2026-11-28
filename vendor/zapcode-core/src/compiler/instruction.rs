@@ -205,6 +205,20 @@ pub enum Instruction {
     /// (subnet patch) The end of what a `SetupFinally` handler runs: the
     /// throw (or the generator's return) it caught goes on.
     EndFinally,
+    /// (subnet patch) `yield* v`: the iterator of `v` (an array's and a
+    /// string's an iterator object with `next()`), pushed.
+    DelegateIter,
+    /// (subnet patch) `yield*`: pops how (`-1` next, `0` throw, `1` return:
+    /// what a `SetupFinally` handler gives as what it caught) and the value
+    /// the outer generator was resumed with, and calls the inner iterator's
+    /// `next(v)`, `throw(v)` or `return(v)` (under them on the stack), how
+    /// kept: pushes how and its result.
+    DelegateCall,
+    /// (subnet patch) `yield*`: pops the inner iterator's result and how it
+    /// was resumed. Done: the iterator is popped too, and its value is
+    /// `yield*`'s (jumping here), or returned, if it was a `return()`; not
+    /// done: its value is pushed, to be yielded.
+    DelegateResult(usize),
 }
 
 /// (subnet patch) An entry of `CreateObjectWith`.

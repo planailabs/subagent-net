@@ -1,0 +1,2131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subnet <subnet@localhost>
+Date: Sat, 28 Nov 2026 01:46:10 +0100
+Subject: [PATCH 19/19] labels, promise rejection, Function and Symbol(),
+ return() on early destructuring
+
+Labelled statements keep their label. break label and continue label go to
+the labelled loop (for, while, do, for-of, or a switch for break), however
+far out; break label also leaves a labelled block or other statement. On
+the way out they run the finally blocks they leave, close the iterators of
+the for-of loops they leave (their return() called), and pop what a for-of
+loop or a switch keeps on the stack, which a continue from inside a switch
+used to leave behind. An unknown label, a label declared twice, and
+continue to a statement that is no loop are compile errors.
+
+A then, catch or finally callback that throws rejects the promise it makes
+instead of throwing where it runs, and an async function gives a promise:
+resolved with what it returns, rejected with what it throws. Promise.reject,
+new Promise((resolve, reject) => ...) and Promise.all with a rejected
+promise make rejected promises too. await of a rejected promise throws its
+reason, which a try/catch catches; the VM's own errors keep their kind
+through a promise. A rejected promise nothing handles (no then, catch,
+finally or await) fails the run with its reason when the run ends. The
+run's own result is what a promise it ends with settled to, so main()
+gives main's value. A rejected promise from an async map callback stays a
+promise in the array, for Promise.all to find. A pending promise (whose
+resolve and reject were not called yet) can't be awaited or chained: that
+is a TypeError, as nothing could settle it meanwhile.
+
+Function is a global: functions', classes', bound functions' and built-in
+constructors' constructor, the right side of instanceof for all of them,
+typeof "function", with Function.prototype holding call, apply and bind
+(and being functions' prototype). Calling it, or new Function, which would
+be eval, is a sandbox violation where it is called.
+
+Symbol(description) makes a unique symbol, usable as a property key (not
+in Object.keys, JSON or spread), with its description, String(s) and
+s.toString() giving "Symbol(description)", typeof "symbol"; a template
+literal or + with a symbol is a TypeError, new Symbol too. A symbol is its
+key, numbered by the VM, so it keeps its identity through a snapshot, and
+the number goes with the snapshot.
+
+An array pattern that stops before its iterator is done (const [a] = gen())
+closes it: a generator is returned, so its finally blocks run, and a
+script's iterator's return() is called. yield* passes what the outer
+generator is resumed with to the inner iterator: next(v) as its next(v),
+throw(e) as its throw(e) (without one, the inner iterator is closed and a
+TypeError thrown), return(v) as its return(v); the value of yield* is what
+the inner iterator returned.
+---
+ .../zapcode-core/src/compiler/instruction.rs  |  14 +
+ crates/zapcode-core/src/compiler/mod.rs       | 194 ++++--
+ crates/zapcode-core/src/parser/ir.rs          |  13 +
+ crates/zapcode-core/src/parser/mod.rs         |  23 +-
+ crates/zapcode-core/src/snapshot.rs           |  10 +
+ crates/zapcode-core/src/value.rs              |  32 +-
+ crates/zapcode-core/src/vm/builtins.rs        |  80 ++-
+ crates/zapcode-core/src/vm/mod.rs             | 580 +++++++++++++++---
+ crates/zapcode-core/src/vm/tasks.rs           | 131 +++-
+ crates/zapcode-core/tests/async_await.rs      |  10 +-
+ crates/zapcode-core/tests/error_handling.rs   |  12 +-
+ crates/zapcode-core/tests/subnet_patches.rs   | 235 +++++++
+ 12 files changed, 1151 insertions(+), 183 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index 6725a65..de16633 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -205,6 +205,20 @@ pub enum Instruction {
+     /// (subnet patch) The end of what a `SetupFinally` handler runs: the
+     /// throw (or the generator's return) it caught goes on.
+     EndFinally,
++    /// (subnet patch) `yield* v`: the iterator of `v` (an array's and a
++    /// string's an iterator object with `next()`), pushed.
++    DelegateIter,
++    /// (subnet patch) `yield*`: pops how (`-1` next, `0` throw, `1` return:
++    /// what a `SetupFinally` handler gives as what it caught) and the value
++    /// the outer generator was resumed with, and calls the inner iterator's
++    /// `next(v)`, `throw(v)` or `return(v)` (under them on the stack), how
++    /// kept: pushes how and its result.
++    DelegateCall,
++    /// (subnet patch) `yield*`: pops the inner iterator's result and how it
++    /// was resumed. Done: the iterator is popped too, and its value is
++    /// `yield*`'s (jumping here), or returned, if it was a `return()`; not
++    /// done: its value is pushed, to be yielded.
++    DelegateResult(usize),
+ }
+ 
+ /// (subnet patch) An entry of `CreateObjectWith`.
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 0055d2a..2417c9f 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -75,6 +75,9 @@ struct Compiler {
+     /// `break`, `continue`) has to do on the way out, innermost last: end a
+     /// `try` handler, run a `finally` block, close a `for … of` iterator.
+     exits: Vec<Exit>,
++    /// (subnet patch) The labels of the statement about to be compiled
++    /// (`a: b: for …`), which the loop (or `switch`) takes as its own.
++    pending_labels: Vec<String>,
+     external_functions: HashSet<String>,
+     /// Recursion depth of `compile_statement` / `compile_expr`. The IR reaching
+     /// the compiler is already depth-bounded by the parser, but this is the
+@@ -97,12 +100,23 @@ struct LoopInfo {
+     // A `switch` participates in `break` targeting (break exits the switch) but
+     // NOT `continue` — a `continue` inside a switch targets the enclosing loop.
+     is_switch: bool,
++    /// (subnet patch) A labelled statement that is no loop (`l: { … }`):
++    /// only `break l` leaves it.
++    is_block: bool,
++    /// (subnet patch) Its labels: `break l`/`continue l` go to it.
++    labels: Vec<String>,
+     /// (subnet patch) How many `exits` are open outside the loop (`break`
+     /// runs those above), and outside its body (`continue` runs those).
+     break_exits: usize,
+     continue_exits: usize,
+ }
+ 
++impl LoopInfo {
++    fn new(labels: Vec<String>, break_exits: usize, continue_exits: usize) -> Self {
++        LoopInfo { break_patches: Vec::new(), continue_patches: Vec::new(), is_switch: false, is_block: false, labels, break_exits, continue_exits }
++    }
++}
++
+ /// (subnet patch) Something an early exit passes on its way out.
+ #[derive(Clone)]
+ enum Exit {
+@@ -113,6 +127,11 @@ enum Exit {
+     /// A `for … of` loop's iterator (in this local), closed: its
+     /// `return()` called.
+     Iter(usize),
++    /// A value the statement keeps on the stack (a `switch`'s discriminant,
++    /// a `for … of` loop's iterator), popped: a `break` or `continue` to a
++    /// statement outside leaves nothing behind. (`return` drops the frame's
++    /// stack anyway, its value on top.)
++    Pop,
+ }
+ 
+ impl Compiler {
+@@ -129,6 +148,7 @@ impl Compiler {
+             scopes: Vec::new(),
+             loop_stack: Vec::new(),
+             exits: Vec::new(),
++            pending_labels: Vec::new(),
+             external_functions,
+             depth: 0,
+         }
+@@ -152,6 +172,9 @@ impl Compiler {
+             | Instruction::JumpIfNullish(t) => {
+                 *t = target;
+             }
++            Instruction::DelegateResult(t) => {
++                *t = target;
++            }
+             Instruction::SetupTry(catch_target, _) | Instruction::SetupFinally(catch_target) => {
+                 *catch_target = target;
+             }
+@@ -621,12 +644,16 @@ impl Compiler {
+     /// `down_to`, innermost first: their handlers ended, their `finally`
+     /// blocks run (each compiled where it is left, with only the exits
+     /// outside it open), their iterators closed.
+-    fn emit_exits(&mut self, down_to: usize) -> Result<()> {
++    fn emit_exits(&mut self, down_to: usize, returning: bool) -> Result<()> {
+         for i in (down_to..self.exits.len()).rev() {
+             match self.exits[i].clone() {
+                 Exit::Handler => {
+                     self.emit(Instruction::EndTry);
+                 }
++                Exit::Pop if returning => {}
++                Exit::Pop => {
++                    self.emit(Instruction::Pop);
++                }
+                 Exit::Iter(slot) => {
+                     self.emit(Instruction::LoadLocal(slot));
+                     self.emit(Instruction::IterClose);
+@@ -669,7 +696,7 @@ impl Compiler {
+                 }
+                 // (subnet patch) On the way out: `finally` blocks run,
+                 // `for … of` iterators closed.
+-                self.emit_exits(0)?;
++                self.emit_exits(0, true)?;
+                 self.emit(Instruction::Return);
+             }
+             Statement::If {
+@@ -697,14 +724,9 @@ impl Compiler {
+                 }
+             }
+             Statement::While { test, body, .. } => {
++                let labels = std::mem::take(&mut self.pending_labels);
+                 let loop_start = self.current_offset();
+-                self.loop_stack.push(LoopInfo {
+-                    break_patches: Vec::new(),
+-                    continue_patches: Vec::new(),
+-                    is_switch: false,
+-                    break_exits: self.exits.len(),
+-                    continue_exits: self.exits.len(),
+-                });
++                self.loop_stack.push(LoopInfo::new(labels, self.exits.len(), self.exits.len()));
+ 
+                 self.compile_expr(test)?;
+                 let exit_jump = self.emit(Instruction::JumpIfFalse(0));
+@@ -724,14 +746,9 @@ impl Compiler {
+                 }
+             }
+             Statement::DoWhile { body, test, .. } => {
++                let labels = std::mem::take(&mut self.pending_labels);
+                 let loop_start = self.current_offset();
+-                self.loop_stack.push(LoopInfo {
+-                    break_patches: Vec::new(),
+-                    continue_patches: Vec::new(),
+-                    is_switch: false,
+-                    break_exits: self.exits.len(),
+-                    continue_exits: self.exits.len(),
+-                });
++                self.loop_stack.push(LoopInfo::new(labels, self.exits.len(), self.exits.len()));
+ 
+                 self.compile_block(body)?;
+ 
+@@ -758,6 +775,7 @@ impl Compiler {
+                 // (subnet patch) `for (let i …)`: the loop's own `i`, and
+                 // each iteration has its own, its value carried over before
+                 // the update runs.
++                let labels = std::mem::take(&mut self.pending_labels);
+                 let mut names = Vec::new();
+                 if let Some(init) = init {
+                     lexical_names(init, &mut names);
+@@ -768,13 +786,7 @@ impl Compiler {
+                 }
+ 
+                 let loop_start = self.current_offset();
+-                self.loop_stack.push(LoopInfo {
+-                    break_patches: Vec::new(),
+-                    continue_patches: Vec::new(),
+-                    is_switch: false,
+-                    break_exits: self.exits.len(),
+-                    continue_exits: self.exits.len(),
+-                });
++                self.loop_stack.push(LoopInfo::new(labels, self.exits.len(), self.exits.len()));
+ 
+                 let exit_jump = if let Some(test) = test {
+                     self.compile_expr(test)?;
+@@ -815,6 +827,7 @@ impl Compiler {
+                 is_var,
+                 ..
+             } => {
++                let labels = std::mem::take(&mut self.pending_labels);
+                 self.compile_expr(iterable)?;
+                 self.emit(Instruction::GetIterator);
+                 // (subnet patch) The iterator is kept in a local too, so
+@@ -824,19 +837,17 @@ impl Compiler {
+                 let slot = self.declare_local(&format!("%iter{}", self.locals.len()));
+                 self.emit(Instruction::Dup);
+                 self.emit(Instruction::InitLocal(slot));
++                // (subnet patch) The iterator on the stack: a `break` or
++                // `continue` to a loop outside pops it.
++                let outside = self.exits.len();
++                self.exits.push(Exit::Pop);
+                 let break_exits = self.exits.len();
+                 self.exits.push(Exit::Iter(slot));
+                 let setup = self.emit(Instruction::SetupFinally(0));
+                 self.exits.push(Exit::Handler);
+ 
+                 let loop_start = self.current_offset();
+-                self.loop_stack.push(LoopInfo {
+-                    break_patches: Vec::new(),
+-                    continue_patches: Vec::new(),
+-                    is_switch: false,
+-                    break_exits,
+-                    continue_exits: self.exits.len(),
+-                });
++                self.loop_stack.push(LoopInfo::new(labels, break_exits, self.exits.len()));
+ 
+                 self.emit(Instruction::Dup);
+                 self.emit(Instruction::IteratorNext);
+@@ -877,7 +888,7 @@ impl Compiler {
+                 self.emit(Instruction::EndFinally);
+                 let after = self.current_offset();
+                 self.patch_jump(jump_after, after);
+-                self.exits.truncate(break_exits);
++                self.exits.truncate(outside);
+ 
+                 let loop_info = self.loop_stack.pop().unwrap();
+                 for patch in loop_info.break_patches {
+@@ -961,31 +972,76 @@ impl Compiler {
+                     self.patch_jump(jump_end, end);
+                 }
+             }
+-            Statement::Break { .. } => {
++            Statement::Break { label, .. } => {
+                 // `break` exits the nearest loop OR switch, leaving the try
+                 // blocks it's inside first (subnet patch: running their
+                 // `finally` blocks, closing the iterators of the `for … of`
+-                // loops it leaves).
+-                let Some(target) = self.loop_stack.last().map(|info| info.break_exits) else {
+-                    return Err(ZapcodeError::CompileError(
+-                        "illegal break statement (not inside a loop or switch)".to_string(),
+-                    ));
++                // loops it leaves). (subnet patch) `break l`: the statement
++                // labelled `l`, however far out.
++                let found = match label {
++                    Some(l) => self.loop_stack.iter().rposition(|info| info.labels.contains(l)).ok_or_else(|| {
++                        ZapcodeError::CompileError(format!("undefined label '{l}'"))
++                    })?,
++                    None => self.loop_stack.iter().rposition(|info| !info.is_block).ok_or_else(|| {
++                        ZapcodeError::CompileError("illegal break statement (not inside a loop or switch)".to_string())
++                    })?,
+                 };
+-                self.emit_exits(target)?;
++                self.emit_exits(self.loop_stack[found].break_exits, false)?;
+                 let idx = self.emit(Instruction::Jump(0));
+-                self.loop_stack.last_mut().unwrap().break_patches.push(idx);
++                self.loop_stack[found].break_patches.push(idx);
+             }
+-            Statement::Continue { .. } => {
++            Statement::Continue { label, .. } => {
+                 // `continue` targets the nearest enclosing *loop*, skipping any
+                 // switch frames in between (a switch is break-only).
+-                let Some(target) = self.loop_stack.iter().rev().find(|l| !l.is_switch).map(|info| info.continue_exits) else {
+-                    return Err(ZapcodeError::CompileError(
+-                        "illegal continue statement (not inside a loop)".to_string(),
+-                    ));
++                // (subnet patch) `continue l`: the loop labelled `l`.
++                let found = match label {
++                    Some(l) => {
++                        let at = self.loop_stack.iter().rposition(|info| info.labels.contains(l)).ok_or_else(|| {
++                            ZapcodeError::CompileError(format!("undefined label '{l}'"))
++                        })?;
++                        if self.loop_stack[at].is_switch || self.loop_stack[at].is_block {
++                            return Err(ZapcodeError::CompileError(format!(
++                                "illegal continue statement: '{l}' does not denote an iteration statement"
++                            )));
++                        }
++                        at
++                    }
++                    None => self.loop_stack.iter().rposition(|l| !l.is_switch && !l.is_block).ok_or_else(|| {
++                        ZapcodeError::CompileError("illegal continue statement (not inside a loop)".to_string())
++                    })?,
+                 };
+-                self.emit_exits(target)?;
++                self.emit_exits(self.loop_stack[found].continue_exits, false)?;
+                 let idx = self.emit(Instruction::Jump(0));
+-                self.loop_stack.iter_mut().rev().find(|l| !l.is_switch).unwrap().continue_patches.push(idx);
++                self.loop_stack[found].continue_patches.push(idx);
++            }
++            // (subnet patch) `l: stmt`. A loop (or `switch`) takes the
++            // labels as its own; anything else is a statement `break l`
++            // leaves.
++            Statement::Labeled { label, body, .. } => {
++                if self.loop_stack.iter().any(|info| info.labels.contains(label)) || self.pending_labels.contains(label) {
++                    return Err(ZapcodeError::CompileError(format!("label '{label}' has already been declared")));
++                }
++                self.pending_labels.push(label.clone());
++                match body.as_ref() {
++                    Statement::Labeled { .. }
++                    | Statement::While { .. }
++                    | Statement::DoWhile { .. }
++                    | Statement::For { .. }
++                    | Statement::ForOf { .. }
++                    | Statement::Switch { .. } => self.compile_statement(body)?,
++                    other => {
++                        let labels = std::mem::take(&mut self.pending_labels);
++                        let mut info = LoopInfo::new(labels, self.exits.len(), self.exits.len());
++                        info.is_block = true;
++                        self.loop_stack.push(info);
++                        self.compile_statement(other)?;
++                        let end = self.current_offset();
++                        let info = self.loop_stack.pop().expect("the label's frame");
++                        for patch in info.break_patches {
++                            self.patch_jump(patch, end);
++                        }
++                    }
++                }
+             }
+             Statement::FunctionDecl { func_index, .. } => {
+                 // (subnet patch) A local, which the functions that use it
+@@ -1015,7 +1071,12 @@ impl Compiler {
+                 cases,
+                 ..
+             } => {
++                let labels = std::mem::take(&mut self.pending_labels);
+                 self.compile_expr(discriminant)?;
++                // (subnet patch) The discriminant on the stack: a `break`
++                // or `continue` to a statement outside pops it.
++                let outside = self.exits.len();
++                self.exits.push(Exit::Pop);
+                 // (subnet patch) The cases share one block.
+                 let all: Vec<&Statement> = cases.iter().flat_map(|c| c.consequent.iter()).collect();
+                 self.open_block(&all)?;
+@@ -1040,13 +1101,9 @@ impl Compiler {
+ 
+                 // A `break` inside a case must exit the switch. Register a
+                 // switch frame so `break` jumps here (and `continue` skips it).
+-                self.loop_stack.push(LoopInfo {
+-                    break_patches: Vec::new(),
+-                    continue_patches: Vec::new(),
+-                    is_switch: true,
+-                    break_exits: self.exits.len(),
+-                    continue_exits: self.exits.len(),
+-                });
++                let mut info = LoopInfo::new(labels, self.exits.len(), self.exits.len());
++                info.is_switch = true;
++                self.loop_stack.push(info);
+ 
+                 // Compile case bodies
+                 let mut body_starts = Vec::new();
+@@ -1065,6 +1122,7 @@ impl Compiler {
+ 
+                 // `break` targets the Pop, so it also cleans up the discriminant.
+                 let switch_frame = self.loop_stack.pop().expect("switch frame present");
++                self.exits.truncate(outside);
+                 for patch in switch_frame.break_patches {
+                     self.patch_jump(patch, end);
+                 }
+@@ -1562,21 +1620,30 @@ impl Compiler {
+             }
+             // (subnet patch) `yield* it`: each of the iterable's values
+             // yielded in turn (it was a plain `yield` of the iterable).
++            // (0019) As in JavaScript: what the outer generator is resumed
++            // with goes to the inner iterator, a `next(v)` as its `next(v)`,
++            // a `throw(e)` (caught by a handler around the `yield`) as its
++            // `throw(e)`, a `return(v)` as its `return(v)`; the value of
++            // `yield*` is what the inner one returned.
+             Expr::Yield { value: Some(expr), delegate: true } => {
+                 self.compile_expr(expr)?;
+-                self.emit(Instruction::GetIterator);
++                self.emit(Instruction::DelegateIter);
++                self.emit(Instruction::Push(Constant::Undefined));
++                self.emit(Instruction::Push(Constant::Int(-1)));
+                 let loop_start = self.current_offset();
+-                self.emit(Instruction::Dup);
+-                self.emit(Instruction::IteratorNext);
+-                self.emit(Instruction::IteratorDone);
+-                let exit_jump = self.emit(Instruction::JumpIfTrue(0));
++                self.emit(Instruction::DelegateCall);
++                let result = self.emit(Instruction::DelegateResult(0));
++                let setup = self.emit(Instruction::SetupFinally(0));
+                 self.emit(Instruction::Yield);
+-                self.emit(Instruction::Pop);
++                self.emit(Instruction::EndTry);
++                self.emit(Instruction::Push(Constant::Int(-1)));
+                 self.emit(Instruction::Jump(loop_start));
+-                let loop_end = self.current_offset();
+-                self.patch_jump(exit_jump, loop_end);
+-                self.emit(Instruction::Pop);
+-                self.emit(Instruction::Push(Constant::Undefined));
++                // A `throw()` or `return()` at the `yield`: the value, and how.
++                let handler = self.current_offset();
++                self.patch_jump(setup, handler);
++                self.emit(Instruction::Jump(loop_start));
++                let end = self.current_offset();
++                self.patch_jump(result, end);
+             }
+             Expr::Yield { value, delegate: _ } => {
+                 // Compile the yielded value (or undefined if none)
+@@ -1793,6 +1860,7 @@ fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out:
+         Statement::While { body, .. } | Statement::DoWhile { body, .. } | Statement::Block { body, .. } => {
+             nested(body, out)
+         }
++        Statement::Labeled { body, .. } => function_scope_names(body, defs, false, out),
+         Statement::For { init, body, .. } => {
+             if let Some(init) = init {
+                 function_scope_names(init, defs, false, out);
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index 36737ec..4037f74 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -133,9 +133,22 @@ pub enum Statement {
+         span: Span,
+     },
+     Break {
++        /// (subnet patch) `break label`.
++        #[serde(default)]
++        label: Option<String>,
+         span: Span,
+     },
+     Continue {
++        /// (subnet patch) `continue label`.
++        #[serde(default)]
++        label: Option<String>,
++        span: Span,
++    },
++    /// (subnet patch) `label: body`: a loop `break label`/`continue label`
++    /// go to, or any other statement `break label` leaves.
++    Labeled {
++        label: String,
++        body: Box<Statement>,
+         span: Span,
+     },
+     FunctionDecl {
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index f46f4fa..c41cd6c 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -637,9 +637,11 @@ impl<'a> AstLowerer<'a> {
+             }
+             ast::Statement::TryStatement(try_stmt) => self.lower_try(try_stmt),
+             ast::Statement::BreakStatement(s) => Ok(Statement::Break {
++                label: s.label.as_ref().map(|l| l.name.to_string()),
+                 span: self.span(s.span),
+             }),
+             ast::Statement::ContinueStatement(s) => Ok(Statement::Continue {
++                label: s.label.as_ref().map(|l| l.name.to_string()),
+                 span: self.span(s.span),
+             }),
+             ast::Statement::FunctionDeclaration(func) => self.lower_func_decl(func),
+@@ -649,7 +651,20 @@ impl<'a> AstLowerer<'a> {
+                 expr: Expr::UndefinedLit,
+                 span: Span { start: 0, end: 0 },
+             }),
+-            ast::Statement::LabeledStatement(labeled) => self.lower_statement(&labeled.body),
++            // (subnet patch) The label is kept: `break label` and `continue
++            // label` go to the statement it labels. A declaration labelled
++            // (sloppy JavaScript only) is the declaration.
++            ast::Statement::LabeledStatement(labeled) => {
++                let body = self.lower_statement(&labeled.body)?;
++                if matches!(body, Statement::FunctionDecl { .. } | Statement::ClassDecl { .. } | Statement::VariableDecl { .. }) {
++                    return Ok(body);
++                }
++                Ok(Statement::Labeled {
++                    label: labeled.label.name.to_string(),
++                    body: Box::new(body),
++                    span: self.span(labeled.span),
++                })
++            }
+             ast::Statement::TSTypeAliasDeclaration(s) => Ok(Statement::Expression {
+                 expr: Expr::UndefinedLit,
+                 span: self.span(s.span),
+@@ -1210,9 +1225,9 @@ impl<'a> AstLowerer<'a> {
+                     "eval" => Err(ZapcodeError::SandboxViolation(
+                         "eval is forbidden in the sandbox".to_string(),
+                     )),
+-                    "Function" => Err(ZapcodeError::SandboxViolation(
+-                        "Function constructor is forbidden in the sandbox".to_string(),
+-                    )),
++                    // (subnet patch) `Function` is a value (`f.constructor`,
++                    // `instanceof Function`); calling it, which would be
++                    // eval, is refused where it is called.
+                     "process" => Err(ZapcodeError::SandboxViolation(
+                         "process is forbidden in the sandbox".to_string(),
+                     )),
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index a042647..8ae49b8 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -37,6 +37,12 @@ struct VmSnapshot {
+     next_generator_id: u64,
+     #[serde(default)]
+     generator_try_handlers: Vec<(u64, Vec<SuspendedTryHandler>)>,
++    /// (subnet patch) Rejected promises not handled yet, and the next
++    /// `Symbol()`'s number (symbols keep their identity).
++    #[serde(default)]
++    unhandled: Vec<Value>,
++    #[serde(default)]
++    next_symbol_id: u64,
+ }
+ 
+ /// A snapshot of VM state at a suspension point.
+@@ -82,6 +88,8 @@ impl ZapcodeSnapshot {
+             receivers: vm.receivers.clone(),
+             next_generator_id: vm.next_generator_id,
+             generator_try_handlers: vm.generator_try_handlers.iter().map(|(k, v)| (*k, v.clone())).collect(),
++            unhandled: vm.unhandled.clone(),
++            next_symbol_id: vm.next_symbol_id,
+         };
+ 
+         // (subnet patch) Arrays and objects are written once each, by id, so
+@@ -148,6 +156,8 @@ impl ZapcodeSnapshot {
+         vm.receivers = vm_snap.receivers;
+         vm.next_generator_id = vm_snap.next_generator_id;
+         vm.generator_try_handlers = vm_snap.generator_try_handlers.into_iter().collect();
++        vm.unhandled = vm_snap.unhandled;
++        vm.next_symbol_id = vm_snap.next_symbol_id;
+ 
+         // Push the return value onto the stack — this is the result the
+         // `CallExternal` instruction was waiting for.
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index c670d02..2e3366b 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -67,6 +67,34 @@ pub enum Value {
+     Generator(GeneratorObject),
+ }
+ 
++/// (subnet patch) The built-in globals that are functions (constructors):
++/// `typeof` gives `"function"`, their `constructor` is `Function`.
++pub fn is_builtin_function(name: &str) -> bool {
++    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function")
++}
++
++/// (subnet patch) What marks a symbol `Symbol(…)` made (its key starts with
++/// it); a well-known symbol's key is its description (`Symbol.iterator`).
++const SYMBOL_MARK: char = '\u{1}';
++
++/// (subnet patch) The key of the `id`th symbol `Symbol(description)` made:
++/// unique by its number, so two symbols with one description differ, and
++/// the same after a snapshot (the key is what is kept).
++pub fn new_symbol_key(id: u64, description: Option<&str>) -> Arc<str> {
++    match description {
++        Some(d) => Arc::from(format!("{SYMBOL_MARK}{id}{SYMBOL_MARK}{d}").as_str()),
++        None => Arc::from(format!("{SYMBOL_MARK}{id}").as_str()),
++    }
++}
++
++/// (subnet patch) A symbol's `description` (`None`: `undefined`).
++pub fn symbol_description(key: &str) -> Option<&str> {
++    match key.strip_prefix(SYMBOL_MARK) {
++        Some(rest) => rest.split_once(SYMBOL_MARK).map(|(_, d)| d),
++        None => Some(key),
++    }
++}
++
+ /// Identifies a function in the compiled program.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub struct FunctionId(pub usize);
+@@ -2108,7 +2136,7 @@ impl Value {
+             // constructors.
+             Value::Object(o) => match o.borrow().kind() {
+                 ObjectKind::Class(_) | ObjectKind::Bound(_) => "function",
+-                ObjectKind::Builtin(n) if matches!(n.as_ref(), "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol") => "function",
++                ObjectKind::Builtin(n) if is_builtin_function(n) => "function",
+                 _ => "object",
+             },
+             Value::Map(_) => "object",
+@@ -2213,7 +2241,7 @@ impl Value {
+             },
+             Value::Symbol(s) => {
+                 out.push_str("Symbol(");
+-                out.push_str(s);
++                out.push_str(symbol_description(s).unwrap_or(""));
+                 out.push(')');
+             }
+             Value::Uninit => out.push_str("undefined"),
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 1aeb92f..e90b188 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -15,7 +15,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     // a built-in method, so a script's own `console` (or a `Math` passed
+     // around) is what it is.
+     let builtin = builtin_with;
+-    for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
++    for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map", "Function"] {
+         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
+     }
+     // (subnet patch) `Symbol`, with its well-known `Symbol.iterator` and
+@@ -156,17 +156,28 @@ pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
+ /// (subnet patch) What `Object.getPrototypeOf(v)` and `v.__proto__` give.
+ pub(crate) fn proto_value(v: &Value) -> Value {
+     match v {
++        // (subnet patch 0019) A class, a bound function and a built-in
++        // constructor inherit from `Function.prototype`.
+         Value::Object(o) => match o.proto_of() {
++            Proto::Default if is_function_object(o) => builtin_proto("Function.prototype"),
+             Proto::Default => builtin_proto("Object.prototype"),
+             Proto::Null => Value::Null,
+             Proto::Object(p) => Value::Object(p),
+         },
+         Value::Array(_) => builtin_proto("Array.prototype"),
++        Value::Function(_) | Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
+         Value::Null | Value::Undefined => Value::Null,
+         _ => builtin_proto("Object.prototype"),
+     }
+ }
+ 
++/// (subnet patch) Whether the object is a function: a class, a bound
++/// function, a built-in constructor.
++fn is_function_object(o: &ObjectRef) -> bool {
++    let o = o.borrow();
++    o.class().is_some() || o.bound().is_some() || matches!(o.kind(), ObjectKind::Builtin(n) if crate::value::is_builtin_function(n))
++}
++
+ /// (subnet patch) `Object.prototype`'s methods, called on `this`.
+ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Value]) -> Option<Value> {
+     let this = this.unwrap_or(&Value::Undefined);
+@@ -1502,12 +1513,77 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+ /// properties (so no data can pass for one), which are not enumerable.
+ fn promise(props: IndexMap<Arc<str>, Value>) -> Value {
+     let mut data = ObjectData::with_kind(props, ObjectKind::Promise);
+-    for k in ["status", "value", "reason"] {
++    for k in ["status", "value", "reason", "vmerror"] {
+         data.hide(Arc::from(k));
+     }
+     Value::Object(ObjectRef::new(data))
+ }
+ 
++/// (subnet patch) Where a promise the VM made is.
++pub(crate) enum PromiseState {
++    /// Made by `new Promise(…)`, its `resolve`/`reject` not called (yet).
++    Pending,
++    Resolved(Value),
++    /// Its reason, and whether that is an error the VM raised (a
++    /// `TypeError` of its own, say: raised again as that error).
++    Rejected(Value, bool),
++}
++
++/// (subnet patch) The state of `v`, if it is a promise the VM made.
++pub(crate) fn promise_state(v: &Value) -> Option<PromiseState> {
++    if !is_promise(v) {
++        return None;
++    }
++    let Value::Object(o) = v else { return None };
++    let o = o.borrow();
++    Some(match o.get("status") {
++        Some(Value::String(s)) if s.as_ref() == "resolved" => PromiseState::Resolved(o.get("value").cloned().unwrap_or_default()),
++        Some(Value::String(s)) if s.as_ref() == "rejected" => {
++            PromiseState::Rejected(o.get("reason").cloned().unwrap_or_default(), o.get("vmerror").is_some_and(Value::is_truthy))
++        }
++        _ => PromiseState::Pending,
++    })
++}
++
++/// (subnet patch) A new rejected promise (`vm_error`: its reason is an
++/// error the VM raised).
++pub(crate) fn rejected_promise(reason: Value, vm_error: bool) -> Value {
++    let mut obj = IndexMap::new();
++    obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
++    obj.insert(Arc::from("reason"), reason);
++    if vm_error {
++        obj.insert(Arc::from("vmerror"), Value::Bool(true));
++    }
++    promise(obj)
++}
++
++/// (subnet patch) A new promise, pending (`new Promise(…)`, before its
++/// executor settles it).
++pub(crate) fn pending_promise() -> Value {
++    let mut obj = IndexMap::new();
++    obj.insert(Arc::from("status"), Value::String(Arc::from("pending")));
++    promise(obj)
++}
++
++/// (subnet patch) Settle the pending promise `p`: resolved with `value`,
++/// or rejected with `reason`.
++pub(crate) fn settle_promise(p: &Value, outcome: PromiseState) {
++    let Value::Object(o) = p else { return };
++    let mut o = o.borrow_mut();
++    let (status, key, v, vm_error) = match outcome {
++        PromiseState::Resolved(v) => ("resolved", "value", v, false),
++        PromiseState::Rejected(r, vm) => ("rejected", "reason", r, vm),
++        PromiseState::Pending => return,
++    };
++    o.insert(Arc::from("status"), Value::String(Arc::from(status)));
++    o.insert(Arc::from(key), v);
++    o.hide(Arc::from(key));
++    if vm_error {
++        o.insert(Arc::from("vmerror"), Value::Bool(true));
++        o.hide(Arc::from("vmerror"));
++    }
++}
++
+ /// Check if a value is a promise object (subnet patch: one the VM made).
+ pub fn is_promise(val: &Value) -> bool {
+     match val {
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index d14629f..5950b03 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -261,6 +261,12 @@ pub struct Vm {
+     pub(crate) generator_try_handlers: HashMap<u64, Vec<SuspendedTryHandler>>,
+     /// (subnet patch) Receivers of method calls whose arguments are running.
+     pub(crate) receivers: Vec<(Option<Value>, Option<ReceiverSource>)>,
++    /// (subnet patch) Rejected promises nothing has handled yet (no
++    /// `.then`/`.catch`/`.finally`, no `await`): one still unhandled when
++    /// the run ends fails it with its reason.
++    pub(crate) unhandled: Vec<Value>,
++    /// (subnet patch) The next `Symbol()`'s number: what makes it unique.
++    pub(crate) next_symbol_id: u64,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -276,6 +282,12 @@ pub(crate) struct TryInfo {
+     /// at it.
+     #[serde(default)]
+     pub(crate) finally: bool,
++    /// (subnet patch) Not a `try`: the frame `frame_depth` is an `async`
++    /// function's, or a promise callback's (`.then`, `.catch`, `.finally`,
++    /// `new Promise`'s executor), and what is thrown out of it becomes its
++    /// result, a rejected promise.
++    #[serde(default)]
++    pub(crate) reject: bool,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -346,12 +358,14 @@ impl Vm {
+             native_call_depth: 0,
+             generator_try_handlers: HashMap::new(),
+             receivers: Vec::new(),
++            unhandled: Vec::new(),
++            next_symbol_id: 0,
+         }
+     }
+ 
+     /// Names of all builtin globals registered by `register_globals`.
+     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
+-        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
++        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
+           "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];
+ 
+     /// Restore a VM from snapshot state and continue execution.
+@@ -395,6 +409,8 @@ impl Vm {
+             native_call_depth: 0,
+             generator_try_handlers: HashMap::new(),
+             receivers: Vec::new(),
++            unhandled: Vec::new(),
++            next_symbol_id: 0,
+         }
+     }
+ 
+@@ -572,6 +588,7 @@ impl Vm {
+             }
+             roots.extend(self.last_receiver.iter());
+             roots.extend(self.receivers.iter().filter_map(|(r, _)| r.as_ref()));
++            roots.extend(self.unhandled.iter());
+             // A huge live set makes the walk itself long; honour the
+             // wall-clock limit inside it.
+             match crate::value::retained_size(roots, &|| {
+@@ -777,6 +794,20 @@ impl Vm {
+                 (made, CAUGHT_VM_ERROR)
+             }
+         };
++        // (subnet patch) An `async` function's (or a promise callback's)
++        // frame: what is thrown out of it is its result, a rejected promise.
++        if try_info.reject {
++            self.unwind_to(&try_info);
++            let frame = self.pop_call_frame().expect("the frame the throw rejects");
++            self.stack.truncate(frame.stack_base);
++            let p = self.reject_promise(caught, kind == CAUGHT_VM_ERROR)?;
++            self.push_new(p)?;
++            // A task may wait for it.
++            if let Err(e) = self.process_continuation() {
++                return self.try_handle_error(&e, min_frame_depth);
++            }
++            return Ok(true);
++        }
+         self.unwind_to(&try_info);
+         self.push(caught)?;
+         if try_info.finally {
+@@ -924,6 +955,7 @@ impl Vm {
+         let closure = closure.borrow();
+         let func = &self.program.functions[closure.func_id.0];
+         let locals = Self::bind_params(&func.params, args, func.local_count);
++        let is_async = func.is_async && !func.is_generator;
+ 
+         // (subnet patch) An arrow's `this` is the one it was made with,
+         // whatever it is called on.
+@@ -950,9 +982,102 @@ impl Vm {
+         frame.home = closure.home.clone();
+         drop(closure);
+         self.frames.push(frame);
++        // (subnet patch) An `async` function gives a promise: rejected with
++        // what is thrown out of it.
++        if is_async {
++            self.push_reject_boundary()?;
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) What is thrown out of the frame on top becomes its
++    /// result, a rejected promise (an `async` function's frame, a promise
++    /// callback's).
++    pub(crate) fn push_reject_boundary(&mut self) -> Result<()> {
++        self.tracker.track_allocation(&self.limits)?;
++        let stack_depth = self.current_frame().stack_base;
++        self.try_stack.push(TryInfo {
++            catch_ip: 0,
++            frame_depth: self.frames.len(),
++            stack_depth,
++            receivers_depth: self.receivers.len(),
++            finally: false,
++            reject: true,
++        });
+         Ok(())
+     }
+ 
++    /// (subnet patch) A new rejected promise, unhandled until something
++    /// handles it (`vm_error`: the reason is an error the VM raised).
++    pub(crate) fn reject_promise(&mut self, reason: Value, vm_error: bool) -> Result<Value> {
++        self.tracker.track_allocation(&self.limits)?;
++        let p = builtins::rejected_promise(reason, vm_error);
++        self.unhandled.push(p.clone());
++        Ok(p)
++    }
++
++    /// (subnet patch) `p` is handled (a `.then`, `.catch`, `.finally` or
++    /// `await` took it): it no longer fails the run.
++    pub(crate) fn handle_promise(&mut self, p: &Value) {
++        if let Value::Object(o) = p {
++            self.unhandled.retain(|u| !matches!(u, Value::Object(x) if x.ptr_eq(o)));
++        }
++    }
++
++    /// (subnet patch) Settle the pending promise `p` (its `resolve(v)` or
++    /// `reject(v)` called); a settled one stays as it is.
++    pub(crate) fn settle(&mut self, p: &Value, reject: bool, v: Value) -> Result<()> {
++        if !matches!(builtins::promise_state(p), Some(builtins::PromiseState::Pending)) {
++            return Ok(());
++        }
++        let outcome = if reject {
++            builtins::PromiseState::Rejected(v, false)
++        } else if matches!((p, &v), (Value::Object(a), Value::Object(b)) if a.ptr_eq(b)) {
++            builtins::PromiseState::Rejected(builtins::make_error("TypeError", "Chaining cycle detected for promise"), false)
++        } else {
++            // A promise it is resolved with is taken as it is.
++            match builtins::promise_state(&v) {
++                Some(builtins::PromiseState::Pending) => return Ok(()),
++                Some(state) => {
++                    self.handle_promise(&v);
++                    state
++                }
++                None => builtins::PromiseState::Resolved(v),
++            }
++        };
++        let rejected = matches!(outcome, builtins::PromiseState::Rejected(..));
++        builtins::settle_promise(p, outcome);
++        if rejected {
++            self.unhandled.push(p.clone());
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) What a rejected promise raises where it is awaited:
++    /// its reason, thrown (or the VM's own error it was, again). It is handled.
++    pub(crate) fn rejection(&mut self, p: &Value) -> ZapcodeError {
++        self.handle_promise(p);
++        match builtins::promise_state(p) {
++            Some(builtins::PromiseState::Rejected(reason, vm_error)) => rejection_error(reason, vm_error),
++            _ => ZapcodeError::RuntimeError("not a rejected promise".to_string()),
++        }
++    }
++
++    /// (subnet patch) The end of the run, with `v`: a promise is what it
++    /// settled to (the host gets the value of `main()`, not a promise); a
++    /// rejected promise nothing handled fails the run with its reason.
++    fn complete(&mut self, v: Value) -> Result<VmState> {
++        let v = match builtins::promise_state(&v) {
++            Some(builtins::PromiseState::Resolved(inner)) => inner,
++            Some(builtins::PromiseState::Rejected(..)) => return Err(self.rejection(&v)),
++            _ => v,
++        };
++        if let Some(p) = self.unhandled.first().cloned() {
++            return Err(self.rejection(&p));
++        }
++        Ok(VmState::Complete(v))
++    }
++
+     fn run(&mut self) -> Result<VmState> {
+         self.tracker.start();
+ 
+@@ -986,7 +1111,7 @@ impl Vm {
+                     } else {
+                         self.stack.pop().unwrap_or(Value::Undefined)
+                     };
+-                    return Ok(VmState::Complete(result));
++                    return self.complete(result);
+                 } else {
+                     // Return from function
+                     self.fall_off()?;
+@@ -1032,6 +1157,9 @@ impl Vm {
+             let result = self.finish_generator(*g, Value::Undefined)?;
+             return self.push_new(result);
+         }
++        if frame.func_index.is_some_and(|i| self.program.functions[i].is_async) {
++            return self.push_new(builtins::make_resolved_promise(Value::Undefined));
++        }
+         match frame.this_value {
+             Some(this_val) if frame.construct != Construct::No => self.push(this_val),
+             _ => self.push(Value::Undefined),
+@@ -1089,15 +1217,10 @@ impl Vm {
+                     Some(Value::String(s)) if s.as_ref() == "resolved" => {
+                         map.get("value").unwrap_or(Value::Undefined)
+                     }
+-                    Some(Value::String(s)) if s.as_ref() == "rejected" => {
+-                        let reason = map.get("reason").unwrap_or(Value::Undefined);
+-                        // Clean up the continuation before returning error
+-                        self.continuations.pop();
+-                        return Err(ZapcodeError::RuntimeError(format!(
+-                            "Unhandled promise rejection: {}",
+-                            reason.to_js_string()
+-                        )));
+-                    }
++                    // (subnet patch) A rejected one stays a promise (for
++                    // `Promise.all`, or the run's end, to find), as in
++                    // JavaScript; it was thrown on the spot, as text.
++                    Some(Value::String(s)) if s.as_ref() == "rejected" => callback_result,
+                     _ => callback_result,
+                 }
+             }
+@@ -1284,6 +1407,11 @@ impl Vm {
+                     if !self.try_handle_error(&err, target_frame_depth)? {
+                         return Err(err);
+                     }
++                    // (subnet patch) The function's frame itself may have
++                    // ended so (an `async` one's throw, its rejected promise).
++                    if self.frames.len() == target_frame_depth {
++                        return Ok(self.pop().unwrap_or(Value::Undefined));
++                    }
+                 }
+             }
+         }
+@@ -1469,50 +1597,217 @@ impl Vm {
+ 
+     /// Execute .then(), .catch(), or .finally() on a resolved/rejected promise.
+     /// (subnet patch) The callback runs as a call of the loop (a task), so
+-    /// it may make a tool call; its result is the new promise's value.
++    /// it may make a tool call; its result is the new promise's value. What
++    /// it throws rejects the new promise (it is not thrown on the spot), and
++    /// the promise it was called on is handled.
+     fn execute_promise_method(
+         &mut self,
+         promise: Value,
+         method: &str,
+         args: Vec<Value>,
+     ) -> Result<Option<Value>> {
+-        let (status, value, reason) = if let Value::Object(ref map) = promise {
+-            let status = match map.get("status") {
+-                Some(Value::String(s)) => s.to_string(),
+-                _ => "pending".to_string(),
+-            };
+-            let value = map.get("value").unwrap_or(Value::Undefined);
+-            let reason = map.get("reason").unwrap_or(Value::Undefined);
+-            (status, value, reason)
+-        } else {
++        let Some(state) = builtins::promise_state(&promise) else {
+             return Err(ZapcodeError::TypeError(format!("{method} called on a value that is not a promise")));
+         };
+-
++        if !matches!(method, "then" | "catch" | "finally") {
++            return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function")));
++        }
++        self.handle_promise(&promise);
+         let first = args.first().cloned().unwrap_or(Value::Undefined);
+-        let (handler, arg) = match (method, status.as_str()) {
+-            ("then", "resolved") => (first, Some(value)),
+-            ("then", "rejected") => (args.get(1).cloned().unwrap_or(Value::Undefined), Some(reason)),
+-            ("catch", "rejected") => (first, Some(reason)),
++        let (handler, arg) = match (method, state) {
++            (_, builtins::PromiseState::Pending) => return Err(never_settled()),
+             // finally callback receives no arguments, and passes the
+             // original promise through.
+-            ("finally", _) => {
++            ("finally", state) => {
+                 if is_callable(&first) {
+-                    self.drive_task(Task::call(Pending::new(first, Value::Undefined, Vec::new()), vec![promise]), None)?;
++                    self.drive_task(Task::finally(Pending::new(first, Value::Undefined, Vec::new()), promise), None)?;
+                     return Ok(None);
+                 }
+-                return Ok(Some(promise));
++                return self.passed_on(promise, state).map(Some);
+             }
+-            ("then" | "catch", _) => return Ok(Some(promise)),
+-            _ => return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function"))),
++            ("then", builtins::PromiseState::Resolved(v)) => (first, v),
++            ("then", builtins::PromiseState::Rejected(r, vm)) => match args.get(1) {
++                Some(h) if is_callable(h) => (h.clone(), r),
++                _ => return self.passed_on(promise, builtins::PromiseState::Rejected(r, vm)).map(Some),
++            },
++            ("catch", builtins::PromiseState::Rejected(r, vm)) => match is_callable(&first) {
++                true => (first, r),
++                false => return self.passed_on(promise, builtins::PromiseState::Rejected(r, vm)).map(Some),
++            },
++            (_, state) => return self.passed_on(promise, state).map(Some),
+         };
+         if !is_callable(&handler) {
+             // No callback — pass through the promise
+             return Ok(Some(promise));
+         }
+-        self.drive_task(Task::then(Pending::new(handler, Value::Undefined, arg.into_iter().collect())), None)?;
++        self.drive_task(Task::then(Pending::new(handler, Value::Undefined, vec![arg])), None)?;
+         Ok(None)
+     }
+ 
++    /// (subnet patch) The promise a `.then`/`.catch`/`.finally` without a
++    /// callback for its state gives: the same, if it is resolved; a new
++    /// rejected one (unhandled, as the old one is handled now), if not.
++    pub(crate) fn passed_on(&mut self, promise: Value, state: builtins::PromiseState) -> Result<Value> {
++        match state {
++            builtins::PromiseState::Rejected(r, vm) => self.reject_promise(r, vm),
++            _ => Ok(promise),
++        }
++    }
++
++    /// (subnet patch) `Promise.resolve`, `Promise.reject`, `Promise.all`.
++    fn promise_static(&mut self, method: &str, args: Vec<Value>) -> Result<Option<Value>> {
++        let arg = args.into_iter().next().unwrap_or(Value::Undefined);
++        Ok(Some(match method {
++            "resolve" => builtins::make_resolved_promise(arg),
++            "reject" => self.reject_promise(arg, false)?,
++            "all" => {
++                let items = match &arg {
++                    Value::Array(a) => a.to_vec(),
++                    other => other.iterable_items().ok_or_else(|| ZapcodeError::TypeError(format!("{} is not iterable", other.type_name())))?,
++                };
++                // Each promise is handled; the first rejected one rejects it.
++                let mut values = Vec::with_capacity(items.len());
++                let mut rejected = None;
++                for item in &items {
++                    match builtins::promise_state(item) {
++                        Some(builtins::PromiseState::Resolved(v)) => values.push(v),
++                        Some(builtins::PromiseState::Rejected(r, vm)) => {
++                            self.handle_promise(item);
++                            rejected.get_or_insert((r, vm));
++                        }
++                        Some(builtins::PromiseState::Pending) => return Err(never_settled()),
++                        None => values.push(item.clone()),
++                    }
++                }
++                match rejected {
++                    Some((r, vm)) => self.reject_promise(r, vm)?,
++                    None => builtins::make_resolved_promise(Value::array(values)),
++                }
++            }
++            _ => return Ok(None),
++        }))
++    }
++
++    /// (subnet patch) `new Promise(executor)`: the executor is called at
++    /// once with the promise's `resolve` and `reject` (a call of the loop:
++    /// it may make a tool call); what it throws rejects the promise.
++    fn construct_promise(&mut self, args: Vec<Value>) -> Result<()> {
++        let executor = args.into_iter().next().unwrap_or(Value::Undefined);
++        if !is_callable(&executor) {
++            return Err(ZapcodeError::TypeError(format!("Promise resolver {} is not a function", executor.to_js_string())));
++        }
++        self.tracker.track_allocations(&self.limits, 3)?;
++        let p = builtins::pending_promise();
++        let settler = |how: &str| {
++            let bound = value::Bound::new(builtin_method("__settle__", how), p.clone(), Vec::new());
++            Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(bound)))))
++        };
++        let (resolve, reject) = (settler("resolve"), settler("reject"));
++        self.last_receiver = None;
++        self.drive_task(Task::executor(Pending::new(executor, Value::Undefined, vec![resolve, reject]), p), None)
++    }
++
++    /// What `for … of` iterates `val` with, pushed.
++    fn op_get_iterator(&mut self, val: Value) -> Result<()> {
++        match val {
++            Value::Array(arr) => {
++                // Push an iterator object: [array, index]. It holds
++                // the array by reference and deepens nothing the
++                // guest can reach, so it is not re-measured.
++                let iter_obj = Value::array(vec![Value::Array(arr), Value::Int(0)]);
++                self.push(iter_obj)?;
++            }
++            Value::String(s) => {
++                let chars: Vec<Value> = s
++                    .chars()
++                    .map(|c| Value::String(Arc::from(c.to_string().as_str())))
++                    .collect();
++                let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
++                self.push_new(iter_obj)?;
++            }
++            // (subnet patch) A Set's values, a Map's [key, value]
++            // pairs, live (entries added in the loop are visited).
++            Value::Map(m) => {
++                let is_set = m.borrow().is_set;
++                let kind = if is_set { IterKind::Values } else { IterKind::Entries };
++                self.push_new(Value::iterator(Value::Map(m), kind))?;
++            }
++            // (subnet patch) An iterator is its own.
++            Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
++            Value::Generator(_) => {
++                let iter_obj = self.loop_iterator(val)?;
++                self.push_new(iter_obj)?;
++            }
++            // (subnet patch) A script's iterable: `[Symbol.iterator]()`,
++            // a call of the loop.
++            Value::Object(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
++            _ => {
++                return Err(ZapcodeError::TypeError(format!(
++                    "{} is not iterable",
++                    val.type_name()
++                )));
++            }
++        }
++        Ok(())
++    }
++
++    /// (subnet patch) `yield*`: the inner iterator `it`'s `next(v)`,
++    /// `throw(v)` or `return(v)` (`how`), its result pushed (a call of the
++    /// loop, where it is a script's iterator or a generator). Without a
++    /// `return()`, the outer generator returns `v`; without a `throw()`, the
++    /// inner iterator is closed and a `TypeError` thrown.
++    fn delegate_call(&mut self, it: Value, how: &str, v: Value) -> Result<()> {
++        let Value::Object(o) = &it else {
++            return Err(ZapcodeError::TypeError(format!("{} is not an iterator", it.to_js_string())));
++        };
++        let (custom, source, next) = match o.borrow().kind() {
++            ObjectKind::Iterator(st) => (st.is_custom(), st.source.clone(), st.next.clone()),
++            _ => return Err(ZapcodeError::TypeError(format!("{} is not an iterator", it.to_js_string()))),
++        };
++        let no_throw = || builtins::make_error("TypeError", "The iterator does not provide a 'throw' method");
++        if !custom {
++            return match how {
++                "next" => {
++                    let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
++                    let done = item.is_none();
++                    let r = self.make_iterator_result(item.unwrap_or_default(), done);
++                    self.push_new(r)
++                }
++                "return" => {
++                    let r = self.make_iterator_result(v, true);
++                    self.push_new(r)
++                }
++                _ => Err(ZapcodeError::Thrown(no_throw())),
++            };
++        }
++        let method = |name: &str| match &source {
++            Value::Generator(_) => builtin_method("__generator__", name),
++            Value::Object(src) => match lookup(src, name) {
++                Found::Data(f) if is_callable(&f) => f,
++                _ => Value::Undefined,
++            },
++            _ => Value::Undefined,
++        };
++        let f = match how {
++            "next" => next.unwrap_or_default(),
++            _ => method(how),
++        };
++        if matches!(f, Value::Undefined) {
++            return match how {
++                "return" => {
++                    let r = self.make_iterator_result(v, true);
++                    self.push_new(r)
++                }
++                "throw" => match method("return") {
++                    Value::Undefined => Err(ZapcodeError::Thrown(no_throw())),
++                    ret => self.drive_task(Task::raise(Pending::new(ret, source, Vec::new()), no_throw()), None),
++                },
++                _ => Err(ZapcodeError::TypeError("the iterator's next is not a function".to_string())),
++            };
++        }
++        self.drive_task(Task::get(Pending::new(f, source, vec![v])), None)
++    }
++
+     fn alloc_generator_id(&mut self) -> u64 {
+         let id = self.next_generator_id;
+         self.next_generator_id += 1;
+@@ -1593,6 +1888,7 @@ impl Vm {
+                         stack_depth: stack_base + handler.stack_offset,
+                         receivers_depth,
+                         finally: handler.finally,
++                        reject: false,
+                     }));
+                 }
+                 Ok(Resumed::Running(raise))
+@@ -2072,7 +2368,7 @@ impl Vm {
+                 let return_val = self.pop().unwrap_or(Value::Undefined);
+ 
+                 if self.frames.len() <= 1 {
+-                    return Ok(Some(VmState::Complete(return_val)));
++                    return self.complete(return_val).map(Some);
+                 }
+ 
+                 let mut frame = self.pop_call_frame().unwrap();
+@@ -2123,6 +2419,12 @@ impl Vm {
+                 };
+ 
+                 self.stack.truncate(frame.stack_base);
++                // (subnet patch) An `async` function gives a promise.
++                if frame.func_index.is_some_and(|i| self.program.functions[i].is_async) {
++                    self.tracker.track_allocation(&self.limits)?;
++                    self.push_new(builtins::make_resolved_promise(actual_return))?;
++                    return Ok(None);
++                }
+                 self.push(actual_return)?;
+             }
+             Instruction::CallExternal(name, arg_count) => {
+@@ -2188,45 +2490,49 @@ impl Vm {
+ 
+             // Iterators
+             Instruction::GetIterator => {
++                let val = self.pop()?;
++                self.op_get_iterator(val)?;
++            }
++            // (subnet patch) `yield*`'s iterator.
++            Instruction::DelegateIter => {
+                 let val = self.pop()?;
+                 match val {
+-                    Value::Array(arr) => {
+-                        // Push an iterator object: [array, index]. It holds
+-                        // the array by reference and deepens nothing the
+-                        // guest can reach, so it is not re-measured.
+-                        let iter_obj = Value::array(vec![Value::Array(arr), Value::Int(0)]);
+-                        self.push(iter_obj)?;
++                    Value::Array(_) => self.push_new(Value::iterator(val, IterKind::Values))?,
++                    Value::String(_) => {
++                        let chars = Value::array(val.iterable_items().unwrap_or_default());
++                        self.push_new(Value::iterator(chars, IterKind::Values))?
+                     }
+-                    Value::String(s) => {
+-                        let chars: Vec<Value> = s
+-                            .chars()
+-                            .map(|c| Value::String(Arc::from(c.to_string().as_str())))
+-                            .collect();
+-                        let iter_obj = Value::array(vec![Value::array(chars), Value::Int(0)]);
+-                        self.push_new(iter_obj)?;
+-                    }
+-                    // (subnet patch) A Set's values, a Map's [key, value]
+-                    // pairs, live (entries added in the loop are visited).
+-                    Value::Map(m) => {
+-                        let is_set = m.borrow().is_set;
+-                        let kind = if is_set { IterKind::Values } else { IterKind::Entries };
+-                        self.push_new(Value::iterator(Value::Map(m), kind))?;
+-                    }
+-                    // (subnet patch) An iterator is its own.
+-                    Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
+-                    Value::Generator(_) => {
+-                        let iter_obj = self.loop_iterator(val)?;
+-                        self.push_new(iter_obj)?;
+-                    }
+-                    // (subnet patch) A script's iterable: `[Symbol.iterator]()`,
+-                    // a call of the loop.
+-                    Value::Object(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
+-                    _ => {
+-                        return Err(ZapcodeError::TypeError(format!(
+-                            "{} is not iterable",
+-                            val.type_name()
+-                        )));
++                    other => self.op_get_iterator(other)?,
++                }
++            }
++            Instruction::DelegateCall => {
++                let mode = self.pop()?;
++                let recv = self.pop()?;
++                let it = self.peek()?.clone();
++                self.push(mode.clone())?;
++                let how = match mode {
++                    Value::Int(CAUGHT_THROW) => "throw",
++                    Value::Int(CAUGHT_RETURN) => "return",
++                    _ => "next",
++                };
++                self.delegate_call(it, how, recv)?;
++            }
++            Instruction::DelegateResult(end) => {
++                let r = self.pop()?;
++                let mode = self.pop()?;
++                let Value::Object(o) = &r else {
++                    return Err(ZapcodeError::TypeError(format!("Iterator result {} is not an object", r.to_js_string())));
++                };
++                let value = o.lookup_data("value").unwrap_or_default();
++                if o.lookup_data("done").is_some_and(|d| d.is_truthy()) {
++                    self.pop()?;
++                    if matches!(mode, Value::Int(CAUGHT_RETURN)) {
++                        return Err(ZapcodeError::GeneratorReturn(value));
+                     }
++                    self.push(value)?;
++                    self.current_frame_mut().ip = end;
++                } else {
++                    self.push(value)?;
+                 }
+             }
+             Instruction::IteratorNext => {
+@@ -2345,6 +2651,7 @@ impl Vm {
+                     stack_depth: self.stack.len(),
+                     receivers_depth: self.receivers.len(),
+                     finally: false,
++                    reject: false,
+                 });
+             }
+             Instruction::SetupFinally(catch_ip) => {
+@@ -2355,6 +2662,7 @@ impl Vm {
+                     stack_depth: self.stack.len(),
+                     receivers_depth: self.receivers.len(),
+                     finally: true,
++                    reject: false,
+                 });
+             }
+             // (subnet patch) What the `finally` handler caught goes on.
+@@ -2487,33 +2795,16 @@ impl Vm {
+                 // Check if the value on the stack is a Promise object.
+                 // If resolved, unwrap its value. If rejected, throw its reason.
+                 // If it's a regular (non-promise) value, leave it as-is.
++                // (subnet patch) A rejected promise throws its reason (it is
++                // handled), as in JavaScript; a pending one can't be waited
++                // for (nothing else runs meanwhile that could settle it).
+                 let val = self.pop()?;
+-                if builtins::is_promise(&val) {
+-                    if let Value::Object(map) = &val {
+-                        let status = map.get("status").unwrap_or(Value::Undefined);
+-                        match status {
+-                            Value::String(s) if s.as_ref() == "resolved" => {
+-                                let inner = map.get("value").unwrap_or(Value::Undefined);
+-                                self.push(inner)?;
+-                            }
+-                            Value::String(s) if s.as_ref() == "rejected" => {
+-                                let reason = map.get("reason").unwrap_or(Value::Undefined);
+-                                return Err(ZapcodeError::RuntimeError(format!(
+-                                    "Unhandled promise rejection: {}",
+-                                    reason.to_js_string()
+-                                )));
+-                            }
+-                            _ => {
+-                                // Unknown status — pass through
+-                                self.push(val)?;
+-                            }
+-                        }
+-                    } else {
+-                        self.push(val)?;
+-                    }
+-                } else {
++                match builtins::promise_state(&val) {
++                    Some(builtins::PromiseState::Resolved(inner)) => self.push(inner)?,
++                    Some(builtins::PromiseState::Rejected(..)) => return Err(self.rejection(&val)),
++                    Some(builtins::PromiseState::Pending) => return Err(never_settled()),
+                     // Not a promise — pass through (await on non-promise returns the value)
+-                    self.push(val)?;
++                    None => self.push(val)?,
+                 }
+             }
+ 
+@@ -2759,6 +3050,20 @@ impl Vm {
+                             None => return Ok(None),
+                         }
+                     }
++                    // (subnet patch) A symbol's `toString()`, `valueOf()`.
++                    "__symbol__" => match receiver {
++                        Some(Value::Symbol(s)) if method_name.as_ref() == "valueOf" => Some(Value::Symbol(s)),
++                        Some(sym @ Value::Symbol(_)) => Some(Value::String(Arc::from(sym.to_js_string().as_str()))),
++                        _ => None,
++                    },
++                    // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
++                    "__settle__" => {
++                        let p = receiver.unwrap_or_default();
++                        self.settle(&p, method_name.as_ref() == "reject", args.into_iter().next().unwrap_or_default())?;
++                        Some(Value::Undefined)
++                    }
++                    // (subnet patch) Rejected promises are kept track of.
++                    "Promise" => self.promise_static(&method_name, args)?,
+                     "__promise__" => {
+                         if let Some(promise) = receiver {
+                             match self.execute_promise_method(promise, &method_name, args)? {
+@@ -2885,6 +3190,20 @@ impl Vm {
+                 self.tracker.track_allocation(&self.limits)?;
+                 self.push_new(Value::Object(o))?;
+             }
++            // (subnet patch) `Symbol(description)`: a new symbol, unique.
++            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Symbol") => {
++                self.last_receiver = None;
++                let description = match args.first() {
++                    None | Some(Value::Undefined) => None,
++                    Some(v) => Some(v.to_js_string()),
++                };
++                let key = value::new_symbol_key(self.next_symbol_id, description.as_deref());
++                self.next_symbol_id += 1;
++                self.tracker.track_allocation(&self.limits)?;
++                self.push(Value::Symbol(key))?;
++            }
++            // (subnet patch) `Function(source)` would be eval.
++            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => return Err(function_constructor()),
+             // (subnet patch) A bound function: its target, called with its
+             // `this` and its arguments first.
+             Value::Object(o) if o.borrow().bound().is_some() => {
+@@ -2912,6 +3231,10 @@ impl Vm {
+     /// objects without conversions of their own).
+     fn binary_value(&mut self, instr: &Instruction, left: Value, right: Value) -> Result<Value> {
+         let int_or = |r: Option<i64>, f: f64| r.map_or(Value::Float(f), Value::Int);
++        // (subnet patch) A symbol is not converted implicitly.
++        if matches!(instr, Instruction::Add) && (matches!(left, Value::Symbol(_)) || matches!(right, Value::Symbol(_))) {
++            return Err(ZapcodeError::TypeError("Cannot convert a Symbol value to a string".to_string()));
++        }
+         Ok(match instr {
+             Instruction::Add => match (&left, &right) {
+                 (Value::Int(a), Value::Int(b)) => int_or(a.checked_add(*b), *a as f64 + *b as f64),
+@@ -2981,6 +3304,10 @@ impl Vm {
+ 
+     /// (subnet patch) A template literal's parts, written and joined.
+     fn concat_value(&mut self, parts: &[Value]) -> Result<Value> {
++        // (subnet patch) A symbol is not converted implicitly.
++        if parts.iter().any(|v| matches!(v, Value::Symbol(_))) {
++            return Err(ZapcodeError::TypeError("Cannot convert a Symbol value to a string".to_string()));
++        }
+         let rendered: Vec<String> = parts.iter().map(|v| v.to_js_string()).collect();
+         // Size the result *before* building it. `s = `${s}${s}`` doubles
+         // a string every iteration; without this the join happens first
+@@ -3527,6 +3854,11 @@ impl Vm {
+                     _ => self.push_new(instance_val),
+                 }
+             }
++            // (subnet patch) `new Function(source)` would be eval; `Symbol` makes no objects.
++            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => Err(function_constructor()),
++            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Symbol") => Err(ZapcodeError::TypeError("Symbol is not a constructor".to_string())),
++            // (subnet patch) `new Promise((resolve, reject) => …)`.
++            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Promise") => self.construct_promise(args),
+             // (subnet patch) `new Set(…)`, `new Map(…)`.
+             Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
+                 let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
+@@ -3759,15 +4091,17 @@ impl Vm {
+                 // (subnet patch) A bound function's, a class's `bind` (and
+                 // `call`, `apply`); what they have as `constructor`: no
+                 // `Function` here.
+-                let (bound, class) = {
++                let (bound, class, builtin_fn) = {
+                     let o = map.borrow();
+-                    (o.bound().map(|b| b.target.clone()), o.class().is_some())
++                    let builtin_fn = matches!(o.kind(), ObjectKind::Builtin(n) if value::is_builtin_function(n));
++                    (o.bound().map(|b| b.target.clone()), o.class().is_some(), builtin_fn)
+                 };
+-                if bound.is_some() || class {
++                if bound.is_some() || class || builtin_fn {
+                     match name {
+-                        "bind" => return Ok(Got::Value(builtin_method("__fn__", name))),
++                        "bind" if !builtin_fn => return Ok(Got::Value(builtin_method("__fn__", name))),
+                         "call" | "apply" if bound.is_some() => return Ok(Got::Value(builtin_method("__fn__", name))),
+-                        "constructor" if !map.borrow().has_own(name) => return Ok(Got::Value(Value::Undefined)),
++                        // (subnet patch 0019) A function's is `Function`.
++                        "constructor" if !map.borrow().has_own(name) => return Ok(Got::Value(builtins::builtin_constructor("Function"))),
+                         _ => {}
+                     }
+                 }
+@@ -3832,7 +4166,7 @@ impl Vm {
+                 }
+                 // (subnet patch) `Object.prototype`, `Array.prototype`.
+                 if let Some(global_name) = builtins::builtin_name(obj) {
+-                    if name == "prototype" && matches!(global_name.as_ref(), "Object" | "Array") {
++                    if name == "prototype" && matches!(global_name.as_ref(), "Object" | "Array" | "Function") {
+                         return Ok(Got::Value(builtins::builtin_proto(&format!("{global_name}.prototype"))));
+                     }
+                     // A built-in prototype has what `lookup` found.
+@@ -3905,10 +4239,17 @@ impl Vm {
+             // `Number`'s statics.
+             Value::BuiltinMethod { object_name, method_name } => match name {
+                 "call" | "apply" | "bind" => builtin_method("__fn__", name),
++                "constructor" => builtins::builtin_constructor("Function"),
+                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
+                 _ => Value::Undefined,
+             },
+-            Value::Symbol(s) if name == "description" => Value::String(s.clone()),
++            // (subnet patch) A symbol's `description`, `toString()`, `valueOf()`.
++            Value::Symbol(s) => match name {
++                "description" => value::symbol_description(s).map_or(Value::Undefined, |d| Value::String(Arc::from(d))),
++                "toString" | "valueOf" => builtin_method("__symbol__", name),
++                "constructor" => builtins::builtin_constructor("Symbol"),
++                _ => inherited(name),
++            },
+             Value::Int(_) | Value::Float(_) if name == "constructor" => builtins::builtin_constructor("Number"),
+             Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
+             Value::Function(closure) => {
+@@ -3920,8 +4261,8 @@ impl Vm {
+                     // (subnet patch) `f.call(this, …)`, `f.apply(this, args)`,
+                     // `f.bind(this, …)`.
+                     "call" | "apply" | "bind" => builtin_method("__fn__", name),
+-                    // (subnet patch) No `Function` here.
+-                    "constructor" => Value::Undefined,
++                    // (subnet patch) `Function`.
++                    "constructor" => builtins::builtin_constructor("Function"),
+                     // (subnet patch) `prototype` is made the first time it
+                     // is read, and kept: the same object every time. An
+                     // arrow has none.
+@@ -3941,6 +4282,33 @@ impl Vm {
+ /// (subnet patch) What JavaScript throws for a binding used in its temporal
+ /// dead zone: a `ReferenceError` (as an object with its `name` and
+ /// `message`, so `catch` reads it as it would one).
++/// (subnet patch) `Function(source)`, `new Function(source)`: making a
++/// function from a string is eval, which the sandbox has not.
++fn function_constructor() -> ZapcodeError {
++    ZapcodeError::SandboxViolation("the Function constructor is forbidden in the sandbox: making a function from a string is eval".to_string())
++}
++
++/// (subnet patch) What a rejection's reason is raised as: thrown, or the
++/// VM's own error it was (a `TypeError` of the VM's, say), again.
++fn rejection_error(reason: Value, vm_error: bool) -> ZapcodeError {
++    match &reason {
++        Value::Object(o) if vm_error => {
++            let text = |k: &str| o.lookup_data(k).map(|v| v.to_js_string()).unwrap_or_default();
++            ZapcodeError::from_js_error(&text("name"), text("message"))
++        }
++        _ => ZapcodeError::Thrown(reason),
++    }
++}
++
++/// (subnet patch) A pending promise (one `new Promise(…)` made whose
++/// `resolve`/`reject` were not called yet) waited for: nothing else runs
++/// meanwhile that could settle it.
++fn never_settled() -> ZapcodeError {
++    ZapcodeError::TypeError(
++        "this promise is still pending, and nothing could settle it while it is waited for: call its resolve or reject first".to_string(),
++    )
++}
++
+ fn tdz_error(name: &str) -> ZapcodeError {
+     ZapcodeError::Thrown(builtins::make_error("ReferenceError", &format!("Cannot access '{name}' before initialization")))
+ }
+@@ -4069,6 +4437,8 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+         }
+         "Array.prototype" if is_array_method(key) => Some(builtin_method("__array__", key)),
+         "Error.prototype" if key == "toString" => Some(builtin_method("Error.prototype", key)),
++        // (subnet patch) `Function.prototype.call`, `apply`, `bind`.
++        "Function.prototype" if matches!(key, "call" | "apply" | "bind") => Some(builtin_method("__fn__", key)),
+         _ => None,
+     }
+ }
+@@ -4302,6 +4672,12 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
+         ("Set", Value::Map(m)) => m.borrow().is_set,
+         ("Map", Value::Map(m)) => !m.borrow().is_set,
+         ("Array", Value::Array(_)) => true,
++        ("Promise", _) => builtins::is_promise(v),
++        ("Function", Value::Function(_) | Value::BuiltinMethod { .. }) => true,
++        ("Function", Value::Object(o)) => {
++            let o = o.borrow();
++            o.class().is_some() || o.bound().is_some() || matches!(o.kind(), ObjectKind::Builtin(n) if value::is_builtin_function(n))
++        }
+         ("Object", Value::Array(_) | Value::Map(_) | Value::Function(_)) => true,
+         // Unless its chain ends without `Object.prototype` (`Object.create(null)`).
+         ("Object", Value::Object(_)) => match builtins::builtin_proto("Object.prototype") {
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index 6da7dda..7ef2d6f 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -10,7 +10,7 @@ use std::sync::Arc;
+ 
+ use indexmap::IndexMap;
+ 
+-use super::builtins::json_quote;
++use super::builtins::{json_quote, promise_state, PromiseState};
+ use super::Vm;
+ use crate::compiler::instruction::PropTag;
+ use crate::error::{Result, ZapcodeError};
+@@ -60,8 +60,20 @@ pub(crate) enum Task {
+     /// (subnet patch) An array method's callback run on each element.
+     Each(Box<Each>),
+     /// (subnet patch) A promise's `.then`/`.catch` callback: a call, whose
+-    /// result is the new promise's value.
++    /// result is the new promise's value (what it throws rejects it).
+     Then { call: Option<Box<Pending>> },
++    /// (subnet patch) A promise's `.finally` callback: a call; the new
++    /// promise settles as `promise` did, unless the callback throws (or
++    /// gives a rejected promise), which rejects it.
++    Finally { call: Option<Box<Pending>>, promise: Value },
++    /// (subnet patch) `new Promise(executor)`: the executor called with the
++    /// promise's `resolve` and `reject`, then the promise pushed; what the
++    /// executor throws rejects it (if it is still pending).
++    Executor { call: Option<Box<Pending>>, promise: Value },
++    /// (subnet patch) A call whose result is pushed as it is.
++    Get { call: Option<Box<Pending>> },
++    /// (subnet patch) A call (closing an iterator), then this thrown.
++    Raise { call: Option<Box<Pending>>, raise: Value },
+     /// (subnet patch) Values converted to primitives (an object's
+     /// `[Symbol.toPrimitive]`, `valueOf`, `toString` called, as calls of the
+     /// loop), then an operation on them.
+@@ -77,6 +89,28 @@ impl Task {
+         Task::Then { call: Some(Box::new(call)) }
+     }
+ 
++    pub(crate) fn finally(call: Pending, promise: Value) -> Task {
++        Task::Finally { call: Some(Box::new(call)), promise }
++    }
++
++    pub(crate) fn executor(call: Pending, promise: Value) -> Task {
++        Task::Executor { call: Some(Box::new(call)), promise }
++    }
++
++    pub(crate) fn get(call: Pending) -> Task {
++        Task::Get { call: Some(Box::new(call)) }
++    }
++
++    pub(crate) fn raise(call: Pending, raise: Value) -> Task {
++        Task::Raise { call: Some(Box::new(call)), raise }
++    }
++
++    /// (subnet patch) Whether what its call throws rejects a promise (a
++    /// promise callback's).
++    fn rejects(&self) -> bool {
++        matches!(self, Task::Then { .. } | Task::Finally { .. } | Task::Executor { .. })
++    }
++
+     pub(crate) fn prim(values: Vec<Value>, hint: Hint, op: PrimOp) -> Task {
+         Task::Prim(Box::new(Prim { values, hint, op, i: 0, stage: 0, waiting: false }))
+     }
+@@ -115,6 +149,42 @@ impl Task {
+                 Some(c) => Ok(Step::Call(*c)),
+                 None => Ok(Step::New(super::builtins::make_resolved_promise(input.unwrap_or(Value::Undefined)))),
+             },
++            Task::Finally { call, promise } => match call.take() {
++                Some(c) => Ok(Step::Call(*c)),
++                None => {
++                    let r = input.unwrap_or_default();
++                    if matches!(promise_state(&r), Some(PromiseState::Rejected(..))) {
++                        return Ok(Step::Done(vec![r]));
++                    }
++                    let promise = std::mem::take(promise);
++                    let state = promise_state(&promise).unwrap_or(PromiseState::Pending);
++                    Ok(Step::Done(vec![vm.passed_on(promise, state)?]))
++                }
++            },
++            Task::Executor { call, promise } => match call.take() {
++                Some(c) => Ok(Step::Call(*c)),
++                None => {
++                    let r = input.unwrap_or_default();
++                    let promise = std::mem::take(promise);
++                    // It threw (or, being `async`, gave a rejected promise).
++                    if let Some(PromiseState::Rejected(reason, vm_error)) = promise_state(&r) {
++                        vm.handle_promise(&r);
++                        if matches!(promise_state(&promise), Some(PromiseState::Pending)) {
++                            super::builtins::settle_promise(&promise, PromiseState::Rejected(reason, vm_error));
++                            vm.unhandled.push(promise.clone());
++                        }
++                    }
++                    Ok(Step::Done(vec![promise]))
++                }
++            },
++            Task::Get { call } => match call.take() {
++                Some(c) => Ok(Step::Call(*c)),
++                None => Ok(Step::Done(vec![input.unwrap_or_default()])),
++            },
++            Task::Raise { call, raise } => match call.take() {
++                Some(c) => Ok(Step::Call(*c)),
++                None => Err(ZapcodeError::Thrown(std::mem::take(raise))),
++            },
+             Task::Prim(t) => t.step(vm, input),
+         }
+     }
+@@ -176,7 +246,15 @@ impl Task {
+                     out.push(f.clone());
+                 }
+             }
+-            Task::Then { call } => pending(call, out),
++            Task::Then { call } | Task::Get { call } => pending(call, out),
++            Task::Finally { call, promise } | Task::Executor { call, promise } => {
++                pending(call, out);
++                out.push(promise.clone());
++            }
++            Task::Raise { call, raise } => {
++                pending(call, out);
++                out.push(raise.clone());
++            }
+             Task::Prim(t) => out.extend(t.values.iter().cloned()),
+             Task::Each(t) => {
+                 out.extend([t.callback.clone(), t.this.clone(), t.source.clone()]);
+@@ -228,6 +306,11 @@ impl Vm {
+                 (Value::BuiltinMethod { object_name, method_name }, _) if object_name.as_ref() == "__global__" => {
+                     input = super::builtins::call_global_function(&method_name, &args);
+                 }
++                // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
++                (Value::BuiltinMethod { object_name, method_name }, p) if object_name.as_ref() == "__settle__" => {
++                    self.settle(&p, method_name.as_ref() == "reject", args.into_iter().next().unwrap_or_default())?;
++                    input = Some(Value::Undefined);
++                }
+                 // (subnet patch) A generator stepped (`next()`, `return()`):
+                 // its body runs as a frame of the loop, the task waiting for
+                 // what its `yield` (or its return) gives.
+@@ -258,7 +341,13 @@ impl Vm {
+                     let caller_frame_depth = self.frames.len();
+                     self.last_receiver = None;
+                     self.last_receiver_source = None;
++                    let is_async = self.program.functions[c.func_id().0].is_async;
+                     self.push_call_frame(&c, &args, Some(this))?;
++                    // (subnet patch) A promise callback's throw rejects (an
++                    // `async` one's frame does so itself).
++                    if task.rejects() && !is_async {
++                        self.push_reject_boundary()?;
++                    }
+                     self.continuations.push(super::Continuation::Task {
+                         task: Box::new(task),
+                         caller_frame_depth,
+@@ -787,6 +876,11 @@ pub(crate) struct Collect {
+     /// At most this many items (an array pattern without `...rest`).
+     limit: Option<usize>,
+     after: After,
++    /// (subnet patch) It stopped before the iterator was done (an array
++    /// pattern took what it needs): its `return()` was called, and what
++    /// that returns is not wanted.
++    #[serde(default)]
++    closing: bool,
+ }
+ 
+ impl Task {
+@@ -799,7 +893,7 @@ impl Task {
+     }
+ 
+     pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
+-        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after }))
++        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false }))
+     }
+ 
+     pub(crate) fn each(each: Each) -> Task {
+@@ -835,7 +929,31 @@ impl Collect {
+         }
+     }
+ 
++    /// (subnet patch) Stop before the iterator is done: a generator returned
++    /// (its `finally` blocks run), a script's iterator's `return()` called
++    /// (if it has one), as JavaScript closes what an array pattern leaves.
++    fn close(&mut self, vm: &mut Vm) -> Result<Step> {
++        let ret = match self.iter.take() {
++            Some(g @ Value::Generator(_)) => Some((Value::BuiltinMethod { object_name: Arc::from("__generator__"), method_name: Arc::from("return") }, g)),
++            Some(Value::Object(o)) => match super::lookup(&o, "return") {
++                super::Found::Data(f) if super::is_callable(&f) => Some((f, Value::Object(o))),
++                _ => None,
++            },
++            _ => None,
++        };
++        match ret {
++            Some((f, target)) => {
++                self.closing = true;
++                Ok(Step::Call(Pending::new(f, target, Vec::new())))
++            }
++            None => self.finish(vm),
++        }
++    }
++
+     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
++        if self.closing {
++            return self.finish(vm);
++        }
+         if let Some(source) = self.source.take() {
+             match source {
+                 // (subnet patch) A generator: its `next()` called (its body
+@@ -843,6 +961,9 @@ impl Collect {
+                 Value::Generator(_) => {
+                     self.iter = Some(source);
+                     self.next = Some(generator_next());
++                    if self.full() {
++                        return self.close(vm);
++                    }
+                     return Ok(Step::Call(Pending::new(generator_next(), self.iter.clone().unwrap_or_default(), Vec::new())));
+                 }
+                 Value::Object(ref o) if o.borrow().is_iterator() => self.drain(vm, source)?,
+@@ -891,7 +1012,7 @@ impl Collect {
+             (_, None) => {}
+         }
+         if self.full() {
+-            return self.finish(vm);
++            return self.close(vm);
+         }
+         let (Some(target), next) = (self.iter.clone(), self.next.clone()) else {
+             return self.finish(vm);
+diff --git a/crates/zapcode-core/tests/async_await.rs b/crates/zapcode-core/tests/async_await.rs
+index 226fe55..f372671 100644
+--- a/crates/zapcode-core/tests/async_await.rs
++++ b/crates/zapcode-core/tests/async_await.rs
+@@ -472,11 +472,17 @@ fn test_promise_resolve_creates_object() {
+     let result = eval_ts(
+         r#"
+         const p = Promise.resolve(42);
+-        p
++        [p]
+     "#,
+     )
+     .unwrap();
+-    // Should be a promise object (not unwrapped)
++    // Should be a promise object (not unwrapped). (subnet patch) The run's
++    // own result is what a promise settled to, so it is looked at in an array.
++    let result = match result {
++        Value::Array(a) => a.get(0).unwrap(),
++        other => panic!("expected array, got {:?}", other),
++    };
++    assert_eq!(eval_ts("Promise.resolve(42)").unwrap(), Value::Int(42));
+     match result {
+         Value::Object(map) => {
+             let map = map.borrow();
+diff --git a/crates/zapcode-core/tests/error_handling.rs b/crates/zapcode-core/tests/error_handling.rs
+index b67bd75..baed0d4 100644
+--- a/crates/zapcode-core/tests/error_handling.rs
++++ b/crates/zapcode-core/tests/error_handling.rs
+@@ -264,15 +264,20 @@ fn test_async_callback_throw_cancels_continuation() {
+         r#"
+         let caught = false;
+         try {
+-            [1].map(async () => { throw "failure"; });
++            await Promise.all([1].map(async () => { throw "failure"; }));
+         } catch (e) {
+-            caught = true;
++            caught = e === "failure";
+         }
+         caught
+         "#,
+     )
+     .unwrap();
+     assert_eq!(result, Value::Bool(true));
++    // (subnet patch) An async callback's throw rejects its promise, as in
++    // JavaScript: not caught where `map` is called, and failing the run when
++    // nothing handles it.
++    let err = eval_ts(r#"let caught = false; try { [1].map(async () => { throw "failure"; }); } catch (e) { caught = true; } caught"#).unwrap_err();
++    assert_eq!(err.to_string(), "runtime error: failure");
+ }
+ 
+ #[test]
+@@ -312,7 +317,8 @@ fn test_nested_async_callback_throw_preserves_outer_continuation() {
+         const output = [1].map(async () => {
+             let marker = 0;
+             try {
+-                [1].map(async () => { throw "inner"; });
++                // (subnet patch) The throw rejects the callback's promise.
++                await Promise.all([1].map(async () => { throw "inner"; }));
+             } catch (e) {
+                 marker = 7;
+             }
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index ce915f8..db43beb 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -1874,3 +1874,238 @@ fn errors_carry_a_stack() {
+         r#"["Error: m\n    at inner\n    at outer\n    at <script>",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Error: x",[],false,"{}","string"]"#
+     );
+ }
++
++// ── 0019: labels, promise rejection, Function and Symbol(), return() on early destructuring ──
++
++/// As `run_ext`, but what the run ends with, an error included.
++fn run_ext_result(code: &str) -> Result<Value, zapcode_core::ZapcodeError> {
++    let runner = ZapcodeRun::new(code.to_string(), vec![], vec!["ext".into()], ResourceLimits::default())?;
++    let mut state = runner.start(vec![])?;
++    loop {
++        match state {
++            VmState::Complete(v) => return Ok(v),
++            VmState::Suspended { args, snapshot, .. } => {
++                let snapshot = ZapcodeSnapshot::load(&snapshot.dump()?)?;
++                let answer = match &args[0] {
++                    Value::Int(n) => Value::Int(n * 10),
++                    other => other.clone(),
++                };
++                state = snapshot.resume(answer)?;
++            }
++        }
++    }
++}
++
++#[test]
++fn labelled_break_and_continue_go_to_the_labelled_statement() {
++    let v = eval_ts_text(
++        "const r = []; \
++         outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) continue outer; if (i === 2) break outer; r.push('for' + i + j); } } \
++         let n = 0; w: while (true) { n++; do { if (n > 2) break w; continue w; } while (true); } r.push('while' + n); \
++         o: for (const i of [1, 2, 3]) { for (const j of [1, 2]) { if (j === 2) continue o; if (i === 3) break o; r.push('of' + i + j); } } \
++         b: { r.push('block'); if (n) break b; r.push('never'); } \
++         s: switch (1) { case 1: for (;;) { break s; } r.push('never'); } \
++         sw: for (const i of [1, 2, 3]) { switch (i) { case 1: continue sw; case 3: break sw; } r.push('sw' + i); } \
++         a: b2: for (const i of [1, 2]) { for (;;) { if (i === 1) continue a; break b2; } } \
++         for (const x of [1, 2, 3]) { switch (x) { case 2: continue; default: r.push('plain' + x); } } \
++         JSON.stringify(r)",
++    );
++    assert_eq!(v, r#"["for00","for10","while3","of11","of21","block","sw2","plain1","plain3"]"#);
++}
++
++#[test]
++fn a_labelled_jump_runs_finally_and_closes_iterators() {
++    let v = eval_ts_text(
++        "const log = []; \
++         function* g(name) { try { yield 1; yield 2; } finally { log.push('closed ' + name); } } \
++         const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return() { log.push('returned'); return {}; } }; } }; \
++         o: for (const i of [1, 2]) { try { for (const x of g(i)) { for (const y of it) { try { if (i === 1) continue o; break o; } finally { log.push('f' + i); } } } } finally { log.push('F' + i); } } \
++         JSON.stringify(log)",
++    );
++    assert_eq!(v, r#"["f1","returned","closed 1","F1","f2","returned","closed 2","F2"]"#);
++    // A label nobody declared, or `continue` to a statement that is no loop, is a compile error.
++    for (code, msg) in [
++        ("x: for (;;) { break y; }", "undefined label 'y'"),
++        ("for (;;) { continue nope; }", "undefined label 'nope'"),
++        ("x: { continue x; }", "'x' does not denote an iteration statement"),
++        ("x: x: for (;;) {}", "label 'x' has already been declared"),
++    ] {
++        let e = eval_ts(code).unwrap_err();
++        assert!(matches!(e, zapcode_core::ZapcodeError::CompileError(_)) && e.to_string().contains(msg), "{code}: {e}");
++    }
++    // A label is the function's own: one outside is not seen inside.
++    assert!(eval_ts("l: for (;;) { (() => { for (;;) { break l; } })(); }").is_err());
++}
++
++#[test]
++fn a_labelled_break_out_of_a_loop_that_suspended() {
++    let code = "const log = []; \
++        function* g() { try { yield ext(1); yield 2; } finally { log.push(ext(9)); } } \
++        outer: for (const i of [1, 2, 3]) { for (const x of g()) { try { log.push(ext(i) + x); if (i === 2) break outer; continue outer; } finally { log.push(-i); } } } log";
++    let (v, calls) = run_ext(code);
++    assert_eq!((ints(&v), calls), (vec![20, -1, 90, 30, -2, 90], 6));
++}
++
++#[test]
++fn a_throwing_callback_rejects_its_promise() {
++    let v = eval_ts_text(
++        "const r = []; \
++         Promise.resolve(1).then((x) => { throw new Error('then ' + x); }).then(() => r.push('skipped')).catch((e) => r.push(e.message)); \
++         Promise.reject('no').catch((e) => { throw e + '!'; }).catch((e) => r.push(e)); \
++         r.push(await Promise.resolve(2).finally(() => { throw 'fin'; }).catch((e) => 'caught ' + e)); \
++         r.push(await Promise.resolve(3).finally(() => 'ignored')); \
++         try { await Promise.resolve(1).then(() => null.x); } catch (e) { r.push(e instanceof TypeError); } \
++         try { await new Promise((res, rej) => rej(new RangeError('rej'))); } catch (e) { r.push(e.name + ' ' + e.message); } \
++         r.push(await new Promise((res) => { res(4); throw 'after resolve: ignored'; })); \
++         r.push(await new Promise(() => { throw 'executor'; }).catch((e) => e)); \
++         async function bad() { throw new Error('async'); } \
++         const p = bad(); r.push(p instanceof Promise); \
++         try { await p; } catch (e) { r.push(e.message); } \
++         r.push(await bad().then(() => 'no', (e) => 'onRejected ' + e.message)); \
++         r.push(await Promise.reject('passed').then((v) => v).catch((e) => e)); \
++         try { await Promise.all([1, Promise.reject('all'), bad()]); } catch (e) { r.push(e); } \
++         r.push(await Promise.all([1, Promise.resolve(2), (async () => 3)()])); \
++         let settle; const later = new Promise((res) => { settle = res; }); settle(5); r.push(await later); \
++         async function f() { return 6; } r.push(typeof f().then, await f()); \
++         JSON.stringify(r)",
++    );
++    // (The callbacks run when they are attached, not later as JavaScript's
++    // microtasks do: "then 1" and "no!" come first.)
++    assert_eq!(
++        v,
++        r#"["then 1","no!","caught fin",3,true,"RangeError rej",4,"executor",true,"async","onRejected async","passed","all",[1,2,3],5,"function",6]"#
++    );
++}
++
++#[test]
++fn an_unhandled_rejection_fails_the_run() {
++    use zapcode_core::ZapcodeError;
++    for (code, want) in [
++        ("Promise.reject(new Error('lost')); 1", "runtime error: Error: lost"),
++        ("Promise.resolve(1).then(() => { throw 'in then'; }); 1", "runtime error: in then"),
++        ("Promise.reject('x').then((v) => v); 1", "runtime error: x"),
++        ("async function f() { throw 'async'; } f(); 1", "runtime error: async"),
++        ("[1].map(async () => { throw 'mapped'; }); 1", "runtime error: mapped"),
++        ("new Promise((res, rej) => rej('rejected')); 1", "runtime error: rejected"),
++        ("async function main() { throw new TypeError('main'); } main()", "runtime error: TypeError: main"),
++    ] {
++        let e = eval_ts(code).unwrap_err();
++        assert_eq!(e.to_string(), want, "{code}");
++    }
++    // The VM's own error stays what it was, through a promise.
++    let e = eval_ts("async function f() { return null.x; } await f()").unwrap_err();
++    assert!(matches!(e, ZapcodeError::TypeError(_)), "{e}");
++    let e = eval_ts("async function f() { return null.x; } f()").unwrap_err();
++    assert!(matches!(e, ZapcodeError::TypeError(_)), "{e}");
++    // Handled later is handled; the run's result is what a promise settled to.
++    assert_eq!(int("const p = Promise.reject(1); let r = 0; p.catch((e) => { r = e + 1; }); r"), 2);
++    assert_eq!(int("async function main() { return 7; } main()"), 7);
++    // A pending promise can't be waited for.
++    let e = eval_ts("await new Promise(() => {})").unwrap_err();
++    assert!(e.to_string().contains("still pending"), "{e}");
++}
++
++#[test]
++fn a_rejection_crosses_a_suspension() {
++    let code = "async function f(x) { const y = ext(x); if (y > 10) throw new Error('big ' + y); return y; } \
++        const p = f(2); const q = Promise.resolve(ext(3)).then((v) => { throw v + ext(1); }); \
++        const r = []; try { await p; } catch (e) { r.push(e.message); } r.push(await q.catch((e) => e)); \
++        r.push(await new Promise((res, rej) => { ext(4); rej('later'); }).catch((e) => e + ext(5))); JSON.stringify(r)";
++    let (v, calls) = run_ext(code);
++    assert_eq!((v.to_js_string(), calls), (r#"["big 20",40,"later50"]"#.to_string(), 5));
++    // Unhandled across a suspension still fails the run at its end.
++    let e = run_ext_result("const p = Promise.reject('lost'); const x = ext(1); x").unwrap_err();
++    assert_eq!(e.to_string(), "runtime error: lost");
++    assert_eq!(run_ext_result("const p = Promise.reject('found'); const x = ext(1); p.catch(() => x)").unwrap(), Value::Int(10));
++}
++
++#[test]
++fn function_is_there_without_eval() {
++    let v = eval_ts_text(
++        "function f() {} class C {} const a = () => 1; const b = f.bind(null); \
++         JSON.stringify([f.constructor === Function, a.constructor === Function, C.constructor === Function, b.constructor === Function, \
++           Math.max.constructor === Function, Object.constructor === Function, Function.constructor === Function, \
++           f instanceof Function, C instanceof Function, b instanceof Function, Math.max instanceof Function, ({}) instanceof Function, \
++           f instanceof Object, typeof Function, Object.getPrototypeOf(f) === Function.prototype, Object.getPrototypeOf(C) === Function.prototype, \
++           Function.prototype.constructor === Function, typeof Function.prototype.call, \
++           Function.prototype.call.call(function (x) { return this.k + x; }, { k: 1 }, 2), Function.prototype.apply.call(Math.max, null, [3, 9])])",
++    );
++    assert_eq!(v, "[true,true,true,true,true,true,true,true,true,true,true,false,true,\"function\",true,true,true,\"function\",3,9]");
++    for code in ["Function('return 1')", "new Function('return 1')()", "({}).constructor.constructor('return 1')()", "(() => 1).constructor('return 1')"] {
++        let e = eval_ts(code).unwrap_err();
++        assert!(matches!(e, zapcode_core::ZapcodeError::SandboxViolation(_)) && e.to_string().contains("eval"), "{code}: {e}");
++    }
++}
++
++#[test]
++fn symbols_are_unique_keys() {
++    let v = eval_ts_text(
++        "const s = Symbol('d'); const t = Symbol('d'); const o = { a: 1, [s]: 'S' }; o[t] = 'T'; \
++         class K { [s]() { return 'm'; } } const m = new Map([[s, 1]]); \
++         JSON.stringify([s === t, s === s, typeof s, s.description, Symbol().description === undefined, String(s), s.toString(), String(Symbol()), \
++           o[s], o[t], Object.keys(o), JSON.stringify(o), JSON.stringify({ x: s }), s in o, o.hasOwnProperty(t), Object.entries(o).length, \
++           new K()[s](), m.get(s), m.get(t), { ...o }[s], s.valueOf() === s, Symbol.iterator.description, String(Symbol.iterator)])",
++    );
++    assert_eq!(
++        v,
++        r#"[false,true,"symbol","d",true,"Symbol(d)","Symbol(d)","Symbol()","S","T",["a"],"{\"a\":1}","{}",true,true,1,"m",1,null,null,true,"Symbol.iterator","Symbol(Symbol.iterator)"]"#
++    );
++    for (code, msg) in [("`${Symbol('x')}`", "Cannot convert a Symbol value to a string"), ("'' + Symbol('x')", "Cannot convert"), ("new Symbol()", "Symbol is not a constructor")] {
++        let e = eval_ts(code).unwrap_err();
++        assert!(matches!(e, zapcode_core::ZapcodeError::TypeError(_)) && e.to_string().contains(msg), "{code}: {e}");
++    }
++}
++
++#[test]
++fn a_symbol_key_survives_a_suspension() {
++    let code = "const s = Symbol('k'); const t = Symbol('k'); const o = { [s]: ext(1) }; o[t] = 2; const n = ext(3); const u = Symbol('k'); \
++        JSON.stringify([o[s], o[t], s === t, Object.keys(o).length, o[u] === undefined, u === s, String(u), typeof s, n])";
++    let (v, calls) = run_ext(code);
++    assert_eq!((v.to_js_string(), calls), (r#"[10,2,false,0,true,false,"Symbol(k)","symbol",30]"#.to_string(), 2));
++}
++
++#[test]
++fn destructuring_that_stops_early_closes_the_iterator() {
++    let v = eval_ts_text(
++        "const log = []; \
++         function* g(name) { try { yield 1; yield 2; yield 3; } finally { log.push(name); } } \
++         const it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return { value: i, done: i > 3 }; }, return() { log.push('return at ' + i); return {}; } }; } }; \
++         const [a] = g('one'); const [b, c, d] = g('three'); const [e, ...rest] = g('rest'); const [] = g('none'); \
++         const [x, y] = it; const [...all] = it; function f([p]) { return p; } const q = f(it); for (const [u] of [it]) {} \
++         JSON.stringify([a, b, c, d, e, rest, x, y, all, q, log])",
++    );
++    assert_eq!(v, r#"[1,1,2,3,1,[2,3],1,2,[1,2,3],1,["one","three","rest","return at 2","return at 1","return at 1"]]"#);
++}
++
++#[test]
++fn yield_star_forwards_next_throw_and_return() {
++    let v = eval_ts_text(
++        "const log = []; \
++         function* inner() { try { const a = yield 'q1'; log.push('got ' + a); try { yield 'q2'; } catch (e) { log.push('inner caught ' + e); yield 'recovered'; } return 'inner done'; } finally { log.push('inner finally'); } } \
++         function* outer() { try { const r = yield* inner(); log.push('r = ' + r); yield 'after'; } finally { log.push('outer finally'); } } \
++         const o = outer(); const steps = [o.next(), o.next('A'), o.throw('E'), o.next(), o.next()]; \
++         const o2 = outer(); o2.next(); steps.push(o2.return(7), o2.next()); \
++         function* arr() { const r = yield* [1, 2]; yield* 'ab'; return r; } steps.push([...arr()]); \
++         const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return(v) { log.push('closed ' + v); return { value: 'rv', done: true }; } }; } }; \
++         function* viaIt() { yield* it; } const o3 = viaIt(); o3.next(); steps.push(o3.return(5)); \
++         const o4 = viaIt(); o4.next(); try { o4.throw('T'); } catch (e) { steps.push(e instanceof TypeError); } \
++         JSON.stringify([steps, log])",
++    );
++    assert_eq!(
++        v,
++        concat!(
++            r#"[[{"value":"q1","done":false},{"value":"q2","done":false},{"value":"recovered","done":false},{"value":"after","done":false},{"done":true},"#,
++            r#"{"value":7,"done":true},{"done":true},[1,2,"a","b"],{"value":"rv","done":true},true],"#,
++            r#"["got A","inner caught E","inner finally","r = inner done","outer finally","inner finally","outer finally","closed 5","closed undefined"]]"#
++        )
++    );
++}
++
++#[test]
++fn yield_star_forwards_across_a_suspension() {
++    let code = "const log = []; function* inner() { try { const a = yield ext(1); yield a + ext(2); } finally { log.push(ext(3)); } } \
++        function* outer() { const r = yield* inner(); log.push(r); } \
++        const o = outer(); log.push(o.next().value, o.next(5).value); o.return(0); log";
++    let (v, calls) = run_ext(code);
++    assert_eq!((ints(&v), calls), (vec![10, 25, 30], 3));
++}

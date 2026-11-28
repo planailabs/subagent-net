@@ -1874,3 +1874,238 @@ fn errors_carry_a_stack() {
         r#"["Error: m\n    at inner\n    at outer\n    at <script>",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Error: x",[],false,"{}","string"]"#
     );
 }
+
+// ── 0019: labels, promise rejection, Function and Symbol(), return() on early destructuring ──
+
+/// As `run_ext`, but what the run ends with, an error included.
+fn run_ext_result(code: &str) -> Result<Value, zapcode_core::ZapcodeError> {
+    let runner = ZapcodeRun::new(code.to_string(), vec![], vec!["ext".into()], ResourceLimits::default())?;
+    let mut state = runner.start(vec![])?;
+    loop {
+        match state {
+            VmState::Complete(v) => return Ok(v),
+            VmState::Suspended { args, snapshot, .. } => {
+                let snapshot = ZapcodeSnapshot::load(&snapshot.dump()?)?;
+                let answer = match &args[0] {
+                    Value::Int(n) => Value::Int(n * 10),
+                    other => other.clone(),
+                };
+                state = snapshot.resume(answer)?;
+            }
+        }
+    }
+}
+
+#[test]
+fn labelled_break_and_continue_go_to_the_labelled_statement() {
+    let v = eval_ts_text(
+        "const r = []; \
+         outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) continue outer; if (i === 2) break outer; r.push('for' + i + j); } } \
+         let n = 0; w: while (true) { n++; do { if (n > 2) break w; continue w; } while (true); } r.push('while' + n); \
+         o: for (const i of [1, 2, 3]) { for (const j of [1, 2]) { if (j === 2) continue o; if (i === 3) break o; r.push('of' + i + j); } } \
+         b: { r.push('block'); if (n) break b; r.push('never'); } \
+         s: switch (1) { case 1: for (;;) { break s; } r.push('never'); } \
+         sw: for (const i of [1, 2, 3]) { switch (i) { case 1: continue sw; case 3: break sw; } r.push('sw' + i); } \
+         a: b2: for (const i of [1, 2]) { for (;;) { if (i === 1) continue a; break b2; } } \
+         for (const x of [1, 2, 3]) { switch (x) { case 2: continue; default: r.push('plain' + x); } } \
+         JSON.stringify(r)",
+    );
+    assert_eq!(v, r#"["for00","for10","while3","of11","of21","block","sw2","plain1","plain3"]"#);
+}
+
+#[test]
+fn a_labelled_jump_runs_finally_and_closes_iterators() {
+    let v = eval_ts_text(
+        "const log = []; \
+         function* g(name) { try { yield 1; yield 2; } finally { log.push('closed ' + name); } } \
+         const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return() { log.push('returned'); return {}; } }; } }; \
+         o: for (const i of [1, 2]) { try { for (const x of g(i)) { for (const y of it) { try { if (i === 1) continue o; break o; } finally { log.push('f' + i); } } } } finally { log.push('F' + i); } } \
+         JSON.stringify(log)",
+    );
+    assert_eq!(v, r#"["f1","returned","closed 1","F1","f2","returned","closed 2","F2"]"#);
+    // A label nobody declared, or `continue` to a statement that is no loop, is a compile error.
+    for (code, msg) in [
+        ("x: for (;;) { break y; }", "undefined label 'y'"),
+        ("for (;;) { continue nope; }", "undefined label 'nope'"),
+        ("x: { continue x; }", "'x' does not denote an iteration statement"),
+        ("x: x: for (;;) {}", "label 'x' has already been declared"),
+    ] {
+        let e = eval_ts(code).unwrap_err();
+        assert!(matches!(e, zapcode_core::ZapcodeError::CompileError(_)) && e.to_string().contains(msg), "{code}: {e}");
+    }
+    // A label is the function's own: one outside is not seen inside.
+    assert!(eval_ts("l: for (;;) { (() => { for (;;) { break l; } })(); }").is_err());
+}
+
+#[test]
+fn a_labelled_break_out_of_a_loop_that_suspended() {
+    let code = "const log = []; \
+        function* g() { try { yield ext(1); yield 2; } finally { log.push(ext(9)); } } \
+        outer: for (const i of [1, 2, 3]) { for (const x of g()) { try { log.push(ext(i) + x); if (i === 2) break outer; continue outer; } finally { log.push(-i); } } } log";
+    let (v, calls) = run_ext(code);
+    assert_eq!((ints(&v), calls), (vec![20, -1, 90, 30, -2, 90], 6));
+}
+
+#[test]
+fn a_throwing_callback_rejects_its_promise() {
+    let v = eval_ts_text(
+        "const r = []; \
+         Promise.resolve(1).then((x) => { throw new Error('then ' + x); }).then(() => r.push('skipped')).catch((e) => r.push(e.message)); \
+         Promise.reject('no').catch((e) => { throw e + '!'; }).catch((e) => r.push(e)); \
+         r.push(await Promise.resolve(2).finally(() => { throw 'fin'; }).catch((e) => 'caught ' + e)); \
+         r.push(await Promise.resolve(3).finally(() => 'ignored')); \
+         try { await Promise.resolve(1).then(() => null.x); } catch (e) { r.push(e instanceof TypeError); } \
+         try { await new Promise((res, rej) => rej(new RangeError('rej'))); } catch (e) { r.push(e.name + ' ' + e.message); } \
+         r.push(await new Promise((res) => { res(4); throw 'after resolve: ignored'; })); \
+         r.push(await new Promise(() => { throw 'executor'; }).catch((e) => e)); \
+         async function bad() { throw new Error('async'); } \
+         const p = bad(); r.push(p instanceof Promise); \
+         try { await p; } catch (e) { r.push(e.message); } \
+         r.push(await bad().then(() => 'no', (e) => 'onRejected ' + e.message)); \
+         r.push(await Promise.reject('passed').then((v) => v).catch((e) => e)); \
+         try { await Promise.all([1, Promise.reject('all'), bad()]); } catch (e) { r.push(e); } \
+         r.push(await Promise.all([1, Promise.resolve(2), (async () => 3)()])); \
+         let settle; const later = new Promise((res) => { settle = res; }); settle(5); r.push(await later); \
+         async function f() { return 6; } r.push(typeof f().then, await f()); \
+         JSON.stringify(r)",
+    );
+    // (The callbacks run when they are attached, not later as JavaScript's
+    // microtasks do: "then 1" and "no!" come first.)
+    assert_eq!(
+        v,
+        r#"["then 1","no!","caught fin",3,true,"RangeError rej",4,"executor",true,"async","onRejected async","passed","all",[1,2,3],5,"function",6]"#
+    );
+}
+
+#[test]
+fn an_unhandled_rejection_fails_the_run() {
+    use zapcode_core::ZapcodeError;
+    for (code, want) in [
+        ("Promise.reject(new Error('lost')); 1", "runtime error: Error: lost"),
+        ("Promise.resolve(1).then(() => { throw 'in then'; }); 1", "runtime error: in then"),
+        ("Promise.reject('x').then((v) => v); 1", "runtime error: x"),
+        ("async function f() { throw 'async'; } f(); 1", "runtime error: async"),
+        ("[1].map(async () => { throw 'mapped'; }); 1", "runtime error: mapped"),
+        ("new Promise((res, rej) => rej('rejected')); 1", "runtime error: rejected"),
+        ("async function main() { throw new TypeError('main'); } main()", "runtime error: TypeError: main"),
+    ] {
+        let e = eval_ts(code).unwrap_err();
+        assert_eq!(e.to_string(), want, "{code}");
+    }
+    // The VM's own error stays what it was, through a promise.
+    let e = eval_ts("async function f() { return null.x; } await f()").unwrap_err();
+    assert!(matches!(e, ZapcodeError::TypeError(_)), "{e}");
+    let e = eval_ts("async function f() { return null.x; } f()").unwrap_err();
+    assert!(matches!(e, ZapcodeError::TypeError(_)), "{e}");
+    // Handled later is handled; the run's result is what a promise settled to.
+    assert_eq!(int("const p = Promise.reject(1); let r = 0; p.catch((e) => { r = e + 1; }); r"), 2);
+    assert_eq!(int("async function main() { return 7; } main()"), 7);
+    // A pending promise can't be waited for.
+    let e = eval_ts("await new Promise(() => {})").unwrap_err();
+    assert!(e.to_string().contains("still pending"), "{e}");
+}
+
+#[test]
+fn a_rejection_crosses_a_suspension() {
+    let code = "async function f(x) { const y = ext(x); if (y > 10) throw new Error('big ' + y); return y; } \
+        const p = f(2); const q = Promise.resolve(ext(3)).then((v) => { throw v + ext(1); }); \
+        const r = []; try { await p; } catch (e) { r.push(e.message); } r.push(await q.catch((e) => e)); \
+        r.push(await new Promise((res, rej) => { ext(4); rej('later'); }).catch((e) => e + ext(5))); JSON.stringify(r)";
+    let (v, calls) = run_ext(code);
+    assert_eq!((v.to_js_string(), calls), (r#"["big 20",40,"later50"]"#.to_string(), 5));
+    // Unhandled across a suspension still fails the run at its end.
+    let e = run_ext_result("const p = Promise.reject('lost'); const x = ext(1); x").unwrap_err();
+    assert_eq!(e.to_string(), "runtime error: lost");
+    assert_eq!(run_ext_result("const p = Promise.reject('found'); const x = ext(1); p.catch(() => x)").unwrap(), Value::Int(10));
+}
+
+#[test]
+fn function_is_there_without_eval() {
+    let v = eval_ts_text(
+        "function f() {} class C {} const a = () => 1; const b = f.bind(null); \
+         JSON.stringify([f.constructor === Function, a.constructor === Function, C.constructor === Function, b.constructor === Function, \
+           Math.max.constructor === Function, Object.constructor === Function, Function.constructor === Function, \
+           f instanceof Function, C instanceof Function, b instanceof Function, Math.max instanceof Function, ({}) instanceof Function, \
+           f instanceof Object, typeof Function, Object.getPrototypeOf(f) === Function.prototype, Object.getPrototypeOf(C) === Function.prototype, \
+           Function.prototype.constructor === Function, typeof Function.prototype.call, \
+           Function.prototype.call.call(function (x) { return this.k + x; }, { k: 1 }, 2), Function.prototype.apply.call(Math.max, null, [3, 9])])",
+    );
+    assert_eq!(v, "[true,true,true,true,true,true,true,true,true,true,true,false,true,\"function\",true,true,true,\"function\",3,9]");
+    for code in ["Function('return 1')", "new Function('return 1')()", "({}).constructor.constructor('return 1')()", "(() => 1).constructor('return 1')"] {
+        let e = eval_ts(code).unwrap_err();
+        assert!(matches!(e, zapcode_core::ZapcodeError::SandboxViolation(_)) && e.to_string().contains("eval"), "{code}: {e}");
+    }
+}
+
+#[test]
+fn symbols_are_unique_keys() {
+    let v = eval_ts_text(
+        "const s = Symbol('d'); const t = Symbol('d'); const o = { a: 1, [s]: 'S' }; o[t] = 'T'; \
+         class K { [s]() { return 'm'; } } const m = new Map([[s, 1]]); \
+         JSON.stringify([s === t, s === s, typeof s, s.description, Symbol().description === undefined, String(s), s.toString(), String(Symbol()), \
+           o[s], o[t], Object.keys(o), JSON.stringify(o), JSON.stringify({ x: s }), s in o, o.hasOwnProperty(t), Object.entries(o).length, \
+           new K()[s](), m.get(s), m.get(t), { ...o }[s], s.valueOf() === s, Symbol.iterator.description, String(Symbol.iterator)])",
+    );
+    assert_eq!(
+        v,
+        r#"[false,true,"symbol","d",true,"Symbol(d)","Symbol(d)","Symbol()","S","T",["a"],"{\"a\":1}","{}",true,true,1,"m",1,null,null,true,"Symbol.iterator","Symbol(Symbol.iterator)"]"#
+    );
+    for (code, msg) in [("`${Symbol('x')}`", "Cannot convert a Symbol value to a string"), ("'' + Symbol('x')", "Cannot convert"), ("new Symbol()", "Symbol is not a constructor")] {
+        let e = eval_ts(code).unwrap_err();
+        assert!(matches!(e, zapcode_core::ZapcodeError::TypeError(_)) && e.to_string().contains(msg), "{code}: {e}");
+    }
+}
+
+#[test]
+fn a_symbol_key_survives_a_suspension() {
+    let code = "const s = Symbol('k'); const t = Symbol('k'); const o = { [s]: ext(1) }; o[t] = 2; const n = ext(3); const u = Symbol('k'); \
+        JSON.stringify([o[s], o[t], s === t, Object.keys(o).length, o[u] === undefined, u === s, String(u), typeof s, n])";
+    let (v, calls) = run_ext(code);
+    assert_eq!((v.to_js_string(), calls), (r#"[10,2,false,0,true,false,"Symbol(k)","symbol",30]"#.to_string(), 2));
+}
+
+#[test]
+fn destructuring_that_stops_early_closes_the_iterator() {
+    let v = eval_ts_text(
+        "const log = []; \
+         function* g(name) { try { yield 1; yield 2; yield 3; } finally { log.push(name); } } \
+         const it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return { value: i, done: i > 3 }; }, return() { log.push('return at ' + i); return {}; } }; } }; \
+         const [a] = g('one'); const [b, c, d] = g('three'); const [e, ...rest] = g('rest'); const [] = g('none'); \
+         const [x, y] = it; const [...all] = it; function f([p]) { return p; } const q = f(it); for (const [u] of [it]) {} \
+         JSON.stringify([a, b, c, d, e, rest, x, y, all, q, log])",
+    );
+    assert_eq!(v, r#"[1,1,2,3,1,[2,3],1,2,[1,2,3],1,["one","three","rest","return at 2","return at 1","return at 1"]]"#);
+}
+
+#[test]
+fn yield_star_forwards_next_throw_and_return() {
+    let v = eval_ts_text(
+        "const log = []; \
+         function* inner() { try { const a = yield 'q1'; log.push('got ' + a); try { yield 'q2'; } catch (e) { log.push('inner caught ' + e); yield 'recovered'; } return 'inner done'; } finally { log.push('inner finally'); } } \
+         function* outer() { try { const r = yield* inner(); log.push('r = ' + r); yield 'after'; } finally { log.push('outer finally'); } } \
+         const o = outer(); const steps = [o.next(), o.next('A'), o.throw('E'), o.next(), o.next()]; \
+         const o2 = outer(); o2.next(); steps.push(o2.return(7), o2.next()); \
+         function* arr() { const r = yield* [1, 2]; yield* 'ab'; return r; } steps.push([...arr()]); \
+         const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return(v) { log.push('closed ' + v); return { value: 'rv', done: true }; } }; } }; \
+         function* viaIt() { yield* it; } const o3 = viaIt(); o3.next(); steps.push(o3.return(5)); \
+         const o4 = viaIt(); o4.next(); try { o4.throw('T'); } catch (e) { steps.push(e instanceof TypeError); } \
+         JSON.stringify([steps, log])",
+    );
+    assert_eq!(
+        v,
+        concat!(
+            r#"[[{"value":"q1","done":false},{"value":"q2","done":false},{"value":"recovered","done":false},{"value":"after","done":false},{"done":true},"#,
+            r#"{"value":7,"done":true},{"done":true},[1,2,"a","b"],{"value":"rv","done":true},true],"#,
+            r#"["got A","inner caught E","inner finally","r = inner done","outer finally","inner finally","outer finally","closed 5","closed undefined"]]"#
+        )
+    );
+}
+
+#[test]
+fn yield_star_forwards_across_a_suspension() {
+    let code = "const log = []; function* inner() { try { const a = yield ext(1); yield a + ext(2); } finally { log.push(ext(3)); } } \
+        function* outer() { const r = yield* inner(); log.push(r); } \
+        const o = outer(); log.push(o.next().value, o.next(5).value); o.return(0); log";
+    let (v, calls) = run_ext(code);
+    assert_eq!((ints(&v), calls), (vec![10, 25, 30], 3));
+}

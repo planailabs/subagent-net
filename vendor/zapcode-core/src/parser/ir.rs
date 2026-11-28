@@ -133,9 +133,22 @@ pub enum Statement {
         span: Span,
     },
     Break {
+        /// (subnet patch) `break label`.
+        #[serde(default)]
+        label: Option<String>,
         span: Span,
     },
     Continue {
+        /// (subnet patch) `continue label`.
+        #[serde(default)]
+        label: Option<String>,
+        span: Span,
+    },
+    /// (subnet patch) `label: body`: a loop `break label`/`continue label`
+    /// go to, or any other statement `break label` leaves.
+    Labeled {
+        label: String,
+        body: Box<Statement>,
         span: Span,
     },
     FunctionDecl {
