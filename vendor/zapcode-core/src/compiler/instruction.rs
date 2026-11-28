@@ -98,7 +98,9 @@ pub enum Instruction {
     Continue,
 
     // Iterators
-    GetIterator,
+    /// (0023) What is not iterable is a `TypeError`: this message (as
+    /// JavaScript words it for the loop's source), or one naming the value.
+    GetIterator(Option<String>),
     IteratorNext,
     IteratorDone,
 
@@ -199,8 +201,9 @@ pub enum Instruction {
     ToNumber,
     /// (subnet patch) Before an array pattern: the value on top, if it is an
     /// iterable that is not an array, iterated into one (`Some(n)`: at most
-    /// `n` items are taken).
-    ToArray(Option<usize>),
+    /// `n` items are taken). (0023) What is not iterable is a `TypeError`:
+    /// this message, or one naming the value.
+    ToArray(Option<usize>, Option<String>),
     /// (subnet patch) Close the iterator on top (popped): a script's
     /// iterator's `return()` called (if it has one), a generator returned
     /// (its `finally` blocks run). A `for … of` left early does it.
@@ -236,7 +239,8 @@ pub enum Instruction {
     Dup2,
     /// (subnet patch) Before an array assignment pattern: the iterable on
     /// top (popped), its iterator pushed (an object the pattern steps).
-    PatternIter,
+    /// (0023) What is not iterable: as `ToArray`.
+    PatternIter(Option<String>),
     /// (subnet patch) The next item of the pattern's iterator in this local
     /// (`undefined` once it is done), pushed: its `next()` a call of the loop.
     IterStep(usize),
@@ -245,7 +249,8 @@ pub enum Instruction {
     IterRest(usize),
     /// (subnet patch) `for await`: an async generator kept as it is, any
     /// other iterable's iterator, pushed (as `GetIterator`).
-    GetAsyncIterator,
+    /// (0023) What is not async iterable: this message, as V8 words it.
+    GetAsyncIterator(Option<String>),
     /// (subnet patch) Whether the iterator on top (kept) is an async one.
     IsAsyncIter,
     /// (subnet patch) The async iterator on top (popped): its `next()` (a
@@ -261,6 +266,25 @@ pub enum Instruction {
     /// (subnet patch) An async generator's `yield*` of a sync iterator
     /// (under the value on top): the value awaited.
     AwaitUnlessAsync,
+    /// (0023) As `Call`, the callee written as in the source (V8 has it so
+    /// in its message, when it is not a function).
+    CallNamed(usize, std::sync::Arc<str>),
+    /// (0023) As `Construct`, likewise.
+    ConstructNamed(usize, std::sync::Arc<str>),
+    /// (0023) Before an object pattern: the value on top (kept) is no
+    /// `null` or `undefined`, else a `TypeError` (as V8 words it: the
+    /// source as written, if known, and the first key, if one is static).
+    CheckDestructure(Option<String>, Option<String>),
+    /// (0023) A computed key (on top): an object converted to a string or a
+    /// symbol (`[Symbol.toPrimitive]("string")`, `toString`, `valueOf`: a
+    /// call of the loop).
+    ToPropertyKey,
+    /// (0023) As `IterClose`, leaving the loop or pattern normally (not by
+    /// a throw): what `return()` gives must be an object.
+    IterCloseChecked,
+    /// (0023) Pop what a `for await` loop's `return()` gave (awaited): it
+    /// must be an object.
+    CheckIterResult,
 }
 
 /// (subnet patch) An entry of `CreateObjectWith`.

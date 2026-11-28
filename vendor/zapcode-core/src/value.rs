@@ -95,6 +95,32 @@ pub fn symbol_description(key: &str) -> Option<&str> {
     }
 }
 
+/// (0023) The well-known symbol `Symbol.toStringTag`, by its description.
+pub(crate) const TO_STRING_TAG: &str = "Symbol.toStringTag";
+
+/// (0023) An object's `[Symbol.toStringTag]`, own or inherited, if it is a
+/// string held as data (a getter's is not run).
+pub(crate) fn to_string_tag(o: &ObjectRef) -> Option<Arc<str>> {
+    let mut cur = o.clone();
+    for _ in 0..=MAX_VALUE_DEPTH {
+        let next = {
+            let data = cur.borrow();
+            if let Some(v) = data.symbol(TO_STRING_TAG) {
+                return match v {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                };
+            }
+            match data.proto_of() {
+                Proto::Object(p) => p,
+                _ => return None,
+            }
+        };
+        cur = next;
+    }
+    None
+}
+
 /// Identifies a function in the compiled program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FunctionId(pub usize);
@@ -146,6 +172,9 @@ pub struct GeneratorObject {
     pub suspended: Option<SuspendedFrame>,
     /// Whether the generator has completed.
     pub done: bool,
+    /// (0023) Made by an `async` generator function (`[object AsyncGenerator]`).
+    #[serde(default)]
+    pub is_async: bool,
 }
 
 /// Saved execution state of a suspended generator.
@@ -540,6 +569,11 @@ impl ObjectData {
     /// (subnet patch) The own property keyed by the symbol `sym`.
     pub fn symbol(&self, sym: &str) -> Option<&Value> {
         self.extra.as_ref().and_then(|e| e.symbols.get(sym))
+    }
+
+    /// (0023) Its own symbol-keyed properties, in the order they were made.
+    pub fn symbol_entries(&self) -> Vec<(Arc<str>, Value)> {
+        self.extra.as_ref().map(|e| e.symbols.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
     }
 
     /// (subnet patch) Set the own property keyed by the symbol `sym`.
@@ -2251,7 +2285,22 @@ impl Value {
                 ObjectKind::Bound(_) => out.push_str("function"),
                 // (subnet patch) An error reads as `Name: message`.
                 _ if o.is_error() => out.push_str(&o.error_text()),
-                _ => out.push_str("[object Object]"),
+                // (0023) A promise, a built-in global (`Math`, `JSON`), or
+                // what its `[Symbol.toStringTag]` (data) says.
+                ObjectKind::Promise => out.push_str("[object Promise]"),
+                ObjectKind::Builtin(n) if matches!(n.as_ref(), "Math" | "JSON") => {
+                    out.push_str("[object ");
+                    out.push_str(n);
+                    out.push(']');
+                }
+                _ => match to_string_tag(o) {
+                    Some(tag) => {
+                        out.push_str("[object ");
+                        out.push_str(&tag);
+                        out.push(']');
+                    }
+                    None => out.push_str("[object Object]"),
+                },
             },
             Value::Symbol(s) => {
                 out.push_str("Symbol(");
@@ -2261,7 +2310,7 @@ impl Value {
             Value::Uninit => out.push_str("undefined"),
             Value::Map(m) => out.push_str(if m.borrow().is_set { "[object Set]" } else { "[object Map]" }),
             Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
-            Value::Generator(_) => out.push_str("[object Generator]"),
+            Value::Generator(g) => out.push_str(if g.is_async { "[object AsyncGenerator]" } else { "[object Generator]" }),
             Value::Spread(_) => out.push_str("[object Spread]"),
         }
     }

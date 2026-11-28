@@ -1445,9 +1445,10 @@ fn errors_of_the_vm_are_built_in_errors() {
          caught(() => { late; let late = 1; }); caught(() => JSON.parse('nope')); caught(() => { const a = []; a[10000] = 1; }); \
          JSON.stringify(r)",
     );
+    // (0023: the callee is named as node names it; it was "undefined is not a function".)
     assert_eq!(
         v,
-        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","undefined is not a function","TypeError: undefined is not a function","TypeError: undefined is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Invalid JSON: nope","SyntaxError: Invalid JSON: nope","SyntaxError: Invalid JSON: nope",true],[true,"Error","array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0",true]]"#
+        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","f is not a function","TypeError: f is not a function","TypeError: f is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Invalid JSON: nope","SyntaxError: Invalid JSON: nope","SyntaxError: Invalid JSON: nope",true],[true,"Error","array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0",true]]"#
     );
     // Each is an instance of its own class and of Error, not of the others;
     // `typeof name` of a name declared nowhere is still no error.
@@ -2059,9 +2060,10 @@ fn symbols_are_unique_keys() {
            o[s], o[t], Object.keys(o), JSON.stringify(o), JSON.stringify({ x: s }), s in o, o.hasOwnProperty(t), Object.entries(o).length, \
            new K()[s](), m.get(s), m.get(t), { ...o }[s], s.valueOf() === s, Symbol.iterator.description, String(Symbol.iterator)])",
     );
+    // (0023: spread copies symbol keys, as JavaScript does; it left them out.)
     assert_eq!(
         v,
-        r#"[false,true,"symbol","d",true,"Symbol(d)","Symbol(d)","Symbol()","S","T",["a"],"{\"a\":1}","{}",true,true,1,"m",1,null,null,true,"Symbol.iterator","Symbol(Symbol.iterator)"]"#
+        r#"[false,true,"symbol","d",true,"Symbol(d)","Symbol(d)","Symbol()","S","T",["a"],"{\"a\":1}","{}",true,true,1,"m",1,null,"S",true,"Symbol.iterator","Symbol(Symbol.iterator)"]"#
     );
     for (code, msg) in [("`${Symbol('x')}`", "Cannot convert a Symbol value to a string"), ("'' + Symbol('x')", "Cannot convert"), ("new Symbol()", "Symbol is not a constructor")] {
         let e = eval_ts(code).unwrap_err();
@@ -2843,4 +2845,191 @@ fn for_await_and_pattern_defaults_suspend_through_bytes() {
 "#,
     );
     assert_eq!((v.to_js_string(), calls), (r#"[["ret 90","g2","g fin 30"],[[20,30,40,10],40,5,1,{"k20":2},70,71,80]]"#.to_string(), 17));
+}
+
+// ── 0023: Array.fromAsync, node's TypeErrors, symbol keys in spread and rest, toString tags ──
+
+#[test]
+fn array_from_async() {
+    // Async iterables, sync iterables (their items awaited), array-likes,
+    // `mapFn` (and its `this`) awaited in order; a promise, rejected for a
+    // non-callable `mapFn`, `null`/`undefined` items, a rejected item or a
+    // throwing `mapFn` (which closes the iterator); in node's turns.
+    as_node(
+        r#"
+        const log = [];
+        async function* ag() { yield 1; log.push('ag2'); yield Promise.resolve(2); yield 3; }
+        function* sg() { yield Promise.resolve('a'); yield 'b'; }
+        const r = [];
+        r.push(await Array.fromAsync(ag()), await Array.fromAsync([Promise.resolve(1), 2, Promise.resolve(3)]), await Array.fromAsync(sg(), (v, i) => v + i));
+        r.push(await Array.fromAsync({ length: 2, 0: Promise.resolve('x'), 1: 'y' }), await Array.fromAsync(ag(), async (v) => v * 10), await Array.fromAsync(new Set([1, Promise.resolve(5)])));
+        r.push(await Array.fromAsync('ab'), await Array.fromAsync({ [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve({ value: i, done: i > 2 }); } }; } }));
+        r.push(await Array.fromAsync(new Map([[1, 2]])), await Array.fromAsync({ length: 0 }), await Array.fromAsync({}), await Array.fromAsync(5));
+        r.push(await Array.fromAsync([1, 2], function (v) { return this.k + v; }, { k: 10 }));
+        r.push(Array.fromAsync([1]) instanceof Promise, typeof Array.fromAsync);
+        for (const f of [() => Array.fromAsync(null), () => Array.fromAsync(undefined), () => Array.fromAsync([1], 5), () => Array.fromAsync([Promise.reject('rej')]), () => Array.fromAsync([1, 2], (v) => { if (v === 2) throw 'mf'; return v; })]) {
+          try { await f(); r.push('ok'); } catch (e) { r.push(typeof e === 'string' ? 'caught ' + e : e.name + ': ' + e.message); }
+        }
+        const closed = [];
+        const it = { [Symbol.iterator]() { return { i: 0, next() { this.i++; return { value: this.i, done: false }; }, return() { closed.push('ret'); return {}; } }; } };
+        try { await Array.fromAsync(it, (v) => { if (v === 2) throw 'stop'; return v; }); } catch (e) { closed.push(e); }
+        const order = [];
+        async function* og() { order.push('a1'); yield 1; order.push('a2'); yield 2; }
+        Promise.resolve().then(() => order.push('t1')).then(() => order.push('t2')).then(() => order.push('t3')).then(() => order.push('t4')).then(() => order.push('t5')).then(() => order.push('t6')).then(() => order.push('t7')).then(() => order.push('t8')).then(() => order.push('t9')).then(() => order.push('t10'));
+        Array.fromAsync(og()).then((v) => order.push('og ' + v));
+        Array.fromAsync([1, Promise.resolve(2)], (v) => { order.push('m' + v); return v; }).then((v) => order.push('arr ' + v));
+        Array.fromAsync({ length: 1, 0: 'x' }).then((v) => order.push('like ' + v));
+        order.push('sync');
+        for (let i = 0; i < 12; i++) await null;
+        JSON.stringify([r, log, closed, order])
+"#,
+        r#"[[[1,2,3],[1,2,3],["a0","b1"],["x","y"],[10,20,30],[1,5],["a","b"],[1,2],[[1,2]],[],[],[],[11,12],true,"function","TypeError: Cannot read properties of null (reading 'Symbol(Symbol.asyncIterator)')","TypeError: Cannot read properties of undefined (reading 'Symbol(Symbol.asyncIterator)')","TypeError: 5 is not a function","caught rej","caught mf"],["ag2","ag2"],["ret","stop"],["a1","sync","t1","t2","a2","m1","like x","t3","t4","t5","m2","t6","og 1,2","t7","t8","t9","arr 1,2","t10"]]"#,
+    );
+}
+
+#[test]
+fn type_errors_are_worded_as_node_words_them() {
+    // Calls and `new` of what is not a function or constructor (the callee
+    // as V8 writes it), reading and setting on `null`/`undefined` and
+    // primitives, getter-only properties, `const`, symbols as numbers,
+    // what is not iterable (named by V8's rules for each place, else
+    // V8's message naming the value), destructuring `null`/`undefined`.
+    as_node(
+        r#"
+        const r = [];
+        const t = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.name + ': ' + e.message); } };
+        const o = { a: 1, p: {}, n: null, f: 5, m() { return 1; } }; let u; const c = 1; function f() { return 1; } const arrow = () => 1;
+        async function* ag() {} const x = ag(); class K { get x() { return 1; } } const k = new K(); const g = { get x() { return 1; } };
+        // calls and new
+        t(() => u()); t(() => o.f()); t(() => o.zz()); t(() => o['f']()); t(() => f()()); t(() => o.m()()); t(() => [f][0]()()); t(() => o?.zz()); t(() => o[1]()); t(() => 'abc'()); t(() => (o.a + 1)()); t(() => (o.a ? u : u)());
+        t(() => new o.f()); t(() => new arrow()); t(() => new u()); t(() => new o()); t(() => new (f())()); t(() => new o.p.q()); t(() => new Math.max()); t(() => new Object().x.y);
+        // reading and setting on null/undefined, getters only, constants
+        t(() => o.n.x); t(() => u.x); t(() => u[0]); t(() => o.n['k']); t(() => o.a.b.c); t(() => { const s = Symbol('q'); null[s]; });
+        t(() => { o.n.x = 1; }); t(() => { u.y = 1; }); t(() => { u[0] = 1; }); t(() => { const n = 5; n.x = 1; }); t(() => { 'str'.y = 1; });
+        t(() => { k.x = 1; }); t(() => { g.x = 2; }); t(() => { c = 2; });
+        // symbols as numbers and strings
+        t(() => { const s = Symbol(); s + 1; }); t(() => { let s = Symbol(); s++; }); t(() => { let s = Symbol(); --s; }); t(() => { const s = Symbol(); s * 2; }); t(() => { const s = Symbol(); -s; }); t(() => { const s = Symbol(); s < 1; }); t(() => { let s = Symbol(); s += 1; }); t(() => { const s = Symbol(); Number(s); }); t(() => { const s = Symbol(); s | 0; }); t(() => { const s = Symbol(); s + 'a'; }); t(() => `${Symbol()}`);
+        // not iterable: for...of, new Set/Map, spread, declarations, assignments, parameters
+        t(() => { for (const v of 5) {} }); t(() => { for (const v of o) {} }); t(() => { for (const v of u) {} }); t(() => { for (const v of o.p) {} }); t(() => { for (const v of x) {} }); t(() => { for (const v of ag()) {} }); t(() => { for (const v of o.m()) {} }); t(() => { for (const v of null) {} }); t(() => { for (const v of (o.a ? o : o)) {} }); t(() => { for (const v of o.a + 1) {} });
+        t(() => new Set(5)); t(() => new Set(true)); t(() => new Map(o)); t(() => new Set(x)); t(() => new Set(f)); t(() => new Set(1.5)); t(() => new Map([1]));
+        t(() => [...(o.a + 1)]); t(() => [...{ a: 1, b: 2 }]); t(() => [...[o.a, , 2].length]); t(() => [...(o.a ? o.p : 1)]); t(() => [...-1]); t(() => [...!o]); t(() => [...new f()]); t(() => [...o?.p]); t(() => [...o[o.a + 1]]); t(() => [...'s'.length]); t(() => [...(() => 1)]); t(() => [...x]); t(() => Math.max(...o.p));
+        t(() => { const [a] = o; }); t(() => { const [a] = 5; }); t(() => { const [a] = u; }); t(() => { const [a] = x; }); t(() => { const [a] = ag(); }); t(() => { const [a] = o.p; }); t(() => { const [a = 1, b] = o; }); t(() => { const [a] = null; });
+        t(() => { let a; [a] = 5; }); t(() => { let a; [a] = o; }); t(() => { function h([a]) {} h(u); }); t(() => { function h([a]) {} h(5); });
+        // destructuring null and undefined
+        t(() => { const { a } = null; }); t(() => { const { a } = u; }); t(() => { const { a } = o.p.q; }); t(() => { const {} = null; }); t(() => { const { a: { b } } = { a: null }; }); t(() => { function h({ a }) {} h(); }); t(() => { function h({ a }) {} h(null); }); t(() => { let a; ({ a } = null); }); t(() => { const { [f()]: a } = u; }); t(() => { const { ...a } = null; });
+        JSON.stringify(r)
+"#,
+        r#"["TypeError: u is not a function","TypeError: o.f is not a function","TypeError: o.zz is not a function","TypeError: o.f is not a function","TypeError: f(...) is not a function","TypeError: o.m(...) is not a function","TypeError: [f][0](...) is not a function","TypeError: o?.zz is not a function","TypeError: o[1] is not a function","TypeError: \"abc\" is not a function","TypeError: (o.a + 1) is not a function","TypeError: (intermediate value)(intermediate value)(intermediate value) is not a function","TypeError: o.f is not a constructor","TypeError: arrow is not a constructor","TypeError: u is not a constructor","TypeError: o is not a constructor","TypeError: f(...) is not a constructor","TypeError: o.p.q is not a constructor","TypeError: Math.max is not a constructor","TypeError: Cannot read properties of undefined (reading 'y')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of undefined (reading 'x')","TypeError: Cannot read properties of undefined (reading '0')","TypeError: Cannot read properties of null (reading 'k')","TypeError: Cannot read properties of undefined (reading 'c')","TypeError: Cannot read properties of null (reading 'Symbol(q)')","TypeError: Cannot set properties of null (setting 'x')","TypeError: Cannot set properties of undefined (setting 'y')","TypeError: Cannot set properties of undefined (setting '0')","TypeError: Cannot create property 'x' on number '5'","TypeError: Cannot create property 'y' on string 'str'","TypeError: Cannot set property x of #<K> which has only a getter","TypeError: Cannot set property x of #<Object> which has only a getter","TypeError: Assignment to constant variable.","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a number","TypeError: Cannot convert a Symbol value to a string","TypeError: Cannot convert a Symbol value to a string","TypeError: 5 is not iterable","TypeError: o is not iterable","TypeError: u is not iterable","TypeError: o.p is not iterable","TypeError: x is not iterable","TypeError: ag is not a function or its return value is not iterable","TypeError: o.m is not a function or its return value is not iterable","TypeError: null is not iterable","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: (o.a + 1) is not iterable","TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: boolean true is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: function is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: number 1.5 is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: Iterator value 1 is not an entry object","TypeError: (o.a + 1) is not iterable","TypeError: {(intermediate value)(intermediate value)} is not iterable","TypeError: [o.a,(intermediate value),2].length is not iterable","TypeError: (intermediate value)(intermediate value)(intermediate value) is not iterable","TypeError: -1 is not iterable","TypeError: (!o) is not iterable","TypeError: f is not a function or its return value is not iterable","TypeError: (intermediate value) is not iterable","TypeError: o[(o.a + 1)] is not iterable","TypeError: \"s\".length is not iterable","TypeError: (intermediate value) is not iterable","TypeError: x is not iterable","TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function","TypeError: o is not iterable","TypeError: 5 is not iterable","TypeError: u is not iterable","TypeError: x is not iterable","TypeError: ag is not a function or its return value is not iterable","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: o is not iterable","TypeError: null is not iterable","TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))","TypeError: Cannot destructure property 'a' of 'null' as it is null.","TypeError: Cannot destructure property 'a' of 'u' as it is undefined.","TypeError: Cannot destructure property 'a' of 'o.p.q' as it is undefined.","TypeError: Cannot destructure 'null' as it is null.","TypeError: Cannot read properties of null (reading 'b')","TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined.","TypeError: Cannot destructure property 'a' of 'object null' as it is null.","TypeError: Cannot destructure property 'a' of 'null' as it is null.","TypeError: Cannot destructure 'u' as it is undefined.","TypeError: Cannot destructure 'null' as it is null."]"#,
+    );
+}
+
+#[test]
+fn async_iterators_close_and_sync_iterators_as_node() {
+    // `[Symbol.asyncIterator]()` giving a sync iterator (a built-in one, a
+    // generator) is stepped as given: its results awaited, not its values;
+    // a `for await` over a sync iterable takes the wrapper's turns, done
+    // too; a `return()` (sync or async) giving no object is a TypeError
+    // when the loop or pattern is left normally (not on a throw); what is
+    // not async iterable is worded as node words it.
+    as_node(
+        r#"
+        const log = [];
+        const syncRet = { [Symbol.asyncIterator]() { return [Promise.resolve('p1'), 2][Symbol.iterator](); } };
+        const genRet = { [Symbol.asyncIterator]() { return (function* () { yield Promise.resolve('gp'); yield 3; })(); } };
+        const badRet = { [Symbol.asyncIterator]() { return { next() { return Promise.resolve({ value: 1, done: false }); }, return() { return 5; } }; } };
+        const badRet2 = { [Symbol.asyncIterator]() { return { next() { return Promise.resolve({ value: 1, done: false }); }, return() { return Promise.resolve(7); } }; } };
+        const sbad = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { return 5; } }; } };
+        Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3')).then(() => log.push('t4')).then(() => log.push('t5')).then(() => log.push('t6')).then(() => log.push('t7'));
+        async function main() {
+          for await (const v of syncRet) log.push(v instanceof Promise ? 'promise' : v);
+          for await (const v of genRet) log.push(v instanceof Promise ? 'promise' : v);
+          for await (const v of []) log.push('never');
+          log.push('empty');
+          for (const f of [async () => { for await (const v of badRet) break; }, async () => { for await (const v of badRet2) break; }, async () => { for await (const v of sbad) break; }, async () => { for (const v of sbad) break; }, async () => { const [a] = sbad; }, async () => { const [a, b = 2] = sbad; },
+            async () => { for await (const v of 5) {} }, async () => { for await (const v of {}) {} }, async () => { for await (const v of null) {} }, async () => { for (const v of sbad) throw 'thrown'; }]) {
+            try { await f(); log.push('ok'); } catch (e) { log.push(typeof e === 'string' ? e : e.name + ': ' + e.message); }
+          }
+        }
+        await main();
+        JSON.stringify(log)
+"#,
+        r#"["t1","promise","t2",2,"t3","t4","promise","t5",3,"t6","t7","empty","TypeError: Iterator result 5 is not an object","TypeError: Iterator result 7 is not an object","TypeError: Iterator result 5 is not an object","TypeError: Iterator result 5 is not an object","TypeError: Iterator result 5 is not an object","TypeError: Iterator result 5 is not an object","TypeError: 5 is not async iterable","TypeError: {} is not async iterable","TypeError: Cannot read properties of null (reading 'Symbol(Symbol.asyncIterator)')","thrown"]"#,
+    );
+}
+
+#[test]
+fn computed_keys_convert_objects() {
+    // An object as a key (object literals, members read and assigned, `in`,
+    // class members, destructuring) is converted by its
+    // `[Symbol.toPrimitive]("string")`, `toString` or `valueOf`, in order; a
+    // symbol it gives stays a symbol.
+    as_node(
+        r#"
+        const log = [];
+        const k = { toString() { log.push('ts'); return 'kk'; } };
+        const p = { [Symbol.toPrimitive](h) { log.push(h); return 'pp'; } };
+        const v = { valueOf() { log.push('vo'); return 3; }, toString() { log.push('ts2'); return 'tt'; } };
+        const sk = { [Symbol.toPrimitive]() { return Symbol.iterator; } };
+        const o = { [k]: 1, [p]: 2, [v]: 3, [[1, 2]]: 4, [{}]: 5, [null]: 6, [1.5]: 7 };
+        const q = {}; q[k] = 8; q[p] = 9; const z = q[k]; const z2 = o[p]; const has = k in o;
+        class C { [k]() { return "m"; } } class D { static [p]() { return "s"; } }
+        const arr = ['a', 'b']; const idx = { toString() { return '1'; } };
+        const { [k]: d1, ...rest } = o;
+        const w = { [sk]: 'sym' };
+        JSON.stringify([log, o, z, z2, q, has, new C().kk(), D.pp(), arr[idx], d1, rest, w[Symbol.iterator], { [k]: 1, ...{} }])
+"#,
+        r#"[["ts","string","ts2","ts","string","ts","string","ts","ts","string","ts","ts"],{"kk":1,"pp":2,"tt":3,"1,2":4,"[object Object]":5,"null":6,"1.5":7},8,2,{"kk":8,"pp":9},true,"m","s","b",1,{"pp":2,"tt":3,"1,2":4,"[object Object]":5,"null":6,"1.5":7},"sym",{"kk":1}]"#,
+    );
+}
+
+#[test]
+fn symbol_keys_are_copied_by_spread_assign_and_rest() {
+    // Own symbol-keyed properties are copied by `{ ...o }` and
+    // `Object.assign` and kept by object rest (a computed symbol key taken
+    // is left out), but are still not in `Object.keys`, entries or JSON;
+    // `Object.getOwnPropertySymbols`.
+    as_node(
+        r#"
+        const s = Symbol('s'); const t = Symbol('t');
+        const o = { a: 1, [s]: 2 };
+        const sp = { ...o }; const as = Object.assign({}, o, { [t]: 3 }); const { a, ...rest } = o; let r2; ({ a: r2, ...r2 } = o);
+        const { [s]: taken, ...noS } = o;
+        const later = { ...o, [s]: 'over' };
+        JSON.stringify([sp[s], as[s], as[t], rest[s], r2[s], taken, noS[s], later[s], Object.keys(sp), JSON.stringify(sp), Object.entries(as), Object.getOwnPropertySymbols(as).map(String), Object.getOwnPropertySymbols(o)[0] === s, Object.getOwnPropertySymbols({}).length, Object.getOwnPropertySymbols([]).length, typeof Object.getOwnPropertySymbols, { ...{ [Symbol.iterator]: 1 } }[Symbol.iterator], Object.assign({}, { [s]: 1 }, null, { b: 2 })[s]])
+"#,
+        r#"[2,2,3,2,2,2,null,"over",["a"],"{\"a\":1}",[["a",1]],["Symbol(s)","Symbol(t)"],true,0,0,"function",1,1]"#,
+    );
+}
+
+#[test]
+fn to_string_tags_as_node() {
+    // `String(x)` and `Object.prototype.toString.call(x)` of async
+    // generators, generators, Maps, Sets, promises, symbols, iterators,
+    // `Math`, `JSON`, functions, and a `[Symbol.toStringTag]` (own or
+    // inherited data).
+    as_node(
+        r#"
+        async function* ag() {} function* sg() {} const ts = Object.prototype.toString;
+        JSON.stringify([String(ag()), String(sg()), `${ag()}`, '' + sg(), ts.call(ag()), ts.call(sg()), ts.call(new Map()), ts.call(new Set()), ts.call(Promise.resolve()), String(Promise.resolve()), String(new Map()), String(new Set()), ts.call([]), ts.call(null), ts.call(undefined), ts.call(1), ts.call('s'), ts.call(true), ts.call(() => 1), ts.call(class {}), ts.call(new Error('x')), ts.call(new TypeError('q')), ts.call(Symbol()), ts.call({ [Symbol.toStringTag]: 'Mine' }), String({ [Symbol.toStringTag]: 'Mine' }), `${Object.create({ [Symbol.toStringTag]: 'Inherited' })}`, ts.call(new (class Foo {})()), ts.call([].values()), ts.call(new Map().entries()), ts.call(new Set().values()), ts.call(Math), ts.call(JSON), String(Math), typeof Symbol.toStringTag, String(Symbol.toStringTag), ts.call({}), ts.call(Object.create(null)), ts.call(f => f), ts.call(Array), ts.call(ts.bind(null))])
+"#,
+        r#"["[object AsyncGenerator]","[object Generator]","[object AsyncGenerator]","[object Generator]","[object AsyncGenerator]","[object Generator]","[object Map]","[object Set]","[object Promise]","[object Promise]","[object Map]","[object Set]","[object Array]","[object Null]","[object Undefined]","[object Number]","[object String]","[object Boolean]","[object Function]","[object Function]","[object Error]","[object Error]","[object Symbol]","[object Mine]","[object Mine]","[object Inherited]","[object Object]","[object Array Iterator]","[object Map Iterator]","[object Set Iterator]","[object Math]","[object JSON]","[object Math]","symbol","Symbol(Symbol.toStringTag)","[object Object]","[object Object]","[object Function]","[object Function]","[object Function]"]"#,
+    );
+}
+
+#[test]
+fn array_from_async_suspends_through_bytes() {
+    // Tool calls in an async iterator's `next()`, in `mapFn` (plain and
+    // `async`), in a generator's body and in an array-like's getter, inside
+    // `Array.fromAsync`. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+        const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve({ value: ext(i), done: i > 2 }); } }; } };
+        function* g() { yield ext(3); yield 4; }
+        const a = await Array.fromAsync(ai, (v, i) => v + ext(i + 1));
+        const b = await Array.fromAsync(g(), async (v) => ext(v));
+        const c = await Array.fromAsync({ length: 2, get 0() { return ext(5); }, 1: Promise.resolve(6) });
+        JSON.stringify([a, b, c])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[[20,40],[300,40],[50,6]]"#.to_string(), 9));
 }

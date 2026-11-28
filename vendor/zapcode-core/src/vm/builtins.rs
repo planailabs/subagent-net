@@ -24,6 +24,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     symbol.insert(Arc::from("iterator"), Value::Symbol(Arc::from(ITERATOR)));
     symbol.insert(Arc::from("asyncIterator"), Value::Symbol(Arc::from(ASYNC_ITERATOR)));
     symbol.insert(Arc::from("toPrimitive"), Value::Symbol(Arc::from(TO_PRIMITIVE)));
+    symbol.insert(Arc::from("toStringTag"), Value::Symbol(Arc::from(crate::value::TO_STRING_TAG)));
     globals.insert("Symbol".to_string(), builtin("Symbol", symbol));
     // (subnet patch) The built-in global functions, as values
     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
@@ -231,7 +232,14 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
             Value::Int(_) | Value::Float(_) => "[object Number]",
             Value::Bool(_) => "[object Boolean]",
             Value::Object(o) if o.is_error() => "[object Error]",
-            Value::Object(o) if o.borrow().class().is_some() => "[object Function]",
+            Value::Object(o) if is_function_object(o) => "[object Function]",
+            // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
+            Value::Symbol(_) => "[object Symbol]",
+            Value::Map(m) if m.borrow().is_set => "[object Set]",
+            Value::Map(_) => "[object Map]",
+            Value::Generator(g) if g.is_async => "[object AsyncGenerator]",
+            Value::Generator(_) => "[object Generator]",
+            Value::Object(_) => return Some(Value::String(Arc::from(this.to_js_string().as_str()))),
             _ => "[object Object]",
         })),
         "toLocaleString" => Value::String(Arc::from(this.to_js_string().as_str())),
@@ -1276,6 +1284,11 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
                 _ => Ok(Some(Value::array(Vec::new()))),
             }
         }
+        // (0023) Its own symbol keys.
+        "getOwnPropertySymbols" => Ok(Some(Value::array(match args.first() {
+            Some(Value::Object(map)) => map.borrow().symbol_entries().into_iter().map(|(k, _)| Value::Symbol(k)).collect(),
+            _ => Vec::new(),
+        }))),
         // (subnet patch) `values`, `entries` and `assign` are the VM's: they
         // run getters.
         // (subnet patch) From an iterable of `[key, value]` pairs (an array

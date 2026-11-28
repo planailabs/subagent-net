@@ -145,6 +145,7 @@ setters (in classes and object literals; they may call tools), `async`/`await`, 
 `&&=`/`||=`/`??=`, destructuring (nested, with defaults, computed keys and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`, \
 in JavaScript's order), spread (in arrays, objects and calls), optional \
 chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` are iterators), `Object.fromEntries`, \
+`Array.fromAsync` (async and sync iterables and array-likes, each item and `mapFn` result awaited), \
 `Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
 template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
 String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
@@ -162,8 +163,9 @@ the synchronous code, in order, as in JavaScript; a pending promise can be await
 resumes what waits; a thenable is adopted, a promise too in as many turns as in JavaScript; a callback or an `async` function that throws rejects its promise, which `.catch` \
 or `await` in a `try` catches, and one nothing handles by the end fails the run, as does waiting for a promise nothing can \
 settle any more), `Function` (`f instanceof Function`, `Function.prototype`; not \
-`new Function(src)`), `Symbol('desc')` (unique property keys, not in `Object.keys` or JSON), and destructuring that \
-stops early and `yield*` call an iterator's `return()`.
+`new Function(src)`), `Symbol('desc')` (unique property keys, copied by `{ ...o }`, `Object.assign` and object rest, \
+not in `Object.keys` or JSON; `Object.getOwnPropertySymbols`), `Symbol.toStringTag`, and destructuring that \
+stops early and `yield*` call an iterator's `return()`. The interpreter's common `TypeError`s are worded as node's.
 
 `Date` is there, in UTC, on the logged clock (`now()`, unix ms); `Math.random()` is `random()`, logged.
 
@@ -185,7 +187,7 @@ Known limits: the built-in prototypes and error classes can't be changed (`Array
 `TypeError`); an `async` callback gives a promise, as in JavaScript (`await Promise.all(xs.map(async (x) => …))`); \
 `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
 `console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
-not `writable`; `{ ...o }` and object rest leave out symbol-keyed properties.";
+not `writable`.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {

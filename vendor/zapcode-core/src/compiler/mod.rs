@@ -86,10 +86,23 @@ struct Compiler {
     /// (`a: b: for …`), which the loop (or `switch`) takes as its own.
     pending_labels: Vec<String>,
     external_functions: HashSet<String>,
+    /// (0023) The source of the pattern about to be compiled, for the
+    /// messages of its `TypeError`s (taken by its outermost array or object
+    /// pattern: nested ones have none).
+    pattern_src: Option<PatSrc>,
     /// Recursion depth of `compile_statement` / `compile_expr`. The IR reaching
     /// the compiler is already depth-bounded by the parser, but this is the
     /// backstop that holds if IR is ever built by another route.
     depth: usize,
+}
+
+/// (0023) What a pattern's `TypeError`s say of the value destructured.
+#[derive(Default)]
+struct PatSrc {
+    /// When it is not iterable (none: V8's message naming the value).
+    not_iterable: Option<String>,
+    /// The source as written, when it is `null` or `undefined`.
+    text: Option<String>,
 }
 
 /// Global functions dispatched via `Instruction::CallBuiltin`. Kept in sync with
@@ -162,6 +175,7 @@ impl Compiler {
             exits: Vec::new(),
             pending_labels: Vec::new(),
             external_functions,
+            pattern_src: None,
             depth: 0,
         }
     }
@@ -466,6 +480,16 @@ impl Compiler {
         Ok(())
     }
 
+    /// (0023) A computed key: an object becomes its string (or symbol), by
+    /// its `toString`/`[Symbol.toPrimitive]` (a literal needs nothing).
+    fn compile_key(&mut self, e: &Expr) -> Result<()> {
+        self.compile_expr(e)?;
+        if !matches!(e, Expr::NumberLit(_) | Expr::StringLit(_) | Expr::TemplateLit { .. } | Expr::BoolLit(_) | Expr::NullLit | Expr::UndefinedLit) {
+            self.emit(Instruction::ToPropertyKey);
+        }
+        Ok(())
+    }
+
     /// (subnet patch) If the value on top is `undefined`, replace it with `default`.
     fn emit_default(&mut self, default: &Expr) -> Result<()> {
         self.emit(Instruction::Dup);
@@ -496,7 +520,8 @@ impl Compiler {
             // and pattern done before the next item is taken, and closed if
             // it is not done (also when something in the pattern throws).
             ParamPattern::ArrayDestructure(elems) if !elems.iter().all(|e| matches!(e, None | Some(ParamPattern::Ident(_) | ParamPattern::Rest(_)))) => {
-                self.emit(Instruction::PatternIter);
+                let msg = self.pattern_src.take().and_then(|p| p.not_iterable);
+                self.emit(Instruction::PatternIter(msg));
                 let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
                 self.emit(Instruction::InitLocal(slot));
                 let setup = self.emit(Instruction::SetupFinally(0));
@@ -523,7 +548,8 @@ impl Compiler {
                 // (0022) Names only: taking the items first is the same as
                 // stepping for each.
                 let rest = elems.iter().any(|e| matches!(e, Some(ParamPattern::Rest(_))));
-                self.emit(Instruction::ToArray((!rest).then_some(elems.len())));
+                let msg = self.pattern_src.take().and_then(|p| p.not_iterable);
+                self.emit(Instruction::ToArray((!rest).then_some(elems.len()), msg));
                 for (i, elem) in elems.iter().enumerate() {
                     match elem {
                         Some(ParamPattern::Rest(name)) => {
@@ -551,7 +577,7 @@ impl Compiler {
     fn emit_pattern_close(&mut self, slot: usize, setup: usize) {
         self.emit(Instruction::EndTry);
         self.emit(Instruction::LoadLocal(slot));
-        self.emit(Instruction::IterClose);
+        self.emit(Instruction::IterCloseChecked);
         let jump_after = self.emit(Instruction::Jump(0));
         let on_throw = self.current_offset();
         self.patch_jump(setup, on_throw);
@@ -587,6 +613,11 @@ impl Compiler {
 
     /// `{ a, b: c, d = 1, e: { f }, ...g }` of the value on top, consuming it.
     fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
+        // (0023) The outermost pattern's value is checked, as V8 words it.
+        if let Some(src) = self.pattern_src.take() {
+            let first = fields.first().filter(|f| !f.rest && f.key_expr.is_none()).map(|f| f.key.clone());
+            self.emit(Instruction::CheckDestructure(src.text, first));
+        }
         let mut taken = Vec::new();
         let mut computed = Vec::new();
         let has_rest = fields.iter().any(|f| f.rest);
@@ -601,7 +632,7 @@ impl Compiler {
             match &field.key_expr {
                 // (0022) A computed key, evaluated in its turn (and kept for a rest).
                 Some(key) => {
-                    self.compile_expr(key)?;
+                    self.compile_key(key)?;
                     if has_rest {
                         let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
                         self.emit(Instruction::Dup);
@@ -645,7 +676,8 @@ impl Compiler {
                 self.compile_assign_pattern(target)?;
             }
             AssignPattern::Array { elems, rest } => {
-                self.emit(Instruction::PatternIter);
+                let msg = self.pattern_src.take().and_then(|p| p.not_iterable);
+                self.emit(Instruction::PatternIter(msg));
                 let slot = self.declare_local(&format!("%pat{}", self.locals.len()));
                 self.emit(Instruction::InitLocal(slot));
                 let setup = self.emit(Instruction::SetupFinally(0));
@@ -670,6 +702,14 @@ impl Compiler {
                 self.emit_pattern_close(slot, setup);
             }
             AssignPattern::Object { props, rest } => {
+                // (0023) Checked, as V8 words it.
+                if let Some(src) = self.pattern_src.take() {
+                    let first = match props.first() {
+                        Some((AssignKey::Static(k), _)) => Some(k.clone()),
+                        _ => None,
+                    };
+                    self.emit(Instruction::CheckDestructure(src.text, first));
+                }
                 let source = self.declare_local(&format!("%pat{}", self.locals.len()));
                 self.emit(Instruction::InitLocal(source));
                 let mut taken = Vec::new();
@@ -686,7 +726,7 @@ impl Compiler {
                             })?;
                         }
                         AssignKey::Computed(e) => {
-                            self.compile_expr(e)?;
+                            self.compile_key(e)?;
                             let key = self.declare_local(&format!("%pat{}", self.locals.len()));
                             self.emit(Instruction::InitLocal(key));
                             computed.push(key);
@@ -741,7 +781,8 @@ impl Compiler {
             AssignTarget::Pattern(p) => self.compile_pattern_store(p)?,
             AssignTarget::ArrayDestructure(elems) => {
                 let rest = elems.iter().any(|e| matches!(e, Some(AssignTarget::Rest(_))));
-                self.emit(Instruction::ToArray((!rest).then_some(elems.len())));
+                let msg = self.pattern_src.take().and_then(|p| p.not_iterable);
+                self.emit(Instruction::ToArray((!rest).then_some(elems.len()), msg));
                 for (i, elem) in elems.iter().enumerate() {
                     if let Some(AssignTarget::Rest(name)) = elem {
                         self.emit_rest_of(i);
@@ -867,7 +908,9 @@ impl Compiler {
         }
         for (slot, param) in prologue {
             func_compiler.emit(Instruction::LoadLocal(slot));
+            func_compiler.pattern_src = Some(PatSrc::default());
             func_compiler.compile_pattern_store(param)?;
+            func_compiler.pattern_src = None;
         }
 
         func_compiler.predeclare(&func.body);
@@ -913,15 +956,16 @@ impl Compiler {
                 Exit::Pop => {
                     self.emit(Instruction::Pop);
                 }
+                // (0023) Left normally: what `return()` gives is checked.
                 Exit::Iter(slot) => {
                     self.emit(Instruction::LoadLocal(slot));
-                    self.emit(Instruction::IterClose);
+                    self.emit(Instruction::IterCloseChecked);
                 }
                 Exit::AsyncIter(slot) => {
                     self.emit(Instruction::LoadLocal(slot));
                     self.emit(Instruction::AsyncIterClose);
                     self.emit(Instruction::Await);
-                    self.emit(Instruction::Pop);
+                    self.emit(Instruction::CheckIterResult);
                 }
                 Exit::Finally(body) => {
                     let inner = self.exits.split_off(i);
@@ -1104,7 +1148,9 @@ impl Compiler {
                 let labels = std::mem::take(&mut self.pending_labels);
                 self.compile_expr(iterable)?;
                 // (subnet patch) `for await`: an async generator as it is.
-                self.emit(if *is_await { Instruction::GetAsyncIterator } else { Instruction::GetIterator });
+                // (0023) What is not iterable named as V8 names it.
+                let msg = (!matches!(iterable, Expr::Conditional { .. })).then(|| not_iterable_msg(iterable));
+                self.emit(if *is_await { Instruction::GetAsyncIterator(msg.map(|m| m.replace(" is not iterable", " is not async iterable"))) } else { Instruction::GetIterator(msg) });
                 // (subnet patch) The iterator is kept in a local too, so
                 // leaving the loop early closes it (calls its `return()`):
                 // `break` and `return` on their way out, a throw through a
@@ -1145,7 +1191,19 @@ impl Compiler {
                 self.emit(Instruction::Dup);
                 self.emit(Instruction::IteratorNext);
                 self.emit(Instruction::IteratorDone);
-                exit_jumps.push(self.emit(Instruction::JumpIfTrue(0)));
+                if *is_await {
+                    // (0023) Done takes the wrapper's turns too.
+                    let more = self.emit(Instruction::JumpIfFalse(0));
+                    self.emit(Instruction::Push(Constant::Undefined));
+                    self.emit(Instruction::Await);
+                    self.emit(Instruction::Await);
+                    self.emit(Instruction::Pop);
+                    exit_jumps.push(self.emit(Instruction::Jump(0)));
+                    let here = self.current_offset();
+                    self.patch_jump(more, here);
+                } else {
+                    exit_jumps.push(self.emit(Instruction::JumpIfTrue(0)));
+                }
                 if *is_await {
                     self.emit(Instruction::Await);
                     self.emit(Instruction::Await);
@@ -1176,7 +1234,9 @@ impl Compiler {
                         }
                         let consts = if *is_const { names.iter().cloned().collect() } else { HashSet::new() };
                         self.open_scope_with(names, consts);
+                        self.pattern_src = Some(PatSrc::default());
                         self.compile_pattern_store(&pattern)?;
+                        self.pattern_src = None;
                     }
                 }
 
@@ -1470,7 +1530,15 @@ impl Compiler {
             }
         }
         // (subnet patch) Patterns nest and take defaults.
-        self.compile_target_store(&decl.pattern)
+        // (0023) V8 names a name, a literal or a call it does not find
+        // iterable, and any source it cannot destructure.
+        self.pattern_src = decl.init.as_ref().map(|e| PatSrc {
+            not_iterable: matches!(e, Expr::Ident(_) | Expr::NullLit | Expr::UndefinedLit | Expr::BoolLit(_) | Expr::NumberLit(_) | Expr::StringLit(_) | Expr::Call { .. } | Expr::New { .. }).then(|| not_iterable_msg(e)),
+            text: Some(v8_text(e)),
+        });
+        let r = self.compile_target_store(&decl.pattern);
+        self.pattern_src = None;
+        r
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<()> {
@@ -1565,7 +1633,7 @@ impl Compiler {
                         kind => {
                             // (subnet patch) A computed key is evaluated.
                             match &prop.key_expr {
-                                Some(k) => self.compile_expr(k)?,
+                                Some(k) => self.compile_key(k)?,
                                 None => {
                                     self.emit(Instruction::Push(Constant::String(prop.key.clone())));
                                 }
@@ -1588,17 +1656,18 @@ impl Compiler {
             }
             Expr::Spread(expr) => {
                 self.compile_expr(expr)?;
-                // (0022) Its source named, as JavaScript does when it is not iterable.
-                let msg = match expr.as_ref() {
-                    Expr::Call { callee, .. } => {
-                        Some(format!("{} is not a function or its return value is not iterable", source_text(callee).unwrap_or_else(|| "(intermediate value)".to_string())))
-                    }
-                    other => source_text(other).map(|t| format!("{t} is not iterable")),
-                };
+                // (0022) Its source named, as JavaScript does when it is not
+                // iterable; (0023) as V8 writes it.
+                let msg = Some(not_iterable_msg(expr));
                 self.emit(Instruction::SpreadIter(msg));
             }
             Expr::Binary { op, left, right } => {
-                self.compile_expr(left)?;
+                // (0023) `k in o`: `k` a key.
+                if matches!(op, BinOp::In) {
+                    self.compile_key(left)?;
+                } else {
+                    self.compile_expr(left)?;
+                }
                 self.compile_expr(right)?;
                 let instr = match op {
                     BinOp::Add => Instruction::Add,
@@ -1792,7 +1861,10 @@ impl Compiler {
             Expr::DestructureAssign { pattern, value } => {
                 self.compile_expr(value)?;
                 self.emit(Instruction::Dup);
+                // (0023) V8 names the value of an object pattern only.
+                self.pattern_src = Some(PatSrc { not_iterable: None, text: Some(v8_text(value)) });
                 self.compile_assign_pattern(pattern)?;
+                self.pattern_src = None;
             }
             Expr::Sequence(exprs) => {
                 for (i, e) in exprs.iter().enumerate() {
@@ -1807,7 +1879,7 @@ impl Compiler {
                 self.emit(Instruction::GetSuper(Some(property.clone())));
             }
             Expr::ComputedMember { object, property, .. } if is_super(object) => {
-                self.compile_expr(property)?;
+                self.compile_key(property)?;
                 self.emit(Instruction::GetSuper(None));
             }
             Expr::Member {
@@ -1842,7 +1914,7 @@ impl Compiler {
                     // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
                     // which left the object under the property's value.
                     let skip = self.emit(Instruction::JumpIfNullish(0));
-                    self.compile_expr(property)?;
+                    self.compile_key(property)?;
                     self.emit(Instruction::GetIndex);
                     let end = self.emit(Instruction::Jump(0));
                     let nullish = self.current_offset();
@@ -1852,7 +1924,7 @@ impl Compiler {
                     let after = self.current_offset();
                     self.patch_jump(end, after);
                 } else {
-                    self.compile_expr(property)?;
+                    self.compile_key(property)?;
                     self.emit(Instruction::GetIndex);
                 }
             }
@@ -1900,7 +1972,7 @@ impl Compiler {
                     Expr::ComputedMember { object, property, optional: true } if !is_super(object) => {
                         self.compile_expr(object)?;
                         skips.push(self.emit(Instruction::JumpIfNullish(0)));
-                        self.compile_expr(property)?;
+                        self.compile_key(property)?;
                         self.emit(Instruction::GetIndex);
                     }
                     _ => self.compile_expr(callee)?,
@@ -1919,7 +1991,8 @@ impl Compiler {
                     // property was read last (`const f = o.m; f()`).
                     self.emit(Instruction::ClearReceiver);
                 }
-                self.emit(Instruction::Call(args.len()));
+                // (0023) Named as V8 names it, when it is not a function.
+                self.emit(Instruction::CallNamed(args.len(), std::sync::Arc::from(v8_callee(callee).as_str())));
                 if !skips.is_empty() {
                     let end = self.emit(Instruction::Jump(0));
                     let nullish = self.current_offset();
@@ -1936,7 +2009,7 @@ impl Compiler {
             Expr::New { callee, args } => {
                 self.compile_expr(callee)?;
                 self.compile_args(args)?;
-                self.emit(Instruction::Construct(args.len()));
+                self.emit(Instruction::ConstructNamed(args.len(), std::sync::Arc::from(v8_text(callee).as_str())));
             }
             Expr::ArrowFunction { func_index } => {
                 self.compile_closure(*func_index)?;
@@ -1965,7 +2038,7 @@ impl Compiler {
                 self.compile_expr(expr)?;
                 // (subnet patch) An async generator delegates to an async
                 // generator as it is (its `next()` gives promises).
-                self.emit(if self.async_gen { Instruction::GetAsyncIterator } else { Instruction::DelegateIter });
+                self.emit(if self.async_gen { Instruction::GetAsyncIterator(None) } else { Instruction::DelegateIter });
                 self.emit(Instruction::Push(Constant::Undefined));
                 self.emit(Instruction::Push(Constant::Int(-1)));
                 let loop_start = self.current_offset();
@@ -2051,7 +2124,7 @@ impl Compiler {
         // Push static methods: name, closure pairs
         for sm in static_methods {
             match &sm.key_expr {
-                Some(k) => self.compile_expr(k)?,
+                Some(k) => self.compile_key(k)?,
                 None => {
                     self.emit(Instruction::Push(Constant::String(sm.name.clone())));
                 }
@@ -2068,7 +2141,7 @@ impl Compiler {
         // Push instance methods: name, closure pairs
         for m in methods {
             match &m.key_expr {
-                Some(k) => self.compile_expr(k)?,
+                Some(k) => self.compile_key(k)?,
                 None => {
                     self.emit(Instruction::Push(Constant::String(m.name.clone())));
                 }
@@ -2128,7 +2201,7 @@ impl Compiler {
             }
             Expr::ComputedMember { object, property, .. } if !is_super(object) => {
                 self.compile_expr(object)?;
-                self.compile_expr(property)?;
+                self.compile_key(property)?;
                 Ref::Index
             }
             other => Ref::Other(other.clone()),
@@ -2244,7 +2317,7 @@ impl Compiler {
                 self.emit(Instruction::SetSuper(Some(property.clone())));
             }
             Expr::ComputedMember { object, property, .. } if is_super(object) => {
-                self.compile_expr(property)?;
+                self.compile_key(property)?;
                 self.emit(Instruction::SetSuper(None));
             }
             Expr::Member {
@@ -2259,7 +2332,7 @@ impl Compiler {
                 object, property, ..
             } => {
                 self.compile_expr(object)?;
-                self.compile_expr(property)?;
+                self.compile_key(property)?;
                 self.emit(Instruction::SetIndex);
                 // SetIndex pushes the modified object back — store it to the parent
                 self.compile_store_parent(object)?;
@@ -2284,30 +2357,121 @@ enum Ref {
     Other(Expr),
 }
 
-/// (subnet patch) `super`, as the object of a member expression.
-/// (0022) An expression as JavaScript writes it in an error's message (a
-/// name, a member chain of names and literal keys), if it is that simple.
-fn source_text(e: &Expr) -> Option<String> {
+/// (0023) An expression as V8 writes it in an error's message (its
+/// "call printer"): names, literals, members, calls (`f(...)`), operators
+/// in parentheses, literals of arrays and objects; what it does not write
+/// is `(intermediate value)`.
+fn v8_text(e: &Expr) -> String {
+    const IV: &str = "(intermediate value)";
     match e {
-        Expr::Ident(n) => Some(n.clone()),
-        Expr::UndefinedLit => Some("undefined".to_string()),
-        Expr::NullLit => Some("null".to_string()),
-        Expr::BoolLit(b) => Some(b.to_string()),
-        Expr::NumberLit(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(format!("{}", *n as i64)),
-        Expr::Object(props) if props.is_empty() => Some("{}".to_string()),
-        Expr::Member { object, property, optional: false } => Some(format!("{}.{property}", source_text(object)?)),
-        Expr::ComputedMember { object, property, optional: false } => {
-            let object = source_text(object)?;
-            match property.as_ref() {
-                Expr::StringLit(k) => Some(format!("{object}.{k}")),
-                p @ (Expr::Ident(_) | Expr::NumberLit(_)) => Some(format!("{object}[{}]", source_text(p)?)),
-                _ => None,
-            }
+        Expr::Ident(n) => n.clone(),
+        Expr::UndefinedLit => "undefined".to_string(),
+        Expr::NullLit => "null".to_string(),
+        Expr::BoolLit(b) => b.to_string(),
+        Expr::NumberLit(n) => crate::value::Value::Float(*n).to_js_string(),
+        Expr::StringLit(s) => format!("\"{s}\""),
+        Expr::TemplateLit { quasis, exprs } if exprs.is_empty() => format!("\"{}\"", quasis.concat()),
+        Expr::Array(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|i| match i {
+                    None => IV.to_string(),
+                    Some(Expr::Spread(x)) => format!("(...{})", v8_text(x)),
+                    Some(x) => v8_text(x),
+                })
+                .collect();
+            format!("[{}]", items.join(","))
         }
-        _ => None,
+        Expr::Object(props) => format!("{{{}}}", IV.repeat(props.len())),
+        // Numbers' arithmetic V8 has folded.
+        Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), left, right } if matches!((left.as_ref(), right.as_ref()), (Expr::NumberLit(_), Expr::NumberLit(_))) => {
+            let (Expr::NumberLit(a), Expr::NumberLit(b)) = (left.as_ref(), right.as_ref()) else { unreachable!() };
+            let n = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                _ => a * b,
+            };
+            crate::value::Value::Float(n).to_js_string()
+        }
+        Expr::Binary { op, left, right } => format!("({} {} {})", v8_text(left), bin_op_text(*op), v8_text(right)),
+        Expr::Logical { op, left, right } => {
+            let op = match op {
+                LogicalOp::And => "&&",
+                LogicalOp::Or => "||",
+                LogicalOp::NullishCoalescing => "??",
+            };
+            format!("({} {op} {})", v8_text(left), v8_text(right))
+        }
+        Expr::Sequence(xs) => format!("({})", xs.iter().map(v8_text).collect::<Vec<_>>().join(" , ")),
+        Expr::Unary { op: UnaryOp::Neg, operand } if matches!(operand.as_ref(), Expr::NumberLit(_)) => format!("-{}", v8_text(operand)),
+        Expr::Unary { op, operand } => {
+            let op = match op {
+                UnaryOp::Neg => "-",
+                UnaryOp::Not => "!",
+                UnaryOp::BitNot => "~",
+                UnaryOp::Void => "void ",
+            };
+            format!("({op}{})", v8_text(operand))
+        }
+        Expr::TypeOf(x) => format!("(typeof {})", v8_text(x)),
+        Expr::Conditional { .. } => IV.repeat(3),
+        Expr::Member { optional: true, .. } | Expr::ComputedMember { optional: true, .. } => IV.to_string(),
+        Expr::Member { object, property, .. } => format!("{}.{property}", v8_text(object)),
+        Expr::ComputedMember { object, property, .. } => match property.as_ref() {
+            Expr::StringLit(k) => format!("{}.{k}", v8_text(object)),
+            Expr::TemplateLit { quasis, exprs } if exprs.is_empty() => format!("{}.{}", v8_text(object), quasis.concat()),
+            p => format!("{}[{}]", v8_text(object), v8_text(p)),
+        },
+        Expr::Call { callee, .. } => format!("{}(...)", v8_callee(callee)),
+        _ => IV.to_string(),
     }
 }
 
+/// (0023) A call's callee as V8 writes it (`o?.m` too).
+fn v8_callee(e: &Expr) -> String {
+    match e {
+        Expr::Member { object, property, optional: true } => format!("{}?.{property}", v8_text(object)),
+        other => v8_text(other),
+    }
+}
+
+/// (0023) V8's message for iterating `e` when it is not iterable.
+fn not_iterable_msg(e: &Expr) -> String {
+    match e {
+        Expr::Call { callee, .. } => format!("{} is not a function or its return value is not iterable", v8_callee(callee)),
+        Expr::New { callee, .. } => format!("{} is not a function or its return value is not iterable", v8_text(callee)),
+        other => format!("{} is not iterable", v8_text(other)),
+    }
+}
+
+fn bin_op_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Pow => "**",
+        BinOp::Eq => "==",
+        BinOp::Neq => "!=",
+        BinOp::StrictEq => "===",
+        BinOp::StrictNeq => "!==",
+        BinOp::Lt => "<",
+        BinOp::Lte => "<=",
+        BinOp::Gt => ">",
+        BinOp::Gte => ">=",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::Ushr => ">>>",
+        BinOp::In => "in",
+        BinOp::InstanceOf => "instanceof",
+    }
+}
+
+/// (subnet patch) `super`, as the object of a member expression.
 fn is_super(e: &Expr) -> bool {
     matches!(e, Expr::Ident(n) if n == "super")
 }
@@ -2451,10 +2615,73 @@ pub fn compile_with_externals(
     let mut compiler = Compiler::new(external_functions);
     compiler.compile_program(program)?;
 
-    let functions = compiler.functions.take();
+    let mut functions = compiler.functions.take();
+    // (0023) A program that names `fromAsync` gets `Array.fromAsync`'s body.
+    let names = |is: &[Instruction]| {
+        is.iter().any(|i| match i {
+            Instruction::GetProperty(p) => p == "fromAsync",
+            Instruction::Push(Constant::String(p)) => p == "fromAsync",
+            _ => false,
+        })
+    };
+    if names(&compiler.instructions) || functions.iter().any(|f| names(&f.instructions)) {
+        functions.push(from_async_function()?);
+    }
     Ok(CompiledProgram {
         instructions: compiler.instructions,
         functions,
         local_names: compiler.locals,
     })
+}
+
+/// (0023) The name `Array.fromAsync`'s body has among a program's
+/// functions (no script's function can have it).
+pub const FROM_ASYNC: &str = "Array.fromAsync";
+
+/// (0023) `Array.fromAsync(items, mapfn, thisArg)` as an `async` function
+/// of the program, so it awaits (and its `next()`s and `mapfn` may make
+/// tool calls) as a script's would, in JavaScript's order: an async or sync
+/// iterable stepped by `for await`, an array-like item by item, each item
+/// (sync ones and array-likes') and each `mapfn` result awaited. The VM
+/// decides `iterable`, and the `error` to reject with (a `mapfn` that is no
+/// function, `items` that is `null` or `undefined`); `mapfn` is a function
+/// or `undefined`. It names nothing
+/// global, so a script's own bindings cannot change it, and makes no
+/// closures, so it is one function, appended to the table. (The `0;` keeps
+/// the parser from taking its body for a trailing object literal.)
+const FROM_ASYNC_SOURCE: &str = r#"
+async function fromAsync(items, mapfn, thisArg, iterable, error) {
+  if (error) throw error;
+  const out = [];
+  let i = 0;
+  if (iterable) {
+    for await (const v of items) {
+      out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
+      i++;
+    }
+  } else {
+    const len = items.length;
+    for (; i < len; i++) {
+      const v = await items[i];
+      out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
+    }
+  }
+  return out;
+}
+0;
+"#;
+
+fn from_async_function() -> Result<CompiledFunction> {
+    static COMPILED: std::sync::OnceLock<CompiledFunction> = std::sync::OnceLock::new();
+    if let Some(f) = COMPILED.get() {
+        return Ok(f.clone());
+    }
+    let program = crate::parser::parse(FROM_ASYNC_SOURCE)?;
+    let mut f = compile(&program)?
+        .functions
+        .into_iter()
+        .next()
+        .ok_or_else(|| ZapcodeError::CompileError("Array.fromAsync did not compile".to_string()))?;
+    f.name = Some(FROM_ASYNC.to_string());
+    Ok(COMPILED.get_or_init(|| f).clone())
 }

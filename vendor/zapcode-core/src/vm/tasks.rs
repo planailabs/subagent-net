@@ -80,11 +80,18 @@ pub(crate) enum Task {
     /// `[Symbol.toPrimitive]`, `valueOf`, `toString` called, as calls of the
     /// loop), then an operation on them.
     Prim(Box<Prim>),
+    /// (0023) An iterator's `return()` (left normally), then `then` pushed:
+    /// what it gives must be an object.
+    Close { call: Option<Box<Pending>>, then: Vec<Value> },
 }
 
 impl Task {
     pub(crate) fn call(call: Pending, then: Vec<Value>) -> Task {
         Task::Call { call: Some(Box::new(call)), then }
+    }
+
+    pub(crate) fn close(call: Pending, then: Vec<Value>) -> Task {
+        Task::Close { call: Some(Box::new(call)), then }
     }
 
     pub(crate) fn then(call: Pending, derived: Value) -> Task {
@@ -118,7 +125,13 @@ impl Task {
     }
 
     pub(crate) fn list(obj: ObjectRef, except: Vec<String>, listed: Listed) -> Task {
-        Task::List(Box::new(List { own: Own::new(obj, &except), out: Vec::new(), pending: None, listed }))
+        Task::List(Box::new(List { own: Own::new(obj, &except), out: Vec::new(), pending: None, listed, except_symbols: Vec::new() }))
+    }
+
+    /// (0023) Object rest: without the `except` keys and `except_symbols`
+    /// (its symbol-keyed properties are kept, as JavaScript keeps them).
+    pub(crate) fn rest(obj: ObjectRef, except: Vec<String>, except_symbols: Vec<Arc<str>>) -> Task {
+        Task::List(Box::new(List { own: Own::new(obj, &except), out: Vec::new(), pending: None, listed: Listed::Rest, except_symbols }))
     }
 
     pub(crate) fn assign(target: ObjectRef, sources: Vec<Value>) -> Task {
@@ -139,6 +152,13 @@ impl Task {
             Task::Call { call, then } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => Ok(Step::Done(std::mem::take(then))),
+            },
+            Task::Close { call, then } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => {
+                    check_close_result(&input.unwrap_or_default())?;
+                    Ok(Step::Done(std::mem::take(then)))
+                }
             },
             Task::List(t) => t.step(input),
             Task::Assign(t) => t.step(vm, input),
@@ -207,7 +227,7 @@ impl Task {
         };
         let own = |o: &Own, out: &mut Vec<Value>| out.push(Value::Object(o.obj.clone()));
         match self {
-            Task::Call { call, then } => {
+            Task::Call { call, then } | Task::Close { call, then } => {
                 pending(call, out);
                 out.extend(then.iter().cloned());
             }
@@ -314,6 +334,15 @@ impl Vm {
                 _ => call,
             };
             match (f, this) {
+                // (0023) A built-in iterator's `next()` (`[Symbol.asyncIterator]()`
+                // may give one): its result at once.
+                (Value::BuiltinMethod { object_name, method_name }, Value::Object(o))
+                    if object_name.as_ref() == "__iterator__" && method_name.as_ref() == "next" && matches!(o.borrow().kind(), ObjectKind::Iterator(st) if !st.is_custom()) =>
+                {
+                    let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                    self.tracker.track_allocation(&self.limits)?;
+                    input = Some(self.make_iterator_result(item.clone().unwrap_or_default(), item.is_none()));
+                }
                 // (subnet patch) A built-in global function (`Number`,
                 // `String`, `Boolean`, …): called at once.
                 (Value::BuiltinMethod { object_name, method_name }, _) if object_name.as_ref() == "__global__" => {
@@ -436,6 +465,14 @@ impl Own {
         None
     }
 
+    /// (0023) Its symbol-keyed properties (but `except`), copied by object
+    /// spread, `Object.assign` and object rest after the string keys.
+    fn symbols(&self, except: &[Arc<str>]) -> Vec<(Arc<str>, Value)> {
+        let mut out = self.obj.borrow().symbol_entries();
+        out.retain(|(k, _)| !except.contains(k));
+        out
+    }
+
     /// A call of `getter` on the object.
     fn get(&self, getter: Value) -> Step {
         Step::Call(Pending::new(getter, Value::Object(self.obj.clone()), Vec::new()))
@@ -460,6 +497,9 @@ pub(crate) struct List {
     /// The key whose getter runs.
     pending: Option<Arc<str>>,
     listed: Listed,
+    /// (0023) A rest's symbol keys taken by the pattern.
+    #[serde(default)]
+    except_symbols: Vec<Arc<str>>,
 }
 
 impl List {
@@ -480,7 +520,15 @@ impl List {
         Ok(Step::New(match self.listed {
             Listed::Values => Value::array(out.into_iter().map(|(_, v)| v).collect()),
             Listed::Entries => Value::array(out.into_iter().map(|(k, v)| Value::array(vec![Value::String(k), v])).collect()),
-            Listed::Rest => Value::object(out.into_iter().collect()),
+            Listed::Rest => {
+                let rest = Value::object(out.into_iter().collect());
+                if let Value::Object(o) = &rest {
+                    for (k, v) in self.own.symbols(&self.except_symbols) {
+                        o.borrow_mut().set_symbol(k, v);
+                    }
+                }
+                rest
+            }
         }))
     }
 }
@@ -518,7 +566,14 @@ impl Assign {
                         self.pending = Some(k);
                         return Ok(own.get(g));
                     }
-                    None => self.own = None,
+                    None => {
+                        // (0023) Then its symbol-keyed ones.
+                        for (k, v) in own.symbols(&[]) {
+                            vm.admit_inserted(std::slice::from_ref(&v), "set", 0)?;
+                            self.target.borrow_mut().set_symbol(k, v);
+                        }
+                        self.own = None
+                    }
                 }
             }
             match self.sources.get(self.next) {
@@ -567,7 +622,13 @@ impl Literal {
                         self.pending = Some(k);
                         return Ok(own.get(g));
                     }
-                    None => self.own = None,
+                    None => {
+                        // (0023) Then its symbol-keyed ones.
+                        for (k, v) in own.symbols(&[]) {
+                            self.obj.borrow_mut().set_symbol(k, v);
+                        }
+                        self.own = None
+                    }
                 }
             }
             let Some(entry) = self.entries.get_mut(self.next) else {
@@ -831,7 +892,9 @@ fn as_async_iterator(vm: &Vm, r: Value) -> Result<Value> {
     let next = match &r {
         Value::Generator(g) if vm.is_async_gen(g) => return Ok(r),
         Value::Generator(_) => generator_next(),
-        Value::Object(o) if o.borrow().is_iterator() => return Ok(r),
+        // (0023) A built-in (sync) iterator too: its `next()` results are
+        // awaited, not their values.
+        Value::Object(o) if o.borrow().is_iterator() => Value::BuiltinMethod { object_name: Arc::from("__iterator__"), method_name: Arc::from("next") },
         Value::Object(o) => match super::lookup(o, "next") {
             super::Found::Data(f) => f,
             _ => Value::Undefined,
@@ -866,6 +929,14 @@ fn as_iterator(r: Value) -> Result<Value> {
 }
 
 /// An iterator result (`{ value, done }`): `None` once done, else the value.
+/// (0023) What an iterator's `return()` gave, left normally: an object.
+pub(crate) fn check_close_result(r: &Value) -> Result<()> {
+    match r {
+        Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_) | Value::Generator(_) => Ok(()),
+        other => Err(ZapcodeError::TypeError(format!("Iterator result {} is not an object", other.to_js_string()))),
+    }
+}
+
 fn iter_result(r: &Value) -> Result<Option<Value>> {
     match r {
         Value::Object(o) => {
@@ -896,7 +967,7 @@ impl IterTask {
             IterTask::Get(v) => match input {
                 None => match script_iterator_fn(v) {
                     Some(f) => Ok(Step::Call(Pending::new(f, v.clone(), Vec::new()))),
-                    None => Err(ZapcodeError::TypeError(format!("{} is not iterable", v.type_name()))),
+                    None => Err(super::not_iterable(v, None)),
                 },
                 Some(r) => {
                     let it = as_iterator(r)?;
@@ -1062,6 +1133,8 @@ impl Collect {
 
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
         if self.closing {
+            // (0023) What `return()` gave must be an object.
+            check_close_result(&input.unwrap_or_default())?;
             return self.finish(vm);
         }
         if let Some(source) = self.source.take() {
@@ -1092,7 +1165,7 @@ impl Collect {
                                 self.out.push(item);
                             }
                         }
-                        None => return Err(ZapcodeError::TypeError(format!("{} is not iterable", v.type_name()))),
+                        None => return Err(super::not_iterable(v, None)),
                     },
                 },
             }
@@ -1338,6 +1411,8 @@ pub(crate) enum PrimOp {
     Global(Arc<str>),
     /// `console.log(…)` and the like.
     Console(Arc<str>),
+    /// (0023) A computed key: the primitive (a symbol kept, else a string).
+    Key,
 }
 
 /// (subnet patch) Values converted to primitives one after the other, as
