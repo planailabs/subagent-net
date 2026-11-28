@@ -59,11 +59,26 @@ pub(crate) enum Task {
     Collect(Box<Collect>),
     /// (subnet patch) An array method's callback run on each element.
     Each(Box<Each>),
+    /// (subnet patch) A promise's `.then`/`.catch` callback: a call, whose
+    /// result is the new promise's value.
+    Then { call: Option<Box<Pending>> },
+    /// (subnet patch) Values converted to primitives (an object's
+    /// `[Symbol.toPrimitive]`, `valueOf`, `toString` called, as calls of the
+    /// loop), then an operation on them.
+    Prim(Box<Prim>),
 }
 
 impl Task {
     pub(crate) fn call(call: Pending, then: Vec<Value>) -> Task {
         Task::Call { call: Some(Box::new(call)), then }
+    }
+
+    pub(crate) fn then(call: Pending) -> Task {
+        Task::Then { call: Some(Box::new(call)) }
+    }
+
+    pub(crate) fn prim(values: Vec<Value>, hint: Hint, op: PrimOp) -> Task {
+        Task::Prim(Box::new(Prim { values, hint, op, i: 0, stage: 0, waiting: false }))
     }
 
     pub(crate) fn list(obj: ObjectRef, except: Vec<String>, listed: Listed) -> Task {
@@ -96,6 +111,11 @@ impl Task {
             Task::Iter(t) => t.step(vm, input),
             Task::Collect(t) => t.step(vm, input),
             Task::Each(t) => t.step(input),
+            Task::Then { call } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => Ok(Step::New(super::builtins::make_resolved_promise(input.unwrap_or(Value::Undefined)))),
+            },
+            Task::Prim(t) => t.step(vm, input),
         }
     }
 
@@ -156,6 +176,8 @@ impl Task {
                     out.push(f.clone());
                 }
             }
+            Task::Then { call } => pending(call, out),
+            Task::Prim(t) => out.extend(t.values.iter().cloned()),
             Task::Each(t) => {
                 out.extend([t.callback.clone(), t.this.clone(), t.source.clone()]);
                 out.extend(t.items.iter().cloned());
@@ -175,7 +197,7 @@ impl Vm {
     #[inline(never)]
     pub(super) fn drive_task(&mut self, mut task: Task, mut input: Option<Value>) -> Result<()> {
         loop {
-            match task.step(self, input.take())? {
+            let call = match task.step(self, input.take())? {
                 Step::Done(values) => {
                     for v in values {
                         self.push(v)?;
@@ -189,17 +211,50 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                Step::Call(call) => call,
+            };
+            // (subnet patch) A bound function: its target, with its `this`
+            // and arguments (bound once: a binding of a binding is flat).
+            let Pending { f, this, args } = match &call.f {
+                Value::Object(o) if o.borrow().bound().is_some() => {
+                    let (f, this, args) = o.borrow().bound().expect("bound").call(call.args);
+                    Pending { f, this, args }
+                }
+                _ => call,
+            };
+            match (f, this) {
                 // (subnet patch) A built-in global function (`Number`,
                 // `String`, `Boolean`, …): called at once.
-                Step::Call(Pending { f: Value::BuiltinMethod { object_name, method_name }, args, .. }) if object_name.as_ref() == "__global__" => {
+                (Value::BuiltinMethod { object_name, method_name }, _) if object_name.as_ref() == "__global__" => {
                     input = super::builtins::call_global_function(&method_name, &args);
                 }
+                // (subnet patch) A generator stepped (`next()`, `return()`):
+                // its body runs as a frame of the loop, the task waiting for
+                // what its `yield` (or its return) gives.
+                (Value::BuiltinMethod { object_name, method_name }, Value::Generator(g)) if object_name.as_ref() == "__generator__" => {
+                    let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+                    let caller_frame_depth = self.frames.len();
+                    match self.resume_generator(g.id, super::Resume::of(&method_name, arg))? {
+                        super::Resumed::Done(r) => input = Some(r),
+                        super::Resumed::Running(raise) => {
+                            self.continuations.push(super::Continuation::Task {
+                                task: Box::new(task),
+                                caller_frame_depth,
+                                callback_frame_index: caller_frame_depth,
+                            });
+                            return match raise {
+                                Some(e) => Err(e),
+                                None => Ok(()),
+                            };
+                        }
+                    }
+                }
                 // (subnet patch) A generator function makes its generator.
-                Step::Call(Pending { f: Value::Function(c), this, args }) if self.program.functions[c.func_id().0].is_generator => {
+                (Value::Function(c), this) if self.program.functions[c.func_id().0].is_generator => {
                     self.tracker.track_allocation(&self.limits)?;
                     input = Some(self.make_generator(&c, args, Some(this)));
                 }
-                Step::Call(Pending { f: Value::Function(c), this, args }) => {
+                (Value::Function(c), this) => {
                     let caller_frame_depth = self.frames.len();
                     self.last_receiver = None;
                     self.last_receiver_source = None;
@@ -212,7 +267,7 @@ impl Vm {
                     return Ok(());
                 }
                 // Not a function: as if it returned `undefined`.
-                Step::Call(_) => input = Some(Value::Undefined),
+                _ => input = Some(Value::Undefined),
             }
         }
     }
@@ -661,6 +716,11 @@ fn iter_result(r: &Value) -> Result<Option<Value>> {
     }
 }
 
+/// (subnet patch) A generator's `next`.
+fn generator_next() -> Value {
+    Value::BuiltinMethod { object_name: Arc::from("__generator__"), method_name: Arc::from("next") }
+}
+
 /// A call of a custom wrapper's `next()`.
 fn next_call(o: &ObjectRef) -> Step {
     let (target, next) = match o.borrow().kind() {
@@ -758,14 +818,13 @@ impl Collect {
         Ok(())
     }
 
-    /// Take what the iterator `it` (a generator or a built-in iterator) has.
+    /// Take what the built-in iterator `it` has.
     fn drain(&mut self, vm: &mut Vm, it: Value) -> Result<()> {
         loop {
             if self.full() {
                 return Ok(());
             }
             let item = match &it {
-                Value::Generator(g) => vm.generator_step(g)?,
                 Value::Object(o) => o.borrow_mut().iterator_mut().and_then(IterState::next_item),
                 _ => None,
             };
@@ -779,7 +838,13 @@ impl Collect {
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
         if let Some(source) = self.source.take() {
             match source {
-                Value::Generator(_) => self.drain(vm, source)?,
+                // (subnet patch) A generator: its `next()` called (its body
+                // a frame of the loop).
+                Value::Generator(_) => {
+                    self.iter = Some(source);
+                    self.next = Some(generator_next());
+                    return Ok(Step::Call(Pending::new(generator_next(), self.iter.clone().unwrap_or_default(), Vec::new())));
+                }
                 Value::Object(ref o) if o.borrow().is_iterator() => self.drain(vm, source)?,
                 ref v => match script_iterator_fn(v) {
                     Some(f) => return Ok(Step::Call(Pending::new(f, source, Vec::new()))),
@@ -801,6 +866,10 @@ impl Collect {
         match (self.iter.is_some(), input) {
             // What `[Symbol.iterator]()` returned.
             (false, Some(r)) => match as_iterator(r)? {
+                g @ Value::Generator(_) => {
+                    self.iter = Some(g);
+                    self.next = Some(generator_next());
+                }
                 Value::Object(w) if matches!(w.borrow().kind(), ObjectKind::Iterator(it) if it.is_custom()) => {
                     let (target, next) = match w.borrow().kind() {
                         ObjectKind::Iterator(it) => (it.source.clone(), it.next.clone()),
@@ -991,5 +1060,138 @@ impl Each {
                 }
             }
         })
+    }
+}
+
+/// (subnet patch) What a conversion to a primitive prefers (JavaScript's
+/// hint): a string first (`toString`, then `valueOf`), or a number
+/// (`valueOf` first; `default` as `+` has it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Hint {
+    Default,
+    Number,
+    String,
+}
+
+impl Hint {
+    fn name(self) -> &'static str {
+        match self {
+            Hint::Default => "default",
+            Hint::Number => "number",
+            Hint::String => "string",
+        }
+    }
+
+    fn order(self) -> [&'static str; 2] {
+        match self {
+            Hint::String => ["toString", "valueOf"],
+            _ => ["valueOf", "toString"],
+        }
+    }
+}
+
+/// (subnet patch) What converted values are for.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PrimOp {
+    /// A binary operator (`+`, `-`, `<`, …), on the two of them.
+    Binary(crate::compiler::instruction::Instruction),
+    /// A unary one (`-x`, `~x`).
+    Unary(crate::compiler::instruction::Instruction),
+    /// A template literal's parts.
+    Concat,
+    /// `String(x)`, `Number(x)`.
+    Global(Arc<str>),
+    /// `console.log(…)` and the like.
+    Console(Arc<str>),
+}
+
+/// (subnet patch) Values converted to primitives one after the other, as
+/// JavaScript's `ToPrimitive` does: an object's `[Symbol.toPrimitive](hint)`
+/// if it has one, else its `valueOf()` and `toString()` (in the hint's
+/// order) until one gives a primitive, each a call of the loop (it may make
+/// a tool call); built-in ones (`Object.prototype`'s, an error's) as the VM
+/// has them. Then the operation runs on what they became.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Prim {
+    values: Vec<Value>,
+    hint: Hint,
+    op: PrimOp,
+    /// The value being converted.
+    i: usize,
+    /// 0: not started; 1: its `[Symbol.toPrimitive]` runs; 2, 3: the first,
+    /// the second of `valueOf`/`toString` is next (or runs); 4: neither
+    /// gave a primitive.
+    stage: u8,
+    waiting: bool,
+}
+
+fn is_primitive(v: &Value) -> bool {
+    !matches!(v, Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_) | Value::Generator(_))
+}
+
+fn no_primitive() -> ZapcodeError {
+    ZapcodeError::TypeError("Cannot convert object to primitive value".to_string())
+}
+
+impl Prim {
+    fn done_with(&mut self, v: Value) {
+        self.values[self.i] = v;
+        self.i += 1;
+        self.stage = 0;
+    }
+
+    fn step(&mut self, vm: &mut Vm, mut input: Option<Value>) -> Result<Step> {
+        loop {
+            if std::mem::take(&mut self.waiting) {
+                let r = input.take().unwrap_or(Value::Undefined);
+                if is_primitive(&r) {
+                    self.done_with(r);
+                } else if self.stage == 1 {
+                    return Err(no_primitive());
+                }
+            }
+            let Some(v) = self.values.get(self.i).cloned() else {
+                return vm.finish_prim(&self.op, std::mem::take(&mut self.values));
+            };
+            if is_primitive(&v) {
+                self.done_with(v);
+                continue;
+            }
+            let o = match &v {
+                Value::Object(o) if super::needs_prim(&v) => o.clone(),
+                // Without methods of its own: as the VM writes it.
+                _ => {
+                    self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
+                    continue;
+                }
+            };
+            if self.stage == 0 {
+                match super::lookup_symbol(&o, super::builtins::TO_PRIMITIVE) {
+                    Some(f) if super::is_callable(&f) => {
+                        self.stage = 1;
+                        self.waiting = true;
+                        return Ok(Step::Call(Pending::new(f, v, vec![Value::String(Arc::from(self.hint.name()))])));
+                    }
+                    _ => self.stage = 2,
+                }
+            }
+            if self.stage >= 4 {
+                return Err(no_primitive());
+            }
+            let name = self.hint.order()[usize::from(self.stage - 2)];
+            self.stage += 1;
+            match super::lookup(&o, name) {
+                super::Found::Data(f) if super::is_callable(&f) => {
+                    self.waiting = true;
+                    return Ok(Step::Call(Pending::new(f, v, Vec::new())));
+                }
+                // A built-in `toString` (`Object.prototype`'s, an error's).
+                super::Found::Data(Value::BuiltinMethod { .. }) if name == "toString" => {
+                    self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
+                }
+                // `Object.prototype.valueOf` gives the object: no primitive.
+                _ => {}
+            }
+        }
     }
 }

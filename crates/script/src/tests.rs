@@ -262,3 +262,9 @@ fn console_prints_what_json_has_no_text_for() {
     let Step::Done { console, .. } = step else { panic!("{step:?}") };
     assert_eq!(console, "failed: TypeError: Cannot read properties of null (reading 'x')\nToolError: 404\nRangeError: r");
 }
+
+#[test]
+fn a_date_converts_as_in_javascript() {
+    let (step, _) = run_all(&prog("const a = new Date(1000), b = new Date(4000); return ['' + a, `${a}`, b - a, a < b];"), |n, _| panic!("{n}"));
+    assert_eq!(done_value(&step), &json!(["1970-01-01T00:00:01.000Z", "1970-01-01T00:00:01.000Z", 3000, true]));
+}

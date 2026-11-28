@@ -88,6 +88,11 @@ pub(crate) struct CallFrame {
     /// `Closure::home`): where `super.x` looks, one step up its chain.
     #[serde(default)]
     pub(crate) home: Option<Value>,
+    /// (subnet patch) The generator whose body this frame runs (its state
+    /// while it runs: back in the registry when it yields). A generator's
+    /// body runs as a frame of the loop, so it may make a tool call.
+    #[serde(default)]
+    pub(crate) generator: Option<Box<GeneratorObject>>,
 }
 
 impl CallFrame {
@@ -104,6 +109,7 @@ impl CallFrame {
             upvalues: Vec::new(),
             construct: Construct::No,
             home: None,
+            generator: None,
         }
     }
 
@@ -265,13 +271,51 @@ pub(crate) struct TryInfo {
     /// (subnet patch) Receivers parked when the try began.
     #[serde(default)]
     pub(crate) receivers_depth: usize,
+    /// (subnet patch) A `finally` block's handler (`SetupFinally`): it gets
+    /// what it caught with what it was, and a generator's `return()` stops
+    /// at it.
+    #[serde(default)]
+    pub(crate) finally: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SuspendedTryHandler {
     catch_ip: usize,
     stack_offset: usize,
+    #[serde(default)]
+    finally: bool,
 }
+
+/// (subnet patch) How a generator is resumed.
+pub(crate) enum Resume {
+    Next(Value),
+    Return(Value),
+    Throw(Value),
+}
+
+impl Resume {
+    fn of(method: &str, arg: Value) -> Resume {
+        match method {
+            "return" => Resume::Return(arg),
+            "throw" => Resume::Throw(arg),
+            _ => Resume::Next(arg),
+        }
+    }
+}
+
+/// (subnet patch) What resuming a generator did: gave its result at once
+/// (it was done, or had not started), or pushed its frame, whose `yield` or
+/// return will push the result (raising this first, if any: a `throw()` or
+/// a `return()` at the `yield` it waits at).
+pub(crate) enum Resumed {
+    Done(Value),
+    Running(Option<ZapcodeError>),
+}
+
+/// (subnet patch) What a `finally` handler is given with what it caught.
+const CAUGHT_THROW: i64 = 0;
+const CAUGHT_RETURN: i64 = 1;
+const CAUGHT_VM_ERROR: i64 = 2;
 
 impl Vm {
     fn new(
@@ -496,8 +540,8 @@ impl Vm {
             ));
             roots.push(&cells);
             roots.extend(self.frames.iter().filter_map(|f| f.home.as_ref()));
-            // (subnet patch) What tasks hold.
-            let mut held = Vec::new();
+            // (subnet patch) What tasks hold, and the running generators.
+            let mut held: Vec<Value> = self.frames.iter().filter_map(|f| f.generator.as_deref().cloned().map(Value::Generator)).collect();
             for cont in &self.continuations {
                 if let Continuation::Task { task, .. } = cont {
                     task.collect(&mut held);
@@ -700,34 +744,127 @@ impl Vm {
         if err.is_limit() {
             return Ok(false);
         }
+        // (subnet patch) A generator's `return()` stops at a `finally`
+        // handler of its frame, or the generator is done.
+        if let ZapcodeError::GeneratorReturn(v) = err {
+            return self.generator_return(v.clone(), min_frame_depth);
+        }
 
         let Some(try_info) = self.take_try_handler(min_frame_depth) else {
             return Ok(false);
         };
 
+        // (subnet patch) What `catch` binds: the thrown value itself, or the
+        // VM's own error as the built-in error JavaScript would throw (a
+        // `TypeError`, a `ReferenceError`, …, with its `message`), with a
+        // `stack` of the frames it was raised in (still there).
+        let (caught, kind) = match err {
+            ZapcodeError::Thrown(v) => {
+                if let Value::Object(o) = v {
+                    if o.is_error() && !o.borrow().has_own("stack") {
+                        self.set_stack(o)?;
+                    }
+                }
+                (v.clone(), CAUGHT_THROW)
+            }
+            e => {
+                let (name, message) = e.js_error();
+                self.tracker.track_allocation(&self.limits)?;
+                let made = builtins::make_error(name, &message);
+                if let Value::Object(o) = &made {
+                    self.set_stack(o)?;
+                }
+                (made, CAUGHT_VM_ERROR)
+            }
+        };
+        self.unwind_to(&try_info);
+        self.push(caught)?;
+        if try_info.finally {
+            self.push(Value::Int(kind))?;
+        }
+        let frame = self
+            .frames
+            .last_mut()
+            .ok_or_else(|| ZapcodeError::RuntimeError("no active call frame".to_string()))?;
+        frame.ip = try_info.catch_ip;
+        Ok(true)
+    }
+
+    /// (subnet patch) An error's `stack`, not enumerable: `Name: message`,
+    /// then a line for each frame it was made in (innermost first, at most
+    /// ten), naming the frame's function.
+    fn set_stack(&mut self, o: &ObjectRef) -> Result<()> {
+        let mut stack = o.error_text();
+        for frame in self.frames.iter().rev().take(10) {
+            let name = match frame.func_index {
+                Some(i) => self.program.functions.get(i).and_then(|f| f.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "<anonymous>".to_string()),
+                None => "<script>".to_string(),
+            };
+            stack.push_str("\n    at ");
+            stack.push_str(&name);
+        }
+        self.tracker.track_allocation(&self.limits)?;
+        let mut data = o.borrow_mut();
+        data.insert(Arc::from("stack"), Value::String(Arc::from(stack.as_str())));
+        data.hide(Arc::from("stack"));
+        Ok(())
+    }
+
+    /// (subnet patch) Drop what is above the handler `try_info`.
+    fn unwind_to(&mut self, try_info: &TryInfo) {
         self.continuations.retain(|continuation| continuation.frames().0 < try_info.frame_depth);
         self.receivers.truncate(try_info.receivers_depth);
         while self.frames.len() > try_info.frame_depth {
             self.pop_call_frame();
         }
         self.stack.truncate(try_info.stack_depth);
-        // What `catch` binds: the thrown value itself, or (subnet patch) the
-        // VM's own error as the built-in error JavaScript would throw (a
-        // `TypeError`, a `ReferenceError`, …, with its `message`).
-        let caught = match err {
-            ZapcodeError::Thrown(v) => v.clone(),
-            e => {
-                let (name, message) = e.js_error();
-                self.tracker.track_allocation(&self.limits)?;
-                builtins::make_error(name, &message)
-            }
+    }
+
+    /// (subnet patch) A generator's `return(v)` from the `yield` it waited
+    /// at (or from the end of a `finally` block it ran): the next `finally`
+    /// handler of its frame runs (the `catch` handlers are passed); with none
+    /// left, the generator is done, and its result `{ value: v, done: true }`
+    /// is what its frame gives back.
+    fn generator_return(&mut self, v: Value, min_frame_depth: usize) -> Result<bool> {
+        let Some(at) = self.frames.iter().rposition(|f| f.generator.is_some()) else {
+            return Ok(false);
         };
-        self.push(caught)?;
-        let frame = self
-            .frames
-            .last_mut()
-            .ok_or_else(|| ZapcodeError::RuntimeError("no active call frame".to_string()))?;
-        frame.ip = try_info.catch_ip;
+        let depth = at + 1;
+        if depth <= min_frame_depth {
+            return Ok(false);
+        }
+        while let Some(t) = self.try_stack.last() {
+            if t.frame_depth > self.frames.len() {
+                self.try_stack.pop();
+                continue;
+            }
+            if t.frame_depth < depth {
+                break;
+            }
+            let t = self.try_stack.pop().expect("a handler");
+            if t.finally {
+                self.unwind_to(&t);
+                self.push(v)?;
+                self.push(Value::Int(CAUGHT_RETURN))?;
+                self.current_frame_mut().ip = t.catch_ip;
+                return Ok(true);
+            }
+        }
+        self.continuations.retain(|c| c.frames().0 <= at);
+        while self.frames.len() > depth {
+            self.pop_call_frame();
+        }
+        let frame = self.pop_call_frame().expect("the generator's frame");
+        self.stack.truncate(frame.stack_base);
+        let result = match frame.generator {
+            Some(g) => self.finish_generator(*g, v)?,
+            None => self.make_iterator_result(v, true),
+        };
+        self.push_new(result)?;
+        // A task may wait for it.
+        if let Err(e) = self.process_continuation() {
+            return self.try_handle_error(&e, min_frame_depth);
+        }
         Ok(true)
     }
 
@@ -852,13 +989,7 @@ impl Vm {
                     return Ok(VmState::Complete(result));
                 } else {
                     // Return from function
-                    let frame = self.pop_call_frame().unwrap();
-                    // If this was a constructor, return `this`
-                    self.stack.truncate(frame.stack_base);
-                    match frame.this_value {
-                        Some(this_val) if frame.construct != Construct::No => self.push(this_val)?,
-                        _ => self.push(Value::Undefined)?,
-                    }
+                    self.fall_off()?;
                     // Check if a continuation callback just completed
                     // (subnet patch: what it raises may be caught).
                     if let Err(err) = self.process_continuation() {
@@ -887,6 +1018,23 @@ impl Vm {
                     }
                 }
             }
+        }
+    }
+
+    /// (subnet patch) The running frame ends without a `return` (the
+    /// compiler ends every function with one, so this is a backstop): a
+    /// constructor gives its `this`, a generator `{ value: undefined, done:
+    /// true }`, anything else `undefined`.
+    fn fall_off(&mut self) -> Result<()> {
+        let mut frame = self.pop_call_frame().expect("a frame");
+        self.stack.truncate(frame.stack_base);
+        if let Some(g) = frame.generator.take() {
+            let result = self.finish_generator(*g, Value::Undefined)?;
+            return self.push_new(result);
+        }
+        match frame.this_value {
+            Some(this_val) if frame.construct != Construct::No => self.push(this_val),
+            _ => self.push(Value::Undefined),
         }
     }
 
@@ -1044,17 +1192,15 @@ impl Vm {
     /// Returns the function's return value.
     ///
     /// This drives a *nested* `execute` loop, so it recurses on the native
-    /// stack once per level: a callback that calls another array method lands
-    /// back here one frame deeper. `max_stack_depth` counts VM frames and is
-    /// far too coarse to bound that — 512 nested loops overflow a 1 MB thread
+    /// stack once per level. `max_stack_depth` counts VM frames and is far
+    /// too coarse to bound that — 512 nested loops overflow a 1 MB thread
     /// stack, and a native overflow is an uncatchable abort — so nesting here
     /// carries its own, much smaller budget.
-    fn call_function_internal(&mut self, callee: &Value, args: Vec<Value>) -> Result<Value> {
-        self.call_method_internal(callee, None, args)
-    }
-
-    /// (subnet patch) As `call_function_internal`, with a `this`: a getter
-    /// or setter run where a value is needed at once.
+    ///
+    /// (subnet patch) With a `this`: a getter run where a value is needed at
+    /// once (`DestructureObject`, which the compiler no longer emits). Every
+    /// other call (array callbacks, getters, setters, promise callbacks,
+    /// generators' bodies) runs as a call of the loop.
     #[inline(never)]
     fn call_method_internal(&mut self, callee: &Value, this: Option<Value>, args: Vec<Value>) -> Result<Value> {
         self.native_call_depth += 1;
@@ -1099,8 +1245,7 @@ impl Vm {
                 // End of function without explicit return
                 if self.frames.len() > target_frame_depth + 1 {
                     // Inner function ended, pop and continue
-                    self.pop_call_frame();
-                    self.push(Value::Undefined)?;
+                    self.fall_off()?;
                     continue;
                 } else {
                     // Our target function ended
@@ -1122,13 +1267,10 @@ impl Vm {
                     // This shouldn't happen inside a callback but handle gracefully.
                     return Ok(val);
                 }
-                // (subnet patch) Array methods' callbacks, getters and
-                // setters run as calls of the loop, and may suspend; what
-                // still runs here (a promise's `.then`/`.catch`/`.finally`
-                // callback) may not.
+                // (subnet patch) What still runs here may not suspend.
                 Ok(Some(VmState::Suspended { .. })) => {
                     return Err(ZapcodeError::RuntimeError(
-                        "cannot suspend inside a promise callback (.then/.catch/.finally): use await".to_string(),
+                        "cannot suspend inside a getter run while destructuring".to_string(),
                     ));
                 }
                 Ok(None) => {
@@ -1304,8 +1446,30 @@ impl Vm {
         Ok(None)
     }
 
+    /// (subnet patch) Close the iterator `it` (a `for … of` left early): a
+    /// script's iterator's `return()` is called, if it has one (a call of
+    /// the loop, what it returns dropped), a generator is returned (its
+    /// `finally` blocks run); a built-in iterator has nothing to close.
+    fn iter_close(&mut self, it: Value) -> Result<()> {
+        let Value::Object(o) = &it else { return Ok(()) };
+        let source = match o.borrow_mut().iterator_mut() {
+            Some(state) if state.is_custom() => std::mem::take(&mut state.source),
+            _ => return Ok(()),
+        };
+        let ret = match &source {
+            Value::Generator(_) => builtin_method("__generator__", "return"),
+            Value::Object(src) => match lookup(src, "return") {
+                Found::Data(f) if is_callable(&f) => f,
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        self.drive_task(Task::call(Pending::new(ret, source, Vec::new()), Vec::new()), None)
+    }
+
     /// Execute .then(), .catch(), or .finally() on a resolved/rejected promise.
-    /// Synchronously invokes the callback and returns a new promise wrapping the result.
+    /// (subnet patch) The callback runs as a call of the loop (a task), so
+    /// it may make a tool call; its result is the new promise's value.
     fn execute_promise_method(
         &mut self,
         promise: Value,
@@ -1321,59 +1485,32 @@ impl Vm {
             let reason = map.get("reason").unwrap_or(Value::Undefined);
             (status, value, reason)
         } else {
-            return Ok(None);
+            return Err(ZapcodeError::TypeError(format!("{method} called on a value that is not a promise")));
         };
 
-        let on_fulfilled = args.first().cloned().unwrap_or(Value::Undefined);
-        let on_rejected = args.get(1).cloned().unwrap_or(Value::Undefined);
-
-        match method {
-            "then" => {
-                if status == "resolved" {
-                    if matches!(on_fulfilled, Value::Function(_)) {
-                        let result = self.call_function_internal(&on_fulfilled, vec![value])?;
-                        Ok(Some(builtins::make_resolved_promise(result)))
-                    } else {
-                        // No callback — pass through the promise
-                        Ok(Some(promise))
-                    }
-                } else if status == "rejected" {
-                    if matches!(on_rejected, Value::Function(_)) {
-                        let result = self.call_function_internal(&on_rejected, vec![reason])?;
-                        Ok(Some(builtins::make_resolved_promise(result)))
-                    } else {
-                        // No onRejected — pass through the rejection
-                        Ok(Some(promise))
-                    }
-                } else {
-                    Ok(Some(promise))
+        let first = args.first().cloned().unwrap_or(Value::Undefined);
+        let (handler, arg) = match (method, status.as_str()) {
+            ("then", "resolved") => (first, Some(value)),
+            ("then", "rejected") => (args.get(1).cloned().unwrap_or(Value::Undefined), Some(reason)),
+            ("catch", "rejected") => (first, Some(reason)),
+            // finally callback receives no arguments, and passes the
+            // original promise through.
+            ("finally", _) => {
+                if is_callable(&first) {
+                    self.drive_task(Task::call(Pending::new(first, Value::Undefined, Vec::new()), vec![promise]), None)?;
+                    return Ok(None);
                 }
+                return Ok(Some(promise));
             }
-            "catch" => {
-                if status == "rejected" {
-                    let handler = args.first().cloned().unwrap_or(Value::Undefined);
-                    if matches!(handler, Value::Function(_)) {
-                        let result = self.call_function_internal(&handler, vec![reason])?;
-                        Ok(Some(builtins::make_resolved_promise(result)))
-                    } else {
-                        Ok(Some(promise))
-                    }
-                } else {
-                    // Resolved — pass through
-                    Ok(Some(promise))
-                }
-            }
-            "finally" => {
-                let handler = args.first().cloned().unwrap_or(Value::Undefined);
-                if matches!(handler, Value::Function(_)) {
-                    // finally callback receives no arguments
-                    self.call_function_internal(&handler, vec![])?;
-                }
-                // finally always passes through the original promise
-                Ok(Some(promise))
-            }
-            _ => Ok(None),
+            ("then" | "catch", _) => return Ok(Some(promise)),
+            _ => return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function"))),
+        };
+        if !is_callable(&handler) {
+            // No callback — pass through the promise
+            return Ok(Some(promise));
         }
+        self.drive_task(Task::then(Pending::new(handler, Value::Undefined, arg.into_iter().collect())), None)?;
+        Ok(None)
     }
 
     fn alloc_generator_id(&mut self) -> u64 {
@@ -1382,73 +1519,128 @@ impl Vm {
         id
     }
 
-    /// Resume a generator and run it to its next yield or return.
-    ///
-    /// This drives a *nested* dispatch loop, so like `call_function_internal`
-    /// it recurses on the native stack once per level: a generator body that
-    /// calls another generator's `.next()` lands back here one frame deeper.
-    /// `max_stack_depth` counts VM frames and is far too coarse to bound that,
-    /// so it shares the same small budget as nested array callbacks.
-    fn generator_next(&mut self, gen_obj: GeneratorObject, arg: Value) -> Result<Value> {
-        self.native_call_depth += 1;
-        if self.native_call_depth > MAX_NATIVE_CALL_DEPTH {
-            self.native_call_depth -= 1;
-            return Err(ZapcodeError::StackOverflow(self.native_call_depth));
-        }
-        let result = self.generator_next_inner(gen_obj, arg);
-        self.native_call_depth -= 1;
-        result
-    }
-
-    fn generator_next_inner(&mut self, mut gen_obj: GeneratorObject, arg: Value) -> Result<Value> {
-        if gen_obj.done {
-            return Ok(self.make_iterator_result(Value::Undefined, true));
-        }
+    /// (subnet patch) Resume the generator `id` (`next(v)`, `return(v)`,
+    /// `throw(v)`): its body runs as a frame of the loop (so it may make a
+    /// tool call, and the run suspend and resume from bytes), not in a nested
+    /// loop of its own; its `yield` (or its return) gives the frame's result,
+    /// `{ value, done }`, to whoever resumed it. While it runs it is out of
+    /// the registry (in its frame), so resuming it from inside reads as done.
+    fn resume_generator(&mut self, id: u64, how: Resume) -> Result<Resumed> {
+        let gen_key = format!("__gen_{}", id);
+        let gen_obj = match self.globals.remove(&gen_key) {
+            Some(Value::Generator(g)) if !g.done => g,
+            _ => {
+                return match how {
+                    Resume::Next(_) => Ok(Resumed::Done(self.make_iterator_result(Value::Undefined, true))),
+                    Resume::Return(v) => Ok(Resumed::Done(self.make_iterator_result(v, true))),
+                    Resume::Throw(v) => Err(ZapcodeError::Thrown(v)),
+                };
+            }
+        };
+        let mut gen_obj = gen_obj;
         let func_idx = gen_obj.func_id.0;
-        match gen_obj.suspended.take() {
-            None => {
+        let suspended = gen_obj.suspended.take();
+        let has_handlers = self.generator_try_handlers.contains_key(&gen_obj.id);
+        match (suspended, how) {
+            // Not started, or waiting outside any `try`: done at once.
+            (None, Resume::Return(v)) => Ok(Resumed::Done(self.finish_generator(gen_obj, v)?)),
+            (Some(_), Resume::Return(v)) if !has_handlers => Ok(Resumed::Done(self.finish_generator(gen_obj, v)?)),
+            (None, Resume::Throw(v)) => {
+                self.finish_generator(gen_obj, Value::Undefined)?;
+                Err(ZapcodeError::Thrown(v))
+            }
+            (None, Resume::Next(_)) => {
                 let func = &self.program.functions[func_idx];
                 self.tracker.push_frame();
                 self.tracker.check_stack(&self.limits)?;
                 // (subnet patch) Its arguments bound as a call's are.
                 let locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
-                let stack_base = self.stack.len();
-                let mut frame = CallFrame::new(Some(func_idx), 0, locals, stack_base, gen_obj.this.as_deref().cloned());
+                let mut frame = CallFrame::new(Some(func_idx), 0, locals, self.stack.len(), gen_obj.this.as_deref().cloned());
                 frame.upvalues = gen_obj.captured.clone();
+                frame.generator = Some(Box::new(gen_obj));
                 self.frames.push(frame);
-                self.run_generator_until_yield_or_return(gen_obj)
+                Ok(Resumed::Running(None))
             }
-            Some(suspended) => {
-                let handler_count = self
-                    .generator_try_handlers
-                    .get(&gen_obj.id)
-                    .map_or(0, Vec::len);
-                self.tracker
-                    .track_allocations(&self.limits, handler_count)?;
+            (Some(suspended), how) => {
+                let handler_count = self.generator_try_handlers.get(&gen_obj.id).map_or(0, Vec::len);
+                self.tracker.track_allocations(&self.limits, handler_count)?;
                 self.tracker.push_frame();
                 self.tracker.check_stack(&self.limits)?;
                 let stack_base = self.stack.len();
                 for val in &suspended.stack {
                     self.push(val.clone())?;
                 }
-                self.push(arg)?;
+                let raise = match how {
+                    Resume::Next(arg) => {
+                        self.push(arg)?;
+                        None
+                    }
+                    Resume::Throw(v) => Some(ZapcodeError::Thrown(v)),
+                    Resume::Return(v) => Some(ZapcodeError::GeneratorReturn(v)),
+                };
+                let gen_id = gen_obj.id;
                 let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, gen_obj.this.as_deref().cloned());
                 frame.cells = suspended.cells;
                 frame.upvalues = gen_obj.captured.clone();
+                frame.generator = Some(Box::new(gen_obj));
                 self.frames.push(frame);
                 let frame_depth = self.frames.len();
-                if let Some(handlers) = self.generator_try_handlers.remove(&gen_obj.id) {
-                    self.try_stack
-                        .extend(handlers.into_iter().map(|handler| TryInfo {
-                            catch_ip: handler.catch_ip,
-                            frame_depth,
-                            stack_depth: stack_base + handler.stack_offset,
-                            receivers_depth: self.receivers.len(),
-                        }));
+                if let Some(handlers) = self.generator_try_handlers.remove(&gen_id) {
+                    let receivers_depth = self.receivers.len();
+                    self.try_stack.extend(handlers.into_iter().map(|handler| TryInfo {
+                        catch_ip: handler.catch_ip,
+                        frame_depth,
+                        stack_depth: stack_base + handler.stack_offset,
+                        receivers_depth,
+                        finally: handler.finally,
+                    }));
                 }
-                self.run_generator_until_yield_or_return(gen_obj)
+                Ok(Resumed::Running(raise))
             }
         }
+    }
+
+    /// (subnet patch) `yield v` in a generator's frame: the generator waits
+    /// here (in the registry: its frame's ip, locals, cells, operands and
+    /// handlers), and its frame gives `{ value: v, done: false }`.
+    fn op_yield(&mut self) -> Result<()> {
+        let Some(mut gen_obj) = self.current_frame_mut().generator.take() else {
+            return Err(ZapcodeError::RuntimeError("yield can only be used inside a generator function".to_string()));
+        };
+        let frame_depth = self.frames.len();
+        let frame_stack_base = self.current_frame().stack_base;
+        let handler_count = self.try_stack.iter().filter(|t| t.frame_depth == frame_depth).count();
+        let frame_stack_len = self.stack.len().saturating_sub(frame_stack_base + 1);
+        let map_entry_count = usize::from(handler_count > 0);
+        self.tracker.track_allocations(&self.limits, handler_count.saturating_add(frame_stack_len).saturating_add(map_entry_count))?;
+        let yielded_value = self.pop()?;
+        let try_handlers: Vec<SuspendedTryHandler> = self
+            .try_stack
+            .iter()
+            .filter(|t| t.frame_depth == frame_depth)
+            .map(|t| SuspendedTryHandler {
+                catch_ip: t.catch_ip,
+                stack_offset: t.stack_depth.saturating_sub(frame_stack_base),
+                finally: t.finally,
+            })
+            .collect();
+        let frame = self.pop_call_frame().expect("the generator's frame");
+        let frame_stack: Vec<Value> = self.stack.drain(frame.stack_base..).collect();
+        if try_handlers.is_empty() {
+            self.generator_try_handlers.remove(&gen_obj.id);
+        } else {
+            self.generator_try_handlers.insert(gen_obj.id, try_handlers);
+        }
+        gen_obj.suspended = Some(SuspendedFrame {
+            ip: frame.ip,
+            locals: frame.locals,
+            cells: frame.cells,
+            stack: frame_stack,
+        });
+        gen_obj.done = false;
+        self.store_generator(*gen_obj)?;
+        let result = self.make_iterator_result(yielded_value, false);
+        self.push_new(result)
     }
 
     /// Store generator state back into the globals registry.
@@ -1486,130 +1678,6 @@ impl Vm {
         Ok(self.make_iterator_result(value, true))
     }
 
-    fn run_generator_until_yield_or_return(
-        &mut self,
-        mut gen_obj: GeneratorObject,
-    ) -> Result<Value> {
-        let target_frame_depth = self.frames.len() - 1;
-        loop {
-            self.tracker.check_time(&self.limits)?;
-            let frame = self
-                .frames
-                .last()
-                .ok_or_else(|| ZapcodeError::RuntimeError("no active call frame".to_string()))?;
-            let instructions = match frame.func_index {
-                Some(idx) => &self.program.functions[idx].instructions,
-                None => &self.program.instructions,
-            };
-            if frame.ip >= instructions.len() {
-                if self.frames.len() > target_frame_depth + 1 {
-                    let frame = self.pop_call_frame().unwrap();
-                    self.stack.truncate(frame.stack_base);
-                    match frame.this_value {
-                        Some(this_val) if frame.construct != Construct::No => self.push(this_val)?,
-                        _ => self.push(Value::Undefined)?,
-                    }
-                    continue;
-                }
-                let frame = self.pop_call_frame().unwrap();
-                self.stack.truncate(frame.stack_base);
-                let result = self.finish_generator(gen_obj, Value::Undefined)?;
-                return Ok(result);
-            }
-            let instr = instructions[frame.ip].clone();
-            if matches!(instr, Instruction::Yield) {
-                let frame_depth = self.frames.len();
-                let frame_stack_base = self.current_frame().stack_base;
-                let handler_count = self
-                    .try_stack
-                    .iter()
-                    .filter(|try_info| try_info.frame_depth == frame_depth)
-                    .count();
-                let frame_stack_len = self.stack.len().saturating_sub(frame_stack_base + 1);
-                let map_entry_count = usize::from(handler_count > 0);
-                self.tracker.track_allocations(
-                    &self.limits,
-                    handler_count
-                        .saturating_add(frame_stack_len)
-                        .saturating_add(map_entry_count),
-                )?;
-                self.current_frame_mut().ip += 1;
-                let yielded_value = self.pop()?;
-                let frame_depth = self.frames.len();
-                let frame_stack_base = self.current_frame().stack_base;
-                let try_handlers: Vec<SuspendedTryHandler> = self
-                    .try_stack
-                    .iter()
-                    .filter(|try_info| try_info.frame_depth == frame_depth)
-                    .map(|try_info| SuspendedTryHandler {
-                        catch_ip: try_info.catch_ip,
-                        stack_offset: try_info.stack_depth.saturating_sub(frame_stack_base),
-                    })
-                    .collect();
-                let frame = self.pop_call_frame().unwrap();
-                let frame_stack: Vec<Value> = self.stack.drain(frame.stack_base..).collect();
-                if try_handlers.is_empty() {
-                    self.generator_try_handlers.remove(&gen_obj.id);
-                } else {
-                    self.generator_try_handlers.insert(gen_obj.id, try_handlers);
-                }
-                gen_obj.suspended = Some(SuspendedFrame {
-                    ip: frame.ip,
-                    locals: frame.locals,
-                    cells: frame.cells,
-                    stack: frame_stack,
-                });
-                gen_obj.done = false;
-                self.store_generator(gen_obj)?;
-                return Ok(self.make_iterator_result(yielded_value, false));
-            }
-            if matches!(instr, Instruction::Return) {
-                self.current_frame_mut().ip += 1;
-                let return_val = self.pop().unwrap_or(Value::Undefined);
-                if self.frames.len() > target_frame_depth + 1 {
-                    let frame = self.pop_call_frame().unwrap();
-                    self.stack.truncate(frame.stack_base);
-                    self.push(return_val)?;
-                    // (subnet patch) A task's call may have returned.
-                    if let Err(err) = self.continue_above(target_frame_depth) {
-                        if !self.try_handle_error(&err, target_frame_depth)? {
-                            return Err(err);
-                        }
-                    }
-                    continue;
-                }
-                let frame = self.pop_call_frame().unwrap();
-                self.stack.truncate(frame.stack_base);
-                let result = self.finish_generator(gen_obj, return_val)?;
-                return Ok(result);
-            }
-            let result = match self.dispatch(instr) {
-                Ok(None) => self.continue_above(target_frame_depth).map(|_| None),
-                r => r,
-            };
-            match result {
-                Ok(Some(VmState::Complete(val))) => return Ok(val),
-                Ok(Some(VmState::Suspended { .. })) => {
-                    return Err(ZapcodeError::RuntimeError(
-                        "cannot suspend inside a generator".to_string(),
-                    ));
-                }
-                Ok(None) => {
-                    if self.frames.len() == target_frame_depth {
-                        let return_val = self.pop().unwrap_or(Value::Undefined);
-                        let result = self.finish_generator(gen_obj, return_val)?;
-                        return Ok(result);
-                    }
-                }
-                Err(err) => {
-                    if !self.try_handle_error(&err, target_frame_depth)? {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-    }
-
     /// A generator object for a call of the generator function `closure`
     /// (registered, so it is found by its id).
     pub(crate) fn make_generator(&mut self, closure: &FunctionRef, args: Vec<Value>, this: Option<Value>) -> Value {
@@ -1628,30 +1696,17 @@ impl Vm {
         Value::Generator(gen_obj)
     }
 
-    /// (subnet patch) What `for … of` steps for an iterator: a generator as
-    /// the VM's marker for it, anything else as it is.
+    /// (subnet patch) What `for … of` steps for an iterator: a generator
+    /// as an iterator calling its `next()` (a call of the loop: its body may
+    /// suspend), anything else as it is.
     pub(crate) fn loop_iterator(&mut self, it: Value) -> Result<Value> {
         Ok(match it {
-            Value::Generator(gen_obj) => Value::array(vec![
-                Value::String(Arc::from("__gen__")),
-                Value::Int(gen_obj.id as i64),
-                Value::Bool(false),
-            ]),
+            g @ Value::Generator(_) => Value::Object(ObjectRef::new(ObjectData::with_kind(
+                IndexMap::new(),
+                ObjectKind::Iterator(Box::new(IterState::custom(g, builtin_method("__generator__", "next")))),
+            ))),
             other => other,
         })
-    }
-
-    /// (subnet patch) A generator's next value, or `None` once it is done.
-    pub(crate) fn generator_step(&mut self, g: &GeneratorObject) -> Result<Option<Value>> {
-        let gen_key = format!("__gen_{}", g.id);
-        let Some(Value::Generator(g)) = self.globals.remove(&gen_key) else {
-            return Ok(None);
-        };
-        let result = self.generator_next(g, Value::Undefined)?;
-        match &result {
-            Value::Object(o) if !o.get("done").is_some_and(|d| d.is_truthy()) => Ok(Some(o.get("value").unwrap_or(Value::Undefined))),
-            _ => Ok(None),
-        }
     }
 
     fn make_iterator_result(&self, value: Value, done: bool) -> Value {
@@ -1762,140 +1817,41 @@ impl Vm {
                 frame.locals.push(Value::Undefined);
             }
 
-            // Arithmetic
-            Instruction::Add => {
+            // Arithmetic and comparison (subnet patch: an object operand
+            // with a `valueOf`/`toString`/`[Symbol.toPrimitive]` of its own
+            // is converted first, by calls of the loop: a task).
+            Instruction::Add
+            | Instruction::Sub
+            | Instruction::Mul
+            | Instruction::Div
+            | Instruction::Rem
+            | Instruction::Pow
+            | Instruction::BitAnd
+            | Instruction::BitOr
+            | Instruction::BitXor
+            | Instruction::Shl
+            | Instruction::Shr
+            | Instruction::Ushr
+            | Instruction::Lt
+            | Instruction::Lte
+            | Instruction::Gt
+            | Instruction::Gte => {
                 let right = self.pop()?;
                 let left = self.pop()?;
-                let result = match (&left, &right) {
-                    (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
-                        Some(r) => Value::Int(r),
-                        None => Value::Float(*a as f64 + *b as f64),
-                    },
-                    (Value::Float(a), Value::Float(b)) => Value::Float(a + b),
-                    (Value::Int(a), Value::Float(b)) => Value::Float(*a as f64 + b),
-                    (Value::Float(a), Value::Int(b)) => Value::Float(a + *b as f64),
-                    (Value::String(a), _) => {
-                        let rhs = right.to_js_string();
-                        let new_len = a.len().saturating_add(rhs.len());
-                        if new_len > MAX_STRING_BYTES {
-                            return Err(ZapcodeError::AllocationLimitExceeded);
-                        }
-                        let mut s = a.to_string();
-                        s.push_str(&rhs);
-                        self.tracker.track_allocation(&self.limits)?;
-                        Value::String(Arc::from(s.as_str()))
-                    }
-                    (_, Value::String(b)) => {
-                        let lhs = left.to_js_string();
-                        let new_len = lhs.len().saturating_add(b.len());
-                        if new_len > MAX_STRING_BYTES {
-                            return Err(ZapcodeError::AllocationLimitExceeded);
-                        }
-                        let mut s = lhs;
-                        s.push_str(b);
-                        self.tracker.track_allocation(&self.limits)?;
-                        Value::String(Arc::from(s.as_str()))
-                    }
-                    _ => Value::Float(left.to_number() + right.to_number()),
-                };
+                if needs_prim(&left) || needs_prim(&right) {
+                    let hint = if matches!(instr, Instruction::Add) { tasks::Hint::Default } else { tasks::Hint::Number };
+                    return self.drive_task(Task::prim(vec![left, right], hint, tasks::PrimOp::Binary(instr)), None).map(|_| None);
+                }
+                let result = self.binary_value(&instr, left, right)?;
                 self.push(result)?;
             }
-            Instruction::Sub => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = match (&left, &right) {
-                    (Value::Int(a), Value::Int(b)) => match a.checked_sub(*b) {
-                        Some(r) => Value::Int(r),
-                        None => Value::Float(*a as f64 - *b as f64),
-                    },
-                    _ => Value::Float(left.to_number() - right.to_number()),
-                };
-                self.push(result)?;
-            }
-            Instruction::Mul => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = match (&left, &right) {
-                    (Value::Int(a), Value::Int(b)) => match a.checked_mul(*b) {
-                        Some(r) => Value::Int(r),
-                        None => Value::Float(*a as f64 * *b as f64),
-                    },
-                    _ => Value::Float(left.to_number() * right.to_number()),
-                };
-                self.push(result)?;
-            }
-            Instruction::Div => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = Value::Float(left.to_number() / right.to_number());
-                self.push(result)?;
-            }
-            Instruction::Rem => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = match (&left, &right) {
-                    (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a % b),
-                    _ => Value::Float(left.to_number() % right.to_number()),
-                };
-                self.push(result)?;
-            }
-            Instruction::Pow => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = Value::Float(left.to_number().powf(right.to_number()));
-                self.push(result)?;
-            }
-            Instruction::Neg => {
+            Instruction::Neg | Instruction::BitNot => {
                 let val = self.pop()?;
-                let result = match val {
-                    Value::Int(n) => Value::Int(-n),
-                    _ => Value::Float(-val.to_number()),
-                };
+                if needs_prim(&val) {
+                    return self.drive_task(Task::prim(vec![val], tasks::Hint::Number, tasks::PrimOp::Unary(instr)), None).map(|_| None);
+                }
+                let result = self.unary_value(&instr, val);
                 self.push(result)?;
-            }
-            Instruction::BitNot => {
-                let val = self.pop()?;
-                let n = val.to_number() as i32;
-                self.push(Value::Int(!n as i64))?;
-            }
-            Instruction::BitAnd => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = (left.to_number() as i32) & (right.to_number() as i32);
-                self.push(Value::Int(result as i64))?;
-            }
-            Instruction::BitOr => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = (left.to_number() as i32) | (right.to_number() as i32);
-                self.push(Value::Int(result as i64))?;
-            }
-            Instruction::BitXor => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = (left.to_number() as i32) ^ (right.to_number() as i32);
-                self.push(Value::Int(result as i64))?;
-            }
-            Instruction::Shl => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let shift = (right.to_number() as u32) & 0x1f;
-                let result = (left.to_number() as i32) << shift;
-                self.push(Value::Int(result as i64))?;
-            }
-            Instruction::Shr => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let shift = (right.to_number() as u32) & 0x1f;
-                let result = (left.to_number() as i32) >> shift;
-                self.push(Value::Int(result as i64))?;
-            }
-            Instruction::Ushr => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let shift = (right.to_number() as u32) & 0x1f;
-                let result = (left.to_number() as u32) >> shift;
-                self.push(Value::Int(result as i64))?;
             }
 
             // Comparison
@@ -1908,26 +1864,6 @@ impl Vm {
                 let right = self.pop()?;
                 let left = self.pop()?;
                 self.push(Value::Bool(!left.strict_eq(&right)))?;
-            }
-            Instruction::Lt => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                self.push(Value::Bool(left.to_number() < right.to_number()))?;
-            }
-            Instruction::Lte => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                self.push(Value::Bool(left.to_number() <= right.to_number()))?;
-            }
-            Instruction::Gt => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                self.push(Value::Bool(left.to_number() > right.to_number()))?;
-            }
-            Instruction::Gte => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                self.push(Value::Bool(left.to_number() >= right.to_number()))?;
             }
 
             // Logical
@@ -2049,6 +1985,11 @@ impl Vm {
             Instruction::InstanceOf => {
                 let right = self.pop()?;
                 let left = self.pop()?;
+                // (subnet patch) A bound function's target decides.
+                let right = match &right {
+                    Value::Object(o) if o.borrow().bound().is_some() => o.borrow().bound().map(|b| b.target.clone()).unwrap_or_default(),
+                    _ => right,
+                };
                 // (subnet patch) Whether the class's (or function's)
                 // prototype is on the instance's prototype chain.
                 let class_proto = match &right {
@@ -2134,7 +2075,16 @@ impl Vm {
                     return Ok(Some(VmState::Complete(return_val)));
                 }
 
-                let frame = self.pop_call_frame().unwrap();
+                let mut frame = self.pop_call_frame().unwrap();
+
+                // (subnet patch) A generator's return: it is done, and its
+                // frame gives `{ value, done: true }`.
+                if let Some(g) = frame.generator.take() {
+                    self.stack.truncate(frame.stack_base);
+                    let result = self.finish_generator(*g, return_val)?;
+                    self.push_new(result)?;
+                    return Ok(None);
+                }
 
                 // Write back the mutated `this` to the original variable
                 // that the method receiver came from. This ensures that
@@ -2190,6 +2140,12 @@ impl Vm {
             }
             Instruction::CallBuiltin(name, arg_count) => {
                 let args = self.pop_args(arg_count)?;
+                // (subnet patch) `String(o)`, `Number(o)` convert an object
+                // with its own `toString`/`valueOf`.
+                if matches!(name.as_str(), "String" | "Number") && args.first().is_some_and(needs_prim) {
+                    let hint = if name == "String" { tasks::Hint::String } else { tasks::Hint::Number };
+                    return self.drive_task(Task::prim(args[..1].to_vec(), hint, tasks::PrimOp::Global(Arc::from(name.as_str()))), None).map(|_| None);
+                }
                 match builtins::call_global_function(&name, &args) {
                     Some(val) => self.push_new(val)?,
                     None => {
@@ -2298,54 +2254,6 @@ impl Vm {
                     Value::Array(a) => Some(a.to_vec()),
                     _ => None,
                 };
-                // Check for generator iterator (3-element sentinel)
-                if let Some(ref items) = iter_items {
-                    if items.len() == 3 {
-                        if let Value::String(ref s) = items[0] {
-                            if s.as_ref() == "__gen__" {
-                                let gen_id = match &items[1] {
-                                    Value::Int(id) => *id as u64,
-                                    _ => {
-                                        return Err(ZapcodeError::RuntimeError(
-                                            "bad gen iter".into(),
-                                        ))
-                                    }
-                                };
-                                let gen_key = format!("__gen_{}", gen_id);
-                                let gen_obj = if let Some(Value::Generator(g)) =
-                                    self.globals.remove(&gen_key)
-                                {
-                                    g
-                                } else {
-                                    self.push(Value::array(vec![
-                                        Value::String(Arc::from("__gen__")),
-                                        Value::Int(gen_id as i64),
-                                        Value::Bool(true),
-                                    ]))?;
-                                    self.push(Value::Undefined)?;
-                                    return Ok(None);
-                                };
-                                let result = self.generator_next(gen_obj, Value::Undefined)?;
-                                if let Value::Object(ref obj) = result {
-                                    let done = obj
-                                        .get("done")
-                                        .is_some_and(|v| matches!(v, Value::Bool(true)));
-                                    let value = obj.get("value").unwrap_or(Value::Undefined);
-                                    self.push(Value::array(vec![
-                                        Value::String(Arc::from("__gen__")),
-                                        Value::Int(gen_id as i64),
-                                        Value::Bool(done),
-                                    ]))?;
-                                    self.push(value)?;
-                                } else {
-                                    self.push(iter)?;
-                                    self.push(Value::Undefined)?;
-                                }
-                                return Ok(None);
-                            }
-                        }
-                    }
-                }
                 match iter_items {
                     Some(ref items) if items.len() == 2 => {
                         let arr = match &items[0] {
@@ -2396,21 +2304,6 @@ impl Vm {
                     Value::Array(a) => Some(a.to_vec()),
                     _ => None,
                 };
-                // Check for generator iterator first
-                if let Some(items) = &iter_items {
-                    if items.len() == 3 {
-                        if let Value::String(ref s) = items[0] {
-                            if s.as_ref() == "__gen__" {
-                                let done = matches!(&items[2], Value::Bool(true));
-                                if !done {
-                                    self.push(value)?;
-                                }
-                                self.push(Value::Bool(done))?;
-                                return Ok(None);
-                            }
-                        }
-                    }
-                }
                 match &iter_items {
                     Some(items) if items.len() == 2 => {
                         let arr = match &items[0] {
@@ -2451,7 +2344,38 @@ impl Vm {
                     frame_depth: self.frames.len(),
                     stack_depth: self.stack.len(),
                     receivers_depth: self.receivers.len(),
+                    finally: false,
                 });
+            }
+            Instruction::SetupFinally(catch_ip) => {
+                self.tracker.track_allocation(&self.limits)?;
+                self.try_stack.push(TryInfo {
+                    catch_ip,
+                    frame_depth: self.frames.len(),
+                    stack_depth: self.stack.len(),
+                    receivers_depth: self.receivers.len(),
+                    finally: true,
+                });
+            }
+            // (subnet patch) What the `finally` handler caught goes on.
+            Instruction::EndFinally => {
+                let kind = self.pop()?;
+                let caught = self.pop()?;
+                return Err(match kind {
+                    Value::Int(CAUGHT_RETURN) => ZapcodeError::GeneratorReturn(caught),
+                    Value::Int(CAUGHT_VM_ERROR) => {
+                        let text = |o: &ObjectRef, k: &str| o.lookup_data(k).map(|v| v.to_js_string()).unwrap_or_default();
+                        match &caught {
+                            Value::Object(o) => ZapcodeError::from_js_error(&text(o, "name"), text(o, "message")),
+                            other => ZapcodeError::Thrown(other.clone()),
+                        }
+                    }
+                    _ => ZapcodeError::Thrown(caught),
+                });
+            }
+            Instruction::IterClose => {
+                let it = self.pop()?;
+                self.iter_close(it)?;
             }
             Instruction::Throw => {
                 let val = self.pop()?;
@@ -2514,22 +2438,12 @@ impl Vm {
                     parts.push(self.pop()?);
                 }
                 parts.reverse();
-                let rendered: Vec<String> = parts.iter().map(|v| v.to_js_string()).collect();
-                // Size the result *before* building it. `s = `${s}${s}`` doubles
-                // a string every iteration; without this the join happens first
-                // and the limit is only noticed once gigabytes are already
-                // resident. `Add` has capped single concatenations all along —
-                // template literals were the hole.
-                let total: usize = rendered
-                    .iter()
-                    .map(|s| s.len())
-                    .fold(0, usize::saturating_add);
-                if total > MAX_STRING_BYTES {
-                    return Err(ZapcodeError::AllocationLimitExceeded);
+                // (subnet patch) An object part's own `toString` is called.
+                if parts.iter().any(needs_prim) {
+                    return self.drive_task(Task::prim(parts, tasks::Hint::String, tasks::PrimOp::Concat), None).map(|_| None);
                 }
-                self.tracker.check_alloc_request(total, &self.limits)?;
-                let result: String = rendered.concat();
-                self.push_new(Value::String(Arc::from(result.as_str())))?;
+                let result = self.concat_value(&parts)?;
+                self.push_new(result)?;
             }
 
             // Destructuring
@@ -2566,13 +2480,8 @@ impl Vm {
             Instruction::CreateGenerator(_func_idx) => {
                 // Generator creation is handled at Call time via is_generator check.
             }
-            Instruction::Yield => {
-                // Yield is handled in run_generator_until_yield_or_return.
-                // Reaching here means yield outside a generator function.
-                return Err(ZapcodeError::RuntimeError(
-                    "yield can only be used inside a generator function".to_string(),
-                ));
-            }
+            // (subnet patch) In a generator's frame, as a call's return.
+            Instruction::Yield => self.op_yield()?,
 
             Instruction::Await => {
                 // Check if the value on the stack is a Promise object.
@@ -2657,6 +2566,7 @@ impl Vm {
                 if let Some(Value::BuiltinMethod { .. }) = super_ctor {
                     if let Value::Object(o) = &this_val {
                         builtins::init_error(o, &args);
+                        self.set_stack(o)?;
                     }
                     self.last_receiver = None;
                     self.push(Value::Undefined)?;
@@ -2804,38 +2714,14 @@ impl Vm {
                                     self.push(Value::Generator(gen_obj))?;
                                     return Ok(None);
                                 }
-                                "next" => {
-                                    let arg =
-                                        args.into_iter().next().unwrap_or(Value::Undefined);
-                                    // Get the latest generator state from registry.
-                                    // If the key is missing, the generator has finished
-                                    // and was cleaned up — return done immediately.
-                                    let gen_key = format!("__gen_{}", gen_obj.id);
-                                    if let Some(Value::Generator(g)) =
-                                        self.globals.remove(&gen_key)
-                                    {
-                                        let result = self.generator_next(g, arg)?;
-                                        Some(result)
-                                    } else {
-                                        Some(
-                                            self.make_iterator_result(
-                                                Value::Undefined,
-                                                true,
-                                            ),
-                                        )
-                                    }
-                                }
-                                "return" => {
-                                    let val =
-                                        args.into_iter().next().unwrap_or(Value::Undefined);
-                                    let gen_key = format!("__gen_{}", gen_obj.id);
-                                    if let Some(Value::Generator(g)) =
-                                        self.globals.remove(&gen_key)
-                                    {
-                                        let result = self.finish_generator(g, val)?;
-                                        Some(result)
-                                    } else {
-                                        Some(self.make_iterator_result(val, true))
+                                // (subnet patch) Its body runs as a frame of
+                                // the loop, which pushes the result.
+                                "next" | "return" | "throw" => {
+                                    let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+                                    match self.resume_generator(gen_obj.id, Resume::of(&method_name, arg))? {
+                                        Resumed::Done(v) => Some(v),
+                                        Resumed::Running(None) => return Ok(None),
+                                        Resumed::Running(Some(e)) => return Err(e),
                                     }
                                 }
                                 _ => None,
@@ -2875,7 +2761,11 @@ impl Vm {
                     }
                     "__promise__" => {
                         if let Some(promise) = receiver {
-                            self.execute_promise_method(promise, &method_name, args)?
+                            match self.execute_promise_method(promise, &method_name, args)? {
+                                Some(v) => Some(v),
+                                // (subnet patch) A task, which pushes it.
+                                None => return Ok(None),
+                            }
                         } else {
                             None
                         }
@@ -2907,15 +2797,36 @@ impl Vm {
                         _ => "Error".to_string(),
                     }.as_str()))),
                     // (subnet patch) The built-in global functions as values.
+                    "__global__" if matches!(method_name.as_ref(), "String" | "Number") && args.first().is_some_and(needs_prim) => {
+                        let hint = if method_name.as_ref() == "String" { tasks::Hint::String } else { tasks::Hint::Number };
+                        self.drive_task(Task::prim(args[..1].to_vec(), hint, tasks::PrimOp::Global(method_name.clone())), None)?;
+                        return Ok(None);
+                    }
+                    // (subnet patch) `console.log(o)` writes an object with
+                    // its own `toString` as that gives it.
+                    "console" if args.iter().any(needs_prim) => {
+                        self.drive_task(Task::prim(args, tasks::Hint::String, tasks::PrimOp::Console(method_name.clone())), None)?;
+                        return Ok(None);
+                    }
                     "__global__" => builtins::call_global_function(&method_name, &args),
                     "__number__" => builtins::call_number_static(&method_name, &args),
-                    // (subnet patch) `f.call(this, ...args)`, `f.apply(this, args)`.
+                    // (subnet patch) `f.call(this, ...args)`, `f.apply(this, args)`,
+                    // `f.bind(this, ...args)`.
                     "__fn__" => {
                         let Some(target) = receiver else {
                             return Err(ZapcodeError::TypeError(format!("Function.prototype.{method_name} called on undefined")));
                         };
                         let mut args = args.into_iter();
                         let this = args.next().unwrap_or(Value::Undefined);
+                        if method_name.as_ref() == "bind" {
+                            if !is_callable(&target) && !matches!(&target, Value::BuiltinMethod { .. }) && !matches!(&target, Value::Object(o) if o.borrow().class().is_some()) {
+                                return Err(ZapcodeError::TypeError("Bind must be called on a function".to_string()));
+                            }
+                            let bound = value::Bound::new(target, this, args.collect());
+                            self.tracker.track_allocation(&self.limits)?;
+                            self.push_new(Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(bound))))))?;
+                            return Ok(None);
+                        }
                         let rest: Vec<Value> = match method_name.as_ref() {
                             "apply" => match args.next() {
                                 Some(Value::Array(a)) => a.to_vec(),
@@ -2970,8 +2881,17 @@ impl Vm {
                 let proto = c.borrow().class().map(|c| c.prototype.clone());
                 let o = ObjectRef::new(ObjectData::new(IndexMap::new(), proto));
                 builtins::init_error(&o, &args);
+                self.set_stack(&o)?;
                 self.tracker.track_allocation(&self.limits)?;
                 self.push_new(Value::Object(o))?;
+            }
+            // (subnet patch) A bound function: its target, called with its
+            // `this` and its arguments first.
+            Value::Object(o) if o.borrow().bound().is_some() => {
+                let (target, this, args) = o.borrow().bound().expect("bound").call(args);
+                self.last_receiver = (!matches!(this, Value::Undefined)).then_some(this);
+                self.last_receiver_source = None;
+                return self.call_value(target, args);
             }
             // (subnet patch) A class is called with `new` only.
             Value::Object(c) if c.borrow().class().is_some() => {
@@ -2986,6 +2906,121 @@ impl Vm {
             }
         }
         Ok(None)
+    }
+
+    /// (subnet patch) A binary operator on two values (primitives, or
+    /// objects without conversions of their own).
+    fn binary_value(&mut self, instr: &Instruction, left: Value, right: Value) -> Result<Value> {
+        let int_or = |r: Option<i64>, f: f64| r.map_or(Value::Float(f), Value::Int);
+        Ok(match instr {
+            Instruction::Add => match (&left, &right) {
+                (Value::Int(a), Value::Int(b)) => int_or(a.checked_add(*b), *a as f64 + *b as f64),
+                (Value::Float(a), Value::Float(b)) => Value::Float(a + b),
+                (Value::Int(a), Value::Float(b)) => Value::Float(*a as f64 + b),
+                (Value::Float(a), Value::Int(b)) => Value::Float(a + *b as f64),
+                (Value::String(a), _) => {
+                    let rhs = right.to_js_string();
+                    let new_len = a.len().saturating_add(rhs.len());
+                    if new_len > MAX_STRING_BYTES {
+                        return Err(ZapcodeError::AllocationLimitExceeded);
+                    }
+                    let mut s = a.to_string();
+                    s.push_str(&rhs);
+                    self.tracker.track_allocation(&self.limits)?;
+                    Value::String(Arc::from(s.as_str()))
+                }
+                (_, Value::String(b)) => {
+                    let lhs = left.to_js_string();
+                    let new_len = lhs.len().saturating_add(b.len());
+                    if new_len > MAX_STRING_BYTES {
+                        return Err(ZapcodeError::AllocationLimitExceeded);
+                    }
+                    let mut s = lhs;
+                    s.push_str(b);
+                    self.tracker.track_allocation(&self.limits)?;
+                    Value::String(Arc::from(s.as_str()))
+                }
+                _ => Value::Float(left.to_number() + right.to_number()),
+            },
+            Instruction::Sub => match (&left, &right) {
+                (Value::Int(a), Value::Int(b)) => int_or(a.checked_sub(*b), *a as f64 - *b as f64),
+                _ => Value::Float(left.to_number() - right.to_number()),
+            },
+            Instruction::Mul => match (&left, &right) {
+                (Value::Int(a), Value::Int(b)) => int_or(a.checked_mul(*b), *a as f64 * *b as f64),
+                _ => Value::Float(left.to_number() * right.to_number()),
+            },
+            Instruction::Div => Value::Float(left.to_number() / right.to_number()),
+            Instruction::Rem => match (&left, &right) {
+                (Value::Int(a), Value::Int(b)) if *b != 0 => int_or(a.checked_rem(*b), *a as f64 % *b as f64),
+                _ => Value::Float(left.to_number() % right.to_number()),
+            },
+            Instruction::Pow => Value::Float(left.to_number().powf(right.to_number())),
+            Instruction::BitAnd => Value::Int(((left.to_number() as i32) & (right.to_number() as i32)) as i64),
+            Instruction::BitOr => Value::Int(((left.to_number() as i32) | (right.to_number() as i32)) as i64),
+            Instruction::BitXor => Value::Int(((left.to_number() as i32) ^ (right.to_number() as i32)) as i64),
+            Instruction::Shl => Value::Int(((left.to_number() as i32) << ((right.to_number() as u32) & 0x1f)) as i64),
+            Instruction::Shr => Value::Int(((left.to_number() as i32) >> ((right.to_number() as u32) & 0x1f)) as i64),
+            Instruction::Ushr => Value::Int(((left.to_number() as u32) >> ((right.to_number() as u32) & 0x1f)) as i64),
+            Instruction::Lt => Value::Bool(left.to_number() < right.to_number()),
+            Instruction::Lte => Value::Bool(left.to_number() <= right.to_number()),
+            Instruction::Gt => Value::Bool(left.to_number() > right.to_number()),
+            Instruction::Gte => Value::Bool(left.to_number() >= right.to_number()),
+            other => return Err(ZapcodeError::RuntimeError(format!("not a binary operator: {other:?}"))),
+        })
+    }
+
+    /// (subnet patch) `-x`, `~x`.
+    fn unary_value(&self, instr: &Instruction, val: Value) -> Value {
+        match (instr, &val) {
+            (Instruction::BitNot, _) => Value::Int(!(val.to_number() as i32) as i64),
+            (_, Value::Int(n)) => n.checked_neg().map_or(Value::Float(-(*n as f64)), Value::Int),
+            _ => Value::Float(-val.to_number()),
+        }
+    }
+
+    /// (subnet patch) A template literal's parts, written and joined.
+    fn concat_value(&mut self, parts: &[Value]) -> Result<Value> {
+        let rendered: Vec<String> = parts.iter().map(|v| v.to_js_string()).collect();
+        // Size the result *before* building it. `s = `${s}${s}`` doubles
+        // a string every iteration; without this the join happens first
+        // and the limit is only noticed once gigabytes are already
+        // resident. `Add` has capped single concatenations all along —
+        // template literals were the hole.
+        let total: usize = rendered.iter().map(|s| s.len()).fold(0, usize::saturating_add);
+        if total > MAX_STRING_BYTES {
+            return Err(ZapcodeError::AllocationLimitExceeded);
+        }
+        self.tracker.check_alloc_request(total, &self.limits)?;
+        Ok(Value::String(Arc::from(rendered.concat().as_str())))
+    }
+
+    /// (subnet patch) What converted values (see `tasks::Prim`) were for.
+    pub(super) fn finish_prim(&mut self, op: &tasks::PrimOp, values: Vec<Value>) -> Result<tasks::Step> {
+        let mut values = values.into_iter();
+        let mut next = || values.next().unwrap_or(Value::Undefined);
+        Ok(match op {
+            tasks::PrimOp::Binary(instr) => {
+                let (l, r) = (next(), next());
+                tasks::Step::New(self.binary_value(instr, l, r)?)
+            }
+            tasks::PrimOp::Unary(instr) => tasks::Step::New(self.unary_value(instr, next())),
+            tasks::PrimOp::Concat => {
+                let parts: Vec<Value> = values.collect();
+                tasks::Step::New(self.concat_value(&parts)?)
+            }
+            tasks::PrimOp::Global(name) => tasks::Step::New(builtins::call_global_function(name, &[next()]).unwrap_or(Value::Undefined)),
+            tasks::PrimOp::Console(method) => {
+                let args: Vec<Value> = values.collect();
+                let before = self.stdout.len();
+                builtins::call_global_method("console", method, &args, &mut self.stdout, &self.tracker, &self.limits)?;
+                let appended = self.stdout.len().saturating_sub(before);
+                if appended > 0 && self.tracker.charge_bytes(appended, &self.limits) {
+                    self.audit_memory()?;
+                }
+                tasks::Step::Done(vec![Value::Undefined])
+            }
+        })
     }
 
     /// (subnet patch) An object literal: `count` entries, each a key and a
@@ -3355,7 +3390,11 @@ impl Vm {
             return Ok(p);
         }
         self.tracker.track_allocation(&self.limits)?;
-        let proto = Value::object(IndexMap::new());
+        // (subnet patch) Its `constructor` is the function, not enumerable.
+        let mut data = ObjectData::from(IndexMap::new());
+        data.insert(Arc::from("constructor"), Value::Function(f.clone()));
+        data.hide(Arc::from("constructor"));
+        let proto = Value::Object(ObjectRef::new(data));
         if f.get("prototype").is_none() {
             f.insert(Arc::from("prototype"), proto.clone());
         }
@@ -3418,6 +3457,13 @@ impl Vm {
         if let Value::Function(c) = &constructor {
             c.borrow_mut().home = Some(Value::Object(prototype.clone()));
         }
+        // (subnet patch) `C.prototype.constructor` is the class (so an
+        // instance's `constructor` is), not enumerable.
+        {
+            let mut p = prototype.borrow_mut();
+            p.insert(Arc::from("constructor"), Value::Object(class_obj.clone()));
+            p.hide(Arc::from("constructor"));
+        }
         for ((n, f), kind) in methods.into_iter().zip(method_kinds) {
             define_member(&prototype, n, f, *kind);
         }
@@ -3432,6 +3478,15 @@ impl Vm {
     fn op_construct(&mut self, arg_count: usize) -> Result<()> {
         let args = self.pop_args(arg_count)?;
         let callee = self.pop()?;
+        // (subnet patch) `new` of a bound function: of its target, with its
+        // arguments first (its `this` is not used).
+        let (callee, args) = match &callee {
+            Value::Object(o) if o.borrow().bound().is_some() => {
+                let (target, _, args) = o.borrow().bound().expect("bound").call(args);
+                (target, args)
+            }
+            _ => (callee, args),
+        };
         let class_proto = match &callee {
             Value::Object(c) => c.borrow().class().map(|c| c.prototype.clone()),
             _ => None,
@@ -3451,6 +3506,7 @@ impl Vm {
                     (Some(Value::BuiltinMethod { .. }), _) => {
                         if let Value::Object(o) = &instance_val {
                             builtins::init_error(o, &args);
+                            self.set_stack(o)?;
                         }
                         self.last_receiver = None;
                         self.push_new(instance_val)
@@ -3700,6 +3756,46 @@ impl Vm {
                         Found::Missing => Got::Value(builtins::proto_value(obj)),
                     });
                 }
+                // (subnet patch) A bound function's, a class's `bind` (and
+                // `call`, `apply`); what they have as `constructor`: no
+                // `Function` here.
+                let (bound, class) = {
+                    let o = map.borrow();
+                    (o.bound().map(|b| b.target.clone()), o.class().is_some())
+                };
+                if bound.is_some() || class {
+                    match name {
+                        "bind" => return Ok(Got::Value(builtin_method("__fn__", name))),
+                        "call" | "apply" if bound.is_some() => return Ok(Got::Value(builtin_method("__fn__", name))),
+                        "constructor" if !map.borrow().has_own(name) => return Ok(Got::Value(Value::Undefined)),
+                        _ => {}
+                    }
+                }
+                if let Some(target) = bound {
+                    match name {
+                        "name" => {
+                            let n = self.get_property(&target, "name")?;
+                            let n = match n {
+                                Got::Value(Value::String(n)) => n.to_string(),
+                                _ => String::new(),
+                            };
+                            return Ok(Got::Value(Value::String(Arc::from(format!("bound {n}").as_str()))));
+                        }
+                        "length" => {
+                            let len = match self.get_property(&target, "length")? {
+                                Got::Value(Value::Int(n)) => n,
+                                _ => 0,
+                            };
+                            let bound_args = map.borrow().bound().map_or(0, |b| b.args.len()) as i64;
+                            return Ok(Got::Value(Value::Int((len - bound_args).max(0))));
+                        }
+                        _ => {}
+                    }
+                }
+                // (subnet patch) A promise's `constructor` is `Promise`.
+                if name == "constructor" && builtins::is_promise(obj) && !map.borrow().has_own(name) {
+                    return Ok(Got::Value(builtins::builtin_constructor("Promise")));
+                }
                 // (subnet patch) Own or along the prototype chain, data or
                 // accessor.
                 match lookup(map, name) {
@@ -3760,6 +3856,8 @@ impl Vm {
             }
             Value::Array(arr) => match name {
                 "length" => Value::Int(arr.len() as i64),
+                // (subnet patch) Its prototype's `constructor`.
+                "constructor" => builtins::builtin_constructor("Array"),
                 _ if is_array_method(name) => Value::BuiltinMethod {
                     object_name: Arc::from("__array__"),
                     method_name: Arc::from(name),
@@ -3772,6 +3870,7 @@ impl Vm {
             },
             Value::String(s) => match name {
                 "length" => Value::Int(s.chars().count() as i64),
+                "constructor" => builtins::builtin_constructor("String"),
                 _ if is_string_method(name) => Value::BuiltinMethod {
                     object_name: Arc::from("__string__"),
                     method_name: Arc::from(name),
@@ -3788,6 +3887,7 @@ impl Vm {
             // (subnet patch) Set and Map.
             Value::Map(m) => match name {
                 "size" => Value::Int(m.borrow().len() as i64),
+                "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
                 _ if is_collection_method(name, m.borrow().is_set) => Value::BuiltinMethod {
                     object_name: Arc::from("__collection__"),
                     method_name: Arc::from(name),
@@ -3804,19 +3904,24 @@ impl Vm {
             // (subnet patch) `f.call`, `f.apply` of a built-in method;
             // `Number`'s statics.
             Value::BuiltinMethod { object_name, method_name } => match name {
-                "call" | "apply" => builtin_method("__fn__", name),
+                "call" | "apply" | "bind" => builtin_method("__fn__", name),
                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
                 _ => Value::Undefined,
             },
             Value::Symbol(s) if name == "description" => Value::String(s.clone()),
+            Value::Int(_) | Value::Float(_) if name == "constructor" => builtins::builtin_constructor("Number"),
+            Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
             Value::Function(closure) => {
                 if let Some(val) = closure.get(name) {
                     return Ok(Got::Value(val));
                 }
                 let func = &self.program.functions[closure.func_id().0];
                 match name {
-                    // (subnet patch) `f.call(this, …)`, `f.apply(this, args)`.
-                    "call" | "apply" => builtin_method("__fn__", name),
+                    // (subnet patch) `f.call(this, …)`, `f.apply(this, args)`,
+                    // `f.bind(this, …)`.
+                    "call" | "apply" | "bind" => builtin_method("__fn__", name),
+                    // (subnet patch) No `Function` here.
+                    "constructor" => Value::Undefined,
                     // (subnet patch) `prototype` is made the first time it
                     // is read, and kept: the same object every time. An
                     // arrow has none.
@@ -3957,6 +4062,8 @@ fn builtin_method(object: &str, method: &str) -> Value {
 /// (subnet patch) What the built-in prototype `proto` has as `key`.
 fn intrinsic(proto: &str, key: &str) -> Option<Value> {
     match proto {
+        // (subnet patch) `Object.prototype.constructor` is `Object`, and so on.
+        _ if key == "constructor" => proto.strip_suffix(".prototype").map(builtins::builtin_constructor),
         "Object.prototype" if matches!(key, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf") => {
             Some(builtin_method("Object.prototype", key))
         }
@@ -4104,11 +4211,23 @@ enum Collected {
     Unknown,
 }
 
+/// (subnet patch) Whether converting `v` to a primitive runs a script's
+/// code: it is an object with a `[Symbol.toPrimitive]`, `valueOf` or
+/// `toString` of a script's own (or inherited from a class).
+fn needs_prim(v: &Value) -> bool {
+    let Value::Object(o) = v else { return false };
+    if lookup_symbol(o, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) {
+        return true;
+    }
+    ["valueOf", "toString"].iter().any(|k| matches!(lookup(o, k), Found::Data(f) if is_callable(&f)))
+}
+
 /// (subnet patch) What an array method takes as its callback.
 fn is_callable(v: &Value) -> bool {
     match v {
         Value::Function(_) => true,
         Value::BuiltinMethod { object_name, .. } => object_name.as_ref() == "__global__",
+        Value::Object(o) => o.borrow().bound().is_some(),
         _ => false,
     }
 }

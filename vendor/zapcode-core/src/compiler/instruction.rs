@@ -193,6 +193,18 @@ pub enum Instruction {
     /// iterable that is not an array, iterated into one (`Some(n)`: at most
     /// `n` items are taken).
     ToArray(Option<usize>),
+    /// (subnet patch) Close the iterator on top (popped): a script's
+    /// iterator's `return()` called (if it has one), a generator returned
+    /// (its `finally` blocks run). A `for … of` left early does it.
+    IterClose,
+    /// (subnet patch) As `SetupTry`, for a `finally` block (or a `for … of`
+    /// loop's closing of its iterator): what it catches is pushed with what
+    /// it was (a throw, a generator's `return()`), for `EndFinally` to go on
+    /// with; a generator's `return()` passes the handlers of `SetupTry`.
+    SetupFinally(usize),
+    /// (subnet patch) The end of what a `SetupFinally` handler runs: the
+    /// throw (or the generator's return) it caught goes on.
+    EndFinally,
 }
 
 /// (subnet patch) An entry of `CreateObjectWith`.

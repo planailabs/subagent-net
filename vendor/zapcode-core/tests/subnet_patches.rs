@@ -1673,3 +1673,204 @@ fn for_of_leaves_nothing_on_the_stack() {
     // returned): a long loop at the top level ran out of memory.
     assert_eq!(int("let s = 0; for (let i = 0; i < 30000; i++) { for (const x of [1]) s += x; } s"), 30000);
 }
+
+// ── 0018: suspending generators and then, toString, constructor, bind, iterator return, stack ──
+
+#[test]
+fn a_generators_body_may_suspend() {
+    // Iterated by `for … of`, spread, `next()`, destructuring and `Array.from`,
+    // each `ext` a suspension through bytes, in the generator's body.
+    let code = "function* g(n) { for (let i = 1; i <= n; i++) { const r = ext(i); yield r + 1; } return ext(100); } \
+        const out = []; for (const x of g(2)) out.push(x); \
+        const spread = [...g(2)]; \
+        const it = g(1); const a = it.next(); const b = it.next(); const c = it.next(); \
+        const [p, q] = g(3); \
+        JSON.stringify([out, spread, a, b, c, p, q, Array.from(g(1), (x) => x * 2)])";
+    let (v, calls) = run_ext(code);
+    assert_eq!(v, Value::String(r#"[[11,21],[11,21],{"value":11,"done":false},{"value":1000,"done":true},{"done":true},11,21,[22]]"#.into()));
+    // for…of: 2 + return; spread: 2 + return; next(): 1 + return; [p, q]: 2 (stops); Array.from: 1 + return.
+    assert_eq!(calls, 3 + 3 + 2 + 2 + 2);
+}
+
+#[test]
+fn generators_that_suspend_keep_this_try_and_delegation() {
+    let code = "class Q { constructor() { this.k = 3; } *items() { try { yield ext(this.k); throw new Error('no'); } catch (e) { yield e.message + ext(1); } } } \
+        function* outer() { yield* new Q().items(); yield ext(2); } \
+        const it = outer(); const r = [it.next().value]; \
+        function* catching() { try { yield 1; } catch (e) { yield 'caught ' + e + ext(4); } } \
+        const t = catching(); t.next(); r.push(t.throw('x').value, t.next().done); \
+        for (const x of it) r.push(x); JSON.stringify(r)";
+    let (v, calls) = run_ext(code);
+    assert_eq!(v, Value::String(r#"[30,"caught x40",true,"no10",20]"#.into()));
+    assert_eq!(calls, 4);
+}
+
+#[test]
+fn async_generators_await_tool_calls() {
+    let code = "async function* ag() { yield await ext(1); yield ext(2); } \
+        async function main() { const out = []; for await (const x of ag()) out.push(x); const it = ag(); out.push((await it.next()).value); return out; } \
+        main()";
+    let (v, calls) = run_ext(code);
+    assert_eq!((ints(&v), calls), (vec![10, 20, 10], 3));
+}
+
+#[test]
+fn then_catch_and_finally_callbacks_may_suspend() {
+    let code = "async function main() { \
+          const a = await Promise.resolve(1).then((v) => ext(v)).then((v) => ext(v + 1)); \
+          const b = await Promise.reject(2).catch((e) => ext(e)); \
+          const c = await Promise.reject(3).then(() => 0, (e) => ext(e)); \
+          let seen = 0; const d = await Promise.resolve(5).finally(() => { seen = ext(6); }); \
+          return [a, b, c, d, seen]; } \
+        main()";
+    let (v, calls) = run_ext(code);
+    assert_eq!((ints(&v), calls), (vec![110, 20, 30, 5, 60], 5));
+}
+
+#[test]
+fn conversions_call_a_scripts_own_to_string_and_value_of() {
+    let v = eval_ts_text(
+        "class P { constructor(n) { this.n = n; } toString() { return 'P' + this.n; } } \
+         class M { constructor(v) { this.v = v; } valueOf() { return this.v; } } \
+         class Both { valueOf() { return 1; } toString() { return 'two'; } } \
+         const t = { [Symbol.toPrimitive](hint) { return hint === 'number' ? 42 : hint; } }; \
+         class Bad extends Error { toString() { return 'bad!'; } } \
+         const inherits = Object.create({ toString() { return 'proto'; } }); \
+         JSON.stringify([String(new P(1)), `${new P(2)}`, new P(3) + '', 'x' + new P(4), new M(5) * 2, new M(5) + 1, new M(2) < new M(3), -new M(7), \
+           `${new Both()}`, new Both() + '', String(new Both()), +t * 1, `${t}`, t + '', String(new Bad('m')), `${inherits}`, \
+           [String({}), String(new Error('e')), `${[1, 2]}`, Number(new M('8'))]])",
+    );
+    assert_eq!(
+        v,
+        r#"["P1","P2","P3","xP4",10,6,true,-7,"two","1","two",42,"string","default","bad!","proto",["[object Object]","Error: e","1,2",8]]"#
+    );
+    let e = eval_ts("const o = { valueOf() { return {}; }, toString() { return {}; } }; '' + o").unwrap_err().to_string();
+    assert!(e.contains("Cannot convert object to primitive value"), "{e}");
+    let (_, out) = zapcode_core::vm::eval_ts_with_output("class P { toString() { return 'a P'; } } console.log(new P(), 1, { k: 1 })").unwrap();
+    assert_eq!(out, "a P 1 [object Object]\n");
+}
+
+fn eval_ts_text(code: &str) -> String {
+    match eval_ts(code).unwrap() {
+        Value::String(s) => s.to_string(),
+        other => panic!("not a string: {other:?}"),
+    }
+}
+
+#[test]
+fn a_to_string_may_make_a_tool_call() {
+    let code = "class P { constructor(n) { this.n = n; } toString() { return 'P' + ext(this.n); } valueOf() { return ext(this.n) + 1; } } \
+        const o = { toString() { return 'o' + ext(4); } }; \
+        [`${new P(1)}|${o}`, String(new P(2)), new P(3) * 2, '' + o]";
+    let (v, calls) = run_ext(code);
+    let Value::Array(a) = &v else { panic!("{v:?}") };
+    let got: Vec<String> = a.borrow().iter().map(|x| x.to_js_string()).collect();
+    assert_eq!(got, ["P10|o40", "P20", "62", "o40"]);
+    assert_eq!(calls, 5);
+}
+
+#[test]
+fn objects_have_a_constructor_by_their_prototype() {
+    let v = eval_ts_text(
+        "class A {} class B extends A {} const b = new B(); function F() { this.f = 1; } \
+         const again = new b.constructor(); \
+         JSON.stringify([b.constructor === B, new A().constructor === A, b.constructor.name, again instanceof B, Object.keys(b), JSON.stringify(B.prototype), \
+           B.prototype.hasOwnProperty('constructor'), b.hasOwnProperty('constructor'), B.prototype.propertyIsEnumerable('constructor'), \
+           ({}).constructor === Object, [].constructor === Array, new Set().constructor === Set, new Map().constructor === Map, \
+           'x'.constructor === String, (5).constructor === Number, true.constructor === Boolean, new TypeError('m').constructor === TypeError, \
+           new F().constructor === F, F.prototype.constructor === F, Object.create(null).constructor === undefined, \
+           ({ constructor: 7 }).constructor, Promise.resolve(1).constructor === Promise, 'constructor' in b, JSON.stringify(new F())])",
+    );
+    assert_eq!(v, r#"[true,true,"B",true,[],"{}",true,false,false,true,true,true,true,true,true,true,true,true,true,true,7,true,true,"{\"f\":1}"]"#);
+}
+
+#[test]
+fn functions_bind_this_and_arguments() {
+    let v = eval_ts_text(
+        "function f(a, b) { return [this && this.k, a, b]; } \
+         const g = f.bind({ k: 1 }, 2); const h = g.bind({ k: 9 }, 3); \
+         function P(x, y) { this.s = x + y; } const Q = P.bind(null, 1); const q = new Q(2); \
+         class C { constructor(a, b) { this.a = a; this.b = b; } } const D = C.bind(null, 7); \
+         const o = { k: 5, m() { return this.k; } }; const m = o.m.bind(o); \
+         JSON.stringify([g(3), h(), g.call({ k: 8 }, 4), g.apply(null, [5]), typeof g, g.name, g.length, h.length, \
+           q.s, q instanceof P, q instanceof Q, new D(8).b, [1, 2].map(m), [1].map(f.bind({ k: 0 }, 9)), \
+           f.call({ k: 3 }, 4, 5), f.apply({ k: 6 }, [7]), Math.max.bind(null, 3)(4)])",
+    );
+    assert_eq!(v, r#"[[1,2,3],[1,2,3],[1,2,4],[1,2,5],"function","bound f",1,0,3,true,true,8,[5,5],[[0,9,1]],[3,4,5],[6,7,null],4]"#);
+    let (v, calls) = run_ext("const o = { k: 2, m(x) { return ext(this.k + x); } }; const b = o.m.bind(o, 1); [b(), [3].map(b.bind(null))[0]]");
+    assert_eq!((ints(&v), calls), (vec![30, 30], 2));
+}
+
+#[test]
+fn leaving_for_of_early_closes_the_iterator() {
+    let v = eval_ts_text(
+        "const log = []; \
+         function iterable(name) { return { [Symbol.iterator]() { let i = 0; return { next() { i++; return { value: i, done: i > 3 }; }, return() { log.push(name); return { done: true }; } }; } }; } \
+         for (const x of iterable('all')) {} \
+         for (const x of iterable('break')) { if (x === 2) break; } \
+         function ret() { for (const x of iterable('return')) { return x; } } ret(); \
+         try { for (const x of iterable('throw')) { throw 'boom'; } } catch (e) { log.push(e); } \
+         outer: for (const x of [1]) { for (const y of iterable('inner')) { break; } } \
+         for (const x of iterable('continue')) { continue; } \
+         function* g() { try { yield 1; yield 2; } finally { log.push('gen finally'); } } \
+         for (const x of g()) { break; } \
+         const it = g(); it.next(); log.push(JSON.stringify(it.return(9)), JSON.stringify(it.next())); \
+         function* nested() { for (const x of iterable('in gen')) { yield x; } } \
+         const n = nested(); n.next(); n.return(); \
+         JSON.stringify(log)",
+    );
+    assert_eq!(
+        v,
+        r#"["break","return","throw","boom","inner","gen finally","gen finally","{\"value\":9,\"done\":true}","{\"done\":true}","in gen"]"#
+    );
+}
+
+#[test]
+fn finally_runs_however_try_is_left() {
+    let v = eval_ts_text(
+        "const r = []; \
+         try { try { throw 'x'; } finally { r.push('f1'); } } catch (e) { r.push(e); } \
+         function f() { try { return 'ret'; } finally { r.push('f2'); } } r.push(f()); \
+         for (const i of [1, 2]) { try { if (i === 1) continue; break; } finally { r.push('f' + i); } } \
+         try { try { null.x; } finally { r.push('f3'); } } catch (e) { r.push(e instanceof TypeError); } \
+         try { try { throw 'y'; } catch (e) { throw e + '!'; } finally { r.push('f4'); } } catch (e) { r.push(e); } \
+         function* g() { try { yield 1; yield 2; } finally { yield 'intercepted'; } } \
+         const it = g(); it.next(); r.push(JSON.stringify([it.return('forced'), it.next(), it.next()])); \
+         JSON.stringify(r)",
+    );
+    assert_eq!(
+        v,
+        r#"["f1","x","f2","ret","f1","f2","f3",true,"f4","y!","[{\"value\":\"intercepted\",\"done\":false},{\"value\":\"forced\",\"done\":true},{\"done\":true}]"]"#
+    );
+    // What escapes past a `finally` is the error it was.
+    let e = eval_ts("try { null.x; } finally { }").unwrap_err();
+    assert!(matches!(e, zapcode_core::ZapcodeError::TypeError(_)), "{e}");
+}
+
+#[test]
+fn closing_an_iterator_may_suspend() {
+    let code = "const log = []; \
+        function* g() { try { yield ext(1); yield 2; } finally { log.push(ext(3)); } } \
+        for (const x of g()) { log.push(x); break; } \
+        const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return: () => { log.push(ext(4)); return {}; } }; } }; \
+        for (const x of it) { break; } \
+        try { try { throw 7; } finally { log.push(ext(5)); } } catch (e) { log.push(e); } log";
+    let (v, calls) = run_ext(code);
+    assert_eq!((ints(&v), calls), (vec![10, 30, 40, 50, 7], 4));
+}
+
+#[test]
+fn errors_carry_a_stack() {
+    let v = eval_ts_text(
+        "function inner() { return new Error('m'); } function outer() { return inner(); } \
+         function vm() { try { null.x; } catch (e) { return e; } } \
+         class Mine extends Error { constructor(m) { super(m); this.name = 'Mine'; } } \
+         const e = outer(); const t = vm(); const m = new Mine('x'); \
+         JSON.stringify([e.stack, t.stack.split('\\n').slice(0, 2), m.stack.split('\\n')[0], Object.keys(e), e.propertyIsEnumerable('stack'), JSON.stringify(e), \
+           typeof TypeError('y').stack])",
+    );
+    assert_eq!(
+        v,
+        r#"["Error: m\n    at inner\n    at outer\n    at <script>",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Error: x",[],false,"{}","string"]"#
+    );
+}

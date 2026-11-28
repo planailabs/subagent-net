@@ -60,6 +60,12 @@ pub enum ZapcodeError {
     /// thrown (an object stays an object), not as its text.
     #[error("runtime error: {}", thrown_text(.0))]
     Thrown(crate::value::Value),
+
+    /// (subnet patch) A generator's `return(v)` going through its body from
+    /// the `yield` it waited at: `finally` blocks run, `catch` blocks don't,
+    /// and the generator is done with `v`. Never leaves the VM.
+    #[error("runtime error: a generator's return escaped")]
+    GeneratorReturn(crate::value::Value),
 }
 
 /// A thrown value as text: an object's `message` (after its `name`, if it
@@ -88,6 +94,21 @@ impl ZapcodeError {
                 | ZapcodeError::StackOverflow(_)
                 | ZapcodeError::AllocationLimitExceeded
         )
+    }
+
+    /// (subnet patch) The VM's own error again, from what `js_error` made
+    /// of it (a `finally` block ran in between).
+    pub(crate) fn from_js_error(name: &str, message: String) -> ZapcodeError {
+        match name {
+            "TypeError" => ZapcodeError::TypeError(message),
+            "ReferenceError" => match message.strip_suffix(" is not defined") {
+                Some(n) => ZapcodeError::ReferenceError(n.to_string()),
+                None => ZapcodeError::RuntimeError(format!("ReferenceError: {message}")),
+            },
+            "SyntaxError" => ZapcodeError::SyntaxError(message),
+            "RangeError" => ZapcodeError::RangeError(message),
+            _ => ZapcodeError::RuntimeError(message),
+        }
     }
 
     /// (subnet patch) What `catch` gets for this error, as JavaScript

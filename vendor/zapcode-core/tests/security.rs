@@ -151,9 +151,10 @@ fn test_valueof_hijack() {
     let _ = result;
 }
 
-/// Zapcode does NOT invoke user-defined toString() during implicit string conversion.
-/// Objects always stringify to "[object Object]". This is a security feature that
-/// prevents toString-based code injection and infinite recursion.
+/// (subnet patch 0018) Implicit string conversion calls a user-defined
+/// toString(), as JavaScript does, as an ordinary call of the VM's loop: one
+/// that converts itself recurses until `max_stack_depth` stops it (an error,
+/// not a native overflow). It used to stringify to "[object Object]".
 #[test]
 fn test_tostring_not_invoked_during_coercion() {
     let result = eval_ts(
@@ -166,8 +167,9 @@ fn test_tostring_not_invoked_during_coercion() {
         "" + evil
     "#,
     );
-    // Should return "[object Object]" without invoking toString()
-    assert_eq!(result.unwrap(), Value::String("[object Object]".into()));
+    assert!(matches!(result, Err(zapcode_core::ZapcodeError::StackOverflow(_))), "{result:?}");
+    let shallow = eval_ts("const o = { toString() { return 'mine'; } }; '' + o");
+    assert_eq!(shallow.unwrap(), Value::String("mine".into()));
 }
 
 // ── 4. Stack overflow DoS ───────────────────────────────────────────

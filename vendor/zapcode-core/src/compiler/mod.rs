@@ -71,7 +71,10 @@ struct Compiler {
     /// `local_indices`.
     scopes: Vec<HashMap<String, usize>>,
     loop_stack: Vec<LoopInfo>,
-    try_depth: usize,
+    /// (subnet patch) What leaving the code being compiled early (`return`,
+    /// `break`, `continue`) has to do on the way out, innermost last: end a
+    /// `try` handler, run a `finally` block, close a `for … of` iterator.
+    exits: Vec<Exit>,
     external_functions: HashSet<String>,
     /// Recursion depth of `compile_statement` / `compile_expr`. The IR reaching
     /// the compiler is already depth-bounded by the parser, but this is the
@@ -94,7 +97,22 @@ struct LoopInfo {
     // A `switch` participates in `break` targeting (break exits the switch) but
     // NOT `continue` — a `continue` inside a switch targets the enclosing loop.
     is_switch: bool,
-    try_depth: usize,
+    /// (subnet patch) How many `exits` are open outside the loop (`break`
+    /// runs those above), and outside its body (`continue` runs those).
+    break_exits: usize,
+    continue_exits: usize,
+}
+
+/// (subnet patch) Something an early exit passes on its way out.
+#[derive(Clone)]
+enum Exit {
+    /// A `try` handler, ended (`EndTry`).
+    Handler,
+    /// A `finally` block, run.
+    Finally(Vec<Statement>),
+    /// A `for … of` loop's iterator (in this local), closed: its
+    /// `return()` called.
+    Iter(usize),
 }
 
 impl Compiler {
@@ -110,7 +128,7 @@ impl Compiler {
             capture_names: HashMap::new(),
             scopes: Vec::new(),
             loop_stack: Vec::new(),
-            try_depth: 0,
+            exits: Vec::new(),
             external_functions,
             depth: 0,
         }
@@ -134,7 +152,7 @@ impl Compiler {
             | Instruction::JumpIfNullish(t) => {
                 *t = target;
             }
-            Instruction::SetupTry(catch_target, _) => {
+            Instruction::SetupTry(catch_target, _) | Instruction::SetupFinally(catch_target) => {
                 *catch_target = target;
             }
             _ => {}
@@ -599,6 +617,31 @@ impl Compiler {
         self.depth -= 1;
     }
 
+    /// (subnet patch) An early exit's way out, past the `exits` above
+    /// `down_to`, innermost first: their handlers ended, their `finally`
+    /// blocks run (each compiled where it is left, with only the exits
+    /// outside it open), their iterators closed.
+    fn emit_exits(&mut self, down_to: usize) -> Result<()> {
+        for i in (down_to..self.exits.len()).rev() {
+            match self.exits[i].clone() {
+                Exit::Handler => {
+                    self.emit(Instruction::EndTry);
+                }
+                Exit::Iter(slot) => {
+                    self.emit(Instruction::LoadLocal(slot));
+                    self.emit(Instruction::IterClose);
+                }
+                Exit::Finally(body) => {
+                    let inner = self.exits.split_off(i);
+                    let r = self.compile_block(&body);
+                    self.exits.extend(inner);
+                    r?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compile_statement(&mut self, stmt: &Statement) -> Result<()> {
         self.enter_level()?;
         let out = self.compile_statement_inner(stmt);
@@ -624,6 +667,9 @@ impl Compiler {
                         self.emit(Instruction::Push(Constant::Undefined));
                     }
                 }
+                // (subnet patch) On the way out: `finally` blocks run,
+                // `for … of` iterators closed.
+                self.emit_exits(0)?;
                 self.emit(Instruction::Return);
             }
             Statement::If {
@@ -656,7 +702,8 @@ impl Compiler {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_switch: false,
-                    try_depth: self.try_depth,
+                    break_exits: self.exits.len(),
+                    continue_exits: self.exits.len(),
                 });
 
                 self.compile_expr(test)?;
@@ -682,7 +729,8 @@ impl Compiler {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_switch: false,
-                    try_depth: self.try_depth,
+                    break_exits: self.exits.len(),
+                    continue_exits: self.exits.len(),
                 });
 
                 self.compile_block(body)?;
@@ -724,7 +772,8 @@ impl Compiler {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_switch: false,
-                    try_depth: self.try_depth,
+                    break_exits: self.exits.len(),
+                    continue_exits: self.exits.len(),
                 });
 
                 let exit_jump = if let Some(test) = test {
@@ -768,13 +817,25 @@ impl Compiler {
             } => {
                 self.compile_expr(iterable)?;
                 self.emit(Instruction::GetIterator);
+                // (subnet patch) The iterator is kept in a local too, so
+                // leaving the loop early closes it (calls its `return()`):
+                // `break` and `return` on their way out, a throw through a
+                // handler around the loop.
+                let slot = self.declare_local(&format!("%iter{}", self.locals.len()));
+                self.emit(Instruction::Dup);
+                self.emit(Instruction::InitLocal(slot));
+                let break_exits = self.exits.len();
+                self.exits.push(Exit::Iter(slot));
+                let setup = self.emit(Instruction::SetupFinally(0));
+                self.exits.push(Exit::Handler);
 
                 let loop_start = self.current_offset();
                 self.loop_stack.push(LoopInfo {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_switch: false,
-                    try_depth: self.try_depth,
+                    break_exits,
+                    continue_exits: self.exits.len(),
                 });
 
                 self.emit(Instruction::Dup);
@@ -800,13 +861,27 @@ impl Compiler {
                 self.close_scope();
 
                 self.emit(Instruction::Jump(loop_start));
+                // Done: the handler ends (a `break` ended it and closed the
+                // iterator on its way).
                 let loop_end = self.current_offset();
                 self.patch_jump(exit_jump, loop_end);
+                self.emit(Instruction::EndTry);
+                let after_break = self.current_offset();
                 self.emit(Instruction::Pop); // pop iterator
+                let jump_after = self.emit(Instruction::Jump(0));
+                // A throw out of the loop closes the iterator, then goes on.
+                let on_throw = self.current_offset();
+                self.patch_jump(setup, on_throw);
+                self.emit(Instruction::LoadLocal(slot));
+                self.emit(Instruction::IterClose);
+                self.emit(Instruction::EndFinally);
+                let after = self.current_offset();
+                self.patch_jump(jump_after, after);
+                self.exits.truncate(break_exits);
 
                 let loop_info = self.loop_stack.pop().unwrap();
                 for patch in loop_info.break_patches {
-                    self.patch_jump(patch, loop_end);
+                    self.patch_jump(patch, after_break);
                 }
                 for patch in loop_info.continue_patches {
                     self.patch_jump(patch, loop_start);
@@ -822,62 +897,93 @@ impl Compiler {
                 catch_param,
                 catch_body,
                 finally_body,
+                has_catch,
                 ..
             } => {
-                let setup = self.emit(Instruction::SetupTry(0, None));
+                // (subnet patch) A `finally` block runs however the `try`
+                // (and the `catch`) is left: falling out of it, a throw (the
+                // block runs, then the throw goes on: before, a `try` without
+                // `catch` swallowed it), `return`, `break`, `continue`, and a
+                // generator's `return()` while it waits at a `yield` inside.
+                // A handler (`SetupFinally`) around both runs it for a throw;
+                // the early exits run it on their way out (`emit_exits`).
+                let has_catch = *has_catch || finally_body.is_none();
+                let finally_setup = match finally_body {
+                    Some(f) => {
+                        self.exits.push(Exit::Finally(f.clone()));
+                        let setup = self.emit(Instruction::SetupFinally(0));
+                        self.exits.push(Exit::Handler);
+                        Some(setup)
+                    }
+                    None => None,
+                };
+                if has_catch {
+                    let setup = self.emit(Instruction::SetupTry(0, None));
+                    self.exits.push(Exit::Handler);
+                    self.compile_block(try_body)?;
+                    self.exits.pop();
+                    self.emit(Instruction::EndTry);
+                    let jump_past_catch = self.emit(Instruction::Jump(0));
 
-                self.try_depth += 1;
-                self.compile_block(try_body)?;
-                self.try_depth -= 1;
-                self.emit(Instruction::EndTry);
-                let jump_past_catch = self.emit(Instruction::Jump(0));
+                    // Catch block
+                    let catch_start = self.current_offset();
+                    self.patch_jump(setup, catch_start);
 
-                // Catch block
-                let catch_start = self.current_offset();
-                self.patch_jump(setup, catch_start);
+                    // (subnet patch) The parameter is the catch block's.
+                    self.open_scope(catch_param.iter().cloned().collect());
+                    if let Some(param) = catch_param {
+                        self.emit_init(param);
+                    } else {
+                        self.emit(Instruction::Pop); // discard error
+                    }
+                    self.compile_block(catch_body)?;
+                    self.close_scope();
 
-                // (subnet patch) The parameter is the catch block's.
-                self.open_scope(catch_param.iter().cloned().collect());
-                if let Some(param) = catch_param {
-                    self.emit_init(param);
+                    let after_catch = self.current_offset();
+                    self.patch_jump(jump_past_catch, after_catch);
                 } else {
-                    self.emit(Instruction::Pop); // discard error
+                    self.compile_block(try_body)?;
                 }
-                self.compile_block(catch_body)?;
-                self.close_scope();
 
-                let after_catch = self.current_offset();
-                self.patch_jump(jump_past_catch, after_catch);
-
-                if let Some(finally) = finally_body {
+                if let (Some(finally), Some(setup)) = (finally_body, finally_setup) {
+                    self.exits.pop();
+                    self.emit(Instruction::EndTry);
+                    self.exits.pop();
                     self.compile_block(finally)?;
+                    let jump_end = self.emit(Instruction::Jump(0));
+                    // A throw (or a generator's `return()`): the block runs,
+                    // then it goes on.
+                    let on_throw = self.current_offset();
+                    self.patch_jump(setup, on_throw);
+                    self.compile_block(finally)?;
+                    self.emit(Instruction::EndFinally);
+                    let end = self.current_offset();
+                    self.patch_jump(jump_end, end);
                 }
             }
             Statement::Break { .. } => {
                 // `break` exits the nearest loop OR switch, leaving the try
-                // blocks it's inside first.
-                let Some(target_try_depth) = self.loop_stack.last().map(|info| info.try_depth) else {
+                // blocks it's inside first (subnet patch: running their
+                // `finally` blocks, closing the iterators of the `for … of`
+                // loops it leaves).
+                let Some(target) = self.loop_stack.last().map(|info| info.break_exits) else {
                     return Err(ZapcodeError::CompileError(
                         "illegal break statement (not inside a loop or switch)".to_string(),
                     ));
                 };
-                for _ in target_try_depth..self.try_depth {
-                    self.emit(Instruction::EndTry);
-                }
+                self.emit_exits(target)?;
                 let idx = self.emit(Instruction::Jump(0));
                 self.loop_stack.last_mut().unwrap().break_patches.push(idx);
             }
             Statement::Continue { .. } => {
                 // `continue` targets the nearest enclosing *loop*, skipping any
                 // switch frames in between (a switch is break-only).
-                let Some(target_try_depth) = self.loop_stack.iter().rev().find(|l| !l.is_switch).map(|info| info.try_depth) else {
+                let Some(target) = self.loop_stack.iter().rev().find(|l| !l.is_switch).map(|info| info.continue_exits) else {
                     return Err(ZapcodeError::CompileError(
                         "illegal continue statement (not inside a loop)".to_string(),
                     ));
                 };
-                for _ in target_try_depth..self.try_depth {
-                    self.emit(Instruction::EndTry);
-                }
+                self.emit_exits(target)?;
                 let idx = self.emit(Instruction::Jump(0));
                 self.loop_stack.iter_mut().rev().find(|l| !l.is_switch).unwrap().continue_patches.push(idx);
             }
@@ -938,7 +1044,8 @@ impl Compiler {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_switch: true,
-                    try_depth: self.try_depth,
+                    break_exits: self.exits.len(),
+                    continue_exits: self.exits.len(),
                 });
 
                 // Compile case bodies

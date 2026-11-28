@@ -14,15 +14,15 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // properties): that, not the name it was loaded by, is what makes `x.m`
     // a built-in method, so a script's own `console` (or a `Math` passed
     // around) is what it is.
-    let builtin = |name: &str, props: IndexMap<Arc<str>, Value>| {
-        Value::Object(ObjectRef::new(ObjectData::with_kind(props, ObjectKind::Builtin(Arc::from(name)))))
-    };
+    let builtin = builtin_with;
     for name in ["console", "JSON", "Object", "Array", "Promise", "Set", "Map"] {
         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
     }
-    // (subnet patch) `Symbol`, with its well-known `Symbol.iterator`.
+    // (subnet patch) `Symbol`, with its well-known `Symbol.iterator` and
+    // `Symbol.toPrimitive`.
     let mut symbol = IndexMap::new();
     symbol.insert(Arc::from("iterator"), Value::Symbol(Arc::from(ITERATOR)));
+    symbol.insert(Arc::from("toPrimitive"), Value::Symbol(Arc::from(TO_PRIMITIVE)));
     globals.insert("Symbol".to_string(), builtin("Symbol", symbol));
     // (subnet patch) The built-in global functions, as values
     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
@@ -53,6 +53,27 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
 
 /// (subnet patch) The well-known symbol `Symbol.iterator`, by its description.
 pub(crate) const ITERATOR: &str = "Symbol.iterator";
+/// (subnet patch) And `Symbol.toPrimitive`.
+pub(crate) const TO_PRIMITIVE: &str = "Symbol.toPrimitive";
+
+/// (subnet patch) A built-in global object (`Math`, `Object`, …) with these
+/// properties, marked as the one it is.
+fn builtin_with(name: &str, props: IndexMap<Arc<str>, Value>) -> Value {
+    Value::Object(ObjectRef::new(ObjectData::with_kind(props, ObjectKind::Builtin(Arc::from(name)))))
+}
+
+/// (subnet patch) What a built-in's `constructor` is: the built-in global
+/// (`Object`, `Array`, `Set`, `Map`, `Promise`), the error class, or the
+/// global function (`String`, `Number`, `Boolean`).
+pub(crate) fn builtin_constructor(name: &str) -> Value {
+    if ERRORS.contains(&name) {
+        return error_class(name);
+    }
+    if GLOBAL_FUNCTIONS.contains(&name) {
+        return Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) };
+    }
+    builtin_with(name, IndexMap::new())
+}
 
 /// (subnet patch) The built-in global functions.
 pub(crate) const GLOBAL_FUNCTIONS: [&str; 7] = ["parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];

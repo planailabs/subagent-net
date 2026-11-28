@@ -442,12 +442,14 @@ fn guard_false_positives_stay_runnable() {
 
 #[test]
 fn nested_generator_next_recursion_is_bounded() {
-    // `generator_next` drives a nested dispatch loop but carried no native
+    // `generator_next` drove a nested dispatch loop but carried no native
     // budget: this aborted a 1 MB stack at n=200 while max_stack_depth=512
-    // never engaged.
-    let e = expect_err(
-        "function* g(n){ if(n<=0){ yield 0; } else { yield g(n-1).next().value; } } g(500).next().value",
-    );
+    // never engaged. (subnet patch 0018: a generator's body runs as a frame
+    // of the loop, so n=500 is 500 frames, within max_stack_depth, and a
+    // deeper one is refused by it.)
+    let code = |n: usize| format!("function* g(n){{ if(n<=0){{ yield 0; }} else {{ yield g(n-1).next().value; }} }} g({n}).next().value");
+    assert_eq!(run_on_small_stack(&code(500)).unwrap(), Value::Int(0));
+    let e = expect_err(&code(5000));
     assert!(matches!(e, ZapcodeError::StackOverflow(_)), "{e}");
 }
 

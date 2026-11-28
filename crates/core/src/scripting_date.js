@@ -93,5 +93,7 @@ class Date {
     return __pad(p[0], 4) + "-" + __pad(p[1], 2) + "-" + __pad(p[2], 2) + "T" + __pad(p[3], 2) + ":" + __pad(p[4], 2) + ":" + __pad(p[5], 2) + "." + __pad(p[6], 3) + "Z";
   }
   toJSON() { return this.toISOString(); }
+  // As JavaScript's: text, except where a number is asked for (`date - other`).
+  [Symbol.toPrimitive](hint) { return hint === "number" ? this.t : this.toISOString(); }
   toString() { return this.toISOString(); }
 }

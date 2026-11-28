@@ -941,6 +941,7 @@ impl<'a> AstLowerer<'a> {
             catch_param,
             catch_body,
             finally_body,
+            has_catch: try_stmt.handler.is_some(),
             span,
         })
     }

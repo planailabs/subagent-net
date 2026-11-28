@@ -127,6 +127,9 @@ pub enum Statement {
         catch_param: Option<String>,
         catch_body: Vec<Statement>,
         finally_body: Option<Vec<Statement>>,
+        /// (subnet patch) Whether it has a `catch` clause at all.
+        #[serde(default)]
+        has_catch: bool,
         span: Span,
     },
     Break {

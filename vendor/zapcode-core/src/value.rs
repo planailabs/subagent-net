@@ -57,8 +57,8 @@ pub enum Value {
     Symbol(Arc<str>),
     /// A generator object — calling function* creates one of these.
     /// (subnet patch) Serialized like any other value, so a generator (a
-    /// `for … of` over one, say) survives a suspension; its body still runs
-    /// in a nested loop of its own and cannot make a tool call.
+    /// `for … of` over one, say) survives a suspension; (0018) its body runs
+    /// as a frame of the VM's loop, so it may make a tool call too.
     ///
     /// Keep skipped variants last: `serde` derives serialization tags over
     /// every variant but deserialization tags over the live ones only, so a
@@ -235,6 +235,39 @@ pub enum ObjectKind {
     /// (subnet patch) An iterator over a Set's, a Map's or an array's
     /// entries (`keys()`, `values()`, `entries()`), with a `next()`.
     Iterator(Box<IterState>),
+    /// (subnet patch) A bound function (`f.bind(this, ...args)`).
+    Bound(Box<Bound>),
+}
+
+/// (subnet patch) What `f.bind(this, ...args)` makes: `f` called with that
+/// `this` and those arguments first (`new` ignores the `this`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bound {
+    pub target: Value,
+    pub this: Value,
+    pub args: Vec<Value>,
+}
+
+impl Bound {
+    /// `target.bind(this, ...args)`. A bound function bound again keeps its
+    /// target and `this`, and adds the arguments: no chain to walk.
+    pub fn new(target: Value, this: Value, args: Vec<Value>) -> Bound {
+        if let Value::Object(o) = &target {
+            if let Some(b) = o.borrow().bound() {
+                let mut all = b.args.clone();
+                all.extend(args);
+                return Bound { target: b.target.clone(), this: b.this.clone(), args: all };
+            }
+        }
+        Bound { target, this, args }
+    }
+
+    /// (the function, its `this`, the arguments) of a call with `args`.
+    pub fn call(&self, args: Vec<Value>) -> (Value, Value, Vec<Value>) {
+        let mut all = self.args.clone();
+        all.extend(args);
+        (self.target.clone(), self.this.clone(), all)
+    }
 }
 
 /// (subnet patch) Where an iterator is: what it iterates, what it gives, and
@@ -420,6 +453,14 @@ impl ObjectData {
         matches!(self.kind(), ObjectKind::Iterator(_))
     }
 
+    /// (subnet patch) A bound function's binding, if the object is one.
+    pub fn bound(&self) -> Option<&Bound> {
+        match self.kind() {
+            ObjectKind::Bound(b) => Some(b),
+            _ => None,
+        }
+    }
+
     /// (subnet patch) Whether `key` is an own property (data or accessor).
     pub fn has_own(&self, key: &str) -> bool {
         self.props.contains_key(key)
@@ -525,6 +566,11 @@ impl ObjectData {
                 ObjectKind::Iterator(it) => {
                     out.push(it.source.clone());
                     out.extend(it.next.iter().cloned());
+                }
+                ObjectKind::Bound(b) => {
+                    out.push(b.target.clone());
+                    out.push(b.this.clone());
+                    out.extend(b.args.iter().cloned());
                 }
                 _ => {}
             }
@@ -2061,7 +2107,7 @@ impl Value {
             // (subnet patch) A class is a function, and so are the built-in
             // constructors.
             Value::Object(o) => match o.borrow().kind() {
-                ObjectKind::Class(_) => "function",
+                ObjectKind::Class(_) | ObjectKind::Bound(_) => "function",
                 ObjectKind::Builtin(n) if matches!(n.as_ref(), "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol") => "function",
                 _ => "object",
             },
@@ -2160,6 +2206,7 @@ impl Value {
             }
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Iterator(it) => out.push_str(it.tag()),
+                ObjectKind::Bound(_) => out.push_str("function"),
                 // (subnet patch) An error reads as `Name: message`.
                 _ if o.is_error() => out.push_str(&o.error_text()),
                 _ => out.push_str("[object Object]"),
