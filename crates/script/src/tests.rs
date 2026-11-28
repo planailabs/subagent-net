@@ -69,7 +69,7 @@ fn a_script_loops_over_calls_and_returns_json() {
     assert_eq!(journal[1].calls[0].input, json!({"q": "b"}));
     let Step::Done { value, console } = &step else { panic!("{step:?}") };
     assert_eq!(value, &json!({"out": ["a:10", "b:10"], "total": 2}));
-    assert_eq!(console, "searched 2 {\"n\":2}");
+    assert_eq!(console, "searched 2 { n: 2 }");
 }
 
 #[test]
@@ -255,18 +255,24 @@ fn dates_are_utc_on_the_logged_clock() {
 fn console_prints_what_json_has_no_text_for() {
     let (step, _) = run_all(&prog("console.log(undefined, 'a', 1, { b: 2 }, null); return 0;"), |n, _| panic!("{n}"));
     let Step::Done { console, .. } = step else { panic!("{step:?}") };
-    assert_eq!(console, "undefined a 1 {\"b\":2} null");
+    // As node's `util.inspect` shows them.
+    assert_eq!(console, "undefined a 1 { b: 2 } null");
     // An error as JavaScript prints it (`JSON.stringify` of one is `{}`).
     let code = "try { null.x; } catch (e) { console.log('failed:', e); } try { await tools.web.fetch({ url: 'x' }); } catch (e) { console.log(e); } console.log(new RangeError('r')); return 0;";
     let (step, _) = run_all(&prog(code), |_, _| ("error: 404".into(), true));
     let Step::Done { console, .. } = step else { panic!("{step:?}") };
-    assert_eq!(console, "failed: TypeError: Cannot read properties of null (reading 'x')\nToolError: 404\nRangeError: r");
+    // As node prints errors: their `stack` (the frames as the interpreter
+    // names them), and their own properties.
+    assert_eq!(
+        console,
+        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at __main\n    at <script>\nToolError: 404\n    at __u\n    at __c\n    at fetch\n    at __main\n    at <script> {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at __main\n    at <script>"
+    );
 }
 
 #[test]
 fn a_date_converts_as_in_javascript() {
     let (step, _) = run_all(&prog("const a = new Date(1000), b = new Date(4000); return ['' + a, `${a}`, b - a, a < b];"), |n, _| panic!("{n}"));
-    assert_eq!(done_value(&step), &json!(["1970-01-01T00:00:01.000Z", "1970-01-01T00:00:01.000Z", 3000, true]));
+    assert_eq!(done_value(&step), &json!(["Thu Jan 01 1970 00:00:01 GMT+0000 (Coordinated Universal Time)", "Thu Jan 01 1970 00:00:01 GMT+0000 (Coordinated Universal Time)", 3000, true]));
 }
 
 #[test]

@@ -57,7 +57,9 @@ pub fn agent_program(prelude: &str, file: &str, msg: &Value) -> String {
 }
 
 fn limits(l: &Limits) -> ResourceLimits {
-    ResourceLimits { memory_limit_bytes: l.memory_mb as usize * 1024 * 1024, time_limit_ms: l.cpu_ms, ..ResourceLimits::default() }
+    // Recursion as deep as node's (frames live on the heap; the memory limit
+    // bounds them).
+    ResourceLimits { memory_limit_bytes: l.memory_mb as usize * 1024 * 1024, time_limit_ms: l.cpu_ms, max_stack_depth: 10_000, ..ResourceLimits::default() }
 }
 
 /// Starts a program.
@@ -144,7 +146,7 @@ fn drive(mut state: Result<VmState, zapcode_core::ZapcodeError>) -> (Step, Optio
                     Some(Z::String(s)) => s.to_string(),
                     _ => String::new(),
                 };
-                let (name, input) = (text(0), serde_json::from_str::<Value>(&text(1)).unwrap_or(Value::Null));
+                let (name, input) = (text(0), serde_json::from_str::<Value>(&well_formed(&text(1))).unwrap_or(Value::Null));
                 if name == scripting::RE {
                     state = snapshot.resume(Z::String(regex_answer(&input).to_string().into()));
                     continue;
@@ -168,10 +170,59 @@ fn drive(mut state: Result<VmState, zapcode_core::ZapcodeError>) -> (Step, Optio
     }
 }
 
+/// JSON text with its lone surrogates (`"\ud83d"`, which `JSON.stringify`
+/// writes for a string holding one) as U+FFFD, as node prints them: serde
+/// takes no lone surrogate.
+fn well_formed(s: &str) -> std::borrow::Cow<'_, str> {
+    let unit = |b: &[u8], i: usize| -> Option<u16> {
+        let h = b.get(i..i + 6)?;
+        if h[0] != b'\\' || h[1] != b'u' {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(&h[2..]).ok()?, 16).ok()
+    };
+    let b = s.as_bytes();
+    if !s.contains("\\ud") && !s.contains("\\uD") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'\\') {
+            out.push_str("\\\\");
+            i += 2;
+            continue;
+        }
+        match unit(b, i) {
+            Some(h @ 0xD800..=0xDBFF) => match unit(b, i + 6) {
+                Some(0xDC00..=0xDFFF) => {
+                    out.push_str(&s[i..i + 12]);
+                    i += 12;
+                }
+                _ => {
+                    let _ = h;
+                    out.push_str("\\ufffd");
+                    i += 6;
+                }
+            },
+            Some(0xDC00..=0xDFFF) => {
+                out.push_str("\\ufffd");
+                i += 6;
+            }
+            _ => {
+                let c = s[i..].chars().next().unwrap_or(' ');
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// The program's last value: JSON text of `{value, console}`.
 fn done(v: Z) -> Step {
     let Z::String(s) = v else { return Step::Failed(format!("the program ended without its result ({v:?})")) };
-    match serde_json::from_str::<Value>(&s) {
+    match serde_json::from_str::<Value>(&well_formed(&s)) {
         Ok(mut o) => Step::Done { value: o["value"].take(), console: o["console"].as_str().unwrap_or_default().to_string() },
         Err(e) => Step::Failed(format!("the program's result isn't JSON: {e}")),
     }

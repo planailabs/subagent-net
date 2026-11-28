@@ -41,6 +41,8 @@ pub(crate) enum Step {
     New(Value),
     /// Done collecting: `Array.from(items, f)` maps them (as `map` does).
     Map(Vec<Value>, Value),
+    /// (0025) Done collecting: grouped by `f` (into a Map if `true`).
+    Group(Vec<Value>, Value, bool),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -83,6 +85,94 @@ pub(crate) enum Task {
     /// (0023) An iterator's `return()` (left normally), then `then` pushed:
     /// what it gives must be an object.
     Close { call: Option<Box<Pending>>, then: Vec<Value> },
+    /// (0025) `JSON.parse(text, reviver)`: the reviver called on each value,
+    /// innermost first, as calls of the loop.
+    Revive(Box<Revive>),
+    /// (0025) `structuredClone(v)`.
+    Clone(Box<super::clone::CloneTask>),
+    /// (0025) `s.replace(pattern, f)`: `f` on each match.
+    Replace(Box<super::re::Replace>),
+}
+
+/// (0025) Where `JSON.parse`'s reviver is: the values being walked, each
+/// with its holder and key, outermost first.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Revive {
+    reviver: Value,
+    stack: Vec<ReviveFrame>,
+    waiting: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ReviveFrame {
+    holder: Value,
+    key: Arc<str>,
+    val: Value,
+    keys: Option<Vec<Arc<str>>>,
+    next: usize,
+}
+
+impl Revive {
+    pub(crate) fn task(root: Value, reviver: Value) -> Task {
+        let holder = Value::Object(ObjectRef::from(IndexMap::from([(Arc::from(""), root.clone())])));
+        Task::Revive(Box::new(Revive { reviver, stack: vec![ReviveFrame { holder, key: Arc::from(""), val: root, keys: None, next: 0 }], waiting: false }))
+    }
+
+    fn step(&mut self, input: Option<Value>) -> Result<Step> {
+        if std::mem::take(&mut self.waiting) {
+            let r = input.unwrap_or_default();
+            let done = self.stack.pop().expect("a frame");
+            let Some(parent) = self.stack.last() else {
+                return Ok(Step::Done(vec![r]));
+            };
+            match &parent.val {
+                Value::Array(a) => {
+                    if let Ok(i) = done.key.parse::<usize>() {
+                        let old = if matches!(r, Value::Undefined) {
+                            a.borrow_mut().get_mut(i).map(|x| std::mem::replace(x, Value::Hole))
+                        } else {
+                            a.borrow_mut().get_mut(i).map(|x| std::mem::replace(x, r))
+                        };
+                        drop(old);
+                    }
+                }
+                Value::Object(o) => {
+                    let old = if matches!(r, Value::Undefined) { o.borrow_mut().remove(&done.key) } else { o.borrow_mut().insert(done.key.clone(), r) };
+                    drop(old);
+                }
+                _ => {}
+            }
+        }
+        loop {
+            let top = self.stack.last_mut().expect("a frame");
+            if top.keys.is_none() {
+                top.keys = Some(match &top.val {
+                    Value::Array(a) => (0..a.len()).map(|i| Arc::from(i.to_string().as_str())).collect(),
+                    Value::Object(o) => o.borrow().enumerable().map(|(k, _)| k.clone()).collect(),
+                    _ => Vec::new(),
+                });
+            }
+            let keys = top.keys.as_ref().expect("keys");
+            if top.next < keys.len() {
+                let k = keys[top.next].clone();
+                top.next += 1;
+                let v = match &top.val {
+                    Value::Array(a) => a.get(k.parse().unwrap_or(usize::MAX)).unwrap_or_default(),
+                    Value::Object(o) => o.borrow().get(&k).cloned().unwrap_or_default(),
+                    _ => Value::Undefined,
+                };
+                let holder = top.val.clone();
+                if self.stack.len() >= MAX_VALUE_DEPTH {
+                    return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
+                }
+                self.stack.push(ReviveFrame { holder, key: k, val: v, keys: None, next: 0 });
+                continue;
+            }
+            self.waiting = true;
+            let call = Pending::new(self.reviver.clone(), top.holder.clone(), vec![Value::String(top.key.clone()), top.val.clone()]);
+            return Ok(Step::Call(call));
+        }
+    }
 }
 
 impl Task {
@@ -130,6 +220,11 @@ impl Task {
         Task::Prim(Box::new(Prim { values: vec![v], hint: Hint::String, op: PrimOp::Tag, i: 0, stage: 6, waiting: false }))
     }
 
+    /// (0025) Listing what `own` lists.
+    pub(crate) fn list_own(own: Own, listed: Listed) -> Task {
+        Task::List(Box::new(List { own, out: Vec::new(), pending: None, listed, except_symbols: Vec::new() }))
+    }
+
     pub(crate) fn list(obj: ObjectRef, except: Vec<String>, listed: Listed) -> Task {
         Task::List(Box::new(List { own: Own::new(obj, &except), out: Vec::new(), pending: None, listed, except_symbols: Vec::new() }))
     }
@@ -137,7 +232,7 @@ impl Task {
     /// (0023) Object rest: without the `except` keys and `except_symbols`
     /// (its symbol-keyed properties are kept, as JavaScript keeps them).
     pub(crate) fn rest(obj: ObjectRef, except: Vec<String>, except_symbols: Vec<Arc<str>>) -> Task {
-        Task::List(Box::new(List { own: Own::new(obj, &except), out: Vec::new(), pending: None, listed: Listed::Rest, except_symbols }))
+        Task::List(Box::new(List { own: Own::new(obj, &except).with_symbols(&except_symbols), out: Vec::new(), pending: None, listed: Listed::Rest, except_symbols }))
     }
 
     pub(crate) fn assign(target: ObjectRef, sources: Vec<Value>) -> Task {
@@ -148,8 +243,11 @@ impl Task {
         Task::Literal(Box::new(Literal { obj: ObjectRef::from(IndexMap::new()), entries, next: 0, own: None, pending: None }))
     }
 
-    pub(crate) fn json(root: Value, cap: usize, indent: String) -> Task {
-        Task::Json(Box::new(Json { root: Some(root), out: String::new(), stack: Vec::new(), cap, pending: None, indent }))
+    /// (0025) `JSON.stringify(v, replacer, indent)`: a function replacer, or
+    /// an array of the keys to keep.
+    pub(crate) fn json_with(root: Value, cap: usize, indent: String, replacer: Option<Value>, allow: Option<Vec<Arc<str>>>) -> Task {
+        let holder = replacer.as_ref().map(|_| ObjectRef::from(IndexMap::from([(Arc::from(""), root.clone())])));
+        Task::Json(Box::new(Json { root: Some(root), out: String::new(), stack: Vec::new(), cap, pending: None, indent, replacer, allow, holder }))
     }
 
     /// Go on, with what the call it waited for returned.
@@ -219,6 +317,9 @@ impl Task {
                 None => Err(ZapcodeError::Thrown(std::mem::take(raise))),
             },
             Task::Prim(t) => t.step(vm, input),
+            Task::Revive(t) => t.step(input),
+            Task::Clone(t) => t.step(vm, input),
+            Task::Replace(t) => t.step(input),
         }
     }
 
@@ -259,6 +360,8 @@ impl Task {
             }
             Task::Json(t) => {
                 out.extend(t.root.iter().cloned());
+                out.extend(t.replacer.iter().cloned());
+                out.extend(t.holder.iter().map(|h| Value::Object(h.clone())));
                 for f in &t.stack {
                     match f {
                         JsonFrame::Array { arr, .. } => out.push(Value::Array(arr.clone())),
@@ -267,7 +370,7 @@ impl Task {
                 }
             }
             Task::Iter(t) => match &**t {
-                IterTask::Get(v) | IterTask::GetAsync(v) => out.push(v.clone()),
+                IterTask::Get(v) | IterTask::GetAsync(v) | IterTask::Via(v) => out.push(v.clone()),
                 IterTask::Next(o) => out.push(Value::Object(o.clone())),
                 IterTask::Step(o, source, next) => out.extend([Value::Object(o.clone()), source.clone(), next.clone()]),
             },
@@ -276,7 +379,7 @@ impl Task {
                 out.extend(t.iter.iter().cloned());
                 out.extend(t.next.iter().cloned());
                 out.extend(t.out.iter().cloned());
-                if let After::ArrayFrom(Some(f)) = &t.after {
+                if let After::ArrayFrom(Some(f)) | After::Group(f, _) = &t.after {
                     out.push(f.clone());
                 }
             }
@@ -295,6 +398,14 @@ impl Task {
                 out.push(raise.clone());
             }
             Task::Prim(t) => out.extend(t.values.iter().cloned()),
+            Task::Clone(t) => t.collect(out),
+            Task::Replace(t) => t.collect(out),
+            Task::Revive(t) => {
+                out.push(t.reviver.clone());
+                for f in &t.stack {
+                    out.extend([f.holder.clone(), f.val.clone()]);
+                }
+            }
             Task::Each(t) => {
                 out.extend([t.callback.clone(), t.this.clone(), t.source.clone()]);
                 out.extend(t.items.iter().cloned());
@@ -328,6 +439,7 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                Step::Group(items, f, map) => return self.start_group(items, f, map),
                 Step::Call(call) => call,
             };
             // (subnet patch) A bound function: its target, with its `this`
@@ -379,10 +491,11 @@ impl Vm {
                         }
                     }
                     super::check_uri(&method_name, &args)?;
-                    input = super::builtins::call_global_function(&method_name, &args);
+                    input = super::builtins::call_global(&method_name, &args)?;
                 }
-                // (0024) The built-in global objects' functions.
-                (Value::BuiltinMethod { object_name, method_name }, _) if matches!(object_name.as_ref(), "Object" | "Math" | "JSON" | "Array" | "__number__" | "__string_static__") => {
+                // (0024) The built-in global objects' functions. (0025) Those
+                // that are pure, at once.
+                (Value::BuiltinMethod { object_name, method_name }, _) if matches!(object_name.as_ref(), "Math" | "__number__" | "__string_static__") => {
                     input = Some(self.native_builtin(&object_name, &method_name, &args)?.unwrap_or(Value::Undefined));
                 }
                 // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
@@ -454,6 +567,26 @@ impl Vm {
                     });
                     return Ok(());
                 }
+                // (0025) Any other built-in: called as a script's call of it
+                // would be (`Object.values` running getters, `JSON.stringify`,
+                // …); what it starts (a frame, a task of its own) is waited for.
+                (f @ (Value::BuiltinMethod { .. } | Value::Object(_)), this) if super::is_callable(&f) || matches!(f, Value::BuiltinMethod { .. }) => {
+                    let depth = self.frames.len();
+                    let conts = self.continuations.len();
+                    let height = self.stack.len();
+                    self.last_receiver = (!matches!(this, Value::Undefined)).then_some(this);
+                    self.last_receiver_source = None;
+                    self.callee_text = None;
+                    if self.call_value(f, args)?.is_some() {
+                        return Err(ZapcodeError::RuntimeError("a built-in suspended in a callback".to_string()));
+                    }
+                    if self.frames.len() == depth && self.continuations.len() == conts && self.stack.len() == height + 1 {
+                        input = Some(self.pop()?);
+                    } else {
+                        self.continuations.insert(conts, super::Continuation::Task { task: Box::new(task), caller_frame_depth: depth, callback_frame_index: depth });
+                        return Ok(());
+                    }
+                }
                 // Not a function: as if it returned `undefined`.
                 _ => input = Some(Value::Undefined),
             }
@@ -469,10 +602,26 @@ pub(crate) struct Own {
     obj: ObjectRef,
     keys: Vec<Arc<str>>,
     next: usize,
+    /// (0025) Then its enumerable symbol-keyed ones (keys marked with
+    /// `SYM`), getters run too (spread, `Object.assign`, rest), but these.
+    #[serde(default)]
+    syms: Option<Vec<Arc<str>>>,
+    /// (0025) Listed through a proxy: its `get` trap (with its handler and
+    /// the proxy) reads each property.
+    #[serde(default)]
+    trap: Option<(Value, Value, Value)>,
+}
+
+/// (0025) What marks a symbol key among an `Own`'s keys.
+pub(crate) const SYM: char = '\u{3}';
+
+/// (0025) A key `Own` gave: a symbol's (`Some`), or a string.
+fn sym_key(k: &str) -> Option<Arc<str>> {
+    k.strip_prefix(SYM).map(Arc::from)
 }
 
 /// A property as read: its value, or the getter to run for it.
-enum Prop {
+pub(crate) enum Prop {
     Value(Value),
     Getter(Value),
 }
@@ -485,13 +634,70 @@ impl Own {
             .map(|(k, _)| k.clone())
             .filter(|k| !except.iter().any(|x| x.as_str() == k.as_ref()))
             .collect();
-        Own { obj, keys, next: 0 }
+        Own { obj, keys, next: 0, syms: None, trap: None }
+    }
+
+    /// (0025) A value's own properties: a proxy's target's, read through
+    /// its `get` trap if it has one.
+    pub(crate) fn of_value(v: &Value) -> Option<Own> {
+        match super::ext::proxy_of(v) {
+            Some((Value::Object(t), Some(h))) => {
+                let mut own = Own::new(t, &[]);
+                own.trap = super::ext::trap(&h, "get").map(|f| (f, h, v.clone()));
+                Some(own)
+            }
+            Some((t, _)) => Own::of_value(&t),
+            None => match v {
+                Value::Object(o) => Some(Own::new(o.clone(), &[])),
+                _ => None,
+            },
+        }
+    }
+
+    /// (0025) Its own enumerable string-keyed properties, one at a time.
+    pub(crate) fn new_listing(obj: ObjectRef) -> Own {
+        Own::new(obj, &[])
+    }
+
+    /// (0025) The next of them.
+    pub(crate) fn next_prop(&mut self) -> Option<(Arc<str>, Prop)> {
+        self.next()
+    }
+
+    /// (0025) The object listed.
+    pub(crate) fn object(&self) -> Value {
+        Value::Object(self.obj.clone())
+    }
+
+    /// (0025) With its symbol-keyed properties last (but `except`).
+    fn with_symbols(mut self, except: &[Arc<str>]) -> Own {
+        let mut syms = self.obj.borrow().symbol_entries().into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        syms.retain(|k| !except.contains(k));
+        self.keys.extend(syms.iter().map(|k| Arc::from(format!("{SYM}{k}").as_str())));
+        self.syms = Some(syms);
+        self
     }
 
     fn next(&mut self) -> Option<(Arc<str>, Prop)> {
         while let Some(k) = self.keys.get(self.next).cloned() {
             self.next += 1;
+            if let Some((f, h, p)) = &self.trap {
+                let key = match sym_key(&k) {
+                    Some(sym) => Value::Symbol(sym),
+                    None => Value::String(k.clone()),
+                };
+                return Some((k, Prop::Getter(super::ext::bound_call(f.clone(), h.clone(), vec![Value::Object(self.obj.clone()), key, p.clone()]))));
+            }
             let data = self.obj.borrow();
+            if let Some(sym) = sym_key(&k) {
+                if let Some(a) = data.symbol_accessor(&sym) {
+                    return Some((k, a.get.clone().map_or(Prop::Value(Value::Undefined), Prop::Getter)));
+                }
+                if let Some(v) = data.symbol(&sym) {
+                    return Some((k, Prop::Value(v.clone())));
+                }
+                continue;
+            }
             if let Some(a) = data.accessor(&k) {
                 return Some((k, a.get.clone().map_or(Prop::Value(Value::Undefined), Prop::Getter)));
             }
@@ -500,14 +706,6 @@ impl Own {
             }
         }
         None
-    }
-
-    /// (0023) Its symbol-keyed properties (but `except`), copied by object
-    /// spread, `Object.assign` and object rest after the string keys.
-    fn symbols(&self, except: &[Arc<str>]) -> Vec<(Arc<str>, Value)> {
-        let mut out = self.obj.borrow().symbol_entries();
-        out.retain(|(k, _)| !except.contains(k));
-        out
     }
 
     /// A call of `getter` on the object.
@@ -558,10 +756,11 @@ impl List {
             Listed::Values => Value::array(out.into_iter().map(|(_, v)| v).collect()),
             Listed::Entries => Value::array(out.into_iter().map(|(k, v)| Value::array(vec![Value::String(k), v])).collect()),
             Listed::Rest => {
-                let rest = Value::object(out.into_iter().collect());
+                let (syms, strs): (Vec<_>, Vec<_>) = out.into_iter().partition(|(k, _)| sym_key(k).is_some());
+                let rest = Value::object(strs.into_iter().collect());
                 if let Value::Object(o) = &rest {
-                    for (k, v) in self.own.symbols(&self.except_symbols) {
-                        o.borrow_mut().set_symbol(k, v);
+                    for (k, v) in syms {
+                        o.borrow_mut().set_symbol(sym_key(&k).unwrap_or(k), v);
                     }
                 }
                 rest
@@ -586,13 +785,22 @@ pub(crate) struct Assign {
 impl Assign {
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
         if let Some(k) = self.pending.take() {
-            if let Some(setter) = vm.assign(&self.target, k, input.unwrap_or(Value::Undefined))? {
+            if let Some(sym) = sym_key(&k) {
+                let v = input.unwrap_or(Value::Undefined);
+                vm.admit_inserted(std::slice::from_ref(&v), "set", 0)?;
+                self.target.borrow_mut().set_symbol(sym, v);
+            } else if let Some(setter) = vm.assign(&self.target, k, input.unwrap_or(Value::Undefined))? {
                 return Ok(Step::Call(setter));
             }
         }
         loop {
             if let Some(own) = &mut self.own {
                 match own.next() {
+                    Some((k, Prop::Value(v))) if sym_key(&k).is_some() => {
+                        vm.admit_inserted(std::slice::from_ref(&v), "set", 0)?;
+                        self.target.borrow_mut().set_symbol(sym_key(&k).unwrap_or(k), v);
+                        continue;
+                    }
                     Some((k, Prop::Value(v))) => {
                         if let Some(setter) = vm.assign(&self.target, k, v)? {
                             return Ok(Step::Call(setter));
@@ -603,18 +811,12 @@ impl Assign {
                         self.pending = Some(k);
                         return Ok(own.get(g));
                     }
-                    None => {
-                        // (0023) Then its symbol-keyed ones.
-                        for (k, v) in own.symbols(&[]) {
-                            vm.admit_inserted(std::slice::from_ref(&v), "set", 0)?;
-                            self.target.borrow_mut().set_symbol(k, v);
-                        }
-                        self.own = None
-                    }
+                    // (0023) Its symbol-keyed ones came last.
+                    None => self.own = None,
                 }
             }
             match self.sources.get(self.next) {
-                Some(Value::Object(src)) => self.own = Some(Own::new(src.clone(), &[])),
+                Some(Value::Object(src)) => self.own = Some(Own::new(src.clone(), &[]).with_symbols(&[])),
                 Some(_) => {}
                 None => return Ok(Step::Done(vec![Value::Object(self.target.clone())])),
             }
@@ -646,26 +848,27 @@ pub(crate) struct Literal {
 impl Literal {
     fn step(&mut self, input: Option<Value>) -> Result<Step> {
         if let Some(k) = self.pending.take() {
-            self.obj.insert(k, input.unwrap_or(Value::Undefined));
+            match sym_key(&k) {
+                Some(sym) => drop(self.obj.borrow_mut().set_symbol(sym, input.unwrap_or(Value::Undefined))),
+                None => drop(self.obj.insert(k, input.unwrap_or(Value::Undefined))),
+            }
         }
         loop {
             if let Some(own) = &mut self.own {
                 match own.next() {
                     Some((k, Prop::Value(v))) => {
-                        self.obj.insert(k, v);
+                        match sym_key(&k) {
+                            Some(sym) => drop(self.obj.borrow_mut().set_symbol(sym, v)),
+                            None => drop(self.obj.insert(k, v)),
+                        }
                         continue;
                     }
                     Some((k, Prop::Getter(g))) => {
                         self.pending = Some(k);
                         return Ok(own.get(g));
                     }
-                    None => {
-                        // (0023) Then its symbol-keyed ones.
-                        for (k, v) in own.symbols(&[]) {
-                            self.obj.borrow_mut().set_symbol(k, v);
-                        }
-                        self.own = None
-                    }
+                    // (0023) Its symbol-keyed ones came last.
+                    None => self.own = None,
                 }
             }
             let Some(entry) = self.entries.get_mut(self.next) else {
@@ -697,16 +900,14 @@ impl Literal {
                 }
                 // Merge the source's own enumerable properties; a later
                 // key overrides an earlier one (keeping its position).
-                LitEntry::Spread(src) => match src {
-                    Value::Object(map) => self.own = Some(Own::new(map, &[])),
-                    Value::Array(items) => {
-                        for (i, v) in items.to_vec().into_iter().enumerate() {
-                            self.obj.insert(Arc::from(i.to_string().as_str()), v);
-                        }
-                    }
-                    Value::String(s) => {
-                        for (i, c) in s.chars().enumerate() {
-                            self.obj.insert(Arc::from(i.to_string().as_str()), Value::String(Arc::from(c.to_string().as_str())));
+                LitEntry::Spread(src) => match super::ext::unwrap_proxy(&src) {
+                    Value::Object(_) if super::ext::proxy_of(&src).is_some() => self.own = Own::of_value(&src),
+                    Value::Object(map) => self.own = Some(Own::new(map, &[]).with_symbols(&[])),
+                    // (0025) An array's elements (not its holes) and other
+                    // properties, a string's units, a function's properties.
+                    v @ (Value::Array(_) | Value::String(_) | Value::Function(_)) => {
+                        for (k, x) in super::builtins::own_data_entries(&v) {
+                            self.obj.insert(k, x);
                         }
                     }
                     // {...null}, {...undefined}, {...5}: no own props — ignore.
@@ -733,10 +934,19 @@ pub(crate) struct Json {
     cap: usize,
     /// (0024) Where the value a call gives goes (a getter's, a
     /// `toJSON`'s), and whether it is `toJSON`'s (not called again).
-    pending: Option<(Slot, bool)>,
+    pending: Option<(Slot, u8)>,
     /// (0024) The indentation of a level (`JSON.stringify(v, null, 2)`).
     #[serde(default)]
     indent: String,
+    /// (0025) A replacer function (called with each key and value, on
+    /// their holder), or the keys an array replacer allows (in its order).
+    #[serde(default)]
+    replacer: Option<Value>,
+    #[serde(default)]
+    allow: Option<Vec<Arc<str>>>,
+    /// (0025) The root's holder (`{ "": value }`), for the replacer.
+    #[serde(default)]
+    holder: Option<ObjectRef>,
 }
 
 /// (0024) Where a value `JSON.stringify` writes goes.
@@ -756,6 +966,8 @@ enum JsonFrame {
 /// (0024) An object's `toJSON` (own or inherited), if it is a function.
 fn to_json_fn(v: &Value) -> Option<Value> {
     match v {
+        // (0025) A URL's `toJSON`.
+        Value::Object(o) if matches!(o.borrow().ext(), Some(crate::value::Ext::Url { .. })) => Some(super::builtin_method("__ext__", "toJSON")),
         Value::Object(o) => match super::lookup(o, "toJSON") {
             super::Found::Data(f) if super::is_callable(&f) => Some(f),
             _ => None,
@@ -776,11 +988,11 @@ fn omitted(v: &Value) -> bool {
 impl Json {
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
         if let Some(root) = self.root.take() {
-            if let Some(call) = self.place(Slot::Root, root, false)? {
+            if let Some(call) = self.place(Slot::Root, root, 0)? {
                 return Ok(call);
             }
-        } else if let Some((slot, converted)) = self.pending.take() {
-            if let Some(call) = self.place(slot, input.unwrap_or(Value::Undefined), converted)? {
+        } else if let Some((slot, stage)) = self.pending.take() {
+            if let Some(call) = self.place(slot, input.unwrap_or(Value::Undefined), stage)? {
                 return Ok(call);
             }
         }
@@ -807,7 +1019,7 @@ impl Json {
                     None => None,
                     Some((k, Prop::Getter(g))) => {
                         let call = own.get(g);
-                        self.pending = Some((Slot::Member(k), false));
+                        self.pending = Some((Slot::Member(k), 0));
                         return Ok(call);
                     }
                     Some((k, p)) => Some((Slot::Member(k), p)),
@@ -815,7 +1027,7 @@ impl Json {
             };
             match next {
                 Some((slot, Prop::Value(v))) => {
-                    if let Some(call) = self.place(slot, v, false)? {
+                    if let Some(call) = self.place(slot, v, 0)? {
                         return Ok(call);
                     }
                 }
@@ -843,16 +1055,33 @@ impl Json {
 
     /// (0024) Write `v` where it goes, after (unless `converted`) its
     /// `toJSON(key)` (a call: what it gives comes back here).
-    fn place(&mut self, slot: Slot, v: Value, converted: bool) -> Result<Option<Step>> {
-        if !converted {
+    fn place(&mut self, slot: Slot, v: Value, stage: u8) -> Result<Option<Step>> {
+        let key = || -> Arc<str> {
+            match &slot {
+                Slot::Root => Arc::from(""),
+                Slot::Elem { index } => Arc::from(index.to_string().as_str()),
+                Slot::Member(k) => k.clone(),
+            }
+        };
+        if stage == 0 {
             if let Some(f) = to_json_fn(&v) {
-                let key = match &slot {
-                    Slot::Root => Arc::from(""),
-                    Slot::Elem { index } => Arc::from(index.to_string().as_str()),
-                    Slot::Member(k) => k.clone(),
+                let k = key();
+                self.pending = Some((slot, 1));
+                return Ok(Some(Step::Call(Pending::new(f, v, vec![Value::String(k)]))));
+            }
+        }
+        // (0025) The replacer, on the value's holder.
+        if stage < 2 {
+            if let Some(f) = self.replacer.clone() {
+                let holder = match (&slot, self.stack.last()) {
+                    (Slot::Root, _) => self.holder.clone().map_or(Value::Undefined, Value::Object),
+                    (_, Some(JsonFrame::Array { arr, .. })) => Value::Array(arr.clone()),
+                    (_, Some(JsonFrame::Object { own, .. })) => Value::Object(own.obj.clone()),
+                    _ => Value::Undefined,
                 };
-                self.pending = Some((slot, true));
-                return Ok(Some(Step::Call(Pending::new(f, v, vec![Value::String(key)]))));
+                let k = key();
+                self.pending = Some((slot, 2));
+                return Ok(Some(Step::Call(Pending::new(f, holder, vec![Value::String(k), v]))));
             }
         }
         match slot {
@@ -907,6 +1136,16 @@ impl Json {
 
     /// A value that is not left out: written, or (a container) begun.
     fn value(&mut self, v: Value) -> Result<()> {
+        // (0025) A proxy: as its target, read through its `get` trap.
+        if super::ext::proxy_of(&v).is_some() {
+            if let (Value::Object(o), Some(own)) = (super::ext::unwrap_proxy(&v), Own::of_value(&v)) {
+                self.enter(&Value::Object(o))?;
+                self.out.push('{');
+                self.stack.push(JsonFrame::Object { own, first: true });
+                return Ok(());
+            }
+        }
+        let v = super::ext::unwrap_proxy(&v);
         match v {
             Value::Null => self.out.push_str("null"),
             Value::Bool(b) => self.out.push_str(if b { "true" } else { "false" }),
@@ -920,6 +1159,8 @@ impl Json {
                 }
             }
             Value::String(s) => self.out.push_str(&json_quote(&s)),
+            // (0025) As V8.
+            Value::BigInt(_) => return Err(ZapcodeError::TypeError("Do not know how to serialize a BigInt".to_string())),
             // A Set or Map has no own enumerable properties.
             Value::Map(_) => self.out.push_str("{}"),
             Value::Array(arr) => {
@@ -931,8 +1172,14 @@ impl Json {
             Value::Object(o) => {
                 self.enter(&Value::Object(o.clone()))?;
                 self.out.push('{');
-                self.stack.push(JsonFrame::Object { own: Own::new(o, &[]), first: true });
+                // (0025) An array replacer's keys, in its order.
+                let own = match &self.allow {
+                    Some(keys) => Own { obj: o.clone(), keys: keys.iter().filter(|k| o.borrow().has_own(k)).cloned().collect(), next: 0, syms: None, trap: None },
+                    None => Own::new(o, &[]),
+                };
+                self.stack.push(JsonFrame::Object { own, first: true });
             }
+            Value::Hole => self.out.push_str("null"),
             _ => self.out.push_str("null"),
         }
         Ok(())
@@ -964,6 +1211,8 @@ impl Json {
 pub(crate) enum IterTask {
     /// Call `[Symbol.iterator]` of this.
     Get(Value),
+    /// (0025) Its `[Symbol.iterator]` getter was called: call what it gave.
+    Via(Value),
     /// (0022) Call `[Symbol.asyncIterator]` of this (`for await`).
     GetAsync(Value),
     /// Step this wrapper (a custom `IterState`).
@@ -974,10 +1223,24 @@ pub(crate) enum IterTask {
     Step(ObjectRef, Value, Value),
 }
 
+/// (0025) The getter a script's object has as `[sym]`, if it is one.
+pub(crate) fn iterator_getter(v: &Value, sym: &str) -> Option<Value> {
+    match v {
+        Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol_found(o, sym) {
+            super::Found::Accessor(a) => a.get,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// (subnet patch) The function a script's iterable has as `[Symbol.iterator]`
 /// (not an array, string, Set, Map or built-in iterator: the VM iterates
 /// those itself).
 pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
+    if let Some(g) = iterator_getter(v, super::builtins::ITERATOR) {
+        return Some(g);
+    }
     match v {
         Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ITERATOR) {
             Some(f @ Value::Function(_)) => Some(f),
@@ -1085,6 +1348,13 @@ impl IterTask {
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
         match self {
             IterTask::Get(v) => match input {
+                // (0025) A getter: called, then what it gave on `v`.
+                None if iterator_getter(v, super::builtins::ITERATOR).is_some() => {
+                    let g = iterator_getter(v, super::builtins::ITERATOR).unwrap_or_default();
+                    let src = std::mem::take(v);
+                    *self = IterTask::Via(src.clone());
+                    Ok(Step::Call(Pending::new(g, src, Vec::new())))
+                }
                 None => match script_iterator_fn(v) {
                     Some(f) => Ok(Step::Call(Pending::new(f, v.clone(), Vec::new()))),
                     None => Err(super::not_iterable(v, None)),
@@ -1095,6 +1365,15 @@ impl IterTask {
                     Ok(Step::Done(vec![vm.loop_iterator(it)?]))
                 }
             },
+            IterTask::Via(v) => {
+                let f = input.unwrap_or_default();
+                if !super::is_callable(&f) {
+                    return Err(super::not_iterable(v, None));
+                }
+                let src = std::mem::take(v);
+                *self = IterTask::Get(src.clone());
+                Ok(Step::Call(Pending::new(f, src, Vec::new())))
+            }
             IterTask::GetAsync(v) => match input {
                 None => match script_async_iterator_fn(v) {
                     Some(f) => Ok(Step::Call(Pending::new(f, v.clone(), Vec::new()))),
@@ -1145,6 +1424,8 @@ pub(crate) enum After {
     Collection(bool),
     /// `Array.from(it, f?)`.
     ArrayFrom(Option<Value>),
+    /// (0025) `Object.groupBy(it, f)` (`false`), `Map.groupBy` (`true`).
+    Group(Value, bool),
 }
 
 /// Iterating `source` into an array: a generator stepped, a script's
@@ -1170,6 +1451,10 @@ pub(crate) struct Collect {
     /// iterator whose `next` is no function.
     #[serde(default)]
     msg: Option<String>,
+    /// (0025) The iterable's `[Symbol.iterator]` is a getter, which was
+    /// called: what it gave is to be called on the iterable.
+    #[serde(default)]
+    via: Option<Value>,
 }
 
 impl Task {
@@ -1194,16 +1479,16 @@ impl Task {
     /// (0021) What is left of a script's iterator (`source`, with `next`),
     /// as an array (an array pattern's `...rest`).
     pub(crate) fn collect_rest(source: Value, next: Value) -> Task {
-        Task::Collect(Box::new(Collect { source: None, iter: Some(source), next: Some(next), out: Vec::new(), limit: None, after: After::Array, closing: false, msg: None }))
+        Task::Collect(Box::new(Collect { via: None, source: None, iter: Some(source), next: Some(next), out: Vec::new(), limit: None, after: After::Array, closing: false, msg: None }))
     }
 
     pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
-        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false, msg: None }))
+        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false, msg: None, via: None }))
     }
 
     /// (0024) An array literal's spread of `source` (`msg`: V8's text).
     pub(crate) fn spreading(source: Value, msg: Option<String>) -> Task {
-        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit: None, after: After::Spread, closing: false, msg }))
+        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit: None, after: After::Spread, closing: false, msg, via: None }))
     }
 
     pub(crate) fn each(each: Each) -> Task {
@@ -1283,6 +1568,12 @@ impl Collect {
                     return Ok(Step::Call(Pending::new(generator_next(), self.iter.clone().unwrap_or_default(), Vec::new())));
                 }
                 Value::Object(ref o) if o.borrow().is_iterator() => self.drain(vm, source)?,
+                // (0025) A getter's function, called on it.
+                ref v if iterator_getter(v, super::builtins::ITERATOR).is_some() => {
+                    let g = iterator_getter(v, super::builtins::ITERATOR).unwrap_or_default();
+                    self.via = Some(source.clone());
+                    return Ok(Step::Call(Pending::new(g, source, Vec::new())));
+                }
                 ref v => match script_iterator_fn(v) {
                     Some(f) => return Ok(Step::Call(Pending::new(f, source, Vec::new()))),
                     None => match v.iterable_items() {
@@ -1299,6 +1590,13 @@ impl Collect {
                 },
             }
             return self.finish(vm);
+        }
+        if let Some(src) = self.via.take() {
+            let f = input.unwrap_or_default();
+            if !super::is_callable(&f) {
+                return Err(super::not_iterable(&src, self.msg.clone()));
+            }
+            return Ok(Step::Call(Pending::new(f, src, Vec::new())));
         }
         match (self.iter.is_some(), input) {
             // What `[Symbol.iterator]()` returned.
@@ -1347,6 +1645,7 @@ impl Collect {
             After::Collection(is_set) => Step::New(super::construct_collection(is_set, Some(&Value::array(items)))?),
             After::ArrayFrom(None) => Step::New(Value::array(items)),
             After::ArrayFrom(Some(f)) => Step::Map(items, f),
+            After::Group(f, map) => Step::Group(items, f, map),
         })
     }
 }
@@ -1366,6 +1665,10 @@ pub(crate) enum EachKind {
     Sort,
     /// A Set's or a Map's `forEach` (`items` its values, `keys` its keys).
     Entries,
+    /// (0025) `Object.groupBy` (`acc` the object made), `Map.groupBy`
+    /// (`acc` the Map).
+    GroupObj,
+    GroupMap,
 }
 
 impl EachKind {
@@ -1413,9 +1716,152 @@ pub(crate) struct Each {
     /// `findLastIndex`, `reduceRight`): the indices count back.
     #[serde(default)]
     pub(crate) reversed: bool,
+    /// (0025) `sort`: a merge sort's place (stable, O(n log n), one
+    /// comparison per call).
+    #[serde(default)]
+    pub(crate) merge: Option<Box<Merge>>,
+    /// (0025) A typed array's method: its result made a typed array of this
+    /// kind, or (sorting) written back into this one.
+    #[serde(default)]
+    pub(crate) typed: Option<(Arc<str>, Option<Value>)>,
+}
+
+/// (0025) Where a bottom-up merge sort is: merging `items[lo..mid]` with
+/// `items[mid..hi]` (cursors `a`, `b`) into `buf`, runs `width` long;
+/// `undefined`s and holes set aside, put last when it is done.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Merge {
+    width: usize,
+    lo: usize,
+    mid: usize,
+    hi: usize,
+    a: usize,
+    b: usize,
+    buf: Vec<Value>,
+    active: bool,
+    undefineds: usize,
+    holes: usize,
+    /// `toSorted`: holes become `undefined`.
+    copy: bool,
+}
+
+impl Merge {
+    /// The items to sort (without `undefined`s and holes) and the state.
+    pub(crate) fn start(items: Vec<Value>, copy: bool) -> (Vec<Value>, Box<Merge>) {
+        let mut m = Merge { width: 1, copy, ..Merge::default() };
+        let mut keep = Vec::with_capacity(items.len());
+        for v in items {
+            match v {
+                Value::Hole => m.holes += 1,
+                Value::Undefined => m.undefineds += 1,
+                v => keep.push(v),
+            }
+        }
+        (keep, Box::new(m))
+    }
+
+    /// Take a comparison's result, then: the next pair to compare, or
+    /// `None` when sorted.
+    fn next(&mut self, items: &mut Vec<Value>, result: Option<f64>) -> Option<(Value, Value)> {
+        let n = items.len();
+        if let Some(r) = result {
+            if r > 0.0 {
+                self.buf.push(items[self.b].clone());
+                self.b += 1;
+            } else {
+                self.buf.push(items[self.a].clone());
+                self.a += 1;
+            }
+        }
+        loop {
+            if self.active {
+                if self.a < self.mid && self.b < self.hi {
+                    return Some((items[self.a].clone(), items[self.b].clone()));
+                }
+                self.buf.extend_from_slice(&items[self.a..self.mid]);
+                self.buf.extend_from_slice(&items[self.b..self.hi]);
+                let merged = std::mem::take(&mut self.buf);
+                for (k, v) in merged.into_iter().enumerate() {
+                    items[self.lo + k] = v;
+                }
+                self.lo = self.hi;
+                self.active = false;
+            }
+            if self.width >= n {
+                return None;
+            }
+            if self.lo + self.width >= n {
+                self.width *= 2;
+                self.lo = 0;
+                continue;
+            }
+            self.mid = self.lo + self.width;
+            self.hi = (self.lo + 2 * self.width).min(n);
+            self.a = self.lo;
+            self.b = self.mid;
+            self.active = true;
+        }
+    }
+
+    pub(crate) fn finish_items(&self, items: Vec<Value>) -> Vec<Value> {
+        self.finish(items)
+    }
+
+    fn finish(&self, mut items: Vec<Value>) -> Vec<Value> {
+        items.extend(std::iter::repeat_n(Value::Undefined, self.undefineds));
+        let hole = if self.copy { Value::Undefined } else { Value::Hole };
+        items.extend(std::iter::repeat_n(hole, self.holes));
+        items
+    }
 }
 
 impl Each {
+    /// (0025) Whether this method skips holes (`find`s read them as
+    /// `undefined`).
+    fn skips_holes(&self) -> bool {
+        !matches!(self.kind, EachKind::Find | EachKind::FindIndex | EachKind::Sort | EachKind::GroupObj | EachKind::GroupMap)
+    }
+
+    /// (0025) `sort`: compare the next pair, or put the sorted items back.
+    fn sort_step(&mut self, input: Option<Value>) -> Result<Step> {
+        let result = if std::mem::take(&mut self.waiting) {
+            let n = input.unwrap_or_default().to_number();
+            Some(if n.is_nan() { 0.0 } else { n })
+        } else {
+            None
+        };
+        let mut merge = self.merge.take().unwrap_or_else(|| {
+            let (items, m) = Merge::start(std::mem::take(&mut self.items), self.target.is_none());
+            self.items = items;
+            m
+        });
+        if let Some((x, y)) = merge.next(&mut self.items, result) {
+            self.merge = Some(merge);
+            self.waiting = true;
+            return Ok(Step::Call(Pending::new(self.callback.clone(), Value::Undefined, vec![x, y])));
+        }
+        let items = merge.finish(std::mem::take(&mut self.items));
+        if let Some((kind, back)) = self.typed.take() {
+            return Ok(match back {
+                Some(t) => {
+                    for (i, v) in items.iter().enumerate() {
+                        super::binary::set_elem(&t, i, v)?;
+                    }
+                    Step::Done(vec![t])
+                }
+                None => Step::New(super::binary::typed_of(&kind, &items)?),
+            });
+        }
+        Ok(match &self.target {
+            Some(t) => {
+                let old = t.set_items(items);
+                drop(old);
+                Step::Done(vec![Value::Array(t.clone())])
+            }
+            None => Step::New(Value::array(items)),
+        })
+    }
+
     /// (0024) The array index of `items[i]`.
     fn index(&self, i: usize) -> i64 {
         if self.reversed { self.items.len() as i64 - 1 - i as i64 } else { i as i64 }
@@ -1423,11 +1869,14 @@ impl Each {
 
     fn args(&self) -> Vec<Value> {
         let i = self.i;
-        let item = self.items.get(i).cloned().unwrap_or(Value::Undefined);
+        let item = match self.items.get(i) {
+            Some(Value::Hole) | None => Value::Undefined,
+            Some(v) => v.clone(),
+        };
         let mut args = match self.kind {
             EachKind::Reduce => vec![self.acc.clone().unwrap_or(Value::Undefined), item, Value::Int(self.index(i))],
             EachKind::Entries => vec![item, self.keys.get(i).cloned().unwrap_or(Value::Undefined)],
-            EachKind::Sort => return vec![self.items[self.j - 1].clone(), self.items[self.j].clone()],
+            EachKind::Sort => return Vec::new(),
             _ => vec![item, Value::Int(self.index(i))],
         };
         if !matches!(self.source, Value::Undefined) {
@@ -1437,6 +1886,9 @@ impl Each {
     }
 
     fn step(&mut self, input: Option<Value>) -> Result<Step> {
+        if self.kind == EachKind::Sort {
+            return self.sort_step(input);
+        }
         if std::mem::take(&mut self.waiting) {
             let r = input.unwrap_or(Value::Undefined);
             let i = self.i;
@@ -1448,47 +1900,68 @@ impl Each {
                     }
                 }
                 EachKind::ForEach | EachKind::Entries => {}
-                EachKind::Find if r.is_truthy() => return Ok(Step::Done(vec![self.items[i].clone()])),
+                EachKind::Find if r.is_truthy() => return Ok(Step::Done(vec![self.args().swap_remove(0)])),
                 EachKind::FindIndex if r.is_truthy() => return Ok(Step::Done(vec![Value::Int(self.index(i))])),
                 EachKind::Every if !r.is_truthy() => return Ok(Step::Done(vec![Value::Bool(false)])),
                 EachKind::Some if r.is_truthy() => return Ok(Step::Done(vec![Value::Bool(true)])),
                 EachKind::Find | EachKind::FindIndex | EachKind::Every | EachKind::Some => {}
                 EachKind::Reduce => self.acc = Some(r),
                 EachKind::FlatMap => match r {
-                    Value::Array(inner) => self.out.extend(inner.to_vec()),
+                    Value::Array(inner) => self.out.extend(inner.raw_vec().into_iter().filter(|v| !matches!(v, Value::Hole))),
                     other => self.out.push(other),
                 },
-                EachKind::Sort => {
-                    if r.to_number() > 0.0 {
-                        self.items.swap(self.j - 1, self.j);
-                        self.j -= 1;
-                    } else {
-                        self.j = 0;
+                EachKind::Sort => {}
+                EachKind::GroupObj | EachKind::GroupMap => {
+                    let item = self.items[i].clone();
+                    let key = match (self.kind, r) {
+                        (EachKind::GroupMap, Value::Float(f)) if f == 0.0 => Value::Int(0),
+                        (EachKind::GroupMap, k) => k,
+                        (_, Value::Symbol(s)) => Value::Symbol(s),
+                        (_, k) => Value::String(Arc::from(k.to_js_string().as_str())),
+                    };
+                    match (&self.acc, &key) {
+                        (Some(Value::Map(m)), _) => {
+                            let group = m.borrow().get(&key);
+                            match group {
+                                Some(Value::Array(g)) => g.push(item),
+                                _ => drop(m.borrow_mut().insert(key, Value::array(vec![item]))),
+                            }
+                        }
+                        (Some(Value::Object(o)), Value::Symbol(sym)) => {
+                            let group = o.borrow().symbol(sym).cloned();
+                            match group {
+                                Some(Value::Array(g)) => g.push(item),
+                                _ => drop(o.borrow_mut().set_symbol(sym.clone(), Value::array(vec![item]))),
+                            }
+                        }
+                        (Some(Value::Object(o)), Value::String(k)) => {
+                            let group = o.borrow().get(k).cloned();
+                            match group {
+                                Some(Value::Array(g)) => g.push(item),
+                                _ => drop(o.insert(k.clone(), Value::array(vec![item]))),
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            if self.kind != EachKind::Sort {
-                self.i += 1;
-            }
+            self.i += 1;
         }
-        if self.kind == EachKind::Sort {
-            // Insertion sort, one comparison per call.
-            loop {
-                if self.j == 0 {
-                    self.i += 1;
-                    self.j = self.i;
-                }
-                if self.i >= self.items.len() {
-                    break;
-                }
-                self.waiting = true;
-                return Ok(Step::Call(Pending::new(self.callback.clone(), self.this.clone(), self.args())));
+        // (0025) Holes are skipped (`map` keeps them).
+        while self.skips_holes() && matches!(self.items.get(self.i), Some(Value::Hole)) {
+            if self.kind == EachKind::Map {
+                self.out.push(Value::Hole);
             }
-        } else if self.i < self.items.len() {
+            self.i += 1;
+        }
+        if self.i < self.items.len() {
             self.waiting = true;
             return Ok(Step::Call(Pending::new(self.callback.clone(), self.this.clone(), self.args())));
         }
         let out = std::mem::take(&mut self.out);
+        if let (Some((kind, _)), EachKind::Map | EachKind::Filter) = (&self.typed, self.kind) {
+            return Ok(Step::New(super::binary::typed_of(kind, &out)?));
+        }
         Ok(match self.kind {
             EachKind::Map | EachKind::Filter | EachKind::FlatMap => Step::New(Value::array(out)),
             EachKind::ForEach | EachKind::Entries => Step::Done(vec![Value::Undefined]),
@@ -1497,17 +1970,8 @@ impl Each {
             EachKind::Every => Step::Done(vec![Value::Bool(true)]),
             EachKind::Some => Step::Done(vec![Value::Bool(false)]),
             EachKind::Reduce => Step::Done(vec![self.acc.take().unwrap_or(Value::Undefined)]),
-            EachKind::Sort => {
-                let items = std::mem::take(&mut self.items);
-                match &self.target {
-                    Some(t) => {
-                        let old = t.replace(items);
-                        drop(old);
-                        Step::Done(vec![Value::Array(t.clone())])
-                    }
-                    None => Step::New(Value::array(items)),
-                }
-            }
+            EachKind::Sort => unreachable!("sort_step"),
+            EachKind::GroupObj | EachKind::GroupMap => Step::Done(vec![self.acc.take().unwrap_or_default()]),
         })
     }
 }
@@ -1552,6 +2016,12 @@ pub(crate) enum PrimOp {
     Global(Arc<str>),
     /// `console.log(…)` and the like.
     Console(Arc<str>),
+    /// (0025) A built-in global object's function (`Math.max`) of the
+    /// values converted to numbers.
+    Builtin(Arc<str>, Arc<str>),
+    /// (0025) `console.log(fmt, …)` with these arguments, the ones at
+    /// these positions (taken by a `%s`) being the values converted.
+    ConsoleSome(Arc<str>, Vec<Value>, Vec<usize>),
     /// (0023) A computed key: the primitive (a symbol kept, else a string).
     Key,
     /// (0024) `Object.prototype.toString` of an object whose

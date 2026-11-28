@@ -56,6 +56,12 @@ struct VmSnapshot {
     /// requests queued for them.
     #[serde(default)]
     async_gens: Vec<(u64, Vec<AsyncRequest>)>,
+    /// (0025) Tagged templates' strings arrays, by site.
+    #[serde(default)]
+    templates: Vec<(usize, Value)>,
+    /// (0025) `console.group`'s indentation, `console.count`'s counts.
+    #[serde(default)]
+    console: (usize, Vec<(String, u64)>),
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -107,6 +113,8 @@ impl ZapcodeSnapshot {
             reactions: vm.reactions.clone(),
             idle: vm.idle.clone(),
             async_gens: vm.async_gens.iter().map(|(k, q)| (*k, q.iter().cloned().collect())).collect(),
+            templates: vm.templates.clone(),
+            console: (vm.console_indent, vm.console_counts.clone()),
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -179,6 +187,8 @@ impl ZapcodeSnapshot {
         vm.reactions = vm_snap.reactions;
         vm.idle = vm_snap.idle;
         vm.async_gens = vm_snap.async_gens.into_iter().map(|(k, q)| (k, q.into_iter().collect())).collect();
+        vm.templates = vm_snap.templates;
+        (vm.console_indent, vm.console_counts) = vm_snap.console;
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.

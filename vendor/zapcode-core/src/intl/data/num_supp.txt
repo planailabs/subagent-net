@@ -1,0 +1,1091 @@
+frac ADP 0
+frac AFN 0
+frac ALL 0
+frac BHD 3
+frac BIF 0
+frac BYR 0
+frac CLF 4
+frac CLP 0
+frac COP 0
+frac DEFAULT 2
+frac DJF 0
+frac ESP 0
+frac GNF 0
+frac HUF 0
+frac IDR 0
+frac IQD 0
+frac IRR 0
+frac ISK 0
+frac ITL 0
+frac JOD 3
+frac JPY 0
+frac KMF 0
+frac KPW 0
+frac KRW 0
+frac KWD 3
+frac LAK 0
+frac LBP 0
+frac LUF 0
+frac LYD 3
+frac MGA 0
+frac MGF 0
+frac MMK 0
+frac MRO 0
+frac OMR 3
+frac PKR 0
+frac PYG 0
+frac RWF 0
+frac SLL 0
+frac SOS 0
+frac STD 0
+frac SYP 0
+frac TMM 0
+frac TND 3
+frac TRL 0
+frac UGX 0
+frac UYI 0
+frac UYW 4
+frac VND 0
+frac VUV 0
+frac XAF 0
+frac XOF 0
+frac XPF 0
+frac YER 0
+frac ZMK 0
+frac ZWD 0
+rc AC SHP
+rc AD EUR
+rc AE AED
+rc AF AFN
+rc AG XCD
+rc AI XCD
+rc AL ALL
+rc AM AMD
+rc AO AOA
+rc AR ARS
+rc AS USD
+rc AT EUR
+rc AU AUD
+rc AW AWG
+rc AX EUR
+rc AZ AZN
+rc BA BAM
+rc BB BBD
+rc BD BDT
+rc BE EUR
+rc BF XOF
+rc BG EUR
+rc BH BHD
+rc BI BIF
+rc BJ XOF
+rc BL EUR
+rc BM BMD
+rc BN BND
+rc BO BOB
+rc BQ USD
+rc BR BRL
+rc BS BSD
+rc BT BTN
+rc BV NOK
+rc BW BWP
+rc BY BYN
+rc BZ BZD
+rc CA CAD
+rc CC AUD
+rc CD CDF
+rc CF XAF
+rc CG XAF
+rc CH CHF
+rc CI XOF
+rc CK NZD
+rc CL CLP
+rc CM XAF
+rc CN CNY
+rc CO COP
+rc CR CRC
+rc CU CUP
+rc CV CVE
+rc CW XCG
+rc CX AUD
+rc CY EUR
+rc CZ CZK
+rc DE EUR
+rc DG USD
+rc DJ DJF
+rc DK DKK
+rc DM XCD
+rc DO DOP
+rc DZ DZD
+rc EA EUR
+rc EC USD
+rc EE EUR
+rc EG EGP
+rc EH MAD
+rc ER ERN
+rc ES EUR
+rc ET ETB
+rc EU EUR
+rc FI EUR
+rc FJ FJD
+rc FK FKP
+rc FM USD
+rc FO DKK
+rc FR EUR
+rc GA XAF
+rc GB GBP
+rc GD XCD
+rc GE GEL
+rc GF EUR
+rc GG GBP
+rc GH GHS
+rc GI GIP
+rc GL DKK
+rc GM GMD
+rc GN GNF
+rc GP EUR
+rc GQ XAF
+rc GR EUR
+rc GS GBP
+rc GT GTQ
+rc GU USD
+rc GW XOF
+rc GY GYD
+rc HK HKD
+rc HM AUD
+rc HN HNL
+rc HR EUR
+rc HT HTG
+rc HU HUF
+rc IC EUR
+rc ID IDR
+rc IE EUR
+rc IL ILS
+rc IM GBP
+rc IN INR
+rc IO USD
+rc IQ IQD
+rc IR IRR
+rc IS ISK
+rc IT EUR
+rc JE GBP
+rc JM JMD
+rc JO JOD
+rc JP JPY
+rc KE KES
+rc KG KGS
+rc KH KHR
+rc KI AUD
+rc KM KMF
+rc KN XCD
+rc KP KPW
+rc KR KRW
+rc KW KWD
+rc KY KYD
+rc KZ KZT
+rc LA LAK
+rc LB LBP
+rc LC XCD
+rc LI CHF
+rc LK LKR
+rc LR LRD
+rc LS ZAR
+rc LT EUR
+rc LU EUR
+rc LV EUR
+rc LY LYD
+rc MA MAD
+rc MC EUR
+rc MD MDL
+rc ME EUR
+rc MF EUR
+rc MG MGA
+rc MH USD
+rc MK MKD
+rc ML XOF
+rc MM MMK
+rc MN MNT
+rc MO MOP
+rc MP USD
+rc MQ EUR
+rc MR MRU
+rc MS XCD
+rc MT EUR
+rc MU MUR
+rc MV MVR
+rc MW MWK
+rc MX MXN
+rc MY MYR
+rc MZ MZN
+rc NA NAD
+rc NC XPF
+rc NE XOF
+rc NF AUD
+rc NG NGN
+rc NI NIO
+rc NL EUR
+rc NO NOK
+rc NP NPR
+rc NR AUD
+rc NU NZD
+rc NZ NZD
+rc OM OMR
+rc PA PAB
+rc PE PEN
+rc PF XPF
+rc PG PGK
+rc PH PHP
+rc PK PKR
+rc PL PLN
+rc PM EUR
+rc PN NZD
+rc PR USD
+rc PS ILS
+rc PT EUR
+rc PW USD
+rc PY PYG
+rc QA QAR
+rc RE EUR
+rc RO RON
+rc RS RSD
+rc RU RUB
+rc RW RWF
+rc SA SAR
+rc SB SBD
+rc SC SCR
+rc SD SDG
+rc SE SEK
+rc SG SGD
+rc SH SHP
+rc SI EUR
+rc SJ NOK
+rc SK EUR
+rc SL SLE
+rc SM EUR
+rc SN XOF
+rc SO SOS
+rc SR SRD
+rc SS SSP
+rc ST STN
+rc SV USD
+rc SX XCG
+rc SY SYP
+rc SZ SZL
+rc TA GBP
+rc TC USD
+rc TD XAF
+rc TF EUR
+rc TG XOF
+rc TH THB
+rc TJ TJS
+rc TK NZD
+rc TL USD
+rc TM TMT
+rc TN TND
+rc TO TOP
+rc TR TRY
+rc TT TTD
+rc TV AUD
+rc TW TWD
+rc TZ TZS
+rc UA UAH
+rc UG UGX
+rc UM USD
+rc US USD
+rc UY UYU
+rc UZ UZS
+rc VA EUR
+rc VC XCD
+rc VE VES
+rc VG USD
+rc VI USD
+rc VN VND
+rc VU VUV
+rc WF XPF
+rc WS WST
+rc XK EUR
+rc YE YER
+rc YT EUR
+rc ZA ZAR
+rc ZM ZMW
+rc ZW ZWG
+plc af one n = 1
+plc af other 
+plc ak one n = 0..1
+plc ak other 
+plc am one i = 0 or n = 1
+plc am other 
+plc an one n = 1
+plc an other 
+plc ar zero n = 0
+plc ar one n = 1
+plc ar two n = 2
+plc ar few n % 100 = 3..10
+plc ar many n % 100 = 11..99
+plc ar other 
+plc ars zero n = 0
+plc ars one n = 1
+plc ars two n = 2
+plc ars few n % 100 = 3..10
+plc ars many n % 100 = 11..99
+plc ars other 
+plc as one i = 0 or n = 1
+plc as other 
+plc asa one n = 1
+plc asa other 
+plc ast one i = 1 and v = 0
+plc ast other 
+plc az one n = 1
+plc az other 
+plc bal one n = 1
+plc bal other 
+plc be one n % 10 = 1 and n % 100 != 11
+plc be few n % 10 = 2..4 and n % 100 != 12..14
+plc be many n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14
+plc be other 
+plc bem one n = 1
+plc bem other 
+plc bez one n = 1
+plc bez other 
+plc bg one n = 1
+plc bg other 
+plc bho one n = 0..1
+plc bho other 
+plc blo zero n = 0
+plc blo one n = 1
+plc blo other 
+plc bm other 
+plc bn one i = 0 or n = 1
+plc bn other 
+plc bo other 
+plc br one n % 10 = 1 and n % 100 != 11,71,91
+plc br two n % 10 = 2 and n % 100 != 12,72,92
+plc br few n % 10 = 3..4,9 and n % 100 != 10..19,70..79,90..99
+plc br many n != 0 and n % 1000000 = 0
+plc br other 
+plc brx one n = 1
+plc brx other 
+plc bs one v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+plc bs few v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+plc bs other 
+plc ca one i = 1 and v = 0
+plc ca many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc ca other 
+plc ce one n = 1
+plc ce other 
+plc ceb one v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+plc ceb other 
+plc cgg one n = 1
+plc cgg other 
+plc chr one n = 1
+plc chr other 
+plc ckb one n = 1
+plc ckb other 
+plc cs one i = 1 and v = 0
+plc cs few i = 2..4 and v = 0
+plc cs many v != 0
+plc cs other 
+plc csw one n = 0..1
+plc csw other 
+plc cv zero n = 0
+plc cv one n = 1
+plc cv other 
+plc cy zero n = 0
+plc cy one n = 1
+plc cy two n = 2
+plc cy few n = 3
+plc cy many n = 6
+plc cy other 
+plc da one n = 1 or t != 0 and i = 0,1
+plc da other 
+plc de one i = 1 and v = 0
+plc de other 
+plc doi one i = 0 or n = 1
+plc doi other 
+plc dsb one v = 0 and i % 100 = 1 or f % 100 = 1
+plc dsb two v = 0 and i % 100 = 2 or f % 100 = 2
+plc dsb few v = 0 and i % 100 = 3..4 or f % 100 = 3..4
+plc dsb other 
+plc dv one n = 1
+plc dv other 
+plc dz other 
+plc ee one n = 1
+plc ee other 
+plc el one n = 1
+plc el other 
+plc en one i = 1 and v = 0
+plc en other 
+plc eo one n = 1
+plc eo other 
+plc es one n = 1
+plc es many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc es other 
+plc et one i = 1 and v = 0
+plc et other 
+plc eu one n = 1
+plc eu other 
+plc fa one i = 0 or n = 1
+plc fa other 
+plc ff one i = 0,1
+plc ff other 
+plc fi one i = 1 and v = 0
+plc fi other 
+plc fil one v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+plc fil other 
+plc fo one n = 1
+plc fo other 
+plc fr one i = 0,1
+plc fr many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc fr other 
+plc fur one n = 1
+plc fur other 
+plc fy one i = 1 and v = 0
+plc fy other 
+plc ga one n = 1
+plc ga two n = 2
+plc ga few n = 3..6
+plc ga many n = 7..10
+plc ga other 
+plc gd one n = 1,11
+plc gd two n = 2,12
+plc gd few n = 3..10,13..19
+plc gd other 
+plc gl one i = 1 and v = 0
+plc gl other 
+plc gsw one n = 1
+plc gsw other 
+plc gu one i = 0 or n = 1
+plc gu other 
+plc guw one n = 0..1
+plc guw other 
+plc gv one v = 0 and i % 10 = 1
+plc gv two v = 0 and i % 10 = 2
+plc gv few v = 0 and i % 100 = 0,20,40,60,80
+plc gv many v != 0
+plc gv other 
+plc ha one n = 1
+plc ha other 
+plc haw one n = 1
+plc haw other 
+plc he one i = 1 and v = 0 or i = 0 and v != 0
+plc he two i = 2 and v = 0
+plc he other 
+plc hi one i = 0 or n = 1
+plc hi other 
+plc hnj other 
+plc hr one v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+plc hr few v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+plc hr other 
+plc hsb one v = 0 and i % 100 = 1 or f % 100 = 1
+plc hsb two v = 0 and i % 100 = 2 or f % 100 = 2
+plc hsb few v = 0 and i % 100 = 3..4 or f % 100 = 3..4
+plc hsb other 
+plc hu one n = 1
+plc hu other 
+plc hy one i = 0,1
+plc hy other 
+plc ia one i = 1 and v = 0
+plc ia other 
+plc id other 
+plc ie one i = 1 and v = 0
+plc ie other 
+plc ig other 
+plc ii other 
+plc io one i = 1 and v = 0
+plc io other 
+plc is one t = 0 and i % 10 = 1 and i % 100 != 11 or t % 10 = 1 and t % 100 != 11
+plc is other 
+plc it one i = 1 and v = 0
+plc it many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc it other 
+plc iu one n = 1
+plc iu two n = 2
+plc iu other 
+plc ja other 
+plc jbo other 
+plc jgo one n = 1
+plc jgo other 
+plc jmc one n = 1
+plc jmc other 
+plc jv other 
+plc jw other 
+plc ka one n = 1
+plc ka other 
+plc kab one i = 0,1
+plc kab other 
+plc kaj one n = 1
+plc kaj other 
+plc kcg one n = 1
+plc kcg other 
+plc kde other 
+plc kea other 
+plc kk one n = 1
+plc kk other 
+plc kkj one n = 1
+plc kkj other 
+plc kl one n = 1
+plc kl other 
+plc km other 
+plc kn one i = 0 or n = 1
+plc kn other 
+plc ko other 
+plc kok one i = 0 or n = 1
+plc kok other 
+plc kok-Latn one i = 0 or n = 1
+plc kok-Latn other 
+plc ks one n = 1
+plc ks other 
+plc ksb one n = 1
+plc ksb other 
+plc ksh zero n = 0
+plc ksh one n = 1
+plc ksh other 
+plc ku one n = 1
+plc ku other 
+plc kw zero n = 0
+plc kw one n = 1
+plc kw two n % 100 = 2,22,42,62,82 or n % 1000 = 0 and n % 100000 = 1000..20000,40000,60000,80000 or n != 0 and n % 1000000 = 100000
+plc kw few n % 100 = 3,23,43,63,83
+plc kw many n != 1 and n % 100 = 1,21,41,61,81
+plc kw other 
+plc ky one n = 1
+plc ky other 
+plc lag zero n = 0
+plc lag one i = 0,1 and n != 0
+plc lag other 
+plc lb one n = 1
+plc lb other 
+plc lg one n = 1
+plc lg other 
+plc lij one i = 1 and v = 0
+plc lij other 
+plc lkt other 
+plc lld one i = 1 and v = 0
+plc lld many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc lld other 
+plc ln one n = 0..1
+plc ln other 
+plc lo other 
+plc lt one n % 10 = 1 and n % 100 != 11..19
+plc lt few n % 10 = 2..9 and n % 100 != 11..19
+plc lt many f != 0
+plc lt other 
+plc lv zero n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19
+plc lv one n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1
+plc lv other 
+plc mas one n = 1
+plc mas other 
+plc mg one n = 0..1
+plc mg other 
+plc mgo one n = 1
+plc mgo other 
+plc mk one v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+plc mk other 
+plc ml one n = 1
+plc ml other 
+plc mn one n = 1
+plc mn other 
+plc mo one i = 1 and v = 0
+plc mo few v != 0 or n = 0 or n != 1 and n % 100 = 1..19
+plc mo other 
+plc mr one n = 1
+plc mr other 
+plc ms other 
+plc mt one n = 1
+plc mt two n = 2
+plc mt few n = 0 or n % 100 = 3..10
+plc mt many n % 100 = 11..19
+plc mt other 
+plc my other 
+plc nah one n = 1
+plc nah other 
+plc naq one n = 1
+plc naq two n = 2
+plc naq other 
+plc nb one n = 1
+plc nb other 
+plc nd one n = 1
+plc nd other 
+plc ne one n = 1
+plc ne other 
+plc nl one i = 1 and v = 0
+plc nl other 
+plc nn one n = 1
+plc nn other 
+plc nnh one n = 1
+plc nnh other 
+plc no one n = 1
+plc no other 
+plc nqo other 
+plc nr one n = 1
+plc nr other 
+plc nso one n = 0..1
+plc nso other 
+plc ny one n = 1
+plc ny other 
+plc nyn one n = 1
+plc nyn other 
+plc om one n = 1
+plc om other 
+plc or one n = 1
+plc or other 
+plc os one n = 1
+plc os other 
+plc osa other 
+plc pa one n = 0..1
+plc pa other 
+plc pap one n = 1
+plc pap other 
+plc pcm one i = 0 or n = 1
+plc pcm other 
+plc pl one i = 1 and v = 0
+plc pl few v = 0 and i % 10 = 2..4 and i % 100 != 12..14
+plc pl many v = 0 and i != 1 and i % 10 = 0..1 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 12..14
+plc pl other 
+plc prg zero n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19
+plc prg one n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1
+plc prg other 
+plc ps one n = 1
+plc ps other 
+plc pt one i = 0..1
+plc pt many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc pt other 
+plc pt-PT one i = 1 and v = 0
+plc pt-PT many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc pt-PT other 
+plc rm one n = 1
+plc rm other 
+plc ro one i = 1 and v = 0
+plc ro few v != 0 or n = 0 or n != 1 and n % 100 = 1..19
+plc ro other 
+plc rof one n = 1
+plc rof other 
+plc ru one v = 0 and i % 10 = 1 and i % 100 != 11
+plc ru few v = 0 and i % 10 = 2..4 and i % 100 != 12..14
+plc ru many v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14
+plc ru other 
+plc rwk one n = 1
+plc rwk other 
+plc sah other 
+plc saq one n = 1
+plc saq other 
+plc sat one n = 1
+plc sat two n = 2
+plc sat other 
+plc sc one i = 1 and v = 0
+plc sc other 
+plc scn one i = 1 and v = 0
+plc scn many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc scn other 
+plc sd one n = 1
+plc sd other 
+plc sdh one n = 1
+plc sdh other 
+plc se one n = 1
+plc se two n = 2
+plc se other 
+plc seh one n = 1
+plc seh other 
+plc ses other 
+plc sg other 
+plc sgs one n % 10 = 1 and n % 100 != 11
+plc sgs two n = 2
+plc sgs few n != 2 and n % 10 = 2..9 and n % 100 != 11..19
+plc sgs many f != 0
+plc sgs other 
+plc sh one v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+plc sh few v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+plc sh other 
+plc shi one i = 0 or n = 1
+plc shi few n = 2..10
+plc shi other 
+plc si one n = 0,1 or i = 0 and f = 1
+plc si other 
+plc sk one i = 1 and v = 0
+plc sk few i = 2..4 and v = 0
+plc sk many v != 0
+plc sk other 
+plc sl one v = 0 and i % 100 = 1
+plc sl two v = 0 and i % 100 = 2
+plc sl few v = 0 and i % 100 = 3..4 or v != 0
+plc sl other 
+plc sma one n = 1
+plc sma two n = 2
+plc sma other 
+plc smi one n = 1
+plc smi two n = 2
+plc smi other 
+plc smj one n = 1
+plc smj two n = 2
+plc smj other 
+plc smn one n = 1
+plc smn two n = 2
+plc smn other 
+plc sms one n = 1
+plc sms two n = 2
+plc sms other 
+plc sn one n = 1
+plc sn other 
+plc so one n = 1
+plc so other 
+plc sq one n = 1
+plc sq other 
+plc sr one v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+plc sr few v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+plc sr other 
+plc ss one n = 1
+plc ss other 
+plc ssy one n = 1
+plc ssy other 
+plc st one n = 1
+plc st other 
+plc su other 
+plc sv one i = 1 and v = 0
+plc sv other 
+plc sw one i = 1 and v = 0
+plc sw other 
+plc syr one n = 1
+plc syr other 
+plc ta one n = 1
+plc ta other 
+plc te one n = 1
+plc te other 
+plc teo one n = 1
+plc teo other 
+plc th other 
+plc ti one n = 0..1
+plc ti other 
+plc tig one n = 1
+plc tig other 
+plc tk one n = 1
+plc tk other 
+plc tl one v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+plc tl other 
+plc tn one n = 1
+plc tn other 
+plc to other 
+plc tpi other 
+plc tr one n = 1
+plc tr other 
+plc ts one n = 1
+plc ts other 
+plc tzm one n = 0..1 or n = 11..99
+plc tzm other 
+plc ug one n = 1
+plc ug other 
+plc uk one v = 0 and i % 10 = 1 and i % 100 != 11
+plc uk few v = 0 and i % 10 = 2..4 and i % 100 != 12..14
+plc uk many v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14
+plc uk other 
+plc und other 
+plc ur one i = 1 and v = 0
+plc ur other 
+plc uz one n = 1
+plc uz other 
+plc ve one n = 1
+plc ve other 
+plc vec one i = 1 and v = 0
+plc vec many e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+plc vec other 
+plc vi other 
+plc vo one n = 1
+plc vo other 
+plc vun one n = 1
+plc vun other 
+plc wa one n = 0..1
+plc wa other 
+plc wae one n = 1
+plc wae other 
+plc wo other 
+plc xh one n = 1
+plc xh other 
+plc xog one n = 1
+plc xog other 
+plc yi one i = 1 and v = 0
+plc yi other 
+plc yo other 
+plc yue other 
+plc zh other 
+plc zu one i = 0 or n = 1
+plc zu other 
+plo af other 
+plo am other 
+plo an other 
+plo ar other 
+plo as one n = 1,5,7,8,9,10
+plo as two n = 2,3
+plo as few n = 4
+plo as many n = 6
+plo as other 
+plo ast other 
+plo az one i % 10 = 1,2,5,7,8 or i % 100 = 20,50,70,80
+plo az few i % 10 = 3,4 or i % 1000 = 100,200,300,400,500,600,700,800,900
+plo az many i = 0 or i % 10 = 6 or i % 100 = 40,60,90
+plo az other 
+plo bal one n = 1
+plo bal other 
+plo be few n % 10 = 2,3 and n % 100 != 12,13
+plo be other 
+plo bg other 
+plo blo zero i = 0
+plo blo one i = 1
+plo blo few i = 2,3,4,5,6
+plo blo other 
+plo bn one n = 1,5,7,8,9,10
+plo bn two n = 2,3
+plo bn few n = 4
+plo bn many n = 6
+plo bn other 
+plo bs other 
+plo ca one n = 1,3
+plo ca two n = 2
+plo ca few n = 4
+plo ca other 
+plo ce other 
+plo cs other 
+plo cv other 
+plo cy zero n = 0,7,8,9
+plo cy one n = 1
+plo cy two n = 2
+plo cy few n = 3,4
+plo cy many n = 5,6
+plo cy other 
+plo da other 
+plo de other 
+plo dsb other 
+plo el other 
+plo en one n % 10 = 1 and n % 100 != 11
+plo en two n % 10 = 2 and n % 100 != 12
+plo en few n % 10 = 3 and n % 100 != 13
+plo en other 
+plo es other 
+plo et other 
+plo eu other 
+plo fa other 
+plo fi other 
+plo fil one n = 1
+plo fil other 
+plo fr one n = 1
+plo fr other 
+plo fy other 
+plo ga one n = 1
+plo ga other 
+plo gd one n = 1,11
+plo gd two n = 2,12
+plo gd few n = 3,13
+plo gd other 
+plo gl other 
+plo gsw other 
+plo gu one n = 1
+plo gu two n = 2,3
+plo gu few n = 4
+plo gu many n = 6
+plo gu other 
+plo he other 
+plo hi one n = 1
+plo hi two n = 2,3
+plo hi few n = 4
+plo hi many n = 6
+plo hi other 
+plo hr other 
+plo hsb other 
+plo hu one n = 1,5
+plo hu other 
+plo hy one n = 1
+plo hy other 
+plo ia other 
+plo id other 
+plo ie other 
+plo is other 
+plo it many n = 11,8,80,800
+plo it other 
+plo ja other 
+plo ka one i = 1
+plo ka many i = 0 or i % 100 = 2..20,40,60,80
+plo ka other 
+plo kk many n % 10 = 6 or n % 10 = 9 or n % 10 = 0 and n != 0
+plo kk other 
+plo km other 
+plo kn other 
+plo ko other 
+plo kok one n = 1
+plo kok two n = 2,3
+plo kok few n = 4
+plo kok other 
+plo kok-Latn one n = 1
+plo kok-Latn two n = 2,3
+plo kok-Latn few n = 4
+plo kok-Latn other 
+plo kw one n = 1..4 or n % 100 = 1..4,21..24,41..44,61..64,81..84
+plo kw many n = 5 or n % 100 = 5
+plo kw other 
+plo ky other 
+plo lij many n = 11,8,80..89,800..899
+plo lij other 
+plo lld many n = 11,8,80,800
+plo lld other 
+plo lo one n = 1
+plo lo other 
+plo lt other 
+plo lv other 
+plo mk one i % 10 = 1 and i % 100 != 11
+plo mk two i % 10 = 2 and i % 100 != 12
+plo mk many i % 10 = 7,8 and i % 100 != 17,18
+plo mk other 
+plo ml other 
+plo mn other 
+plo mo one n = 1
+plo mo other 
+plo mr one n = 1
+plo mr two n = 2,3
+plo mr few n = 4
+plo mr other 
+plo ms one n = 1
+plo ms other 
+plo my other 
+plo nb other 
+plo ne one n = 1..4
+plo ne other 
+plo nl other 
+plo no other 
+plo or one n = 1,5,7..9
+plo or two n = 2,3
+plo or few n = 4
+plo or many n = 6
+plo or other 
+plo pa other 
+plo pl other 
+plo prg other 
+plo ps other 
+plo pt other 
+plo ro one n = 1
+plo ro other 
+plo ru other 
+plo sc many n = 11,8,80,800
+plo sc other 
+plo scn many n = 11,8,80..89,800..899
+plo scn other 
+plo sd other 
+plo sh other 
+plo si other 
+plo sk other 
+plo sl other 
+plo sq one n = 1
+plo sq many n % 10 = 4 and n % 100 != 14
+plo sq other 
+plo sr other 
+plo sv one n % 10 = 1,2 and n % 100 != 11,12
+plo sv other 
+plo sw other 
+plo ta other 
+plo te other 
+plo th other 
+plo tk few n % 10 = 6,9 or n = 10
+plo tk other 
+plo tl one n = 1
+plo tl other 
+plo tpi other 
+plo tr other 
+plo uk few n % 10 = 3 and n % 100 != 13
+plo uk other 
+plo und other 
+plo ur other 
+plo uz other 
+plo vec many n = 11,8,80,800
+plo vec other 
+plo vi one n = 1
+plo vi other 
+plo yue other 
+plo zh other 
+plo zu other 
+pr af one-other=other other-one=other other-other=other
+pr ak one-one=other one-other=other other-one=one other-other=other
+pr am one-one=one one-other=other other-other=other
+pr an one-other=other other-one=other other-other=other
+pr ar few-few=few few-many=many few-other=other many-few=few many-many=many many-other=other one-few=few one-many=many one-other=other one-two=other other-few=few other-many=many other-one=other other-other=other other-two=other two-few=few two-many=many two-other=other zero-few=few zero-many=many zero-one=zero zero-other=other zero-two=zero
+pr as one-one=one one-other=other other-other=other
+pr az one-other=other other-one=one other-other=other
+pr be few-few=few few-many=many few-one=one few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-one=one one-other=other other-few=few other-many=many other-one=one other-other=other
+pr bg one-other=other other-one=other other-other=other
+pr bn one-one=one one-other=other other-other=other
+pr bs few-few=few few-one=one few-other=other one-few=few one-one=one one-other=other other-few=few other-one=one other-other=other
+pr ca one-other=other other-one=other other-other=other
+pr cs few-few=few few-many=many few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-other=other other-few=few other-many=many other-one=one other-other=other
+pr cy few-many=many few-other=other many-other=other one-few=few one-many=many one-other=other one-two=two other-few=few other-many=many other-one=one other-other=other other-two=two two-few=few two-many=many two-other=other zero-few=few zero-many=many zero-one=one zero-other=other zero-two=two
+pr da one-one=one one-other=other other-one=one other-other=other
+pr de one-other=other other-one=one other-other=other
+pr el one-other=other other-one=one other-other=other
+pr en one-other=other other-one=other other-other=other
+pr es one-other=other other-one=other other-other=other
+pr et one-other=other other-one=other other-other=other
+pr eu one-other=other other-one=other other-other=other
+pr fa one-one=other one-other=other other-one=one other-other=other
+pr fi one-other=other other-one=other other-other=other
+pr fil one-one=one one-other=other other-one=one other-other=other
+pr fr one-one=one one-other=other other-other=other
+pr ga few-few=few few-many=many few-other=other many-many=many many-other=other one-few=few one-many=many one-other=other one-two=two other-few=few other-many=many other-one=one other-other=other other-two=two two-few=few two-many=many two-other=other
+pr gl one-other=other other-one=one other-other=other
+pr gsw one-other=other other-one=one other-other=other
+pr gu one-one=one one-other=other other-other=other
+pr he one-other=other one-two=other other-one=other other-other=other other-two=other two-other=other
+pr hi one-one=one one-other=other other-other=other
+pr hr few-few=few few-one=one few-other=other one-few=few one-one=one one-other=other other-few=few other-one=one other-other=other
+pr hu one-other=other other-one=one other-other=other
+pr hy one-one=one one-other=other other-other=other
+pr ia one-other=other other-one=other other-other=other
+pr id other-other=other
+pr io one-other=other other-one=other other-other=other
+pr is one-one=one one-other=other other-one=one other-other=other
+pr it one-other=other other-one=one other-other=other
+pr ja other-other=other
+pr ka one-other=one other-one=other other-other=other
+pr kk one-other=other other-one=one other-other=other
+pr km other-other=other
+pr kn one-one=one one-other=other other-other=other
+pr ko other-other=other
+pr ky one-other=other other-one=one other-other=other
+pr lij one-other=other other-one=one other-other=other
+pr lo other-other=other
+pr lt few-few=few few-many=many few-one=one few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-one=one one-other=other other-few=few other-many=many other-one=one other-other=other
+pr lv one-one=one one-other=other one-zero=other other-one=one other-other=other other-zero=other zero-one=one zero-other=other zero-zero=other
+pr mk one-one=other one-other=other other-one=other other-other=other
+pr ml one-other=other other-one=one other-other=other
+pr mn one-other=other other-one=one other-other=other
+pr mr one-one=one one-other=other other-other=other
+pr ms other-other=other
+pr my other-other=other
+pr nb one-other=other other-one=other other-other=other
+pr ne one-other=other other-one=one other-other=other
+pr nl one-other=other other-one=one other-other=other
+pr no one-other=other other-one=other other-other=other
+pr or one-one=other one-other=other other-one=one other-other=other
+pr pa one-one=one one-other=other other-one=one other-other=other
+pr pcm one-other=other other-one=other other-other=other
+pr pl few-few=few few-many=many few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-other=other other-few=few other-many=many other-one=one other-other=other
+pr ps one-one=one one-other=other other-other=other
+pr pt one-one=one one-other=other other-other=other
+pr ro few-few=few few-one=few few-other=other one-few=few one-other=other other-few=few other-other=other
+pr ru few-few=few few-many=many few-one=one few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-one=one one-other=other other-few=few other-many=many other-one=one other-other=other
+pr sc one-other=other other-one=one other-other=other
+pr scn one-other=other other-one=one other-other=other
+pr sd one-one=other one-other=other other-one=one other-other=other
+pr si one-one=one one-other=other other-one=other other-other=other
+pr sk few-few=few few-many=many few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-other=other other-few=few other-many=many other-one=one other-other=other
+pr sl few-few=few few-one=few few-other=other few-two=two one-few=few one-one=few one-other=other one-two=two other-few=few other-one=few other-other=other other-two=two two-few=few two-one=few two-other=other two-two=two
+pr sq one-other=other other-one=one other-other=other
+pr sr few-few=few few-one=one few-other=other one-few=few one-one=one one-other=other other-few=few other-one=one other-other=other
+pr sv one-other=other other-one=other other-other=other
+pr sw one-other=other other-one=one other-other=other
+pr ta one-other=other other-one=one other-other=other
+pr te one-other=other other-one=one other-other=other
+pr th other-other=other
+pr tk one-other=other other-one=one other-other=other
+pr tr one-other=other other-one=one other-other=other
+pr ug one-other=other other-one=one other-other=other
+pr uk few-few=few few-many=many few-one=one few-other=other many-few=few many-many=many many-one=one many-other=other one-few=few one-many=many one-one=one one-other=other other-few=few other-many=many other-one=one other-other=other
+pr ur one-other=other other-one=other other-other=other
+pr uz one-other=other other-one=one other-other=other
+pr vi other-other=other
+pr yue other-other=other
+pr zh other-other=other
+pr zu one-one=one one-other=other other-other=other
+cur AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HRK HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XDR XOF XPF XSU YER ZAR ZMW ZWG ZWL

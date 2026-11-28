@@ -148,10 +148,13 @@ fn test_try_no_error() {
 
 #[test]
 fn test_regex_literal_is_rejected_not_silently_ignored() {
-    // Regex is unsupported; it must be a loud error, not a silent no-op.
-    let err = zapcode_core::vm::eval_ts("'abc123'.replace(/[0-9]+/, '#')").unwrap_err();
+    // (subnet patch 0025) Regular expressions are there: the literal works,
+    // and an invalid one is a loud SyntaxError, not a silent no-op.
+    let v = zapcode_core::vm::eval_ts("'abc123'.replace(/[0-9]+/, '#')").unwrap();
+    assert_eq!(v, Value::String("abc#".into()));
+    let err = zapcode_core::vm::eval_ts("'abc'.replace(/a{2,1}/, '#')").unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("regular expressions"), "got: {msg}");
+    assert!(msg.contains("Invalid regular expression"), "got: {msg}");
 }
 
 #[test]

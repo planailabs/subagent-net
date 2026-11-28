@@ -61,6 +61,8 @@ pub(crate) enum Reaction {
     Adopt(Value),
     /// An element of `Promise.all` (`settled`: `Promise.allSettled`).
     All { state: Value, index: usize, settled: bool },
+    /// (0025) An element of `Promise.any`.
+    Any { state: Value, index: usize },
 }
 
 /// A microtask.
@@ -488,6 +490,7 @@ impl Vm {
             }
             Reaction::Adopt(p) => self.settle_with(&p, state),
             Reaction::All { state: all, index, settled: all_settled } => self.all_element(&all, index, all_settled, state),
+            Reaction::Any { state: any, index } => self.any_element(&any, index, state),
         }
     }
 
@@ -497,7 +500,7 @@ impl Vm {
     pub(crate) fn promise_all(&mut self, items: Vec<Value>, settled: bool) -> Result<Value> {
         let derived = self.new_pending()?;
         let n = items.len();
-        let values = crate::value::ArrayRef::new(vec![Value::Undefined; n]);
+        let values = crate::value::ArrayRef::from(vec![Value::Undefined; n]);
         self.tracker.track_allocations(&self.limits, 2)?;
         let all = Value::array(vec![Value::Array(values.clone()), Value::Int(0), derived.clone()]);
         let mut remaining = 0;
@@ -559,6 +562,68 @@ impl Vm {
             self.settle_with(&derived, PromiseState::Resolved(Value::Array(values)))?;
         }
         Ok(())
+    }
+
+    /// (0025) `Promise.any(items)`: fulfilled with the first of them to be,
+    /// rejected with an `AggregateError` of their reasons if all are.
+    pub(crate) fn promise_any(&mut self, items: Vec<Value>) -> Result<Value> {
+        let derived = self.new_pending()?;
+        let n = items.len();
+        let errors = crate::value::ArrayRef::from(vec![Value::Undefined; n]);
+        self.tracker.track_allocations(&self.limits, 2)?;
+        let any = Value::array(vec![Value::Array(errors.clone()), Value::Int(n as i64), derived.clone()]);
+        for (index, item) in items.into_iter().enumerate() {
+            let p = self.promise_of(item)?;
+            self.react(&p, Reaction::Any { state: any.clone(), index })?;
+        }
+        if n == 0 {
+            let e = self.aggregate_error(Value::Array(errors))?;
+            self.settle_with(&derived, PromiseState::Rejected(e, false))?;
+        }
+        Ok(derived)
+    }
+
+    fn aggregate_error(&mut self, errors: Value) -> Result<Value> {
+        let e = builtins::make_error("AggregateError", "All promises were rejected");
+        if let Value::Object(o) = &e {
+            let mut b = o.borrow_mut();
+            b.insert(Arc::from("errors"), errors);
+            b.hide(Arc::from("errors"));
+            b.insert(Arc::from("message"), Value::String(Arc::from("All promises were rejected")));
+            b.hide(Arc::from("message"));
+            drop(b);
+            self.set_stack(o)?;
+        }
+        Ok(e)
+    }
+
+    fn any_element(&mut self, any: &Value, index: usize, state: PromiseState) -> Result<()> {
+        let Value::Array(a) = any else { return Ok(()) };
+        let (errors, remaining, derived) = {
+            let items = a.borrow();
+            (items[0].clone(), items[1].clone(), items[2].clone())
+        };
+        match state {
+            PromiseState::Resolved(v) => self.settle_with(&derived, PromiseState::Resolved(v)),
+            PromiseState::Rejected(r, _) => {
+                if let Value::Array(es) = &errors {
+                    if let Some(slot) = es.borrow_mut().get_mut(index) {
+                        *slot = r;
+                    }
+                }
+                let left = match remaining {
+                    Value::Int(n) => n - 1,
+                    _ => 0,
+                };
+                a.borrow_mut()[1] = Value::Int(left);
+                if left == 0 {
+                    let e = self.aggregate_error(errors)?;
+                    self.settle_with(&derived, PromiseState::Rejected(e, false))?;
+                }
+                Ok(())
+            }
+            PromiseState::Pending => Ok(()),
+        }
     }
 
     /// `Promise.race(items)`: settled as the first of them to settle.
@@ -720,7 +785,7 @@ impl Vm {
                 Reaction::Await(f) => frame(f, out),
                 Reaction::Top => {}
                 Reaction::Adopt(p) => out.push(p.clone()),
-                Reaction::All { state, .. } => out.push(state.clone()),
+                Reaction::All { state, .. } | Reaction::Any { state, .. } => out.push(state.clone()),
             }
         }
         for job in &self.jobs {

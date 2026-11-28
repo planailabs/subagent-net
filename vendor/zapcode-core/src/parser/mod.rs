@@ -19,7 +19,9 @@ pub fn parse(source: &str) -> Result<Program> {
     let source = wrap_trailing_object(source);
 
     let allocator = Allocator::default();
-    let source_type = SourceType::tsx();
+    // (0025) A module: `await` and `for await` at the top level (and
+    // strict mode's syntax, which the VM's semantics are).
+    let source_type = SourceType::tsx().with_module(true);
     let ret = Parser::new(&allocator, &source, source_type).parse();
 
     if !ret.errors.is_empty() {
@@ -33,7 +35,31 @@ pub fn parse(source: &str) -> Result<Program> {
     Ok(Program {
         body: lowerer.body,
         functions: lowerer.functions,
+        source: source.to_string(),
     })
+}
+
+/// (0025) A string oxc gives with its lone surrogates escaped (`\u{FFFD}`
+/// and four hex digits): as the VM keeps them.
+fn oxc_lone(v: &str) -> String {
+    let mut units = Vec::with_capacity(v.len());
+    let mut chars = v.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{FFFD}' {
+            let hex: String = chars.by_ref().take(4).collect();
+            units.push(u16::from_str_radix(&hex, 16).unwrap_or(0xFFFD));
+        } else {
+            let mut b = [0u16; 2];
+            units.extend_from_slice(c.encode_utf16(&mut b));
+        }
+    }
+    crate::utf16::from_units(&units)
+}
+
+/// (0025) A template's cooked string (`None`: an escape that is invalid,
+/// which only a tagged template allows).
+fn cooked(q: &ast::TemplateElement<'_>) -> Option<String> {
+    q.value.cooked.as_ref().map(|c| if q.lone_surrogates { oxc_lone(c) } else { c.to_string() })
 }
 
 /// Refuse source whose *shape* would overflow the native stack during parsing.
@@ -527,6 +553,8 @@ struct AstLowerer<'a> {
     /// last (`#x` → its key), and how many class bodies there were.
     private_scopes: Vec<std::collections::HashMap<String, String>>,
     class_sites: usize,
+    /// (0025) How many tagged templates there were (each its own site).
+    template_sites: usize,
     /// Current recursion depth of `lower_statement` / `lower_expr`.
     ///
     /// `syntax_guard` bounds *bracket* nesting before parsing, but oxc parses
@@ -545,12 +573,31 @@ impl<'a> AstLowerer<'a> {
             functions: Vec::new(),
             private_scopes: Vec::new(),
             class_sites: 0,
+            template_sites: 0,
             depth: 0,
         }
     }
 
     fn span(&self, s: oxc_span::Span) -> Span {
         s.into()
+    }
+
+    /// (0025) A method's source as V8 gives it: from its name (or `async`,
+    /// `get`, `*`), without `static` (or TypeScript's modifiers).
+    fn method_span(&self, s: oxc_span::Span) -> Span {
+        let text = self.source.get(s.start as usize..s.end as usize).unwrap_or("");
+        let mut skip = 0;
+        loop {
+            let rest = &text[skip..];
+            let word = ["static", "public", "private", "protected", "override", "readonly", "abstract"]
+                .iter()
+                .find(|w| rest.starts_with(*w) && rest[w.len()..].starts_with(|c: char| c.is_whitespace()));
+            match word {
+                Some(w) => skip += w.len() + (rest[w.len()..].len() - rest[w.len()..].trim_start().len()),
+                None => break,
+            }
+        }
+        Span { start: s.start + skip as u32, end: s.end }
     }
 
     fn unsupported(&self, span: oxc_span::Span, desc: &str) -> ZapcodeError {
@@ -749,7 +796,13 @@ impl<'a> AstLowerer<'a> {
         for declarator in &decl.declarations {
             let pattern = self.lower_binding_pattern(&declarator.id)?;
             let init = match &declarator.init {
-                Some(expr) => Some(self.lower_expr(expr)?),
+                Some(expr) => {
+                    let e = self.lower_expr(expr)?;
+                    Some(match &declarator.id {
+                        ast::BindingPattern::BindingIdentifier(id) => self.named(e, &id.name),
+                        _ => e,
+                    })
+                }
                 None => None,
             };
             declarations.push(VarDeclarator { pattern, init });
@@ -787,7 +840,14 @@ impl<'a> AstLowerer<'a> {
             };
             let key = if key_expr.is_some() { String::new() } else { property_key_to_string(&prop.key) };
             let (target, default) = match &prop.value {
-                ast::BindingPattern::AssignmentPattern(assign) => (&assign.left, Some(self.lower_expr(&assign.right)?)),
+                ast::BindingPattern::AssignmentPattern(assign) => {
+                    let d = self.lower_expr(&assign.right)?;
+                    let d = match &assign.left {
+                        ast::BindingPattern::BindingIdentifier(id) => self.named(d, &id.name),
+                        _ => d,
+                    };
+                    (&assign.left, Some(d))
+                }
                 other => (other, None),
             };
             let (alias, pattern) = match target {
@@ -844,6 +904,10 @@ impl<'a> AstLowerer<'a> {
             ast::BindingPattern::AssignmentPattern(assign) => {
                 let inner = self.lower_binding_pattern_to_param(&assign.left)?;
                 let default = self.lower_expr(&assign.right)?;
+                let default = match &assign.left {
+                    ast::BindingPattern::BindingIdentifier(id) => self.named(default, &id.name),
+                    _ => default,
+                };
                 Ok(ParamPattern::DefaultValue {
                     pattern: Box::new(inner),
                     default,
@@ -952,7 +1016,7 @@ impl<'a> AstLowerer<'a> {
         }
         body.push(Statement::Return { value: Some(ident(&obj)), span });
         let func_index = self.functions.len();
-        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false });
+        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false });
         Ok(Statement::VariableDecl {
             kind: VarKind::Const,
             declarations: vec![VarDeclarator {
@@ -1079,6 +1143,43 @@ impl<'a> AstLowerer<'a> {
         Ok(Statement::FunctionDecl { func_index, span })
     }
 
+    /// (0025) Named evaluation: an anonymous function, arrow or class
+    /// `value` makes is named `name`.
+    fn named(&mut self, mut value: Expr, name: &str) -> Expr {
+        match &mut value {
+            Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
+                if let Some(f) = self.functions.get_mut(*func_index) {
+                    if f.name.is_none() && f.inferred_name.is_none() {
+                        f.inferred_name = Some(name.to_string());
+                    }
+                }
+            }
+            Expr::ClassExpr { name: None, inferred, .. } if inferred.is_none() => *inferred = Some(name.to_string()),
+            _ => {}
+        }
+        value
+    }
+
+    /// (0025) Whether the source at `span` names `arguments`.
+    fn names_arguments(&self, span: oxc_span::Span) -> bool {
+        let text = self.source.get(span.start as usize..span.end as usize).unwrap_or("");
+        text.match_indices("arguments").any(|(i, _)| {
+            let before = text[..i].chars().next_back();
+            let after = text[i + 9..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        })
+    }
+
+    /// (0025) The function `value` makes has its source at `span`.
+    fn set_span(&mut self, value: &Expr, span: oxc_span::Span) {
+        if let Expr::FunctionExpr { func_index } = value {
+            let sp = self.method_span(span);
+            if let Some(f) = self.functions.get_mut(*func_index) {
+                f.span = sp;
+            }
+        }
+    }
+
     /// (0024) The function `value` makes is a method (no constructor).
     fn mark_method(&mut self, value: &Expr) {
         if let Expr::FunctionExpr { func_index } = value {
@@ -1090,6 +1191,7 @@ impl<'a> AstLowerer<'a> {
 
     fn lower_function(&mut self, func: &ast::Function<'_>) -> Result<FunctionDef> {
         let name = func.id.as_ref().map(|id| id.name.to_string());
+        let uses_arguments = self.names_arguments(func.span);
         let params = self.lower_formal_params(&func.params)?;
         let body = match &func.body {
             Some(body) => self.lower_statements(&body.statements)?,
@@ -1104,6 +1206,8 @@ impl<'a> AstLowerer<'a> {
             is_arrow: false,
             span: self.span(func.span),
             is_method: false,
+            inferred_name: None,
+            uses_arguments,
         })
     }
 
@@ -1116,7 +1220,11 @@ impl<'a> AstLowerer<'a> {
             let mut pat = self.lower_binding_pattern_to_param(&param.pattern)?;
             // (subnet patch) `(a = 1)`: oxc keeps a parameter's default apart.
             if let Some(init) = &param.initializer {
-                pat = ParamPattern::DefaultValue { pattern: Box::new(pat), default: self.lower_expr(init)? };
+                let mut default = self.lower_expr(init)?;
+                if let ast::BindingPattern::BindingIdentifier(id) = &param.pattern {
+                    default = self.named(default, &id.name);
+                }
+                pat = ParamPattern::DefaultValue { pattern: Box::new(pat), default };
             }
             result.push(pat);
         }
@@ -1142,19 +1250,11 @@ impl<'a> AstLowerer<'a> {
             .id
             .as_ref()
             .map(|id| id.name.to_string())
-            .unwrap_or_else(|| "AnonymousClass".to_string());
+            .unwrap_or_default();
 
+        // (0025) Any expression (`extends ns.Base`, `extends mixin(B)`).
         let super_class = match &class.super_class {
-            Some(expr) => {
-                if let ast::Expression::Identifier(id) = expr {
-                    Some(id.name.to_string())
-                } else {
-                    return Err(self.unsupported(
-                        class.span,
-                        "computed super class expressions are not supported",
-                    ));
-                }
-            }
+            Some(expr) => Some(Box::new(self.lower_expr(expr)?)),
             None => None,
         };
 
@@ -1172,17 +1272,9 @@ impl<'a> AstLowerer<'a> {
     fn lower_class_expr(&mut self, class: &ast::Class<'_>) -> Result<Expr> {
         let name = class.id.as_ref().map(|id| id.name.to_string());
 
+        // (0025) Any expression (`extends ns.Base`, `extends mixin(B)`).
         let super_class = match &class.super_class {
-            Some(expr) => {
-                if let ast::Expression::Identifier(id) = expr {
-                    Some(id.name.to_string())
-                } else {
-                    return Err(self.unsupported(
-                        class.span,
-                        "computed super class expressions are not supported",
-                    ));
-                }
-            }
+            Some(expr) => Some(Box::new(self.lower_expr(expr)?)),
             None => None,
         };
 
@@ -1193,6 +1285,8 @@ impl<'a> AstLowerer<'a> {
             super_class,
             constructor,
             members,
+            inferred: None,
+            span: self.span(class.span),
         })
     }
 
@@ -1318,8 +1412,10 @@ impl<'a> AstLowerer<'a> {
                         // (subnet patch) `*m() {}` is a generator.
                         is_generator: func.generator,
                         is_arrow: false,
-                        span: self.span(func.span),
+                        span: self.method_span(method.span),
                         is_method: !matches!(method.kind, ast::MethodDefinitionKind::Constructor),
+                        inferred_name: None,
+                        uses_arguments: self.names_arguments(method.span),
                     };
 
                     match method.kind {
@@ -1350,7 +1446,17 @@ impl<'a> AstLowerer<'a> {
                     }
                     let key = self.lower_class_key(&p.key, p.computed, p.span)?;
                     let value = match &p.value {
-                        Some(v) => Some(self.lower_expr(v)?),
+                        Some(v) => {
+                            let e = self.lower_expr(v)?;
+                            Some(match &key {
+                                ClassKey::Name(n) => self.named(e, n),
+                                ClassKey::Private(n) => {
+                                    let shown = crate::value::private_name_text(n).to_string();
+                                    self.named(e, &shown)
+                                }
+                                _ => e,
+                            })
+                        }
                         None => None,
                     };
                     members.push(ClassMember { is_static: p.r#static, kind: ClassMemberKind::Field { key, value } });
@@ -1428,6 +1534,8 @@ impl<'a> AstLowerer<'a> {
                 is_arrow: false,
                 span,
                 is_method: false,
+            inferred_name: None,
+            uses_arguments: false,
             }));
         }
 
@@ -1463,12 +1571,13 @@ impl<'a> AstLowerer<'a> {
     fn lower_expr_inner(&mut self, expr: &ast::Expression<'_>) -> Result<Expr> {
         match expr {
             ast::Expression::NumericLiteral(lit) => Ok(Expr::NumberLit(lit.value)),
-            ast::Expression::StringLiteral(lit) => Ok(Expr::StringLit(lit.value.to_string())),
+            ast::Expression::BigIntLiteral(lit) => Ok(Expr::BigIntLit(lit.value.to_string())),
+            ast::Expression::StringLiteral(lit) => Ok(Expr::StringLit(if lit.lone_surrogates { oxc_lone(&lit.value) } else { lit.value.to_string() })),
             ast::Expression::BooleanLiteral(lit) => Ok(Expr::BoolLit(lit.value)),
             ast::Expression::NullLiteral(_) => Ok(Expr::NullLit),
+            // (0025) The cooked strings (escapes read), not the raw ones.
             ast::Expression::TemplateLiteral(tpl) => {
-                let quasis: Vec<String> =
-                    tpl.quasis.iter().map(|q| q.value.raw.to_string()).collect();
+                let quasis: Vec<String> = tpl.quasis.iter().map(|q| cooked(q).unwrap_or_default()).collect();
                 let exprs: Result<Vec<Expr>> =
                     tpl.expressions.iter().map(|e| self.lower_expr(e)).collect();
                 Ok(Expr::TemplateLit {
@@ -1476,17 +1585,18 @@ impl<'a> AstLowerer<'a> {
                     exprs: exprs?,
                 })
             }
-            // Regular expressions are not implemented. Rather than silently
-            // lowering to `undefined` — which makes `str.replace(/re/, x)` a
-            // no-op that returns the original string (a silent wrong answer) —
-            // reject them up front with a clear, located error.
-            ast::Expression::RegExpLiteral(re) => Err(ZapcodeError::UnsupportedSyntax {
-                span: format!("{}:{}", re.span.start, re.span.end),
-                description: "regular expressions are not supported; use string \
-                              methods (includes, indexOf, split, replace with a \
-                              string argument) instead"
-                    .to_string(),
-            }),
+            // (0025) A regular expression: checked as V8 checks it (a
+            // `SyntaxError` before the script runs), made anew each time
+            // it is evaluated.
+            ast::Expression::RegExpLiteral(re) => {
+                let raw = re.raw.as_ref().map(|r| r.to_string()).unwrap_or_default();
+                let cut = raw.rfind('/').unwrap_or(0);
+                let (pattern, flags) = (raw.get(1..cut).unwrap_or("").to_string(), raw.get(cut + 1..).unwrap_or("").to_string());
+                if let Err(m) = crate::regexp::RegExp::new_literal(&pattern, &flags) {
+                    return Err(ZapcodeError::ParseError(format!("SyntaxError: {m}")));
+                }
+                Ok(Expr::RegExpLit { pattern, flags })
+            }
             ast::Expression::Identifier(id) => {
                 let name = id.name.to_string();
                 match name.as_str() {
@@ -1556,8 +1666,12 @@ impl<'a> AstLowerer<'a> {
                                     key_expr: None,
                                 });
                             } else if p.method {
-                                let value = self.lower_expr(&p.value)?;
+                                let mut value = self.lower_expr(&p.value)?;
                                 self.mark_method(&value);
+                                self.set_span(&value, p.span);
+                                if !computed {
+                                    value = self.named(value, &key);
+                                }
                                 props.push(ObjProperty {
                                     kind: PropKind::Method,
                                     key,
@@ -1572,9 +1686,16 @@ impl<'a> AstLowerer<'a> {
                                     ast::PropertyKind::Set => PropKind::Set,
                                     ast::PropertyKind::Init => PropKind::Init,
                                 };
-                                let value = self.lower_expr(&p.value)?;
+                                let mut value = self.lower_expr(&p.value)?;
                                 if !matches!(kind, PropKind::Init) {
                                     self.mark_method(&value);
+                                    self.set_span(&value, p.span);
+                                    if !computed {
+                                        let prefix = if matches!(kind, PropKind::Get) { "get " } else { "set " };
+                                        value = self.named(value, &format!("{prefix}{key}"));
+                                    }
+                                } else if !computed {
+                                    value = self.named(value, &key);
                                 }
                                 props.push(ObjProperty {
                                     kind,
@@ -1629,14 +1750,7 @@ impl<'a> AstLowerer<'a> {
                     ast::UnaryOperator::LogicalNot => UnaryOp::Not,
                     ast::UnaryOperator::BitwiseNot => UnaryOp::BitNot,
                     ast::UnaryOperator::Void => UnaryOp::Void,
-                    ast::UnaryOperator::UnaryPlus => {
-                        let operand = self.lower_expr(&unary.argument)?;
-                        return Ok(Expr::Binary {
-                            op: BinOp::Mul,
-                            left: Box::new(operand),
-                            right: Box::new(Expr::NumberLit(1.0)),
-                        });
-                    }
+                    ast::UnaryOperator::UnaryPlus => UnaryOp::Plus,
                     _ => {
                         return Err(self.unsupported(unary.span, "unsupported unary operator"));
                     }
@@ -1692,7 +1806,11 @@ impl<'a> AstLowerer<'a> {
                     return Ok(Expr::DestructureAssign { pattern: Box::new(pattern), value: Box::new(value) });
                 }
                 let target = self.lower_assignment_target(&assign.left)?;
-                let value = self.lower_expr(&assign.right)?;
+                let mut value = self.lower_expr(&assign.right)?;
+                if let (Expr::Ident(n), AssignOp::Assign | AssignOp::OrAssign | AssignOp::AndAssign | AssignOp::NullishAssign) = (&target, &op) {
+                    let n = n.clone();
+                    value = self.named(value, &n);
+                }
                 Ok(Expr::Assignment {
                     op,
                     target: Box::new(target),
@@ -1777,6 +1895,8 @@ impl<'a> AstLowerer<'a> {
                     is_arrow: true,
                     span: self.span(arrow.span),
                     is_method: false,
+            inferred_name: None,
+            uses_arguments: false,
                 });
                 Ok(Expr::ArrowFunction { func_index })
             }
@@ -1793,8 +1913,22 @@ impl<'a> AstLowerer<'a> {
             ast::Expression::ParenthesizedExpression(paren) => self.lower_expr(&paren.expression),
             // (0024) Marked as a chain: a `?.` in it ends all of it.
             ast::Expression::ChainExpression(chain) => Ok(Expr::Chain(Box::new(self.lower_chain_expr(&chain.expression)?))),
-            ast::Expression::TaggedTemplateExpression(s) => {
-                Err(self.unsupported(s.span, "tagged template expressions are not supported"))
+            // (0025) `tag\`…\``: the tag called with the strings (one frozen
+            // array per site, `raw` on it) and the substitutions.
+            ast::Expression::TaggedTemplateExpression(t) => {
+                let callee = self.lower_expr(&t.tag)?;
+                let site = self.template_sites;
+                self.template_sites += 1;
+                let strings = Expr::TemplateObject {
+                    site,
+                    cooked: t.quasi.quasis.iter().map(cooked).collect(),
+                    raw: t.quasi.quasis.iter().map(|q| q.value.raw.to_string()).collect(),
+                };
+                let mut args = vec![strings];
+                for e in &t.quasi.expressions {
+                    args.push(self.lower_expr(e)?);
+                }
+                Ok(Expr::Call { callee: Box::new(callee), args, optional: false })
             }
             ast::Expression::ThisExpression(_) => Ok(Expr::Ident("this".to_string())),
             ast::Expression::Super(_) => Ok(Expr::Ident("super".to_string())),

@@ -307,7 +307,8 @@ fn a_cycle_prints_and_stringifies_without_hanging() {
     let e = text("const o = {}; o.self = o; let r = ''; try { JSON.stringify(o); } catch (e) { r = e.message; } r");
     assert!(e.contains("circular"), "{e}");
     let (_, out) = zapcode_core::vm::eval_ts_with_output("const a = [1]; a.push([a]); console.log(a); 0").unwrap();
-    assert_eq!(out, "1,\n");
+    // (0025: as node's `util.inspect` shows it; it was `String(a)`.)
+    assert_eq!(out, "<ref *1> [ 1, [ [Circular *1] ] ]\n");
 }
 
 #[test]
@@ -701,7 +702,8 @@ fn a_set_and_a_map_survive_a_suspension_with_their_sharing() {
 fn a_set_containing_itself_does_not_hang() {
     assert_eq!(text("const s = new Set(); s.add(s); s.add(1); String(s) + s.size + s.has(s)"), "[object Set]2true");
     let (_, out) = zapcode_core::vm::eval_ts_with_output("const s = new Set(); s.add(s); const m = new Map(); m.set(m, m); console.log(s, m, [s]); 0").unwrap();
-    assert_eq!(out, "[object Set] [object Map] [object Set]\n");
+    // (0025: as node's `util.inspect` shows them.)
+    assert_eq!(out, "<ref *1> Set(1) { [Circular *1] } <ref *1> Map(1) { [Circular *1] => [Circular *1] } [ <ref *1> Set(1) { [Circular *1] } ]\n");
     assert_eq!(text("const s = new Set(); s.add(s); JSON.stringify([s])"), "[{}]");
     // Accounting and depth walks see it once.
     let limits = ResourceLimits { memory_limit_bytes: 4 * 1024 * 1024, ..ResourceLimits::default() };
@@ -1448,9 +1450,10 @@ fn errors_of_the_vm_are_built_in_errors() {
     );
     // (0023: the callee is named as node names it; it was "undefined is not a function".)
     // (0024: `JSON.parse` words its errors as V8; it said "Invalid JSON: nope".)
+    // (0025: `a[10000] = 1` makes holes, as in JavaScript; it was an error.)
     assert_eq!(
         v,
-        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","f is not a function","TypeError: f is not a function","TypeError: f is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Unexpected token 'o', \"nope\" is not valid JSON","SyntaxError: Unexpected token 'o', \"nope\" is not valid JSON","SyntaxError: Unexpected token 'o', \"nope\" is not valid JSON",true],[true,"Error","array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0",true]]"#
+        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","f is not a function","TypeError: f is not a function","TypeError: f is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Unexpected token 'o', \"nope\" is not valid JSON","SyntaxError: Unexpected token 'o', \"nope\" is not valid JSON","SyntaxError: Unexpected token 'o', \"nope\" is not valid JSON",true]]"#
     );
     // Each is an instance of its own class and of Error, not of the others;
     // `typeof name` of a name declared nowhere is still no error.
@@ -1604,7 +1607,8 @@ fn custom_iterables_work_where_iterables_do() {
          JSON.stringify([it[Symbol.iterator]() === it, [...it], [...[4, 5][Symbol.iterator]()], [...'hi'[Symbol.iterator]()], [...s[Symbol.iterator]()], \
            [...m[Symbol.iterator]()], Symbol.iterator in [], Symbol.iterator in {}, typeof [][Symbol.iterator]])",
     );
-    assert_eq!(v, r#"[true,[1,2],[4,5],["h","i"],[3],[["a",1]],false,false,"function"]"#);
+    // (0025: `Symbol.iterator in []` is true, as in JavaScript.)
+    assert_eq!(v, r#"[true,[1,2],[4,5],["h","i"],[3],[["a",1]],true,false,"function"]"#);
     // What is not iterable says so.
     assert!(eval_ts("for (const x of { a: 1 }) {}").unwrap_err().to_string().contains("not iterable"));
     assert!(eval_ts("[...{ [Symbol.iterator]() { return 5; } }]").unwrap_err().to_string().contains("not an object"));
@@ -1760,7 +1764,8 @@ fn conversions_call_a_scripts_own_to_string_and_value_of() {
     let e = eval_ts("const o = { valueOf() { return {}; }, toString() { return {}; } }; '' + o").unwrap_err().to_string();
     assert!(e.contains("Cannot convert object to primitive value"), "{e}");
     let (_, out) = zapcode_core::vm::eval_ts_with_output("class P { toString() { return 'a P'; } } console.log(new P(), 1, { k: 1 })").unwrap();
-    assert_eq!(out, "a P 1 [object Object]\n");
+    // (0025: node's console shows objects, it does not convert them.)
+    assert_eq!(out, "P {} 1 { k: 1 }\n");
 }
 
 fn eval_ts_text(code: &str) -> String {
@@ -1884,7 +1889,9 @@ fn errors_carry_a_stack() {
     );
     assert_eq!(
         v,
-        r#"["Error: m\n    at inner\n    at outer\n    at <script>",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Error: x",[],false,"{}","string"]"#
+        // (0025: the first line as V8 writes it when read, the name the
+        // constructor gave it.)
+        r#"["Error: m\n    at inner\n    at outer\n    at <script>",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Mine: x",[],false,"{}","string"]"#
     );
 }
 
@@ -3866,7 +3873,8 @@ fn callbacks_and_to_json_suspend_through_bytes() {
         JSON.stringify([a, b, c, d, xs, e, f])
 "#,
     );
-    assert_eq!((v.to_js_string(), calls), (r#"[3,0,60,[3,2,1],[1,2,3],"{\n \"t\": 70\n}",["a","b"]]"#.to_string(), 1 + 3 + 3 + 6 + 1 + 1));
+    // (0025: a merge sort compares 3 items twice, not three times.)
+    assert_eq!((v.to_js_string(), calls), (r#"[3,0,60,[3,2,1],[1,2,3],"{\n \"t\": 70\n}",["a","b"]]"#.to_string(), 1 + 3 + 3 + 4 + 1 + 1));
 }
 #[test]
 fn builtins_as_callbacks() {
@@ -3934,3 +3942,484 @@ fn catch_patterns_and_array_positions() {
         r#"[7,2,"TypeError","Cannot read properties of null (reading 'x')",3,"m1","string",true,-1,3,4,3,0,1,false,true,-1,-1,-1]"#,
     );
 }
+
+// ── 0025: BigInt, Intl, RegExp, tagged templates, UTF-16 strings, holes, structuredClone, property attributes, node's console, and the rest ──
+
+#[test]
+fn bigint_as_node() {
+    // BigInt literals, `BigInt(x)`, the operators, comparisons and `==` with numbers and strings, `toString(radix)`, `asIntN`/`asUintN`, and V8's errors for mixing types, `JSON.stringify` and division by zero.
+    as_node(
+        r#"
+const a = 123456789012345678901234567890n, r = [];
+r.push(String(a * a), String(a / 7n), String(-7n / 2n), String(-7n % 2n), String(2n ** 100n), typeof a, String(5n & 3n), String(-5n | 2n), String(~5n), String(1n << 70n), String(-9n >> 2n));
+r.push(1n < 2, 2n > 1.5, 1n == 1, 1n === 1, 1n == '1', 0n == false, 10n > '9', a.toString(36), String(BigInt.asIntN(8, 255n)), String(BigInt.asUintN(8, -1n)), String(BigInt('0x1f')), String(BigInt(true)), `${10n}`, 10n + 'x', Number(2n ** 60n));
+let x = 5n; x++; x += 2n; r.push(String(x), String(x--), String(--x), [3n, 1n, 2n].sort().join(), new Set([1n, 1n, 1]).size, (1234567n).toLocaleString());
+for (const t of [() => 1n + 1, () => +1n, () => 1n / 0n, () => 1n >>> 1n, () => BigInt(1.5), () => BigInt('1.5'), () => JSON.stringify({ a: 1n }), () => Math.max(1n), () => new BigInt(1)]) { try { r.push(String(t())); } catch (e) { r.push(e.name + ': ' + e.message); } }
+JSON.stringify(r)
+"#,
+        r#"["15241578753238836750495351562536198787501905199875019052100","17636684144620811271604938270","-3","-1","1267650600228229401496703205376","bigint","1","-5","-6","1180591620717411303424","-3",true,true,true,false,true,true,true,"byw97um9s91dlz68tsi","-1","255","31","1","10","10x",1152921504606847000,"8","8","6","1,2,3",2,"1,234,567","TypeError: Cannot mix BigInt and other types, use explicit conversions","TypeError: Cannot convert a BigInt value to a number","RangeError: Division by zero","TypeError: BigInts have no unsigned right shift, use >> instead","RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer","SyntaxError: Cannot convert 1.5 to a BigInt","TypeError: Do not know how to serialize a BigInt","TypeError: Cannot convert a BigInt value to a number","TypeError: BigInt is not a constructor"]"#,
+    );
+}
+
+#[test]
+fn intl_as_node() {
+    // `Intl` with real locale data (ICU4X, CLDR 48): NumberFormat (currency, percent, unit, compact, grouping), DateTimeFormat (styles, components, IANA zones), PluralRules, RelativeTimeFormat, ListFormat, Collator (and `localeCompare`), DisplayNames, Segmenter, Locale, `supportedLocalesOf`; the default locale `en-US`, the default time zone `UTC`.
+    as_node(
+        r#"
+const r = [];
+r.push((1234567.891).toLocaleString(), (1234567.891).toLocaleString('de-DE'), (0.256).toLocaleString('en-US', { style: 'percent' }), (12.5).toLocaleString('ja-JP', { style: 'currency', currency: 'JPY' }), new Intl.NumberFormat('en-IN').format(12345678.95));
+r.push(new Intl.NumberFormat('en', { notation: 'compact' }).format(1234567), new Intl.NumberFormat('en', { style: 'unit', unit: 'kilometer-per-hour', unitDisplay: 'long' }).format(50), new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(1234.5));
+r.push(new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long', timeZone: 'America/New_York' }).format(1705321800000), new Intl.DateTimeFormat('de-DE', { year: 'numeric', month: 'long', day: '2-digit' }).format(0), new Intl.DateTimeFormat().resolvedOptions().timeZone, new Intl.DateTimeFormat().resolvedOptions().locale);
+r.push(new Intl.PluralRules('en-US', { type: 'ordinal' }).select(22), new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day'), new Intl.ListFormat('en', { type: 'disjunction' }).format(['a', 'b', 'c']));
+r.push(['b', 'a', 'Z', 'ä'].sort(new Intl.Collator('de').compare).join(), 'a'.localeCompare('B'), ['item10', 'item2'].sort(new Intl.Collator(undefined, { numeric: true }).compare).join(), 'résumé'.localeCompare('resume', 'en', { sensitivity: 'base' }));
+r.push(new Intl.DisplayNames(['en'], { type: 'region' }).of('DE'), [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment('👨‍👩‍👧e')].length, new Intl.Locale('en-Latn-US').language, Intl.getCanonicalLocales('EN-us')[0], Intl.NumberFormat.supportedLocalesOf(['de', 'xx']).join());
+try { new Intl.NumberFormat('en', { style: 'currency' }); } catch (e) { r.push(e.name + ': ' + e.message); }
+JSON.stringify(r)
+"#,
+        r#"["1,234,567.891","1.234.567,891","26%","￥13","1,23,45,678.95","1.2M","50 kilometers per hour","1 234,50 €","Monday, January 15, 2024 at 7:30:00 AM EST","01. Januar 1970","UTC","en-US","two","yesterday","a, b, or c","a,ä,b,Z",-1,"item2,item10",0,"Germany",2,"en","en-US","de","TypeError: Currency code is required with currency style."]"#,
+    );
+}
+
+#[test]
+fn tagged_templates_as_node() {
+    // Tagged templates: the cooked and `raw` strings (an invalid escape cooked as `undefined`), one frozen strings array per call site, the tag called with its receiver; `String.raw`; template literals' escapes read.
+    as_node(
+        r#"
+function tag(strings, ...subs) { return JSON.stringify([strings, strings.raw, subs, Object.isFrozen(strings), Array.isArray(strings)]); }
+const seen = []; function t2(s) { seen.push(s); return s; }
+for (let i = 0; i < 3; i++) t2`same`;
+t2`other`;
+const obj = { n: 5, t(s, v) { return this.n + s[0] + v; } };
+function bad(s) { return s[0] === undefined && s.raw[0]; }
+JSON.stringify([tag`x${1}y\n${'z'}`, seen[0] === seen[1], seen[1] === seen[2], seen[0] === seen[3], String.raw`C:\new\x${1}\u`, String.raw({ raw: ['a', 'b', 'c'] }, 1, 2, 3), obj.t`n=${2}`, bad`\unicode`, `a\nb\u0041 ${1 + 1} \u{1F600}`])
+"#,
+        r#"["[[\"x\",\"y\\n\",\"\"],[\"x\",\"y\\\\n\",\"\"],[1,\"z\"],true,true]",true,true,false,"C:\\new\\x1\\u","a1b2c","5n=2","\\unicode","a\nbA 2 😀"]"#,
+    );
+}
+
+#[test]
+fn structured_clone_as_node() {
+    // `structuredClone`: a deep copy keeping sharing and cycles, Maps, Sets, errors (their kind, message and cause) and BigInts; a class's instance a plain object, getters run; functions, symbols and promises a `DataCloneError`.
+    as_node(
+        r#"
+class Pt { constructor() { this.x = 1; } }
+const shared = { z: 1 };
+const src = { a: [1, , { b: 2 }], m: new Map([[{ k: 1 }, new Set([1, 2])]]), p: new Pt(), big: 10n, two: [shared, shared], get gg() { return 'got'; } };
+src.self = src;
+const c = structuredClone(src);
+const e = structuredClone(new TypeError('bad', { cause: 'why' }));
+const errs = [];
+for (const v of [() => 1, Symbol('s'), Promise.resolve(1), { f() {} }]) { try { structuredClone(v); errs.push('ok'); } catch (err) { errs.push(err.name + ': ' + err.message); } }
+JSON.stringify([c.self === c, c.a !== src.a, 1 in c.a, c.p instanceof Pt, c.p.x, c.gg, typeof Object.getOwnPropertyDescriptor(c, 'gg').get, [...c.m.values()][0].has(2), String(c.big), c.two[0] === c.two[1], e instanceof TypeError, e.message, e.cause, errs])
+"#,
+        r#"[true,true,false,false,1,"got","undefined",true,"10",true,true,"bad","why",["DataCloneError: () => 1 could not be cloned.","DataCloneError: Symbol(s) could not be cloned.","DataCloneError: #<Promise> could not be cloned.","DataCloneError: f() {} could not be cloned."]]"#,
+    );
+}
+
+#[test]
+fn grouping_and_promise_combinators_as_node() {
+    // `Object.groupBy`, `Map.groupBy` (arrays, strings, Sets, generators), `Promise.any` with `AggregateError`, `Promise.allSettled`, `Promise.withResolvers`.
+    as_node(
+        r#"
+const inv = [{ name: 'a', type: 'veg', qty: 5 }, { name: 'b', type: 'fruit', qty: 0 }, { name: 'c', type: 'veg', qty: 9 }];
+const g = Object.groupBy(inv, ({ type }) => type);
+const m = Map.groupBy(inv, ({ qty }) => (qty > 5 ? 'ok' : 'restock'));
+function* gen() { yield 1; yield 2; yield 3; }
+const r = [Object.keys(g), g.veg.length, Object.getPrototypeOf(g), [...m.keys()], Object.groupBy(gen(), (x) => x > 1), Object.groupBy('abca', (c) => c), [...Map.groupBy(new Set([1, 1.5, -0, 0]), Math.floor)]];
+try { Object.groupBy(null, (x) => x); } catch (e) { r.push(e.message); }
+const delay = (v, fail) => new Promise((res, rej) => Promise.resolve().then(() => (fail ? rej(new Error(v)) : res(v))));
+r.push(await Promise.any([delay('a', true), delay('b'), delay('c')]));
+try { await Promise.any([delay('x', true), Promise.reject(new TypeError('y'))]); } catch (e) { r.push(e.name, e.message, e.errors.map((x) => x.message).join(), e instanceof AggregateError, e instanceof Error); }
+try { await Promise.any([]); } catch (e) { r.push(e.message); }
+r.push((await Promise.allSettled([delay(1), delay(2, true)])).map((x) => x.status).join());
+const { promise, resolve } = Promise.withResolvers(); resolve(9); r.push(await promise, String(new AggregateError([1], 'msg')));
+JSON.stringify(r)
+"#,
+        r#"[["veg","fruit"],2,null,["restock","ok"],{"false":[1],"true":[2,3]},{"a":["a","a"],"b":["b"],"c":["c"]},[[1,[1,1.5]],[0,[0]]],"Object.groupBy called on null or undefined","b","AggregateError","All promises were rejected","x,y",true,true,"All promises were rejected","fulfilled,rejected",9,"AggregateError: msg"]"#,
+    );
+}
+
+#[test]
+fn property_attributes_as_node() {
+    // `Object.defineProperty`/`defineProperties` with writable, enumerable, configurable and accessors; `getOwnPropertyDescriptor(s)` giving them; `freeze`, `seal`, `preventExtensions` and their tests, as strict mode has them (assigning, adding or deleting what they forbid is V8's `TypeError`), arrays too.
+    as_node(
+        r#"
+const r = [];
+const o = {};
+Object.defineProperty(o, 'x', { value: 1 });
+r.push(JSON.stringify(Object.getOwnPropertyDescriptor(o, 'x')), Object.keys(o).length, o.x);
+for (const f of [() => { o.x = 2; }, () => { delete o.x; }, () => Object.defineProperty(o, 'x', { value: 3 })]) { try { f(); } catch (e) { r.push(e.message); } }
+Object.defineProperty(o, 'g', { get() { return 42; }, enumerable: true, configurable: true });
+r.push(o.g, JSON.stringify(o));
+const fr = Object.freeze({ a: 1, n: { b: 2 } });
+for (const f of [() => { fr.a = 2; }, () => { fr.z = 2; }, () => { delete fr.a; }]) { try { f(); } catch (e) { r.push(e.message); } }
+fr.n.b = 3; r.push(fr.n.b, Object.isFrozen(fr), Object.isFrozen(fr.n), Object.isSealed(fr), Object.isExtensible(fr));
+const se = Object.seal({ a: 1 }); se.a = 5; r.push(se.a); try { se.b = 1; } catch (e) { r.push(e.message); }
+const fa = Object.freeze([1, 2]);
+for (const f of [() => fa.push(3), () => { fa[0] = 9; }]) { try { f(); } catch (e) { r.push(e.message); } }
+Object.defineProperties(o, { y: { value: 'y', enumerable: true }, z: { value: 'z', writable: true } });
+r.push(Object.keys(o).join(), JSON.stringify(Object.getOwnPropertyDescriptors({ a: 1 })));
+for (const f of [() => Object.defineProperty(o, 'w', { get: 1 }), () => Object.defineProperty(o, 'w', { get() {}, value: 1 }), () => Object.defineProperty(1, 'w', {})]) { try { f(); } catch (e) { r.push(e.message); } }
+JSON.stringify(r)
+"#,
+        r#"["{\"value\":1,\"writable\":false,\"enumerable\":false,\"configurable\":false}",0,1,"Cannot assign to read only property 'x' of object '#<Object>'","Cannot delete property 'x' of #<Object>","Cannot redefine property: x",42,"{\"g\":42}","Cannot assign to read only property 'a' of object '#<Object>'","Cannot add property z, object is not extensible","Cannot delete property 'a' of #<Object>",3,true,false,true,false,5,"Cannot add property b, object is not extensible","Cannot add property 2, object is not extensible","Cannot assign to read only property '0' of object '[object Array]'","g,y","{\"a\":{\"value\":1,\"writable\":true,\"enumerable\":true,\"configurable\":true}}","Getter must be a function: 1","Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>","Object.defineProperty called on non-object"]"#,
+    );
+}
+
+#[test]
+fn classes_extend_any_expression_as_node() {
+    // `extends` takes any expression (`ns.Base`, `mixin(B)`, a conditional, a function), class expressions, and V8's error for what is no constructor; a class's `length`.
+    as_node(
+        r#"
+const ns = { Base: class { hi() { return 'base ' + this.constructor.name; } } };
+class A extends ns.Base {}
+const mixin = (B) => class extends B { m() { return 'mixed'; } };
+class C extends mixin(ns.Base) {}
+const flag = true;
+class D extends (flag ? A : C) {}
+const E = class Named { static who() { return Named.name; } };
+function Old(a) { this.a = a; }
+class H extends Old { constructor() { super(3); } }
+const r = [new A().hi(), new C().m(), new C().hi(), new C() instanceof ns.Base, new D().hi(), E.name, E.who(), (class {}).name, new H().a, class { constructor(a, b) {} }.length];
+for (const v of [5, {}, undefined]) { try { class G extends v {} } catch (e) { r.push(e.message); } }
+JSON.stringify(r)
+"#,
+        r#"["base A","mixed","base C",true,"base D","Named","Named","",3,2,"Class extends value 5 is not a constructor or null","Class extends value #<Object> is not a constructor or null","Class extends value undefined is not a constructor or null"]"#,
+    );
+}
+
+#[test]
+fn strings_are_utf16_as_node() {
+    // Strings count, index and cut by UTF-16 units (an emoji is two), iterate by code points, keep lone surrogates (and join a pair of them back into its character), and compare by units; `String.fromCharCode` of surrogates, `isWellFormed`, `normalize`, `escape`/`unescape`.
+    as_node(
+        r#"
+const e = 'a😀b€';
+const r = [e.length, e[1] + e[2] === '😀', e.charCodeAt(1), e.codePointAt(1), e.codePointAt(2), e.slice(1, 3), e.slice(-1), e.substring(3), e.indexOf('b'), e.at(-2), [...e].length, Array.from(e).join('|'), e.split('').length];
+r.push(JSON.stringify(e.split('')), JSON.stringify(e[1]), String.fromCharCode(0xD83D, 0xDE00), String.fromCharCode(0xD83D) + String.fromCharCode(0xDE00) === '😀', '😀'.split('').join('') === '😀');
+r.push('x'.padStart(5, '😀'), '😀'.repeat(2).length, '\uFEFF hi \u0085'.trim().length, 'ﬀ'.normalize('NFKC'), 'é'.normalize('NFD').length, '\uFF5E' < '😀', ['😀', '\uFF5E', 'z'].sort().join());
+r.push(JSON.parse('"\\ud83d"').length, '\uD83D'.isWellFormed(), '😀'.isWellFormed(), [...'a\uD83Db'].length, escape('ä b😀'), unescape('%E4%20b%uD83D%uDE00'), 'aXbXc'.replace('X', '[$&]'), 'abc'.replaceAll('', '-'));
+JSON.stringify(r)
+"#,
+        r#"[5,true,55357,128512,56832,"😀","€","b€",3,"b",4,"a|😀|b|€",5,"[\"a\",\"\\ud83d\",\"\\ude00\",\"b\",\"€\"]","\"\\ud83d\"","😀",true,true,"😀😀x",4,4,"ff",2,false,"z,😀,～",1,false,true,3,"%E4%20b%uD83D%uDE00","ä b😀","a[X]bXc","-a-b-c-"]"#,
+    );
+}
+
+#[test]
+fn array_holes_as_node() {
+    // Holes (`[1, , 3]`, `new Array(n)`, `delete a[i]`, growing an array or its `length`): not `in` it, skipped by `forEach`/`map`/`filter`/`reduce`/`Object.keys`/`for … in`, `null` in JSON, kept by `map` and in-place `sort` (after `undefined`s); other properties of arrays.
+    as_node(
+        r#"
+const a = [1, , 3], b = new Array(3), c = [1, 2, 3, 4]; delete c[1];
+const r = [a.length, 1 in a, 0 in a, JSON.stringify(a), a.join('-'), Object.keys(a).join(), JSON.stringify(b), Object.keys(c).join()];
+let n = 0; a.forEach(() => n++); r.push(n, JSON.stringify(a.map((x) => x * 2)), 1 in a.map((x) => x), a.filter(() => true).length, a.reduce((s, x) => s + x), a.indexOf(undefined), a.includes(undefined), a.findIndex((x) => x === undefined), [...a].length);
+const d = []; d[3] = 'x'; r.push(d.length, 0 in d);
+const f = [1, 2, 3, 4, 5]; f.length = 2; r.push(JSON.stringify(f)); f.length = 4; r.push(JSON.stringify(f), 3 in f);
+const s = [3, undefined, 1, , 2]; s.sort(); r.push(JSON.stringify(s), 4 in s, 3 in s, JSON.stringify([, 'b', undefined, 'a'].toSorted()));
+const ks = []; for (const k in a) ks.push(k); r.push(ks.join(), Object.getOwnPropertyNames(a).join(), [, 1].flat().length);
+const arr = [1, 2]; arr.foo = 'bar'; r.push(arr.foo, Object.keys(arr).join(), JSON.stringify(arr), 'foo' in arr, 'map' in arr);
+JSON.stringify(r)
+"#,
+        r#"[3,false,true,"[1,null,3]","1--3","0,2","[null,null,null]","0,2,3",2,"[2,null,6]",false,2,4,-1,true,1,3,4,false,"[1,2]","[1,2,null,null]",false,"[1,2,3,null,null]",false,true,"[\"a\",\"b\",null,null]","0,2","0,2,length",1,"bar","0,1,foo","[1,2]",true,true]"#,
+    );
+}
+
+#[test]
+fn sort_as_node() {
+    // `sort`: by default as strings by UTF-16 units, `undefined`s and holes last; with a comparator stable and O(n log n) (a merge sort), any comparator result read as a number; a comparator that is no function a `TypeError`.
+    as_node(
+        r#"
+const items = [{ n: 'b', p: 2 }, { n: 'a', p: 2 }, { n: 'c', p: 1 }, { n: 'd', p: 3 }];
+const big = Array.from({ length: 2000 }, (_, i) => (i * 7919) % 2000); let cmps = 0; big.sort((x, y) => { cmps++; return x - y; });
+const st = [{ k: 1, v: 'a' }, { k: 0, v: 'b' }, { k: 1, v: 'c' }, { k: 0, v: 'd' }];
+const r = [items.toSorted((x, y) => x.p - y.p || x.n.localeCompare(y.n)).map((i) => i.n).join(''), [10, 1, 5, 100].sort().join(), [10, 1, 5, 100].sort((a, b) => a - b).join(), big[0], big[1999], cmps < 25000, st.sort((x, y) => x.k - y.k).map((x) => x.v).join(''), ['b', 'B', 'a', 'A'].sort().join(), [2, 1].sort(() => NaN).join(), [3, 1, 2].sort((a, b) => String(b - a)).join()];
+try { [1].sort(5); } catch (e) { r.push(e.message); }
+JSON.stringify(r)
+"#,
+        r#"["cabd","1,10,100,5","1,5,10,100",0,1999,true,"bdac","A,B,a,b","2,1","3,2,1","The comparison function must be either a function or undefined: 5"]"#,
+    );
+}
+
+#[test]
+fn json_replacer_and_reviver_as_node() {
+    // `JSON.stringify` with a replacer function (called on each holder, the root's `{ "": v }` too) or an array of keys (in its order), and `JSON.parse` with a reviver (innermost first; `undefined` deletes); `JSON.stringify` as a callback.
+    as_node(
+        r#"
+const data = { name: 'x', pass: 'secret', n: 3, list: [1, 2, { pass: 'p', k: 1 }], d: { toJSON() { return 'D'; } } };
+const seen = []; JSON.stringify({ a: [1, { b: 2 }] }, function (k, v) { seen.push(k + ':' + (Array.isArray(this) ? 'arr' : typeof this)); return v; });
+const order = []; JSON.parse('{"a":{"b":1},"c":[2,3]}', function (k, v) { order.push(k); return v; });
+JSON.stringify([JSON.stringify(data, (k, v) => (k === 'pass' ? undefined : v)), JSON.stringify(data, ['name', 'n', 'list', 'k']), JSON.stringify(data, (k, v) => (typeof v === 'number' ? v * 10 : v), 2), seen.join(' '), JSON.stringify(5, (k, v) => v + 1), JSON.stringify(JSON.parse('{"a":1,"b":[1,2,{"c":"x"}]}', (k, v) => (typeof v === 'number' ? v * 2 : v))), order.join(), JSON.stringify(JSON.parse('[1,2,3]', (k, v) => (v === 2 ? undefined : v))), ['a', 'b'].map(JSON.stringify), JSON.stringify({ a: 1n }, (k, v) => (typeof v === 'bigint' ? v.toString() : v))])
+"#,
+        r#"["{\"name\":\"x\",\"n\":3,\"list\":[1,2,{\"k\":1}],\"d\":\"D\"}","{\"name\":\"x\",\"n\":3,\"list\":[1,2,{\"k\":1}]}","{\n  \"name\": \"x\",\n  \"pass\": \"secret\",\n  \"n\": 30,\n  \"list\": [\n    10,\n    20,\n    {\n      \"pass\": \"p\",\n      \"k\": 10\n    }\n  ],\n  \"d\": \"D\"\n}",":object a:object 0:arr 1:arr b:object","6","{\"a\":2,\"b\":[2,4,{\"c\":\"x\"}]}","b,a,0,1,c,","[1,null,3]",["\"a\"","\"b\""],"{\"a\":\"1\"}"]"#,
+    );
+}
+
+#[test]
+fn getters_of_symbols_as_node() {
+    // A `[Symbol.iterator]` getter is run by `for … of`, spread, destructuring, `Array.from` and `new Set`; object spread, `Object.assign` and rest copy a symbol-keyed getter's value.
+    as_node(
+        r#"
+const o = { get [Symbol.iterator]() { return function* () { yield 1; yield 2; }; } };
+const r = [];
+for (const x of o) r.push(x);
+const [a, b] = o;
+class Coll { constructor() { this.items = [3, 4]; } get [Symbol.iterator]() { const it = this.items; return () => it[Symbol.iterator](); } }
+const s = Symbol('s'); const src = { get [s]() { return 'computed'; }, plain: 1 };
+const copy = { ...src }, asg = Object.assign({}, src), { plain, ...rest } = src;
+r.push([...o].join(), Array.from(o).join(), a, b, [...new Coll()].join(), new Set(new Coll()).size, copy[s], Object.getOwnPropertyDescriptor(copy, s).value, typeof Object.getOwnPropertyDescriptor(copy, s).get, asg[s], rest[s]);
+JSON.stringify(r)
+"#,
+        r#"[1,2,"1,2","1,2",1,2,"3,4",2,"computed","computed","undefined","computed","computed"]"#,
+    );
+}
+
+#[test]
+fn private_names_per_class_evaluation_as_node() {
+    // A class's private names are its evaluation's: two classes a factory makes don't share their brands (`#x in o`, reading one of the other's is V8's `TypeError`); arrows and nested functions in the class see its own.
+    as_node(
+        r#"
+function make() { return class { #x = 1; static has(o) { return #x in o; } get() { return this.#x; } }; }
+const A = make(), B = make();
+const a = new A();
+const r = [A.has(a), B.has(a), a.get()];
+try { B.prototype.get.call(a); } catch (e) { r.push(e.constructor.name + ': ' + e.message); }
+class C { #v = 5; v() { const f = () => this.#v; function g(o) { return o.#v; } return [f(), g(this)]; } }
+r.push(new C().v(), [new A(), new B()].map((o) => A.has(o)));
+JSON.stringify(r)
+"#,
+        r#"[true,false,1,"TypeError: Cannot read private member #x from an object whose class did not declare it",[5,5],[true,false]]"#,
+    );
+}
+
+#[test]
+fn names_by_where_functions_stand_as_node() {
+    // Anonymous functions, arrows and classes are named by where they stand: declarations, assignments, object literal properties (methods, getters as `get x`), class fields, defaults of parameters and patterns.
+    as_node(
+        r#"
+const f = () => {}; let g = function () {}; const h = async () => 1;
+const o = { m: () => 1, n: function () {}, k() {}, get gg() { return 1; } };
+class K { x = () => 1; static y = function () {}; #p = () => 1; pn() { return this.#p.name; } }
+function d(a = () => 1, { b = () => 2 } = {}) { return [a.name, b.name]; }
+let z; z = () => 1;
+const Cls = class {};
+const named = function inner() {};
+JSON.stringify([f.name, g.name, h.name, o.m.name, o.n.name, o.k.name, Object.getOwnPropertyDescriptor(o, 'gg').get.name, new K().x.name, K.y.name, new K().pn(), d(), z.name, Cls.name, named.name, (() => {}).name, (class {}).name])
+"#,
+        r##"["f","g","h","m","n","k","get gg","x","y","#p",["a","b"],"z","Cls","inner","",""]"##,
+    );
+}
+
+#[test]
+fn function_source_text_as_node() {
+    // `String(f)` and `f.toString()` give a function's or class's source text, as V8 slices it (methods from their name); a built-in's is `function name() { [native code] }`.
+    as_node(
+        r#"
+function add(a, b) { return a + b; }
+const arrow = (x) => x * 2;
+class Pt { constructor(x) { this.x = x; } static of(x) { return new Pt(x); } }
+const o = { m(a) { return a; }, async n() {}, get g() { return 1; } };
+JSON.stringify([String(add), arrow.toString(), `${Pt}`, String(Pt.of), o.m.toString(), String(o.n), String(Math.max), String(Object), String(JSON.stringify), String(add.bind(null)), String(Object.getOwnPropertyDescriptor(o, 'g').get), String(async function* gen() { yield 1; }), [1].map.toString(), Function.prototype.toString.call(Math.min)])
+"#,
+        r#"["function add(a, b) { return a + b; }","(x) => x * 2","class Pt { constructor(x) { this.x = x; } static of(x) { return new Pt(x); } }","of(x) { return new Pt(x); }","m(a) { return a; }","async n() {}","function max() { [native code] }","function Object() { [native code] }","function stringify() { [native code] }","function () { [native code] }","get g() { return 1; }","async function* gen() { yield 1; }","function map() { [native code] }","function min() { [native code] }"]"#,
+    );
+}
+
+#[test]
+fn negative_zero_as_node() {
+    // `-0` from arithmetic (`-5 * 0`, `0 * -1`, `-5 % 5`), `-0 + 0` is `0`, `Math.round(-0.4)` and `Math.min(0, -0)` are `-0`, as `Object.is` and `1 / x` see it.
+    as_node(
+        r#"
+JSON.stringify([Object.is(-5 * 0, -0), 1 / (0 * -1), Object.is(-0 + 0, 0), Object.is(Math.round(-0.4), -0), Object.is(-5 % 5, -0), 1 / (-3 % 3), Object.is(Math.min(0, -0), -0), Object.is(Math.max(-0, 0), 0), Object.is(-0 * -1, 0), String(-0), (-0).toFixed(1)])
+"#,
+        r#"[true,null,true,true,true,null,true,true,true,"0","0.0"]"#,
+    );
+}
+
+#[test]
+fn map_and_set_properties_are_in_them_as_node() {
+    // `'size' in new Map()` and the like: a Map's, Set's, array's and function's inherited properties are `in` them; WeakMap, WeakSet and WeakRef; the ES2025 Set methods.
+    as_node(
+        r#"
+const k = {}; const wm = new WeakMap([[k, 1]]); const ws = new WeakSet([k]);
+const a = new Set([1, 2, 3]), b = new Set([2, 3, 4]);
+const r = ['size' in new Map(), 'has' in new Set(), 'nope' in new Map(), 'map' in [], 'call' in (() => 1), Symbol.iterator in [], wm.get(k), wm.has({}), ws.has(k), String(ws), new WeakRef(k).deref() === k, 'size' in wm];
+try { wm.set(1, 2); } catch (e) { r.push(e.message); }
+r.push([...a.union(b)], [...a.intersection(b)], [...a.difference(b)], [...a.symmetricDifference(b)], a.isSubsetOf(new Set([1, 2, 3, 4])), a.isDisjointFrom(new Set([9])));
+JSON.stringify(r)
+"#,
+        r#"[true,true,false,true,true,true,1,false,true,"[object WeakSet]",true,false,"Invalid value used as weak map key",[1,2,3,4],[2,3],[1],[1,4],true,true]"#,
+    );
+}
+
+#[test]
+fn builtins_as_values_behave_as_called_as_node() {
+    // A built-in used as a value behaves as it does called directly: `Object.values`/`entries` as callbacks run getters, `JSON.stringify` and `structuredClone` as callbacks, `Array.prototype.x.call` on array-likes and strings, `Map.prototype.has.call`, `Math` functions converting objects by their `valueOf`.
+    as_node(
+        r#"
+const objs = [{ get a() { return 'g'; }, b: 2 }];
+JSON.stringify([objs.map(Object.values), objs.map(Object.entries), [{ x: 1 }].map(JSON.stringify), [[1, [2]]].map((x) => structuredClone(x)), Array.prototype.slice.call({ length: 2, 0: 'a', 1: 'b' }), Array.prototype.map.call('ab', (c) => c + c), Map.prototype.has.call(new Map([[1, 1]]), 1), Math.max({ valueOf() { return 7; } }, 3), String.prototype.toUpperCase.call('abc'), Promise.prototype.then.name])
+"#,
+        r#"[[["g",2]],[[["a","g"],["b",2]]],["{\"x\":1}"],[[1,[2]]],["a","b"],["aa","bb"],true,7,"ABC","then"]"#,
+    );
+}
+
+#[test]
+fn regexps_as_node() {
+    // Regular expressions: literals and `new RegExp`, flags `dgimsuvy`, `exec`/`test`/`lastIndex`, named groups and lookbehind, `match`/`matchAll`/`replace`/`replaceAll` (with `$1`, `$<name>` and functions)/`split`/`search`, V8's errors.
+    as_node(
+        r#"
+const re = /(\d{4})-(?<m>\d{2})/g, s = 'from 2024-01 to 2025-12';
+const r = [s.match(re), re.lastIndex, String(re), re.source, re.flags, re instanceof RegExp];
+let m; while ((m = re.exec(s)) !== null) r.push(m[0] + '@' + m.index + ':' + m.groups.m + ':' + re.lastIndex);
+r.push(s.replace(/(\d{4})/g, '[$1]'), s.replace(/(?<y>\d{4})-(\d{2})/, '$<y>/$2'), s.replace(/\d+/g, (x, off) => x.length + '@' + off), 'a, b;c  d'.split(/[,; ]+/), 'a1b2c3'.split(/(\d)/), 'Hello World'.search(/o/), [...'a1b22c333'.matchAll(/\d+/g)].map((x) => [x[0], x.index]), 'x'.match(/y/), new RegExp('a+', 'gi').toString(), RegExp('\\d').test('5'), 'ÄÖü'.match(/\p{Lu}/gu).join(''), /(?<=\$)\d+/.exec('cost $42')[0], /a(?<n>b)/d.exec('ab').indices.groups.n);
+for (const f of [() => new RegExp('('), () => 'x'.matchAll(/x/), () => 'x'.replaceAll(/x/, 'y'), () => 'x'.includes(/x/)]) { try { f(); } catch (e) { r.push(e.name + ': ' + e.message); } }
+const sticky = /a/y; r.push(sticky.test('ba'), sticky.lastIndex);
+JSON.stringify(r)
+"#,
+        r#"[["2024-01","2025-12"],0,"/(\\d{4})-(?<m>\\d{2})/g","(\\d{4})-(?<m>\\d{2})","g",true,"2024-01@5:01:12","2025-12@16:12:23","from [2024]-01 to [2025]-12","from 2024/01 to 2025-12","from 4@5-2@10 to 4@16-2@21",["a","b","c","d"],["a","1","b","2","c","3",""],4,[["1",1],["22",3],["333",6]],null,"/a+/gi",true,"ÄÖ","42",[1,2],"SyntaxError: Invalid regular expression: /(/: Unterminated group","TypeError: String.prototype.matchAll called with a non-global RegExp argument","TypeError: String.prototype.replaceAll called with a non-global RegExp argument","TypeError: First argument to String.prototype.includes must not be a regular expression",false,0]"#,
+    );
+}
+
+#[test]
+fn binary_data_and_web_apis_as_node() {
+    // Typed arrays, `ArrayBuffer`, `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` (live `searchParams`) and `URLSearchParams`, `Proxy` (get, set, has, deleteProperty, apply, construct traps, revocable), `Reflect`, `Symbol.for`, `queueMicrotask`, `arguments`.
+    as_node(
+        r#"
+const u8 = new Uint8Array([1, 2, 300, -1]); const f = new Float64Array(3); f[0] = 1.5;
+const buf = new ArrayBuffer(4); const dv = new DataView(buf); dv.setUint16(0, 0x1234);
+const enc = new TextEncoder().encode('héllo 😀');
+const url = new URL('https://user:pw@example.com:8080/a/b?x=1&y=two#frag'); url.searchParams.append('z', 'a b'); url.pathname = '/c';
+const log = []; const p = new Proxy({ a: 1 }, { get(t, k) { log.push('get ' + String(k)); return k in t ? t[k] : 'dflt'; }, has(t, k) { return k !== 'b'; } });
+const fp = new Proxy(function (x) { return x + 1; }, { apply(t, thisArg, args) { return t(...args) * 10; } });
+const { proxy, revoke } = Proxy.revocable({}, {}); revoke(); let rev; try { proxy.x; } catch (e) { rev = e.message; }
+const order = []; queueMicrotask(() => order.push('qm')); order.push('sync');
+function args() { return Array.from(arguments); }
+JSON.stringify([[...u8], u8[2], Array.from(f.map((x) => x * 2)), [...new Uint8Array(buf)], dv.getUint16(0), Array.from(enc).length, new TextDecoder().decode(enc), btoa('hello'), atob('aGVsbG8='), url.href, url.searchParams.get('z'), String(new URLSearchParams({ q: 'x y', n: 5 })), p.a, p.zz, 'b' in p, log.join(), fp(1), typeof fp, rev, Reflect.ownKeys({ a: 1, [Symbol('s')]: 2 }).length, Reflect.has({ x: 1 }, 'x'), Symbol.for('k') === Symbol.for('k'), Symbol.keyFor(Symbol.for('k')), order.join(), args(1, 2)])
+"#,
+        r#"[[1,2,44,255],44,[3,0,0],[18,52,0,0],4660,11,"héllo 😀","aGVsbG8=","hello","https://user:pw@example.com:8080/c?x=1&y=two&z=a+b#frag","a b","q=x+y&n=5",1,"dflt",false,"get a,get zz",20,"function","Cannot perform 'get' on a proxy that has been revoked",2,true,true,"k","sync",[1,2]]"#,
+    );
+}
+
+#[test]
+fn sort_comparator_calls_suspend_through_bytes() {
+    // A tool call in a merge sort's comparator; every suspension through bytes. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+const xs = [5, 3, 8, 1, 9, 2];
+JSON.stringify(xs.sort((a, b) => ext(a) - ext(b)))
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[1,2,3,5,8,9]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn json_replacer_and_reviver_calls_suspend_through_bytes() {
+    // Tool calls in `JSON.stringify`'s replacer and `JSON.parse`'s reviver. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+JSON.stringify([JSON.stringify({ a: 1, b: [2] }, (k, v) => (typeof v === 'number' ? ext(v) : v)), JSON.parse('{"a":1,"b":[2,3]}', (k, v) => (typeof v === 'number' ? ext(v) : v))])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"["{\"a\":10,\"b\":[20]}",{"a":10,"b":[20,30]}]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn group_by_and_replace_calls_suspend_through_bytes() {
+    // Tool calls in `Object.groupBy`'s and `Map.groupBy`'s callbacks and in a replacement function. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+const g = Object.groupBy([1, 2, 3], (x) => (ext(x) > 15 ? 'big' : 'small'));
+const m = Map.groupBy([1, 2], (x) => ext(x));
+JSON.stringify([g, [...m.keys()], 'a1b2'.replace(/\d/g, (d) => String(ext(Number(d)))), 'x-y'.replace('-', () => String(ext(4)))])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[{"small":[1],"big":[2,3]},[10,20],"a10b20","x40y"]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn getters_in_clones_and_iterators_suspend_through_bytes() {
+    // Tool calls in a getter `structuredClone` runs, in a `[Symbol.iterator]` getter, in a symbol-keyed getter object spread runs, and in `Object.values` as a callback. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+const s = Symbol('s');
+const c = structuredClone({ get v() { return ext(1); } });
+const it = { get [Symbol.iterator]() { ext(2); return function* () { yield 1; }; } };
+const sp = { ...{ get [s]() { return ext(3); } } };
+JSON.stringify([c.v, [...it], sp[s], [{ get a() { return ext(4); } }].map(Object.values)])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[10,[1],30,[[40]]]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn proxy_traps_suspend_through_bytes() {
+    // Tool calls in a proxy's `get`, `set`, `has` and `apply` traps, and through its `get` trap in `JSON.stringify` and spread. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+const t = { a: 1 };
+const p = new Proxy(t, { get: (o, k) => (typeof k === 'string' ? ext(1) : undefined), set: (o, k, v) => { o[k] = ext(v); return true; }, has: (o, k) => ext(1) > 5 });
+p.b = 2;
+const f = new Proxy(() => 1, { apply: (fn, th, args) => ext(args[0]) });
+JSON.stringify([p.a, t.b, 'z' in p, f(7), JSON.stringify(p), { ...p }])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[10,20,true,70,"{\"a\":10,\"b\":10}",{"a":10,"b":10}]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn typed_array_and_params_callbacks_suspend_through_bytes() {
+    // Tool calls in typed arrays' `map`/`filter`/`sort` callbacks and `URLSearchParams.forEach`. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+const u = new Int32Array([3, 1, 2]);
+const seen = []; new URLSearchParams('a=1&b=2').forEach((v, k) => seen.push(k + ext(Number(v))));
+JSON.stringify([[...u.map((x) => ext(x))], [...u.filter((x) => ext(x) > 15)], [...u.sort((a, b) => ext(a) - ext(b))], seen])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[[30,10,20],[3,2],[1,2,3],["a10","b20"]]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn conversions_and_promises_suspend_through_bytes() {
+    // Tool calls in a `valueOf` `Math.max` runs, in a `toString` a `%s` of `console.log` runs, in `Promise.any`'s promises and in a `queueMicrotask` callback. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+const v = { valueOf() { return ext(2); } };
+console.log('%s!', { toString() { return 'T' + ext(5); } });
+let q; queueMicrotask(() => { q = ext(6); });
+const any = await Promise.any([Promise.reject(new Error('x')), (async () => ext(7))()]);
+JSON.stringify([Math.max(v, 3), any, q])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[20,70,60]"#);
+    assert!(calls > 0);
+}
+
+#[test]
+fn values_of_the_new_kinds_survive_a_suspension_through_bytes() {
+    // BigInts, holes, a regexp's `lastIndex`, `Intl` objects, typed arrays sharing a buffer, a URL with its live `searchParams`, WeakMaps, proxies, a tagged template's strings array and a factory's class brands are kept by a snapshot (taken at each tool call, through bytes).
+    let (v, calls) = run_ext(
+        r#"
+const big = 2n ** 70n, holes = [1, , 3], re = /a/g; re.test('aa');
+const nf = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+const u8 = new Uint8Array(4), view = new Uint16Array(u8.buffer); u8[0] = 1;
+const url = new URL('https://h.io/?a=1'); const sp = url.searchParams;
+const k = {}; const wm = new WeakMap([[k, 'w']]);
+const px = new Proxy({}, { get: (t, key) => 'p:' + String(key) });
+const site = () => ((s) => s)`x`; const t1 = site();
+const make = () => class { #x = 1; static has(o) { return #x in o; } }; const A = make(), B = make(); const a = new A();
+ext(1);
+sp.append('b', '2'); view[1] = 513;
+const t2 = site();
+ext(2);
+JSON.stringify([String(big * 2n), 1 in holes, holes.length, re.lastIndex, re.test('aa'), nf.format(1234.5), [...u8], url.href, wm.get(k), px.foo, t1 === t2, A.has(a), B.has(a)])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"["2361183241434822606848",false,3,1,true,"1.234,50 €",[1,0,1,2],"https://h.io/?a=1&b=2","w","p:foo",true,true,false]"#.to_string(), 2));
+}
+

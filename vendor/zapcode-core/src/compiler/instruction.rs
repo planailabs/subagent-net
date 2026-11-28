@@ -42,6 +42,16 @@ pub enum Instruction {
     Pow,
     Neg,
     BitNot,
+    /// (0025) `+x`.
+    Plus,
+    /// (0025) A regular expression literal: a new `RegExp` each time.
+    NewRegExp { pattern: String, flags: String },
+    /// (0025) A fresh brand (a number) for a class's private names.
+    NewBrand,
+    /// (0025) Pops a brand, pushes the private name's key for it.
+    PrivateKey(String),
+    /// (0025) A tagged template's strings array (made once per site).
+    TemplateObject { site: usize, cooked: Vec<Option<String>>, raw: Vec<String> },
     BitAnd,
     BitOr,
     BitXor,
@@ -137,6 +147,9 @@ pub enum Instruction {
         name: String,
         slots: Vec<ClassSlot>,
         has_super: bool,
+        /// (0025) Where it is in the source (`String(C)`).
+        #[serde(default)]
+        span: (u32, u32),
     },
     /// (0024) `delete o[k]`: pops the key and the object, pushes `true`.
     DeleteProperty,
@@ -334,4 +347,8 @@ pub enum Constant {
     Int(i64),
     Float(f64),
     String(String),
+    /// (0025) A BigInt, by its decimal digits.
+    BigInt(String),
+    /// (0025) An array literal's hole (`[1, , 3]`).
+    Hole,
 }

@@ -13,7 +13,20 @@ use crate::snapshot::ZapcodeSnapshot;
 use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
 use crate::value::{self, Accessor, ArrayRef, CellRef, ClassData, Closure, Collector, FunctionId, FunctionRef, GeneratorObject, IterKind, IterState, MapRef, ObjectData, ObjectKind, ObjectRef, SuspendedFrame, Value};
 
+mod bigint;
+mod ext;
 mod builtins;
+mod clone;
+mod binary;
+mod intl_vm;
+mod objects;
+mod web;
+pub(crate) use binary::typed_items;
+pub(crate) use ext::is_ext_constructor;
+pub(crate) use web::params_text;
+mod re;
+mod show;
+mod strings;
 mod jobs;
 mod tasks;
 
@@ -284,6 +297,14 @@ pub struct Vm {
     pub(crate) unhandled: Vec<Value>,
     /// (subnet patch) The next `Symbol()`'s number: what makes it unique.
     pub(crate) next_symbol_id: u64,
+    /// (0025) Tagged templates' strings arrays, by site (each made once).
+    pub(crate) templates: Vec<(usize, Value)>,
+    /// (0025) A typed array's callback method under way: the kind its
+    /// result is made (`map`, `filter`), or the array sorted into.
+    pub(crate) pending_typed: Option<(Arc<str>, Option<Value>)>,
+    /// (0025) `console.group`'s indentation, `console.count`'s counts.
+    pub(crate) console_indent: usize,
+    pub(crate) console_counts: Vec<(String, u64)>,
     /// (subnet patch) The microtask queue (see `jobs`).
     pub(crate) jobs: std::collections::VecDeque<Job>,
     /// (subnet patch) What waits for pending promises, by promise.
@@ -365,6 +386,7 @@ impl Vm {
         external_functions: HashSet<String>,
     ) -> Self {
         let mut globals = HashMap::new();
+        publish_text(&program);
 
         // Register built-in globals
         builtins::register_globals(&mut globals);
@@ -390,6 +412,10 @@ impl Vm {
             receivers: Vec::new(),
             unhandled: Vec::new(),
             next_symbol_id: 0,
+            templates: Vec::new(),
+            pending_typed: None,
+            console_indent: 0,
+            console_counts: Vec::new(),
             jobs: std::collections::VecDeque::new(),
             reactions: Vec::new(),
             idle: None,
@@ -400,7 +426,9 @@ impl Vm {
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
         &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError",
-          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"];
+          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
+          "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+          "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics"];
 
     /// Restore a VM from snapshot state and continue execution.
     /// Builtins are re-registered after restoring user globals.
@@ -418,6 +446,7 @@ impl Vm {
         external_functions: HashSet<String>,
     ) -> Self {
         let mut globals = HashMap::new();
+        publish_text(&program);
         // Re-register builtins first
         builtins::register_globals(&mut globals);
         // Then overlay user globals (user globals take precedence if names collide)
@@ -446,6 +475,10 @@ impl Vm {
             receivers: Vec::new(),
             unhandled: Vec::new(),
             next_symbol_id: 0,
+            templates: Vec::new(),
+            pending_typed: None,
+            console_indent: 0,
+            console_counts: Vec::new(),
             jobs: std::collections::VecDeque::new(),
             reactions: Vec::new(),
             idle: None,
@@ -609,6 +642,7 @@ impl Vm {
                 }
             }
             held.extend(self.frames.iter().filter_map(|f| f.async_promise.clone()));
+            held.extend(self.templates.iter().map(|(_, v)| v.clone()));
             let held = Value::array(held);
             roots.push(&held);
             for cont in &self.continuations {
@@ -1025,7 +1059,11 @@ impl Vm {
 
         let closure = closure.borrow();
         let func = &self.program.functions[closure.func_id.0];
-        let locals = Self::bind_params(&func.params, args, func.local_count);
+        let mut locals = Self::bind_params(&func.params, args, func.local_count);
+        // (0025) `arguments` (an array here).
+        if func.uses_arguments {
+            locals.push(Value::array(args.to_vec()));
+        }
         let is_async = func.is_async && !func.is_generator;
 
         // (subnet patch) An arrow's `this` is the one it was made with,
@@ -1171,7 +1209,7 @@ impl Vm {
                     self.fall_off()?;
                     // Check if a continuation callback just completed
                     // (subnet patch: what it raises may be caught).
-                    if let Err(err) = self.process_continuation() {
+                    if let Err(err) = self.process_continuations() {
                         if !self.try_handle_error(&err, 0)? {
                             return Err(err);
                         }
@@ -1183,8 +1221,10 @@ impl Vm {
             let instr = instructions[frame.ip].clone();
             // After dispatch, check if a continuation callback returned
             // (via Return instruction or ip overflow).
+            // (0025) Every continuation whose call is done goes on (a task
+            // waiting for a built-in that ran a task of its own too).
             let result = match self.dispatch(instr) {
-                Ok(None) => self.process_continuation().map(|_| None),
+                Ok(None) => self.process_continuations().map(|_| None),
                 r => r,
             };
 
@@ -1229,6 +1269,15 @@ impl Vm {
     /// Process the top continuation if the current frame depth indicates a callback
     /// has returned. Returns `true` if a continuation was processed (caller should
     /// `continue` the execute loop).
+    /// (0025) `process_continuation` while one goes on.
+    fn process_continuations(&mut self) -> Result<bool> {
+        let mut any = false;
+        while self.process_continuation()? {
+            any = true;
+        }
+        Ok(any)
+    }
+
     fn process_continuation(&mut self) -> Result<bool> {
         let cont = match self.continuations.last() {
             Some(c) => c,
@@ -1570,29 +1619,30 @@ impl Vm {
             arr.reverse();
         }
         let callback = all_args.first().cloned().unwrap_or(Value::Undefined);
+        // (0025) The default order: as strings, by UTF-16 units (stable),
+        // `undefined`s then holes last.
         if method == "sort" && matches!(callback, Value::Undefined) {
-            let mut result = arr;
-            result.sort_by_key(|a| a.to_js_string());
-            return Ok(Some(Value::array(result)));
+            let (mut items, m) = tasks::Merge::start(arr, target.is_none() || reversed);
+            let mut keyed: Vec<(String, Value)> = items.drain(..).map(|v| (v.to_js_string(), v)).collect();
+            keyed.sort_by(|a, b| crate::utf16::cmp(&a.0, &b.0));
+            let sorted = m.finish_items(keyed.into_iter().map(|(_, v)| v).collect());
+            return Ok(Some(Value::array(sorted)));
         }
-        if self.is_async_callback(&callback) {
+        if method == "sort" && !is_callable(&callback) {
+            return Err(ZapcodeError::TypeError(format!("The comparison function must be either a function or undefined: {}", callback.to_js_string())));
+        }
+        // (0025) Any other method takes an `async` callback as JavaScript
+        // does: what it returns is a promise (`reduce` chains them).
+        if self.is_async_callback(&callback) && matches!(method, "map" | "forEach") && self.pending_typed.is_none() {
             return match method {
                 "map" => self.start_continuation_map(callback, arr),
-                "forEach" => self.start_continuation_foreach(callback, arr),
-                _ => Err(ZapcodeError::RuntimeError(format!(
-                    ".{}() does not support async callbacks — use .map() or a for-of loop instead",
-                    method
-                ))),
+                _ => self.start_continuation_foreach(callback, arr),
             };
         }
         let Some(kind) = tasks::EachKind::of(method) else {
             return Err(ZapcodeError::TypeError(format!("Unknown array callback method: {}", method)));
         };
-        if kind == tasks::EachKind::Sort && !matches!(callback, Value::Function(_)) {
-            let mut result = arr;
-            result.sort_by_key(|a| a.to_js_string());
-            return Ok(Some(Value::array(result)));
-        }
+
         if !is_callable(&callback) {
             return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
         }
@@ -1601,11 +1651,14 @@ impl Vm {
         if kind == tasks::EachKind::Reduce {
             match all_args.get(1).cloned() {
                 Some(init) => acc = Some(init),
-                None if !arr.is_empty() => {
-                    acc = Some(arr[0].clone());
-                    start = 1;
-                }
-                None => return Err(ZapcodeError::TypeError("Reduce of empty array with no initial value".to_string())),
+                // (0025) The first element that is no hole.
+                None => match arr.iter().position(|v| !matches!(v, Value::Hole)) {
+                    Some(p) => {
+                        acc = Some(arr[p].clone());
+                        start = p + 1;
+                    }
+                    None => return Err(ZapcodeError::TypeError("Reduce of empty array with no initial value".to_string())),
+                },
             }
         }
         let this = match kind {
@@ -1626,6 +1679,8 @@ impl Vm {
             out: Vec::new(),
             waiting: false,
             reversed,
+            merge: None,
+            typed: self.pending_typed.take(),
         };
         self.drive_task(Task::each(each), None)?;
         Ok(None)
@@ -1710,6 +1765,17 @@ impl Vm {
             "all" => self.promise_all(items(&arg)?, false)?,
             "allSettled" => self.promise_all(items(&arg)?, true)?,
             "race" => self.promise_race(items(&arg)?)?,
+            "any" => self.promise_any(items(&arg)?)?,
+            // (0025) `Promise.withResolvers()`.
+            "withResolvers" => {
+                let p = self.new_pending()?;
+                let (resolve, reject, _) = self.settlers(&p)?;
+                let mut o = IndexMap::new();
+                o.insert(Arc::from("promise"), p);
+                o.insert(Arc::from("resolve"), resolve);
+                o.insert(Arc::from("reject"), reject);
+                Value::object(o)
+            }
             _ => return Ok(None),
         }))
     }
@@ -1756,6 +1822,15 @@ impl Vm {
             }
             // (subnet patch) An iterator is its own.
             Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
+            // (0025) A typed array's elements, URLSearchParams' pairs.
+            Value::Object(ref o) if matches!(o.borrow().ext(), Some(value::Ext::View { kind, .. }) if kind.as_ref() != "DataView") => {
+                let items = binary::typed_items(&val).unwrap_or_default();
+                self.push_new(Value::iterator(Value::array(items), IterKind::Values))?;
+            }
+            Value::Object(ref o) if matches!(o.borrow().ext(), Some(value::Ext::Params { .. })) => {
+                let it = web::params_call(o, "entries", &[]).unwrap_or_default();
+                self.push_new(it)?;
+            }
             // (0021) An `async` generator is iterated by `for await`.
             Value::Generator(ref g) if self.is_async_gen(g) => return Err(not_iterable(&val, msg)),
             Value::Generator(_) => {
@@ -1881,7 +1956,10 @@ impl Vm {
                 self.tracker.push_frame();
                 self.tracker.check_stack(&self.limits)?;
                 // (subnet patch) Its arguments bound as a call's are.
-                let locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
+                let mut locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
+                if func.uses_arguments {
+                    locals.push(Value::array(gen_obj.args.clone()));
+                }
                 let mut frame = CallFrame::new(Some(func_idx), 0, locals, self.stack.len(), gen_obj.this.as_deref().cloned());
                 frame.upvalues = gen_obj.captured.clone();
                 frame.generator = Some(Box::new(gen_obj));
@@ -2071,6 +2149,8 @@ impl Vm {
                     Constant::Int(n) => Value::Int(n),
                     Constant::Float(n) => Value::Float(n),
                     Constant::String(s) => Value::String(Arc::from(s.as_str())),
+                    Constant::BigInt(s) => bigint::literal(&s),
+                    Constant::Hole => Value::Hole,
                 };
                 self.push(value)?;
             }
@@ -2188,7 +2268,7 @@ impl Vm {
                 let result = self.binary_value(&instr, left, right)?;
                 self.push(result)?;
             }
-            Instruction::Neg | Instruction::BitNot | Instruction::ToNumber => {
+            Instruction::Neg | Instruction::BitNot | Instruction::ToNumber | Instruction::Plus => {
                 let val = self.pop()?;
                 if needs_prim(&val) {
                     return self.drive_task(Task::prim(vec![val], tasks::Hint::Number, tasks::PrimOp::Unary(instr)), None).map(|_| None);
@@ -2300,8 +2380,9 @@ impl Vm {
                 // (0022) What is not iterable (an async generator too) says
                 // so, as JavaScript does.
                 let iterable = match &v {
-                    Value::Array(_) | Value::String(_) | Value::Map(_) => true,
-                    Value::Object(o) => o.borrow().is_iterator(),
+                    Value::Array(_) | Value::String(_) => true,
+                    Value::Map(m) => !m.borrow().weak,
+                    Value::Object(o) => o.borrow().is_iterator() || v.iterable_items_cheap(),
                     _ => false,
                 };
                 if !iterable {
@@ -2322,7 +2403,7 @@ impl Vm {
                 }
                 let iterate = match &v {
                     Value::Map(_) | Value::Generator(_) => true,
-                    Value::Object(o) => o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some(),
+                    Value::Object(o) => o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some() || v.iterable_items_cheap(),
                     _ => false,
                 };
                 if iterate {
@@ -2334,33 +2415,7 @@ impl Vm {
                 }
                 self.push(v)?;
             }
-            Instruction::In => {
-                let right = self.pop()?;
-                let left = self.pop()?;
-                let result = match (&right, &left) {
-                    (Value::Object(map), Value::Symbol(sym)) => lookup_symbol(map, sym).is_some(),
-                    _ => match &right {
-                    Value::Object(map) => {
-                        let key = left.to_js_string();
-                        // (subnet patch) Own or inherited, data or accessor
-                        // (`__proto__` is always there).
-                        key == "__proto__" || !matches!(lookup(map, &key), Found::Missing)
-                    }
-                    Value::Array(arr) => {
-                        if let Value::Int(i) = left {
-                            (i as usize) < arr.len()
-                        } else {
-                            false
-                        }
-                    }
-                    Value::Function(f) => f.get(&left.to_js_string()).is_some(),
-                    // (0024) Not an object: a TypeError, as in JavaScript.
-                    Value::Null | Value::Undefined | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Symbol(_) => return Err(in_error(&left, &right)),
-                    _ => false,
-                    },
-                };
-                self.push(Value::Bool(result))?;
-            }
+            Instruction::In => self.op_in()?,
             Instruction::InstanceOf => {
                 let right = self.pop()?;
                 let left = self.pop()?;
@@ -2508,6 +2563,16 @@ impl Vm {
                                 }
                             }
                         }
+                        // (0025) An error's `stack` as V8 writes it when read:
+                        // with the `name` and `message` the constructor gave
+                        // it, without the constructors' frames.
+                        if frame.construct == Construct::New {
+                            if let Value::Object(o) = &result {
+                                if o.is_error() {
+                                    refresh_stack(o);
+                                }
+                            }
+                        }
                         result
                     }
                     _ => return_val,
@@ -2551,7 +2616,7 @@ impl Vm {
                 symbol_to_number(&name, &args)?;
                 // (0024) A malformed URI is a `URIError`.
                 check_uri(&name, &args)?;
-                match builtins::call_global_function(&name, &args) {
+                match builtins::call_global(&name, &args)? {
                     Some(val) => self.push_new(val)?,
                     None => {
                         return Err(ZapcodeError::TypeError(format!(
@@ -2672,7 +2737,7 @@ impl Vm {
                         self.push_new(Value::iterator(chars, IterKind::Values))?
                     }
                     Value::Map(_) | Value::Generator(_) => self.op_get_iterator(v, msg)?,
-                    Value::Object(ref o) if o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some() => self.op_get_iterator(v, msg)?,
+                    Value::Object(ref o) if o.borrow().is_iterator() || tasks::script_iterator_fn(&v).is_some() || v.iterable_items_cheap() => self.op_get_iterator(v, msg)?,
                     other => return Err(not_iterable(&other, msg)),
                 }
             }
@@ -3105,7 +3170,24 @@ impl Vm {
             }
 
             // Classes
-            Instruction::CreateClass { name, slots, has_super } => self.op_create_class(&name, &slots, has_super)?,
+            Instruction::NewRegExp { pattern, flags } => {
+                let re = crate::regexp::RegExp::new_literal(&pattern, &flags).map_err(ZapcodeError::SyntaxError)?;
+                let v = self.make_regexp(re)?;
+                self.push(v)?;
+            }
+            Instruction::NewBrand => {
+                self.next_symbol_id += 1;
+                self.push(Value::Int(self.next_symbol_id as i64))?;
+            }
+            Instruction::PrivateKey(key) => {
+                let brand = self.pop()?;
+                self.push(Value::Symbol(value::branded(&key, &brand.to_js_string())))?;
+            }
+            Instruction::TemplateObject { site, cooked, raw } => {
+                let v = self.template_object(site, cooked, raw)?;
+                self.push(v)?;
+            }
+            Instruction::CreateClass { name, slots, has_super, span } => self.op_create_class(&name, &slots, has_super, span)?,
             // (0024) Out of `dispatch`, which stays small.
             instr @ (Instruction::DeleteProperty
             | Instruction::ForInKeys
@@ -3233,6 +3315,8 @@ impl Vm {
                         // (subnet patch) In place: the array is a
                         // reference, so every alias sees the change.
                         if let Some(Value::Array(arr)) = receiver {
+                            // (0025) A frozen, sealed or closed array.
+                            self.check_mutation(&arr, &method_name, &args)?;
                             // Only the arguments are new: the array
                             // itself was admitted when it was built, so
                             // checking the whole thing on every `push`
@@ -3252,6 +3336,19 @@ impl Vm {
                             None
                         }
                     }
+                    // (0025) `Math`'s functions convert objects (their own
+                    // `valueOf`, a Date's time) first.
+                    "Math" if args.iter().any(needs_prim) => {
+                        self.drive_task(Task::prim(args, tasks::Hint::Number, tasks::PrimOp::Builtin(object_name.clone(), method_name.clone())), None)?;
+                        return Ok(None);
+                    }
+                    // (0025) An array method called on an array-like (or a
+                    // string): on a copy of its elements.
+                    "__array__" if matches!(&receiver, Some(Value::Object(_) | Value::String(_) | Value::Function(_))) && !builtins::is_mutating_array_method(&method_name) => {
+                        let items = array_like(receiver.as_ref().expect("a receiver"));
+                        self.last_receiver = Some(Value::array(items));
+                        return self.call_value(Value::BuiltinMethod { object_name, method_name }, args);
+                    }
                     "__array__" => {
                         if let Some(Value::Array(arr)) = &receiver {
                             // Check if this is a callback method first
@@ -3265,7 +3362,7 @@ impl Vm {
                                 // (0024)
                                 | "findLast" | "findLastIndex" | "reduceRight" | "toSorted" => {
                                     match self.execute_array_callback_method(
-                                        arr.to_vec(),
+                                        arr.raw_vec(),
                                         (method_name.as_ref() != "toSorted").then(|| arr.clone()),
                                         &method_name,
                                         args,
@@ -3273,7 +3370,7 @@ impl Vm {
                                         // (subnet patch) `sort` sorts the
                                         // array itself and returns it.
                                         Some(Value::Array(sorted)) if method_name.as_ref() == "sort" => {
-                                            let old = arr.replace(sorted.take());
+                                            let old = arr.set_items(sorted.take_items());
                                             drop(old);
                                             Some(Value::Array(arr.clone()))
                                         }
@@ -3287,7 +3384,7 @@ impl Vm {
                                     }
                                 }
                                 _ => builtins::call_builtin(
-                                    &Value::array(arr.to_vec()),
+                                    &Value::Array(arr.clone()),
                                     &method_name,
                                     &args,
                                     &mut self.stdout,
@@ -3304,6 +3401,20 @@ impl Vm {
                         Some(v @ Value::String(_)) => Some(Value::iterator(Value::array(v.iterable_items().unwrap_or_default()), IterKind::Values)),
                         _ => None,
                     },
+                    // (0025) Through `Intl`.
+                    "__string__" if method_name.as_ref() == "localeCompare" && matches!(&receiver, Some(Value::String(_))) => {
+                        let Some(Value::String(a)) = &receiver else { unreachable!() };
+                        Some(Value::Int(i64::from(self.locale_compare(a, &args)?)))
+                    }
+                    // (0025) With a regexp, or a replacement function.
+                    "__string__" if matches!(&receiver, Some(Value::String(_))) && matches!(method_name.as_ref(), "match" | "matchAll" | "search" | "split" | "replace" | "replaceAll" | "includes" | "startsWith" | "endsWith") => {
+                        let Some(Value::String(s)) = &receiver else { unreachable!() };
+                        match self.string_regexp(s, &method_name, &args)? {
+                            Some(Some(v)) => Some(v),
+                            Some(None) => return Ok(None),
+                            None => builtins::call_builtin(&Value::String(s.clone()), &method_name, &args, &mut self.stdout, &self.tracker, &self.limits)?,
+                        }
+                    }
                     "__string__" => {
                         if let Some(Value::String(s)) = &receiver {
                             builtins::call_builtin(
@@ -3373,6 +3484,40 @@ impl Vm {
                         },
                         _ => None,
                     },
+                    // (0025) A RegExp's methods; the newer kinds'.
+                    "__regexp__" => self.regexp_method(receiver, &method_name, &args)?,
+                    // (0025) The registry's symbols are known by their key.
+                    "__symbolstatic__" => Some(match method_name.as_ref() {
+                        "for" => Value::Symbol(Arc::from(format!("\u{1}for\u{1}{}", args.first().map_or("undefined".to_string(), |v| v.to_js_string())).as_str())),
+                        _ => match args.first() {
+                            Some(Value::Symbol(k)) => k.strip_prefix("\u{1}for\u{1}").map_or(Value::Undefined, |d| Value::String(Arc::from(d))),
+                            Some(v) => return Err(ZapcodeError::TypeError(format!("{} is not a symbol", v.to_js_string()))),
+                            None => return Err(ZapcodeError::TypeError("undefined is not a symbol".to_string())),
+                        },
+                    }),
+                    "__intl__" => self.intl_call(receiver, &method_name, &args)?,
+                    // (0025) `Proxy.revocable`'s `revoke`.
+                    "__revoke__" => {
+                        if let Some(Value::Object(p)) = &receiver {
+                            if let Some(value::Ext::Proxy { handler, .. }) = p.borrow_mut().ext_mut() {
+                                *handler = None;
+                            }
+                        }
+                        Some(Value::Undefined)
+                    }
+                    "__ext__" => match self.ext_call(receiver, &method_name, args)? {
+                        ext::Called::Value(v) => Some(v),
+                        ext::Called::Existing(v) => {
+                            self.push(v)?;
+                            return Ok(None);
+                        }
+                        ext::Called::Started => return Ok(None),
+                    },
+                    // (0025) The newer kinds' and namespaces' statics.
+                    name if self.has_ext_static(name, &method_name) => match self.ext_static(name, &method_name, args)? {
+                        Some(v) => Some(v),
+                        None => return Ok(None),
+                    },
                     // (0023) `Array.fromAsync`: the program's function for it.
                     "Array" if method_name.as_ref() == "fromAsync" => return self.array_from_async(args),
                     // (subnet patch) `Array.from` of a script's iterable or a
@@ -3390,6 +3535,20 @@ impl Vm {
                         self.drive_task(Task::collecting(source, None, tasks::After::ArrayFrom(f)), None)?;
                         return Ok(None);
                     }
+                    // (0025) A typed array's or URLSearchParams' items.
+                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(Value::iterable_items_cheap) => {
+                        let items = args[0].iterable_items().unwrap_or_default();
+                        let mut rest = args;
+                        rest[0] = Value::array(items);
+                        if rest.get(1).is_some_and(is_callable) {
+                            match self.array_from_mapped(rest)? {
+                                Some(v) => Some(v),
+                                None => return Ok(None),
+                            }
+                        } else {
+                            Some(rest.swap_remove(0))
+                        }
+                    }
                     // (subnet patch) `Array.from(xs, f)` maps.
                     "Array" if method_name.as_ref() == "from" && matches!(args.get(1), Some(Value::Function(_))) => {
                         match self.array_from_mapped(args)? {
@@ -3398,7 +3557,32 @@ impl Vm {
                         }
                     }
                     // (subnet patch) A symbol's `toString()`, `valueOf()`.
+                    "__string_static__" if method_name.as_ref() == "raw" => Some(self.string_raw(&args)?),
                     "__string_static__" => Some(builtins::string_from_codes(&method_name, &args)?),
+                    // (0025) `BigInt.asIntN`, `BigInt.asUintN`; a BigInt's methods.
+                    "__bigint__" => Some(bigint::as_n(method_name.as_ref() == "asIntN", args.first().unwrap_or(&Value::Undefined), args.get(1).unwrap_or(&Value::Undefined))?),
+                    "__bigintproto__" => match &receiver {
+                        Some(Value::BigInt(b)) => Some(match method_name.as_ref() {
+                            "valueOf" => Value::BigInt(b.clone()),
+                            "toLocaleString" => Value::String(Arc::from(self.bigint_locale(b, &args)?.as_str())),
+                            _ => {
+                                let radix = match args.first() {
+                                    None | Some(Value::Undefined) => 10.0,
+                                    Some(v) => v.to_number().trunc(),
+                                };
+                                if !(2.0..=36.0).contains(&radix) {
+                                    return Err(ZapcodeError::RangeError("toString() radix must be between 2 and 36".to_string()));
+                                }
+                                Value::String(Arc::from(bigint::to_radix(b, radix as u32).as_str()))
+                            }
+                        }),
+                        _ => None,
+                    },
+                    // (0025) Through `Intl`.
+                    "__numproto__" if method_name.as_ref() == "toLocaleString" && matches!(&receiver, Some(Value::Int(_) | Value::Float(_))) => {
+                        let x = receiver.as_ref().map_or(f64::NAN, Value::to_number);
+                        Some(Value::String(Arc::from(self.number_locale(x, &args)?.as_str())))
+                    }
                     "__numproto__" => match &receiver {
                         Some(r) => builtins::call_number_method(r, &method_name, &args)?,
                         None => None,
@@ -3431,8 +3615,20 @@ impl Vm {
                     // properties runs their getters.
                     // (subnet patch) As tasks: their getters (and
                     // setters) are calls of the loop.
+                    // (0025) `Object.groupBy`, `Map.groupBy`: the callback on
+                    // each item, as calls of the loop.
+                    "Object" | "Map" if method_name.as_ref() == "groupBy" => {
+                        self.group_by(args, object_name.as_ref() == "Map")?;
+                        return Ok(None);
+                    }
                     "JSON" if method_name.as_ref() == "stringify" => {
                         self.json_stringify(args)?;
+                        return Ok(None);
+                    }
+                    // (0025) A reviver, called on each value (as calls of the loop).
+                    "JSON" if method_name.as_ref() == "parse" && args.get(1).is_some_and(is_callable) => {
+                        let parsed = builtins::call_global_method("JSON", "parse", &args[..1], &mut self.stdout, &self.tracker, &self.limits)?.unwrap_or_default();
+                        self.drive_task(tasks::Revive::task(parsed, args[1].clone()), None)?;
                         return Ok(None);
                     }
                     "Object" if matches!(method_name.as_ref(), "values" | "entries" | "assign") => {
@@ -3475,16 +3671,58 @@ impl Vm {
                         self.drive_task(Task::prim(args[..1].to_vec(), hint, tasks::PrimOp::Global(method_name.clone())), None)?;
                         return Ok(None);
                     }
-                    // (subnet patch) `console.log(o)` writes an object with
-                    // its own `toString` as that gives it.
-                    "console" if args.iter().any(needs_prim) => {
-                        self.drive_task(Task::prim(args, tasks::Hint::String, tasks::PrimOp::Console(method_name.clone())), None)?;
+                    // (0025) As node's console: values shown as `util.inspect`
+                    // shows them; a `%s` of an object with its own `toString`
+                    // runs it first (as calls of the loop).
+                    "console" if !console_converts(&args).is_empty() => {
+                        let at = console_converts(&args);
+                        let values = at.iter().map(|&i| args[i].clone()).collect();
+                        self.drive_task(Task::prim(values, tasks::Hint::String, tasks::PrimOp::ConsoleSome(method_name.clone(), args, at)), None)?;
                         return Ok(None);
+                    }
+                    "console" => {
+                        self.console(&method_name, &args)?;
+                        Some(Value::Undefined)
+                    }
+                    // (0025) What `console.log(...args)` would write, and
+                    // `util.inspect(v, { depth })`: for a host's own console
+                    // (the prelude's).
+                    "__global__" if method_name.as_ref() == "structuredClone" => {
+                        if !matches!(args.get(1), None | Some(Value::Undefined | Value::Null | Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_))) {
+                            return Err(ZapcodeError::TypeError("Failed to execute 'structuredClone': Options cannot be converted to a dictionary".to_string()));
+                        }
+                        let v = args.into_iter().next().unwrap_or_default();
+                        self.drive_task(Task::Clone(Box::new(clone::CloneTask::new(v))), None)?;
+                        return Ok(None);
+                    }
+                    "__global__" if method_name.as_ref() == "__dateLocale" => Some(self.date_locale(&args)?),
+                    // (0025) A microtask: as a resolved promise's `then`.
+                    "__global__" if method_name.as_ref() == "queueMicrotask" => {
+                        let f = args.into_iter().next().unwrap_or_default();
+                        if !is_callable(&f) {
+                            return Err(ZapcodeError::TypeError(format!("The \"callback\" argument must be of type function. Received {}", f.to_js_string())));
+                        }
+                        let p = self.promise_of(Value::Undefined)?;
+                        let wrapped = ext::bound_call(f, Value::Undefined, Vec::new());
+                        match self.execute_promise_method(p, "then", vec![wrapped])? {
+                            Some(_) | None => {}
+                        }
+                        Some(Value::Undefined)
+                    }
+                    "__global__" if method_name.as_ref() == "__format" => Some(Value::String(Arc::from(crate::utf16::display(&self.format_args(&args)).as_ref()))),
+                    "__global__" if method_name.as_ref() == "__inspect" => {
+                        let depth = match args.get(1) {
+                            Some(Value::Null) => usize::MAX,
+                            Some(v @ (Value::Int(_) | Value::Float(_))) => if v.to_number().is_infinite() { usize::MAX } else { v.to_number().max(0.0) as usize },
+                            _ => 2,
+                        };
+                        let n = self.to_node(args.first().unwrap_or(&Value::Undefined), depth);
+                        Some(Value::String(Arc::from(crate::inspect::inspect(&n, &crate::inspect::Options { depth, ..Default::default() }).as_str())))
                     }
                     "__global__" => {
                         symbol_to_number(&method_name, &args)?;
                         check_uri(&method_name, &args)?;
-                        builtins::call_global_function(&method_name, &args)
+                        builtins::call_global(&method_name, &args)?
                     }
                     "__number__" => builtins::call_number_static(&method_name, &args),
                     // (subnet patch) `f.call(this, ...args)`, `f.apply(this, args)`,
@@ -3493,6 +3731,11 @@ impl Vm {
                         let Some(target) = receiver else {
                             return Err(ZapcodeError::TypeError(format!("Function.prototype.{method_name} called on undefined")));
                         };
+                        // (0025) Its source (a built-in's as V8 writes it).
+                        if method_name.as_ref() == "toString" {
+                            self.push_new(Value::String(Arc::from(target.to_js_string().as_str())))?;
+                            return Ok(None);
+                        }
                         let mut args = args.into_iter();
                         let this = args.next().unwrap_or(Value::Undefined);
                         if method_name.as_ref() == "bind" {
@@ -3574,6 +3817,18 @@ impl Vm {
                 self.tracker.track_allocation(&self.limits)?;
                 self.push(Value::Symbol(key))?;
             }
+            // (0025) `RegExp(…)` makes one; the others need `new`.
+            Value::Object(_) if builtins::builtin_name(&callee).is_some_and(|n| is_ext_constructor(&n)) => {
+                self.last_receiver = None;
+                let name = builtins::builtin_name(&callee).unwrap_or_default();
+                if matches!(name.as_ref(), "RegExp" | "Intl.NumberFormat" | "Intl.DateTimeFormat" | "Intl.Collator" | "Intl.PluralRules") {
+                    if let Some(v) = self.construct_ext(&name, args)? {
+                        self.push_new(v)?;
+                    }
+                    return Ok(None);
+                }
+                return Err(ZapcodeError::TypeError(format!("Constructor {} requires 'new'", name.rsplit('.').next().unwrap_or(&name))));
+            }
             // (subnet patch) `Function(source)` would be eval.
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => return Err(function_constructor()),
             // (0024) `Array(n)`, `Array(a, b)`: as `new Array(…)`.
@@ -3589,6 +3844,23 @@ impl Vm {
                     Some(o @ (Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_))) => self.push(o)?,
                     _ => self.push_new(Value::object(IndexMap::new()))?,
                 }
+            }
+            // (0025) A proxy: its `apply` trap, or its target called.
+            Value::Object(_) if ext::proxy_of(&callee).is_some() => {
+                let (target, handler) = ext::proxy_of(&callee).expect("a proxy");
+                let handler = handler.ok_or_else(|| ext::revoked("apply"))?;
+                let this = self.last_receiver.take().unwrap_or_default();
+                self.last_receiver_source = None;
+                return match ext::trap(&handler, "apply") {
+                    Some(t) => {
+                        self.last_receiver = Some(handler);
+                        self.call_value(t, vec![target, this, Value::array(args)])
+                    }
+                    None => {
+                        self.last_receiver = (!matches!(this, Value::Undefined)).then_some(this);
+                        self.call_value(target, args)
+                    }
+                };
             }
             // (subnet patch) A bound function: its target, called with its
             // `this` and its arguments first.
@@ -3616,7 +3888,9 @@ impl Vm {
     /// (subnet patch) A binary operator on two values (primitives, or
     /// objects without conversions of their own).
     fn binary_value(&mut self, instr: &Instruction, left: Value, right: Value) -> Result<Value> {
-        let int_or = |r: Option<i64>, f: f64| r.map_or(Value::Float(f), Value::Int);
+        // (0025) An integer past 2^53 is no exact number: a float, as
+        // JavaScript has it.
+        let int_or = |r: Option<i64>, f: f64| r.filter(|n| n.unsigned_abs() <= 1 << 53).map_or(Value::Float(f), Value::Int);
         // (0024) `==`, `!=` (symbols are compared, not converted).
         match instr {
             Instruction::Eq => return Ok(Value::Bool(loose_eq(&left, &right))),
@@ -3628,6 +3902,25 @@ impl Vm {
         if matches!(left, Value::Symbol(_)) || matches!(right, Value::Symbol(_)) {
             let to = if matches!(instr, Instruction::Add) && (matches!(left, Value::String(_)) || matches!(right, Value::String(_))) { "string" } else { "number" };
             return Err(ZapcodeError::TypeError(format!("Cannot convert a Symbol value to a {to}")));
+        }
+        // (0025) A BigInt: with a BigInt (or concatenated, or compared).
+        if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+            let concat = matches!(instr, Instruction::Add) && (matches!(left, Value::String(_)) || matches!(right, Value::String(_)));
+            if let (false, Instruction::Lt | Instruction::Lte | Instruction::Gt | Instruction::Gte) = (concat, instr) {
+                let o = bigint::compare(&left, &right);
+                return Ok(Value::Bool(match (instr, o) {
+                    (_, None) => false,
+                    (Instruction::Lt, Some(o)) => o.is_lt(),
+                    (Instruction::Lte, Some(o)) => o.is_le(),
+                    (Instruction::Gt, Some(o)) => o.is_gt(),
+                    (_, Some(o)) => o.is_ge(),
+                }));
+            }
+            if !concat {
+                if let Some(v) = bigint::binary(instr, &left, &right)? {
+                    return Ok(v);
+                }
+            }
         }
         Ok(match instr {
             Instruction::Add => match (&left, &right) {
@@ -3642,7 +3935,7 @@ impl Vm {
                         return Err(ZapcodeError::AllocationLimitExceeded);
                     }
                     let mut s = a.to_string();
-                    s.push_str(&rhs);
+                    crate::utf16::push(&mut s, &rhs);
                     self.tracker.track_allocation(&self.limits)?;
                     Value::String(Arc::from(s.as_str()))
                 }
@@ -3653,7 +3946,18 @@ impl Vm {
                         return Err(ZapcodeError::AllocationLimitExceeded);
                     }
                     let mut s = lhs;
-                    s.push_str(b);
+                    crate::utf16::push(&mut s, b);
+                    self.tracker.track_allocation(&self.limits)?;
+                    Value::String(Arc::from(s.as_str()))
+                }
+                // (0025) An object (an array, a Map, a function) is its
+                // string: `[] + []` is `""`.
+                (l, r) if [l, r].iter().any(|v| matches!(v, Value::Array(_) | Value::Object(_) | Value::Map(_) | Value::Function(_) | Value::BuiltinMethod { .. } | Value::Generator(_))) => {
+                    let mut s = l.to_js_string();
+                    crate::utf16::push(&mut s, &r.to_js_string());
+                    if s.len() > MAX_STRING_BYTES {
+                        return Err(ZapcodeError::AllocationLimitExceeded);
+                    }
                     self.tracker.track_allocation(&self.limits)?;
                     Value::String(Arc::from(s.as_str()))
                 }
@@ -3664,11 +3968,14 @@ impl Vm {
                 _ => Value::Float(left.to_number() - right.to_number()),
             },
             Instruction::Mul => match (&left, &right) {
+                // (0025) `-5 * 0` is `-0`.
+                (Value::Int(a), Value::Int(b)) if (*a == 0 || *b == 0) && (*a < 0 || *b < 0) => Value::Float(-0.0),
                 (Value::Int(a), Value::Int(b)) => int_or(a.checked_mul(*b), *a as f64 * *b as f64),
                 _ => Value::Float(left.to_number() * right.to_number()),
             },
             Instruction::Div => Value::Float(left.to_number() / right.to_number()),
             Instruction::Rem => match (&left, &right) {
+                (Value::Int(a), Value::Int(b)) if *b != 0 && *a < 0 && a.checked_rem(*b) == Some(0) => Value::Float(-0.0),
                 (Value::Int(a), Value::Int(b)) if *b != 0 => int_or(a.checked_rem(*b), *a as f64 % *b as f64),
                 _ => Value::Float(left.to_number() % right.to_number()),
             },
@@ -3684,7 +3991,7 @@ impl Vm {
             // units), not as numbers.
             Instruction::Lt | Instruction::Lte | Instruction::Gt | Instruction::Gte if matches!((&left, &right), (Value::String(_), Value::String(_))) => {
                 let (Value::String(a), Value::String(b)) = (&left, &right) else { unreachable!() };
-                let o = a.encode_utf16().cmp(b.encode_utf16());
+                let o = crate::utf16::cmp(a, b);
                 Value::Bool(match instr {
                     Instruction::Lt => o.is_lt(),
                     Instruction::Lte => o.is_le(),
@@ -3706,7 +4013,18 @@ impl Vm {
         if matches!(val, Value::Symbol(_)) {
             return Err(ZapcodeError::TypeError("Cannot convert a Symbol value to a number".to_string()));
         }
+        // (0025) A BigInt stays one (`+x` of one is a `TypeError`).
+        if let Value::BigInt(b) = &val {
+            if matches!(instr, Instruction::Plus) {
+                return Err(ZapcodeError::TypeError("Cannot convert a BigInt value to a number".to_string()));
+            }
+            if let Some(v) = bigint::unary(instr, b)? {
+                return Ok(v);
+            }
+        }
         Ok(match (instr, &val) {
+            (Instruction::Plus, Value::Int(_) | Value::Float(_)) => val,
+            (Instruction::Plus, _) => builtins::narrow_number(val.to_number()),
             (Instruction::BitNot, _) => Value::Int(!to_int32(&val) as i64),
             (Instruction::Increment, Value::Int(n)) => n.checked_add(1).map_or(Value::Float(*n as f64 + 1.0), Value::Int),
             (Instruction::Increment, _) => Value::Float(val.to_number() + 1.0),
@@ -3739,7 +4057,11 @@ impl Vm {
             return Err(ZapcodeError::AllocationLimitExceeded);
         }
         self.tracker.check_alloc_request(total, &self.limits)?;
-        Ok(Value::String(Arc::from(rendered.concat().as_str())))
+        let mut out = String::with_capacity(total);
+        for r in &rendered {
+            crate::utf16::push(&mut out, r);
+        }
+        Ok(Value::String(Arc::from(out.as_str())))
     }
 
     /// (subnet patch) What converted values (see `tasks::Prim`) were for.
@@ -3761,11 +4083,23 @@ impl Vm {
                 let parts: Vec<Value> = values.collect();
                 tasks::Step::New(self.concat_value(&parts)?)
             }
-            tasks::PrimOp::Global(name) => tasks::Step::New(builtins::call_global_function(name, &[next()]).unwrap_or(Value::Undefined)),
+            tasks::PrimOp::Global(name) => tasks::Step::New(builtins::call_global(name, &[next()])?.unwrap_or(Value::Undefined)),
+            tasks::PrimOp::Builtin(object, method) => {
+                let args: Vec<Value> = values.collect();
+                tasks::Step::New(builtins::call_global_method(object, method, &args, &mut self.stdout, &self.tracker, &self.limits)?.unwrap_or_default())
+            }
+            tasks::PrimOp::ConsoleSome(method, all, at) => {
+                let mut args = all.clone();
+                for (i, v) in at.iter().zip(values) {
+                    args[*i] = v;
+                }
+                self.console(method, &args)?;
+                tasks::Step::Done(vec![Value::Undefined])
+            }
             tasks::PrimOp::Console(method) => {
                 let args: Vec<Value> = values.collect();
                 let before = self.stdout.len();
-                builtins::call_global_method("console", method, &args, &mut self.stdout, &self.tracker, &self.limits)?;
+                self.console(method, &args)?;
                 let appended = self.stdout.len().saturating_sub(before);
                 if appended > 0 && self.tracker.charge_bytes(appended, &self.limits) {
                     self.audit_memory()?;
@@ -3840,17 +4174,32 @@ impl Vm {
     fn op_get_index(&mut self) -> Result<()> {
         let index = self.pop()?;
         let obj = self.pop()?;
+        // (0025) A proxy: its `get` trap, or its target's.
+        if let Some((target, handler)) = ext::proxy_of(&obj) {
+            let handler = handler.ok_or_else(|| ext::revoked("get"))?;
+            return match ext::trap(&handler, "get") {
+                Some(t) => {
+                    let key = if matches!(index, Value::Symbol(_)) { index } else { Value::String(Arc::from(index.to_js_string().as_str())) };
+                    self.call_getter(ext::bound_call(t, handler, vec![target, key, obj.clone()]), obj)
+                }
+                None => {
+                    self.push(target)?;
+                    self.push(index)?;
+                    self.op_get_index()
+                }
+            };
+        }
         let obj_slot = self.stack.len();
         let inherited_source = self.take_load_source(obj_slot);
         let got = match (&obj, &index) {
             (Value::Array(arr), Value::Int(i)) if *i >= 0 => Got::Value(arr.get(*i as usize).unwrap_or(Value::Undefined)),
-            (Value::Array(arr), Value::Float(f)) if *f >= 0.0 => Got::Value(arr.get(*f as usize).unwrap_or(Value::Undefined)),
-            (Value::String(s), Value::Int(i)) => Got::Value(
-                s.chars()
-                    .nth(*i as usize)
-                    .map(|c| Value::String(Arc::from(c.to_string().as_str())))
-                    .unwrap_or(Value::Undefined),
-            ),
+            (Value::Array(arr), Value::Float(f)) if *f >= 0.0 && f.fract() == 0.0 => Got::Value(arr.get(*f as usize).unwrap_or(Value::Undefined)),
+            // (0025) By UTF-16 units.
+            (Value::String(s), Value::Int(i)) => Got::Value(if *i >= 0 && (*i as usize) < crate::utf16::len(s) {
+                Value::String(Arc::from(crate::utf16::slice(s, *i as usize, *i as usize + 1).as_str()))
+            } else {
+                Value::Undefined
+            }),
             // (0024) A private name's brand: the object must have it.
             (_, Value::Symbol(sym)) if value::is_private_name(sym) && !has_private(&obj, sym) => {
                 return Err(ZapcodeError::TypeError(value::private_missing(sym, false)));
@@ -3929,6 +4278,11 @@ impl Vm {
         self.last_receiver_source = None;
         match getter {
             Value::Function(f) => self.push_call_frame(&f, &[], Some(this)),
+            // (0025) A bound one (a proxy's trap), or a built-in.
+            g @ (Value::Object(_) | Value::BuiltinMethod { .. }) if is_callable(&g) || matches!(g, Value::BuiltinMethod { .. }) => {
+                self.last_receiver = Some(this);
+                self.call_value(g, Vec::new()).map(|_| ())
+            }
             _ => self.push(Value::Undefined),
         }
     }
@@ -3948,6 +4302,19 @@ impl Vm {
     fn assign(&mut self, obj: &ObjectRef, key: Arc<str>, value: Value) -> Result<Option<Pending>> {
         if frozen(obj) {
             return Err(frozen_error(obj, &key));
+        }
+        // (0025) A property that is not writable, an object that is not
+        // extensible: a `TypeError` (strict mode).
+        {
+            let o = obj.borrow();
+            if o.has_own(&key) {
+                if !o.is_writable(&key, false) {
+                    drop(o);
+                    return Err(ZapcodeError::TypeError(format!("Cannot assign to read only property '{key}' of object '{}'", self.object_tag(obj))));
+                }
+            } else if o.level() >= 1 && !matches!(lookup(obj, &key), Found::Accessor(_)) {
+                return Err(ZapcodeError::TypeError(format!("Cannot add property {key}, object is not extensible")));
+            }
         }
         match lookup(obj, &key) {
             Found::Accessor(a) => {
@@ -3984,6 +4351,11 @@ impl Vm {
         // (compile_store pushes object after the value)
         let obj_val = self.pop()?;
         let value = self.pop()?;
+        // (0025) A proxy: its `set` trap, or its target's.
+        if let Some((target, handler)) = ext::proxy_of(&obj_val) {
+            let handler = handler.ok_or_else(|| ext::revoked("set"))?;
+            return self.proxy_set(obj_val, target, handler, Value::String(Arc::from(name)), value);
+        }
         match obj_val {
             // (subnet patch) A class's `prototype` is not writable
             // (and `C.prototype.m = …` stores it back: a no-op).
@@ -3991,11 +4363,27 @@ impl Vm {
                 drop(value);
                 self.push(Value::Object(obj))
             }
+            // (0025) A URL's properties; a typed array's elements; globals.
+            Value::Object(obj) if matches!(obj.borrow().ext(), Some(value::Ext::Url { .. })) && web::url_set(&obj, name, &value.to_js_string())? => self.push(Value::Object(obj)),
+            Value::Object(obj) if matches!(obj.borrow().ext(), Some(value::Ext::View { .. })) && value::is_index_key(name) => {
+                binary::set_elem(&Value::Object(obj.clone()), name.parse().unwrap_or(usize::MAX), &value)?;
+                self.push(Value::Object(obj))
+            }
+            Value::Object(obj) if builtins::builtin_name(&Value::Object(obj.clone())).as_deref() == Some("globalThis") => {
+                self.globals.insert(name.to_string(), value);
+                self.push(Value::Object(obj))
+            }
             Value::Object(obj) => {
                 // Push the object back so compile_store can store it
                 // (the same reference: a no-op for the parent).
                 let then = Value::Object(obj.clone());
                 self.assign_then(&obj, Arc::from(name), value, then)
+            }
+            // (0025) An array's `length` or other property.
+            Value::Array(arr) => {
+                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+                let a = arr.clone();
+                self.array_set(&a, &Value::String(Arc::from(name)), value, Value::Array(arr))
             }
             // Functions are objects: own properties (incl. `prototype`).
             // (subnet patch) A function is a reference: in place.
@@ -4014,33 +4402,19 @@ impl Vm {
         let index = self.pop()?;
         let obj = self.pop()?;
         let value = self.pop()?;
+        // (0025) A proxy: its `set` trap, or its target's.
+        if let Some((target, handler)) = ext::proxy_of(&obj) {
+            let handler = handler.ok_or_else(|| ext::revoked("set"))?;
+            let key = if matches!(index, Value::Symbol(_)) { index.clone() } else { Value::String(Arc::from(index.to_js_string().as_str())) };
+            return self.proxy_set(obj, target, handler, key, value);
+        }
         match &obj {
+            // (0025) An index (growing it with holes), `length`, or another
+            // property (its own object of them).
             Value::Array(arr) => {
-                // (subnet patch) In place: only the new value is admitted.
                 self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
-                let idx = match &index {
-                    Value::Int(i) if *i >= 0 => *i as usize,
-                    Value::Float(f) if *f >= 0.0 && *f == (*f as usize as f64) => *f as usize,
-                    _ => {
-                        // Negative or non-numeric index: treat as no-op (like JS)
-                        return self.push(obj);
-                    }
-                };
-                let mut items = arr.borrow_mut();
-                // Cap maximum sparse array growth to prevent memory exhaustion
-                if idx > items.len() + 1024 {
-                    return Err(ZapcodeError::RuntimeError(format!(
-                        "array index {} too far beyond length {}",
-                        idx,
-                        items.len()
-                    )));
-                }
-                while items.len() <= idx {
-                    items.push(Value::Undefined);
-                }
-                let old = std::mem::replace(&mut items[idx], value);
-                drop(items);
-                drop(old);
+                let arr = arr.clone();
+                return self.array_set(&arr, &index, value, obj);
             }
             // (0024) A private name's brand: the object must have it.
             _ if matches!(&index, Value::Symbol(sym) if value::is_private_name(sym) && !has_private(&obj, sym)) => {
@@ -4051,6 +4425,26 @@ impl Vm {
             _ if matches!(&index, Value::Symbol(sym) if value::is_private_name(sym) && value::private_info(sym).kind == 'm') => {
                 let Value::Symbol(sym) = &index else { unreachable!() };
                 return Err(ZapcodeError::TypeError(format!("Private method '{}' is not writable", value::private_name_text(sym))));
+            }
+            // (0025) A typed array's element (converted; out of range: nothing).
+            Value::Object(map) if matches!(map.borrow().ext(), Some(value::Ext::View { kind, .. }) if kind.as_ref() != "DataView") && !matches!(index, Value::Symbol(_)) && {
+                let k = index.to_js_string();
+                value::is_index_key(&k) || k.parse::<f64>().is_ok()
+            } => {
+                let k = index.to_js_string();
+                if let Ok(i) = k.parse::<usize>() {
+                    binary::set_elem(&obj, i, &value)?;
+                }
+                return self.push(obj);
+            }
+            // (0025) A URL's properties set.
+            Value::Object(map) if matches!(map.borrow().ext(), Some(value::Ext::Url { .. })) && !matches!(index, Value::Symbol(_)) && web::url_set(map, &index.to_js_string(), &value.to_js_string())? => {
+                return self.push(obj);
+            }
+            Value::Object(map) if builtins::builtin_name(&obj).as_deref() == Some("globalThis") => {
+                self.globals.insert(index.to_js_string(), value);
+                let _ = map;
+                return self.push(obj);
             }
             // (subnet patch) A symbol key: kept apart from the string keys.
             Value::Object(map) if matches!(index, Value::Symbol(_)) => {
@@ -4217,7 +4611,7 @@ impl Vm {
     /// Defined in source order (their keys were evaluated so), with its
     /// instance fields' initializer and computed field keys.
     #[inline(never)]
-    fn op_create_class(&mut self, name: &str, slots: &[ClassSlot], has_super: bool) -> Result<()> {
+    fn op_create_class(&mut self, name: &str, slots: &[ClassSlot], has_super: bool, span: (u32, u32)) -> Result<()> {
         // Stack layout (top to bottom): the fields' initializer (or
         // undefined), the constructor closure (or undefined), then what
         // each slot pushed (in source order: last on top), then the super
@@ -4246,10 +4640,11 @@ impl Vm {
             Some(Value::Object(sc)) if sc.borrow().class().is_some() => sc.borrow().class().map(|c| c.prototype.clone()),
             Some(Value::Function(f)) => Some(self.function_prototype(f)?),
             Some(other) => {
-                return Err(ZapcodeError::TypeError(format!(
-                    "Class extends value {} is not a constructor or null",
-                    other.to_js_string()
-                )))
+                let shown = match other {
+                    Value::Object(o) if o.builtin_identity().is_none() => self.object_tag(o),
+                    other => other.to_js_string(),
+                };
+                return Err(ZapcodeError::TypeError(format!("Class extends value {shown} is not a constructor or null")))
             }
         };
         let prototype = ObjectRef::new(ObjectData::new(IndexMap::new(), parent_proto));
@@ -4266,6 +4661,7 @@ impl Vm {
                 parent: super_class.clone(),
                 fields: matches!(fields, Value::Function(_)).then_some(fields),
                 field_keys,
+                span,
             })),
         ));
         // The class inherits the parent's statics.
@@ -4354,6 +4750,24 @@ impl Vm {
             }
             _ => (callee, args),
         };
+        // (0025) A proxy: its `construct` trap, or its target made.
+        if let Some((target, handler)) = ext::proxy_of(&callee) {
+            let handler = handler.ok_or_else(|| ext::revoked("construct"))?;
+            return match ext::trap(&handler, "construct") {
+                Some(t) => {
+                    self.last_receiver = Some(handler);
+                    self.call_value(t, vec![target, Value::array(args), callee.clone()]).map(|_| ())
+                }
+                None => {
+                    let n = args.len();
+                    self.push(target)?;
+                    for a in args {
+                        self.push(a)?;
+                    }
+                    self.op_construct(n, text)
+                }
+            };
+        }
         let class_proto = match &callee {
             Value::Object(c) => c.borrow().class().map(|c| c.prototype.clone()),
             _ => None,
@@ -4409,6 +4823,14 @@ impl Vm {
             },
             // (subnet patch) `new Promise((resolve, reject) => …)`.
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Promise") => self.construct_promise(args),
+            // (0025) The newer kinds.
+            Value::Object(_) if builtins::builtin_name(&callee).is_some_and(|n| is_ext_constructor(&n)) => {
+                let name = builtins::builtin_name(&callee).unwrap_or_default();
+                match self.construct_ext(&name, args)? {
+                    Some(v) => self.push_new(v),
+                    None => Ok(()),
+                }
+            }
             // (subnet patch) `new Set(…)`, `new Map(…)`.
             Value::Object(_) if matches!(builtins::builtin_name(&callee).as_deref(), Some("Set" | "Map")) => {
                 let is_set = builtins::builtin_name(&callee).as_deref() == Some("Set");
@@ -4445,6 +4867,61 @@ impl Vm {
         }
     }
 
+    /// `key in obj` (popped: the object on top), its result pushed.
+    #[inline(never)]
+    pub(super) fn op_in(&mut self) -> Result<()> {
+        let right = self.pop()?;
+        let left = self.pop()?;
+        // (0025) A proxy: its `has` trap, or its target's.
+        if let Some((target, handler)) = ext::proxy_of(&right) {
+            let handler = handler.ok_or_else(|| ext::revoked("has"))?;
+            return match ext::trap(&handler, "has") {
+                Some(t) => {
+                    let key = if matches!(left, Value::Symbol(_)) { left } else { Value::String(Arc::from(left.to_js_string().as_str())) };
+                    self.drive_task(Task::get(Pending::new(t, handler, vec![target, key])), None)
+                }
+                None => {
+                    self.push(left)?;
+                    self.push(target)?;
+                    self.op_in()
+                }
+            };
+        }
+            let result = match (&right, &left) {
+                (Value::Object(map), Value::Symbol(sym)) => lookup_symbol(map, sym).is_some(),
+                // (0025) The built-in iterables'.
+                (Value::Array(_) | Value::Map(_), Value::Symbol(sym)) => sym.as_ref() == builtins::ITERATOR,
+                (Value::Generator(_), Value::Symbol(sym)) => sym.as_ref() == builtins::ITERATOR || sym.as_ref() == builtins::ASYNC_ITERATOR,
+                _ => match &right {
+                Value::Object(map) => {
+                    let key = left.to_js_string();
+                    // (subnet patch) Own or inherited, data or accessor
+                    // (`__proto__` is always there).
+                    key == "__proto__" || !matches!(lookup(map, &key), Found::Missing)
+                }
+                // (0025) Own (no hole), or `Array.prototype`'s.
+                Value::Array(arr) => {
+                    let key = left.to_js_string();
+                    arr.has_own(&key) || is_array_method(&key) || key == "constructor" || !matches!(lookup_default(&key), Found::Missing)
+                }
+                // (0025) A Set's or Map's prototype's (`size` too).
+                Value::Map(m) => {
+                    let key = left.to_js_string();
+                    (key == "size" && !m.borrow().weak) || key == "constructor" || (is_collection_method(&key, m.borrow().is_set) && (!m.borrow().weak || matches!(key.as_str(), "has" | "delete" | "get" | "set" | "add"))) || !matches!(lookup_default(&key), Found::Missing)
+                }
+                Value::Function(f) => {
+                    let key = left.to_js_string();
+                    f.get(&key).is_some() || matches!(key.as_str(), "name" | "length" | "call" | "apply" | "bind" | "toString" | "constructor") || !matches!(lookup_default(&key), Found::Missing)
+                }
+                // (0024) Not an object: a TypeError, as in JavaScript.
+                Value::Null | Value::Undefined | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Symbol(_) => return Err(in_error(&left, &right)),
+                _ => false,
+                },
+            };
+            self.push(Value::Bool(result))?;
+                Ok(())
+    }
+
     /// (0024) `a == b`, `a != b`.
     #[inline(never)]
     fn op_loose_eq(&mut self, instr: Instruction) -> Result<()> {
@@ -4469,6 +4946,21 @@ impl Vm {
             Instruction::DeleteProperty => {
                 let key = self.pop()?;
                 let obj = self.pop()?;
+                // (0025) A proxy: its `deleteProperty` trap, or its target's.
+                if let Some((target, handler)) = ext::proxy_of(&obj) {
+                    let handler = handler.ok_or_else(|| ext::revoked("deleteProperty"))?;
+                    return match ext::trap(&handler, "deleteProperty") {
+                        Some(t) => {
+                            let k = if matches!(key, Value::Symbol(_)) { key } else { Value::String(Arc::from(key.to_js_string().as_str())) };
+                            self.drive_task(Task::get(Pending::new(t, handler, vec![target, k])), None)
+                        }
+                        None => {
+                            self.push(target)?;
+                            self.push(key)?;
+                            self.op_0024(Instruction::DeleteProperty)
+                        }
+                    };
+                }
                 match (&obj, &key) {
                     (Value::Null | Value::Undefined, _) => {
                         return Err(ZapcodeError::TypeError("Cannot convert undefined or null to object".to_string()));
@@ -4479,20 +4971,15 @@ impl Vm {
                         drop(old);
                     }
                     (Value::Object(o), _) => {
-                        let old = o.borrow_mut().remove(&key.to_js_string());
+                        let k = key.to_js_string();
+                        if o.borrow().has_own(&k) && !o.borrow().is_configurable(&k, false) {
+                            return Err(ZapcodeError::TypeError(format!("Cannot delete property '{k}' of {}", self.object_tag(o))));
+                        }
+                        let old = o.borrow_mut().remove(&k);
                         drop(old);
                     }
-                    // An array keeps its length: the element becomes a hole.
-                    (Value::Array(a), _) => {
-                        if let Ok(i) = key.to_js_string().parse::<usize>() {
-                            let mut items = a.borrow_mut();
-                            if i < items.len() {
-                                let old = std::mem::replace(&mut items[i], Value::Undefined);
-                                drop(items);
-                                drop(old);
-                            }
-                        }
-                    }
+                    // An array keeps its length: (0025) the element becomes a hole.
+                    (Value::Array(a), _) => self.array_delete(a, &key)?,
                     (Value::Function(f), _) => {
                         let old = f.borrow_mut().properties.shift_remove(key.to_js_string().as_str());
                         drop(old);
@@ -4572,7 +5059,7 @@ impl Vm {
             }
             let len = len as usize;
             self.tracker.check_alloc_request(len.saturating_mul(std::mem::size_of::<Value>()), &self.limits)?;
-            return Ok(Value::array(vec![Value::Undefined; len]));
+            return Ok(Value::array(vec![Value::Hole; len]));
         }
         Ok(Value::array(args))
     }
@@ -4585,7 +5072,27 @@ impl Vm {
         let val = args.next().unwrap_or(Value::Undefined);
         // (0024) Its third argument: spaces (up to 10), or a string's first
         // ten characters, for each level.
-        let _replacer = args.next();
+        // (0025) A function replacer, or an array of the keys to keep.
+        let (replacer, allow) = match args.next() {
+            Some(f) if is_callable(&f) => (Some(f), None),
+            Some(Value::Array(a)) => {
+                let mut keys: Vec<Arc<str>> = Vec::new();
+                for v in a.to_vec() {
+                    let k: Option<Arc<str>> = match v {
+                        Value::String(s) => Some(s),
+                        Value::Int(_) | Value::Float(_) => Some(Arc::from(v.to_js_string().as_str())),
+                        _ => None,
+                    };
+                    if let Some(k) = k {
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                }
+                (None, Some(keys))
+            }
+            _ => (None, None),
+        };
         let indent = match args.next() {
             Some(Value::Int(n)) => " ".repeat(n.clamp(0, 10) as usize),
             Some(Value::Float(f)) if f >= 1.0 => " ".repeat(f.min(10.0) as usize),
@@ -4593,7 +5100,7 @@ impl Vm {
             _ => String::new(),
         };
         let cap = MAX_STRING_BYTES.min(self.limits.memory_limit_bytes);
-        self.drive_task(Task::json(val, cap, indent), None)
+        self.drive_task(Task::json_with(val, cap, indent, replacer, allow), None)
     }
 
     /// (subnet patch) `Object.values`, `Object.entries`, `Object.assign`:
@@ -4601,18 +5108,50 @@ impl Vm {
     /// task.
     #[inline(never)]
     fn object_listing(&mut self, method: &str, args: Vec<Value>) -> Result<()> {
+        // (0025) A proxy's values through its `get` trap.
+        if method != "assign" && args.first().is_some_and(|a| ext::proxy_of(a).is_some()) {
+            if let Some(own) = tasks::Own::of_value(&args[0]) {
+                return self.drive_task(Task::list_own(own, if method == "values" { tasks::Listed::Values } else { tasks::Listed::Entries }), None);
+            }
+        }
+        let args: Vec<Value> = args.iter().map(ext::unwrap_proxy).collect();
         let task = match method {
             "assign" => {
                 let mut args = args.into_iter();
                 // Into the target itself, which is returned.
                 let target = match args.next() {
                     Some(Value::Object(map)) => map,
+                    // (0025) A function or an array: its own properties.
+                    Some(t @ (Value::Function(_) | Value::Array(_))) => {
+                        for src in args {
+                            for (k, v) in builtins::own_data_entries(&src) {
+                                match &t {
+                                    Value::Function(f) => drop(f.insert(k, v)),
+                                    Value::Array(a) => {
+                                        let a = a.clone();
+                                        self.array_set(&a, &Value::String(k), v, Value::Undefined)?;
+                                        self.pop()?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        return self.push(t);
+                    }
+                    Some(Value::Null | Value::Undefined) | None => return Err(ZapcodeError::TypeError("Cannot convert undefined or null to object".to_string())),
                     _ => ObjectRef::from(IndexMap::new()),
                 };
                 Task::assign(target, args.collect())
             }
             _ => match args.first() {
                 Some(Value::Object(map)) => Task::list(map.clone(), Vec::new(), if method == "values" { tasks::Listed::Values } else { tasks::Listed::Entries }),
+                // (0025) An array's or a string's elements.
+                Some(v @ (Value::Array(_) | Value::String(_) | Value::Function(_))) => {
+                    let entries = builtins::own_data_entries(v);
+                    let out = entries.into_iter().map(|(k, x)| if method == "values" { x } else { Value::array(vec![Value::String(k), x]) }).collect();
+                    return self.push_new(Value::array(out));
+                }
+                Some(Value::Null | Value::Undefined) | None => return Err(ZapcodeError::TypeError("Cannot convert undefined or null to object".to_string())),
                 _ => return self.push_new(Value::array(Vec::new())),
             },
         };
@@ -4682,6 +5221,10 @@ impl Vm {
     fn call_collection_method(&mut self, m: MapRef, method: &str, args: Vec<Value>) -> Result<Collected> {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
         let is_set = m.borrow().is_set;
+        // (0025) A WeakMap's or WeakSet's keys are objects.
+        if m.borrow().weak && matches!(method, "add" | "set") {
+            ext::weak_key(&arg(0), is_set)?;
+        }
         Ok(match method {
             "add" | "set" => {
                 let (k, v) = if is_set { (arg(0), Value::Undefined) } else { (arg(0), arg(1)) };
@@ -4728,9 +5271,45 @@ impl Vm {
                     out: Vec::new(),
                     waiting: false,
                     reversed: false,
+                    merge: None,
+                    typed: None,
                 };
                 self.drive_task(Task::each(each), None)?;
                 Collected::Started
+            }
+            // (0025) With another Set (or a Map's keys).
+            "union" | "intersection" | "difference" | "symmetricDifference" | "isSubsetOf" | "isSupersetOf" | "isDisjointFrom" => {
+                let other = match arg(0) {
+                    Value::Map(o) => o,
+                    v => {
+                        return Err(ZapcodeError::TypeError(match v {
+                            Value::Object(_) | Value::Array(_) => "The .size property is NaN".to_string(),
+                            other => format!("{} is not an object", other.to_js_string()),
+                        }))
+                    }
+                };
+                let mine: Vec<Value> = m.borrow().entries().map(|(k, _)| k.clone()).collect();
+                let theirs: Vec<Value> = other.borrow().entries().map(|(k, _)| k.clone()).collect();
+                let has_mine = |v: &Value| m.borrow().has(v);
+                let has_theirs = |v: &Value| other.borrow().has(v);
+                let set_of = |items: Vec<Value>| -> Value {
+                    let s = Value::new_map(true);
+                    if let Value::Map(sm) = &s {
+                        for v in items {
+                            sm.borrow_mut().insert(v, Value::Undefined);
+                        }
+                    }
+                    s
+                };
+                Collected::New(match method {
+                    "union" => set_of(mine.iter().cloned().chain(theirs.iter().cloned()).collect()),
+                    "intersection" => set_of(mine.iter().filter(|v| has_theirs(v)).cloned().collect()),
+                    "difference" => set_of(mine.iter().filter(|v| !has_theirs(v)).cloned().collect()),
+                    "symmetricDifference" => set_of(mine.iter().filter(|v| !has_theirs(v)).chain(theirs.iter().filter(|v| !has_mine(v))).cloned().collect()),
+                    "isSubsetOf" => Value::Bool(mine.iter().all(|v| has_theirs(v))),
+                    "isSupersetOf" => Value::Bool(theirs.iter().all(|v| has_mine(v))),
+                    _ => Value::Bool(!mine.iter().any(|v| has_theirs(v))),
+                })
             }
             "@@iterator" => Collected::New(Value::iterator(Value::Map(m), if is_set { IterKind::Values } else { IterKind::Entries })),
             // (subnet patch) Iterators, live.
@@ -4763,7 +5342,7 @@ impl Vm {
         };
         let iterable = match &items {
             Value::Array(_) | Value::String(_) | Value::Map(_) | Value::Generator(_) => true,
-            Value::Object(o) => o.borrow().is_iterator() || tasks::script_iterator_fn(&items).is_some() || tasks::script_async_iterator_fn(&items).is_some(),
+            Value::Object(o) => o.borrow().is_iterator() || items.iterable_items_cheap() || tasks::script_iterator_fn(&items).is_some() || tasks::script_async_iterator_fn(&items).is_some(),
             _ => false,
         };
         self.last_receiver = None;
@@ -4784,7 +5363,7 @@ impl Vm {
             &self.tracker,
             &self.limits,
         )? {
-            Some(Value::Array(a)) => a.take(),
+            Some(Value::Array(a)) => a.take_items(),
             _ => Vec::new(),
         };
         self.execute_array_callback_method(items, None, "map", vec![args[1].clone()])
@@ -4793,6 +5372,14 @@ impl Vm {
     /// A property of `obj`: its value, or (subnet patch) the getter to run
     /// for it (on `obj`).
     fn get_property(&mut self, obj: &Value, name: &str) -> Result<Got> {
+        // (0025) A proxy: its `get` trap, or its target's.
+        if let Some((target, handler)) = ext::proxy_of(obj) {
+            let handler = handler.ok_or_else(|| ext::revoked("get"))?;
+            return match ext::trap(&handler, "get") {
+                Some(t) => Ok(Got::Getter(ext::bound_call(t, handler, vec![target, Value::String(Arc::from(name)), obj.clone()]))),
+                None => self.get_property(&target, name),
+            };
+        }
         // Property access on null/undefined throws TypeError (like JS)
         if matches!(obj, Value::Null | Value::Undefined) {
             return Err(ZapcodeError::TypeError(format!(
@@ -4824,6 +5411,7 @@ impl Vm {
                 if bound.is_some() || class || builtin_fn {
                     match name {
                         "bind" if !builtin_fn => return Ok(Got::Value(builtin_method("__fn__", name))),
+                        "toString" if !map.borrow().has_own(name) => return Ok(Got::Value(builtin_method("__fn__", name))),
                         "call" | "apply" if bound.is_some() => return Ok(Got::Value(builtin_method("__fn__", name))),
                         // (subnet patch 0019) A function's is `Function`.
                         "constructor" if !map.borrow().has_own(name) => return Ok(Got::Value(builtins::builtin_constructor("Function"))),
@@ -4855,6 +5443,13 @@ impl Vm {
                 if name == "constructor" && builtins::is_promise(obj) && !map.borrow().has_own(name) {
                     return Ok(Got::Value(builtins::builtin_constructor("Promise")));
                 }
+                // (0025) The newer kinds' accessors and methods (their own
+                // properties first).
+                if map.borrow().ext().is_some() && !map.borrow().has_own(name) {
+                    if let Some(got) = self.ext_get(map, name)? {
+                        return Ok(got);
+                    }
+                }
                 // (subnet patch) Own or along the prototype chain, data or
                 // accessor.
                 match lookup(map, name) {
@@ -4872,6 +5467,13 @@ impl Vm {
                     match name {
                         "prototype" => return Ok(Got::Value(c.prototype.clone())),
                         "name" => return Ok(Got::Value(Value::String(c.name.clone()))),
+                        // (0025) Its constructor's parameters.
+                        "length" => {
+                            return Ok(Got::Value(Value::Int(match &c.constructor {
+                                Value::Function(f) => self.program.functions[f.func_id().0].params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count() as i64,
+                                _ => 0,
+                            })))
+                        }
                         _ => {}
                     }
                 }
@@ -4891,7 +5493,7 @@ impl Vm {
                 }
                 // (subnet patch) `Object.prototype`, `Array.prototype`.
                 if let Some(global_name) = builtins::builtin_name(obj) {
-                    if name == "prototype" && matches!(global_name.as_ref(), "Object" | "Array" | "Function") {
+                    if name == "prototype" && (value::is_builtin_function(&global_name) || builtins::ERRORS.contains(&global_name.as_ref())) && !builtins::ERRORS.contains(&global_name.as_ref()) {
                         return Ok(Got::Value(builtins::builtin_proto(&format!("{global_name}.prototype"))));
                     }
                     // A built-in prototype has what `lookup` found.
@@ -4899,8 +5501,29 @@ impl Vm {
                         return Ok(Got::Value(Value::Undefined));
                     }
                     if global_name.as_ref() == "Symbol" {
-                        return Ok(Got::Value(Value::Undefined));
+                        // (0025) `Symbol.for`, `Symbol.keyFor`, the other
+                        // well-known symbols.
+                        return Ok(Got::Value(match name {
+                            "for" | "keyFor" => builtin_method("__symbolstatic__", name),
+                            "hasInstance" | "isConcatSpreadable" | "match" | "matchAll" | "replace" | "search" | "species" | "split" | "unscopables" => Value::Symbol(Arc::from(format!("Symbol.{name}").as_str())),
+                            _ => Value::Undefined,
+                        }));
                     }
+                }
+                // (0025) A built-in constructor's `name` and `length`.
+                if let Some(n) = builtins::builtin_name(obj).filter(|n| value::is_builtin_function(n) || builtins::ERRORS.contains(&n.as_ref())) {
+                    match name {
+                        "name" => return Ok(Got::Value(Value::String(Arc::from(n.rsplit('.').next().unwrap_or(&n))))),
+                        "length" => return Ok(Got::Value(Value::Int(if matches!(n.as_ref(), "Symbol" | "Proxy" | "DataView" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Object" | "Array" | "Function") { if matches!(n.as_ref(), "Proxy" | "DataView") { 2 } else { 1 } } else { 0 }))),
+                        _ => {}
+                    }
+                }
+                // (0025) `globalThis.x`: the global.
+                if builtins::builtin_name(obj).as_deref() == Some("globalThis") {
+                    return Ok(Got::Value(match name {
+                        "globalThis" => obj.clone(),
+                        _ => self.globals.get(name).cloned().unwrap_or_default(),
+                    }));
                 }
                 // A built-in global object: a built-in method handle.
                 // (subnet patch) Known by the object's own mark, not by the
@@ -4912,6 +5535,15 @@ impl Vm {
                     }));
                 }
                 Value::Undefined
+            }
+            // (0025) Its other properties first (`index` of a match, …).
+            Value::Array(arr) if arr.props().is_some_and(|p| p.borrow().has_own(name)) => {
+                let p = arr.props().expect("props");
+                return Ok(match lookup(&p, name) {
+                    Found::Data(v) => Got::Value(v),
+                    Found::Accessor(Accessor { get: Some(g), .. }) => Got::Getter(g),
+                    _ => Got::Value(Value::Undefined),
+                });
             }
             Value::Array(arr) => match name {
                 "length" => Value::Int(arr.len() as i64),
@@ -4928,22 +5560,30 @@ impl Vm {
                 },
             },
             Value::String(s) => match name {
-                "length" => Value::Int(s.chars().count() as i64),
+                "length" => Value::Int(crate::utf16::len(s) as i64),
                 "constructor" => builtins::builtin_constructor("String"),
                 _ if is_string_method(name) => Value::BuiltinMethod {
                     object_name: Arc::from("__string__"),
                     method_name: Arc::from(name),
                 },
                 _ => match name.parse::<usize>() {
-                    Ok(i) => s
-                        .chars()
-                        .nth(i)
-                        .map(|c| Value::String(Arc::from(c.to_string().as_str())))
-                        .unwrap_or(Value::Undefined),
-                    Err(_) => inherited(name),
+                    Ok(i) if value::is_index_key(name) && i < crate::utf16::len(s) => Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())),
+                    Ok(_) if value::is_index_key(name) => Value::Undefined,
+                    _ => inherited(name),
                 },
             },
             // (subnet patch) Set and Map.
+            // (0025) A WeakMap's or WeakSet's few methods.
+            Value::Map(m) if m.borrow().weak => {
+                let is_set = m.borrow().is_set;
+                match name {
+                    "constructor" => builtins::builtin_constructor(if is_set { "WeakSet" } else { "WeakMap" }),
+                    "has" | "delete" => builtin_method("__collection__", name),
+                    "add" if is_set => builtin_method("__collection__", name),
+                    "get" | "set" if !is_set => builtin_method("__collection__", name),
+                    _ => inherited(name),
+                }
+            }
             Value::Map(m) => match name {
                 "size" => Value::Int(m.borrow().len() as i64),
                 "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
@@ -4963,11 +5603,17 @@ impl Vm {
             // (subnet patch) `f.call`, `f.apply` of a built-in method;
             // `Number`'s statics.
             Value::BuiltinMethod { object_name, method_name } => match name {
-                "call" | "apply" | "bind" => builtin_method("__fn__", name),
+                "call" | "apply" | "bind" | "toString" => builtin_method("__fn__", name),
+                // (0025) Its `name`.
+                "name" => Value::String(Arc::from(value::builtin_shown_name(object_name, method_name))),
+                "length" if object_name.as_ref() != "__global__" => Value::Int(0),
                 "constructor" => builtins::builtin_constructor("Function"),
+                // (0025) `String.prototype` and the like.
+                "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "String" | "Number" | "Boolean" | "BigInt") => builtins::builtin_proto(&format!("{method_name}.prototype")),
                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
+                "asIntN" | "asUintN" if object_name.as_ref() == "__global__" && method_name.as_ref() == "BigInt" => builtin_method("__bigint__", name),
                 // (0024) `String.fromCharCode`, `String.fromCodePoint`.
-                "fromCharCode" | "fromCodePoint" if object_name.as_ref() == "__global__" && method_name.as_ref() == "String" => builtin_method("__string_static__", name),
+                "fromCharCode" | "fromCodePoint" | "raw" if object_name.as_ref() == "__global__" && method_name.as_ref() == "String" => builtin_method("__string_static__", name),
                 _ => Value::Undefined,
             },
             // (subnet patch) A symbol's `description`, `toString()`, `valueOf()`.
@@ -4978,6 +5624,12 @@ impl Vm {
                 _ => inherited(name),
             },
             Value::Int(_) | Value::Float(_) if name == "constructor" => builtins::builtin_constructor("Number"),
+            // (0025) A BigInt's methods.
+            Value::BigInt(_) => match name {
+                "constructor" => builtins::builtin_constructor("BigInt"),
+                "toString" | "toLocaleString" | "valueOf" => builtin_method("__bigintproto__", name),
+                _ => inherited(name),
+            },
             Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
             // (0024) `Number.prototype`'s methods, a boolean's `toString`/`valueOf`.
             Value::Int(_) | Value::Float(_) if matches!(name, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => builtin_method("__numproto__", name),
@@ -4990,16 +5642,23 @@ impl Vm {
                 match name {
                     // (subnet patch) `f.call(this, …)`, `f.apply(this, args)`,
                     // `f.bind(this, …)`.
-                    "call" | "apply" | "bind" => builtin_method("__fn__", name),
-                    // (subnet patch) `Function`.
-                    "constructor" => builtins::builtin_constructor("Function"),
+                    "call" | "apply" | "bind" | "toString" => builtin_method("__fn__", name),
+                    // (subnet patch) `Function`; (0025) an `async` one's or a
+                    // generator's own kind.
+                    "constructor" => builtins::builtin_constructor(match (func.is_async, func.is_generator) {
+                        (true, true) => "AsyncGeneratorFunction",
+                        (false, true) => "GeneratorFunction",
+                        (true, false) => "AsyncFunction",
+                        _ => "Function",
+                    }),
                     // (subnet patch) `prototype` is made the first time it
                     // is read, and kept: the same object every time. An
                     // arrow has none.
                     "prototype" if func.is_arrow || func.is_method || (func.is_async && !func.is_generator) => Value::Undefined,
                     "prototype" => self.function_prototype(closure)?,
                     "name" => Value::String(Arc::from(func.name.clone().unwrap_or_default().as_str())),
-                    "length" => Value::Int(func.params.len() as i64),
+                    // (0025) Up to the first default or rest.
+                    "length" => Value::Int(func.params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count() as i64),
                     _ => inherited(name),
                 }
             }
@@ -5007,6 +5666,82 @@ impl Vm {
         };
         Ok(Got::Value(value))
     }
+}
+
+/// (0025) Whether `console.log(fmt, …)` converts arguments first: a `%s`
+/// in its format string taking an object with its own conversion.
+fn console_converts(args: &[Value]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(Value::String(f)) = args.first() else { return out };
+    if !f.contains('%') {
+        return out;
+    }
+    let b = f.as_bytes();
+    let (mut i, mut a) = (0, 1);
+    while i + 1 < b.len() {
+        if b[i] == b'%' {
+            match b[i + 1] {
+                b's' => {
+                    if args.get(a).is_some_and(needs_prim) {
+                        out.push(a);
+                    }
+                    a += 1;
+                }
+                b'%' => {}
+                b'd' | b'i' | b'f' | b'j' | b'o' | b'O' | b'c' => a += 1,
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// (0025) The elements of an array-like (`length` and indices) or a string.
+fn array_like(v: &Value) -> Vec<Value> {
+    match v {
+        Value::String(s) => (0..crate::utf16::len(s)).map(|i| Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str()))).collect(),
+        Value::Object(o) => {
+            if let Some(items) = v.iterable_items().filter(|_| o.borrow().ext().is_some()) {
+                return items;
+            }
+            let b = o.borrow();
+            let n = b.get("length").map_or(0.0, Value::to_number);
+            let n = if n.is_nan() || n < 0.0 { 0 } else { (n as usize).min(1 << 24) };
+            (0..n).map(|i| b.get(i.to_string().as_str()).cloned().unwrap_or(Value::Hole)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// (0025) An error's `stack` once its constructor is done: its first line
+/// what `String(e)` gives now, without the frames of the constructors.
+fn refresh_stack(o: &ObjectRef) {
+    let Some(Value::String(st)) = o.borrow().get("stack").cloned() else { return };
+    let mut frames: Vec<&str> = st.split("\n    at ").skip(1).collect();
+    while frames.first() == Some(&"constructor") {
+        frames.remove(0);
+    }
+    let mut out = o.error_text();
+    for f in frames {
+        out.push_str("\n    at ");
+        out.push_str(f);
+    }
+    let mut d = o.borrow_mut();
+    if d.get("stack").is_some() {
+        d.insert(Arc::from("stack"), Value::String(Arc::from(out.as_str())));
+    }
+}
+
+/// (0025) The program's source and functions, for `String(f)`.
+fn publish_text(program: &CompiledProgram) {
+    value::set_program_text(Arc::new(value::ProgramText {
+        source: program.source.clone(),
+        spans: program.functions.iter().map(|f| f.span).collect(),
+        names: program.functions.iter().map(|f| f.name.clone().unwrap_or_default()).collect(),
+    }));
 }
 
 /// (subnet patch) What JavaScript throws for a binding used in its temporal
@@ -5170,9 +5905,10 @@ fn lookup_symbol_data(obj: &ObjectRef, sym: &str) -> Option<std::result::Result<
 /// hides the chain's).
 fn for_in_keys(v: &Value) -> Vec<Value> {
     let key = |k: &str| Value::String(Arc::from(k));
+    let v = &ext::unwrap_proxy(v);
     match v {
-        Value::Array(a) => (0..a.len()).map(|i| key(&i.to_string())).collect(),
-        Value::String(s) => (0..s.chars().count()).map(|i| key(&i.to_string())).collect(),
+        Value::Array(a) => a.own_keys().into_iter().map(Value::String).collect(),
+        Value::String(s) => (0..crate::utf16::len(s)).map(|i| key(&i.to_string())).collect(),
         Value::Function(f) => f.borrow().properties.keys().map(|k| Value::String(k.clone())).collect(),
         Value::Object(o) => {
             let mut out = Vec::new();
@@ -5234,6 +5970,8 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
         _ if object(a) && object(b) => a.strict_eq(b),
         (Value::Symbol(_), _) | (_, Value::Symbol(_)) => a.strict_eq(b),
         (Value::String(x), Value::String(y)) => x == y,
+        // (0025) A BigInt with a number, string or boolean: by value.
+        (Value::BigInt(_), _) | (_, Value::BigInt(_)) if !object(a) && !object(b) => bigint::loose_eq(a, b).unwrap_or(false),
         _ if object(a) => loose_eq(&Value::String(Arc::from(a.to_js_string().as_str())), b),
         _ if object(b) => loose_eq(a, &Value::String(Arc::from(b.to_js_string().as_str()))),
         // Numbers, strings and booleans: as numbers.
@@ -5289,7 +6027,15 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         "Array.prototype" if is_array_method(key) => Some(builtin_method("__array__", key)),
         "Error.prototype" if key == "toString" => Some(builtin_method("Error.prototype", key)),
         // (subnet patch) `Function.prototype.call`, `apply`, `bind`.
-        "Function.prototype" if matches!(key, "call" | "apply" | "bind") => Some(builtin_method("__fn__", key)),
+        "Function.prototype" if matches!(key, "call" | "apply" | "bind" | "toString") => Some(builtin_method("__fn__", key)),
+        // (0025) The other built-in prototypes' methods (for `.call`).
+        "Map.prototype" if is_collection_method(key, false) || matches!(key, "has" | "get" | "set") => Some(builtin_method("__collection__", key)),
+        "Set.prototype" if is_collection_method(key, true) => Some(builtin_method("__collection__", key)),
+        "String.prototype" if is_string_method(key) => Some(builtin_method("__string__", key)),
+        "Number.prototype" if matches!(key, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__numproto__", key)),
+        "Promise.prototype" if is_promise_method(key) => Some(builtin_method("__promise__", key)),
+        "RegExp.prototype" if matches!(key, "exec" | "test" | "toString") => Some(builtin_method("__regexp__", key)),
+        "BigInt.prototype" if matches!(key, "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__bigintproto__", key)),
         _ => None,
     }
 }
@@ -5307,6 +6053,8 @@ fn symbol_property(v: &Value, sym: &str) -> Value {
     let iterator = sym == builtins::ITERATOR;
     match v {
         Value::Object(o) => lookup_symbol(o, sym).unwrap_or(Value::Undefined),
+        // (0025) An array's own symbol-keyed properties.
+        Value::Array(a) if a.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) => a.props().and_then(|p| p.borrow().symbol(sym).cloned()).unwrap_or_default(),
         Value::Array(_) if iterator => builtin_method("__array__", "@@iterator"),
         Value::Map(_) if iterator => builtin_method("__collection__", "@@iterator"),
         Value::String(_) if iterator => builtin_method("__string__", "@@iterator"),
@@ -5487,6 +6235,14 @@ fn is_string_method(name: &str) -> bool {
             // (0024)
             | "localeCompare"
             | "codePointAt"
+            // (0025)
+            | "matchAll"
+            | "isWellFormed"
+            | "toWellFormed"
+            | "toLocaleUpperCase"
+            | "toLocaleLowerCase"
+            | "toString"
+            | "valueOf"
     )
 }
 
@@ -5535,6 +6291,8 @@ fn is_callable(v: &Value) -> bool {
 fn is_collection_method(name: &str, is_set: bool) -> bool {
     match name {
         "has" | "delete" | "clear" | "forEach" | "keys" | "values" | "entries" | "@@iterator" => true,
+        // (0025) A Set's set operations.
+        "union" | "intersection" | "difference" | "symmetricDifference" | "isSubsetOf" | "isSupersetOf" | "isDisjointFrom" => is_set,
         "add" => is_set,
         "get" | "set" => !is_set,
         _ => false,
@@ -5599,8 +6357,27 @@ fn inherits_from(v: &Value, proto: &ObjectRef) -> bool {
 /// (subnet patch) `x instanceof Set` (`Map`, `Array`, `Object`).
 fn builtin_instanceof(v: &Value, name: &str) -> bool {
     match (name, v) {
-        ("Set", Value::Map(m)) => m.borrow().is_set,
-        ("Map", Value::Map(m)) => !m.borrow().is_set,
+        ("Set", Value::Map(m)) => m.borrow().is_set && !m.borrow().weak,
+        ("Map", Value::Map(m)) => !m.borrow().is_set && !m.borrow().weak,
+        ("WeakSet", Value::Map(m)) => m.borrow().is_set && m.borrow().weak,
+        ("WeakMap", Value::Map(m)) => !m.borrow().is_set && m.borrow().weak,
+        // (0025) The newer kinds.
+        (n, Value::Object(o)) if is_ext_constructor(n) && o.borrow().ext().is_some() => {
+            let b = o.borrow();
+            match (n, b.ext()) {
+                ("RegExp", Some(value::Ext::RegExp(_))) => true,
+                ("WeakRef", Some(value::Ext::WeakRef(_))) => true,
+                ("FinalizationRegistry", Some(value::Ext::Registry(_))) => true,
+                ("ArrayBuffer", Some(value::Ext::Buffer(_))) => true,
+                (k, Some(value::Ext::View { kind, .. })) => kind.as_ref() == k,
+                ("TextEncoder", Some(value::Ext::Encoder)) => true,
+                ("TextDecoder", Some(value::Ext::Decoder { .. })) => true,
+                ("URL", Some(value::Ext::Url { .. })) => true,
+                ("URLSearchParams", Some(value::Ext::Params { .. })) => true,
+                (k, Some(value::Ext::Intl(x))) => k.strip_prefix("Intl.") == Some(x.kind_name()),
+                _ => false,
+            }
+        }
         ("Array", Value::Array(_)) => true,
         ("Promise", _) => builtins::is_promise(v),
         ("Function", Value::Function(_) | Value::BuiltinMethod { .. }) => true,

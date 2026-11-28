@@ -29,13 +29,33 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // (subnet patch) The built-in global functions, as values
     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
     // compiled to `CallBuiltin`.
-    for name in GLOBAL_FUNCTIONS {
-        globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) });
+    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__dateLocale", "queueMicrotask", "structuredClone"]) {
+        globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(*name) });
     }
     // (subnet patch) The built-in error classes.
     for name in ERRORS {
         globals.insert(name.to_string(), error_class(name));
     }
+
+    // (0025) The newer constructors and namespaces.
+    for name in EXT_GLOBALS {
+        globals.insert(name.to_string(), builtin(name, IndexMap::new()));
+    }
+    let intl: IndexMap<Arc<str>, Value> = ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeFormat", "ListFormat", "Collator", "DisplayNames", "Segmenter", "Locale"]
+        .iter()
+        .map(|n| (Arc::from(*n), builtin(&format!("Intl.{n}"), IndexMap::new())))
+        .collect();
+    let intl = builtin("Intl", intl);
+    if let Value::Object(o) = &intl {
+        let keys: Vec<Arc<str>> = o.borrow().keys().cloned().collect();
+        let mut d = o.borrow_mut();
+        for k in keys {
+            d.hide(k);
+        }
+        d.set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from("Intl")));
+        d.hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
+    }
+    globals.insert("Intl".to_string(), intl);
 
     // Math gets its constants as real properties
     let mut math = IndexMap::new();
@@ -50,7 +70,17 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         Arc::from("SQRT1_2"),
         Value::Float(1.0 / std::f64::consts::SQRT_2),
     );
-    globals.insert("Math".to_string(), builtin("Math", math));
+    // (0025) Its constants are not enumerable.
+    let math = builtin("Math", math);
+    if let Value::Object(o) = &math {
+        let keys: Vec<Arc<str>> = o.borrow().keys().cloned().collect();
+        let mut d = o.borrow_mut();
+        for k in keys {
+            d.set_attributes(&k, false, false, false);
+            d.hide(k);
+        }
+    }
+    globals.insert("Math".to_string(), math);
 }
 
 /// (subnet patch) The well-known symbol `Symbol.iterator`, by its description.
@@ -79,11 +109,17 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
     builtin_with(name, IndexMap::new())
 }
 
+/// (0025) The newer built-in constructors and namespaces (globals).
+pub(crate) const EXT_GLOBALS: [&str; 26] = [
+    "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+    "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics",
+];
+
 /// (subnet patch) The built-in global functions.
-pub(crate) const GLOBAL_FUNCTIONS: [&str; 11] = ["parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"];
+pub(crate) const GLOBAL_FUNCTIONS: [&str; 16] = ["parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "atob", "btoa"];
 
 /// (subnet patch) The built-in error classes.
-pub(crate) const ERRORS: [&str; 6] = ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError"];
+pub(crate) const ERRORS: [&str; 8] = ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError", "EvalError", "AggregateError"];
 
 /// (subnet patch) A built-in prototype (`Object.prototype`, `Array.prototype`,
 /// `Error.prototype`, `TypeError.prototype`, …), made afresh: it is known by
@@ -125,6 +161,7 @@ pub(crate) fn error_class(name: &str) -> Value {
             parent: parent.clone(),
             fields: None,
             field_keys: Vec::new(),
+            span: (0, 0),
         })),
     );
     // Its statics are the parent's (as a class's are).
@@ -143,6 +180,17 @@ pub(crate) fn make_error(name: &str, message: &str) -> Value {
 /// own `message` (unless it is `undefined`) and `cause` (from the options),
 /// neither enumerable, as in JavaScript.
 pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
+    // (0025) `new AggregateError(errors, message, options)`: its `errors`.
+    let aggregate = matches!(this.lookup_data("name"), Some(Value::String(n)) if n.as_ref() == "AggregateError") && this.borrow().get("name").is_none();
+    let args = if aggregate {
+        let errors = args.first().and_then(Value::iterable_items).unwrap_or_default();
+        let mut o = this.borrow_mut();
+        o.insert(Arc::from("errors"), Value::array(errors));
+        o.hide(Arc::from("errors"));
+        &args[args.len().min(1)..]
+    } else {
+        args
+    };
     let mut o = this.borrow_mut();
     match args.first() {
         None | Some(Value::Undefined) => {}
@@ -197,8 +245,8 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                     let o = o.borrow();
                     o.has_own(&key) && (!enumerable || o.is_enumerable(&key))
                 }
-                (Value::Array(a), _) => key.parse::<usize>().is_ok_and(|i| i < a.len()) || (!enumerable && key == "length"),
-                (Value::String(s), _) => key.parse::<usize>().is_ok_and(|i| i < s.chars().count()) || (!enumerable && key == "length"),
+                (Value::Array(a), _) => a.has_own(&key) && !(enumerable && key == "length"),
+                (Value::String(s), _) => (crate::value::is_index_key(&key) && key.parse::<usize>().is_ok_and(|i| i < crate::utf16::len(s))) || (!enumerable && key == "length"),
                 (Value::Function(f), _) => f.get(&key).is_some(),
                 _ => false,
             })
@@ -237,8 +285,38 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
             Value::Object(o) if is_function_object(o) => "[object Function]",
             // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
             Value::Symbol(_) => "[object Symbol]",
-            Value::Map(m) if m.borrow().is_set => "[object Set]",
-            Value::Map(_) => "[object Map]",
+            Value::BigInt(_) => "[object BigInt]",
+            Value::Map(m) => match (m.borrow().is_set, m.borrow().weak) {
+                (true, false) => "[object Set]",
+                (false, false) => "[object Map]",
+                (true, true) => "[object WeakSet]",
+                (false, true) => "[object WeakMap]",
+            },
+            // (0025) The newer kinds' tags.
+            Value::Object(o) if o.borrow().ext().is_some() => {
+                let tag = match o.borrow().ext() {
+                    Some(crate::value::Ext::RegExp(_)) => "RegExp".to_string(),
+                    Some(crate::value::Ext::View { kind, .. }) => kind.to_string(),
+                    Some(crate::value::Ext::Buffer(_)) => "ArrayBuffer".to_string(),
+                    Some(crate::value::Ext::Url { .. }) => "URL".to_string(),
+                    Some(crate::value::Ext::Params { .. }) => "URLSearchParams".to_string(),
+                    Some(crate::value::Ext::WeakRef(_)) => "WeakRef".to_string(),
+                    Some(crate::value::Ext::Registry(_)) => "FinalizationRegistry".to_string(),
+                    Some(crate::value::Ext::Encoder) => "TextEncoder".to_string(),
+                    Some(crate::value::Ext::Decoder { .. }) => "TextDecoder".to_string(),
+                    Some(crate::value::Ext::Intl(x)) => format!("Intl.{}", x.kind_name()),
+                    Some(crate::value::Ext::Boxed(v)) => match v {
+                        Value::String(_) => "String",
+                        Value::Bool(_) => "Boolean",
+                        Value::BigInt(_) => "BigInt",
+                        Value::Symbol(_) => "Symbol",
+                        _ => "Number",
+                    }
+                    .to_string(),
+                    _ => "Object".to_string(),
+                };
+                return Some(Value::String(Arc::from(format!("[object {tag}]").as_str())));
+            }
             Value::Generator(g) if g.is_async => "[object AsyncGenerator]",
             Value::Generator(_) => "[object Generator]",
             Value::Object(_) => return Some(Value::String(Arc::from(this.to_js_string().as_str()))),
@@ -277,6 +355,9 @@ pub fn call_builtin(
 ) -> Result<Option<Value>> {
     match object {
         Value::String(s) => call_string_method(s, method, args, tracker, limits),
+        // (0025) Holes kept where a method keeps or skips them, else read
+        // as `undefined`.
+        Value::Array(arr) if matches!(method, "slice" | "concat" | "flat" | "indexOf" | "lastIndexOf" | "join" | "toString") => call_array_method(&arr.raw_vec(), method, args),
         Value::Array(arr) => call_array_method(&arr.to_vec(), method, args),
         _ => Ok(None),
     }
@@ -320,6 +401,10 @@ fn call_console_method(method: &str, args: &[Value], stdout: &mut String) -> Res
 // ── Math ─────────────────────────────────────────────────────────────
 
 fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+    // (0025) A BigInt is no number.
+    if args.iter().any(|a| matches!(a, Value::BigInt(_))) {
+        return Err(ZapcodeError::TypeError("Cannot convert a BigInt value to a number".to_string()));
+    }
     let result = match method {
         "abs" => {
             let n = arg_num(args, 0);
@@ -415,33 +500,22 @@ fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             let x = arg_num(args, 1);
             Value::Float(y.atan2(x))
         }
-        "max" => {
-            if args.is_empty() {
-                Value::Float(f64::NEG_INFINITY)
-            } else {
-                let mut max = arg_num(args, 0);
-                for arg in &args[1..] {
-                    let n = arg.to_number();
-                    if n > max {
-                        max = n;
-                    }
+        // (0025) `NaN` if any is; `-0` below `0`.
+        "max" | "min" => {
+            let max = method == "max";
+            let mut best = if max { f64::NEG_INFINITY } else { f64::INFINITY };
+            for a in args {
+                let n = a.to_number();
+                if n.is_nan() || best.is_nan() {
+                    best = f64::NAN;
+                    continue;
                 }
-                Value::Float(max)
-            }
-        }
-        "min" => {
-            if args.is_empty() {
-                Value::Float(f64::INFINITY)
-            } else {
-                let mut min = arg_num(args, 0);
-                for arg in &args[1..] {
-                    let n = arg.to_number();
-                    if n < min {
-                        min = n;
-                    }
+                let better = if max { n > best || (n == 0.0 && best == 0.0 && best.is_sign_negative() && !n.is_sign_negative()) } else { n < best || (n == 0.0 && best == 0.0 && n.is_sign_negative()) };
+                if better {
+                    best = n;
                 }
-                Value::Float(min)
             }
+            Value::Float(best)
         }
         "sign" => {
             let n = arg_num(args, 0);
@@ -498,6 +572,8 @@ pub(crate) fn json_quote(s: &str) -> String {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // (0025) A lone surrogate escaped (well-formed JSON.stringify).
+            c if crate::utf16::unescape(c).is_some() => out.push_str(&format!("\\u{:04x}", crate::utf16::unescape(c).unwrap_or(0))),
             c => out.push(c),
         }
     }
@@ -696,8 +772,11 @@ impl JsonParser<'_> {
                                     out.push(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{FFFD}'));
                                 } else {
                                     self.i = save;
-                                    out.push('\u{FFFD}');
+                                    out.push(crate::utf16::escape(hi as u16));
                                 }
+                            } else if (0xD800..0xE000).contains(&hi) {
+                                // (0025) A lone surrogate is kept.
+                                out.push(crate::utf16::escape(hi as u16));
                             } else {
                                 out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
                             }
@@ -788,6 +867,12 @@ fn call_string_method(
     tracker: &ResourceTracker,
     limits: &ResourceLimits,
 ) -> Result<Option<Value>> {
+    // (0025) By UTF-16 units, as JavaScript counts.
+    if method != "localeCompare" {
+        if let Some(v) = super::strings::method(s, method, args, tracker, limits)? {
+            return Ok(Some(v));
+        }
+    }
     // (0024) Indices count characters (code points), not bytes.
     if let Some(v) = string_method_by_chars(s, method, args, tracker, limits)? {
         return Ok(Some(v));
@@ -1018,7 +1103,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
         "indexOf" => {
             let search = args.first().unwrap_or(&Value::Undefined);
             let from = rel_index(pos_arg(args, 1, 0.0), arr.len());
-            let pos = arr.iter().skip(from).position(|v| v.strict_eq(search)).map(|p| p + from);
+            let pos = arr.iter().skip(from).position(|v| !matches!(v, Value::Hole) && v.strict_eq(search)).map(|p| p + from);
             Value::Int(pos.map(|p| p as i64).unwrap_or(-1))
         }
         "lastIndexOf" => {
@@ -1026,7 +1111,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             let len = arr.len() as f64;
             let from = pos_arg(args, 1, len - 1.0);
             let from = if from < 0.0 { len + from } else { from.min(len - 1.0) };
-            let pos = if from < 0.0 { None } else { arr[..=from as usize].iter().rposition(|v| v.strict_eq(search)) };
+            let pos = if from < 0.0 { None } else { arr[..=from as usize].iter().rposition(|v| !matches!(v, Value::Hole) && v.strict_eq(search)) };
             Value::Int(pos.map(|p| p as i64).unwrap_or(-1))
         }
         "includes" => {
@@ -1057,7 +1142,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             let joined: Vec<String> = arr
                 .iter()
                 .map(|v| match v {
-                    Value::Null | Value::Undefined => String::new(),
+                    Value::Null | Value::Undefined | Value::Hole => String::new(),
                     v => v.to_js_string(),
                 })
                 .collect();
@@ -1070,7 +1155,14 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             if total > MAX_STRING_BYTES {
                 return Err(ZapcodeError::AllocationLimitExceeded);
             }
-            Value::String(Arc::from(joined.join(&sep).as_str()))
+            let mut out = String::with_capacity(total);
+            for (i, p) in joined.iter().enumerate() {
+                if i > 0 {
+                    crate::utf16::push(&mut out, &sep);
+                }
+                crate::utf16::push(&mut out, p);
+            }
+            Value::String(Arc::from(out.as_str()))
         }
         "slice" => {
             let len = arr.len() as i64;
@@ -1090,7 +1182,7 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             let mut result = arr.to_vec();
             for arg in args {
                 match arg {
-                    Value::Array(other) => result.extend(other.to_vec()),
+                    Value::Array(other) => result.extend(other.raw_vec()),
                     other => result.push(other.clone()),
                 }
             }
@@ -1110,7 +1202,9 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             fn flat_into(out: &mut Vec<Value>, items: &[Value], depth: f64, level: usize) {
                 for item in items {
                     match item {
-                        Value::Array(inner) if depth >= 1.0 && level < MAX_VALUE_DEPTH => flat_into(out, &inner.to_vec(), depth - 1.0, level + 1),
+                        Value::Array(inner) if depth >= 1.0 && level < MAX_VALUE_DEPTH => flat_into(out, &inner.raw_vec(), depth - 1.0, level + 1),
+                        // (0025) Holes are skipped.
+                        Value::Hole => {}
                         other => out.push(other.clone()),
                     }
                 }
@@ -1221,6 +1315,75 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
 }
 
 /// Dispatch a global builtin function call (parseInt, isNaN, Number, …).
+/// (0025) A built-in global function, which may throw.
+pub fn call_global(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let arg = || args.first().cloned().unwrap_or_default();
+    Ok(Some(match name {
+        "BigInt" => match arg() {
+            v @ (Value::Int(_) | Value::Float(_) | Value::BigInt(_) | Value::Bool(_) | Value::String(_) | Value::Undefined | Value::Null | Value::Symbol(_)) => super::bigint::big(super::bigint::to_bigint(&v, true)?)?,
+            other => super::bigint::big(super::bigint::to_bigint(&Value::String(Arc::from(other.to_js_string().as_str())), true)?)?,
+        },
+        "Number" if matches!(args.first(), Some(Value::BigInt(_))) => {
+            let Some(Value::BigInt(b)) = args.first() else { unreachable!() };
+            narrow_number(super::bigint::to_f64(b))
+        }
+        "isNaN" | "isFinite" if matches!(args.first(), Some(Value::BigInt(_))) => {
+            return Err(ZapcodeError::TypeError("Cannot convert a BigInt value to a number".to_string()))
+        }
+        "escape" => Value::String(Arc::from(js_escape(&arg().to_js_string()).as_str())),
+        // (0025) Base64 of Latin-1 text.
+        "btoa" => Value::String(Arc::from(super::binary::btoa(&arg().to_js_string())?.as_str())),
+        "atob" => Value::String(Arc::from(super::binary::atob(&arg().to_js_string())?.as_str())),
+        "unescape" => Value::String(Arc::from(js_unescape(&arg().to_js_string()).as_str())),
+        _ => return Ok(call_global_function(name, args)),
+    }))
+}
+
+/// (0025) `escape(s)`: what is not `A-Za-z0-9@*_+-./` as `%XX` or `%uXXXX`.
+fn js_escape(s: &str) -> String {
+    let mut out = String::new();
+    for u in crate::utf16::units(s) {
+        match u {
+            0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x40 | 0x2A | 0x5F | 0x2B | 0x2D | 0x2E | 0x2F => out.push(char::from(u as u8)),
+            0..=0xFF => out.push_str(&format!("%{u:02X}")),
+            _ => out.push_str(&format!("%u{u:04X}")),
+        }
+    }
+    out
+}
+
+/// (0025) `unescape(s)`.
+fn js_unescape(s: &str) -> String {
+    let u = crate::utf16::units(s);
+    let mut out = Vec::with_capacity(u.len());
+    let hex = |xs: &[u16]| -> Option<u16> {
+        let t: String = xs.iter().map(|c| char::from_u32(*c as u32).unwrap_or('g')).collect();
+        u16::from_str_radix(&t, 16).ok().filter(|_| t.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let mut i = 0;
+    while i < u.len() {
+        if u[i] == u16::from(b'%') {
+            if u.get(i + 1) == Some(&u16::from(b'u')) && i + 6 <= u.len() {
+                if let Some(v) = hex(&u[i + 2..i + 6]) {
+                    out.push(v);
+                    i += 6;
+                    continue;
+                }
+            }
+            if i + 3 <= u.len() {
+                if let Some(v) = hex(&u[i + 1..i + 3]) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(u[i]);
+        i += 1;
+    }
+    crate::utf16::from_units(&out)
+}
+
 /// Returns `None` only for an unrecognized name (the compiler shouldn't emit one).
 pub fn call_global_function(name: &str, args: &[Value]) -> Option<Value> {
     let value = match name {
@@ -1263,6 +1426,11 @@ pub fn call_global_function(name: &str, args: &[Value]) -> Option<Value> {
 
 /// (0024) `String.fromCharCode(…)`, `String.fromCodePoint(…)`.
 pub(crate) fn string_from_codes(method: &str, args: &[Value]) -> Result<Value> {
+    // (0025) Code units, surrogates among them (joined into pairs).
+    if method == "fromCharCode" {
+        let u: Vec<u16> = args.iter().map(|a| { let n = a.to_number(); if n.is_finite() { (n.trunc() as i64).rem_euclid(65536) as u16 } else { 0 } }).collect();
+        return Ok(Value::String(Arc::from(crate::utf16::from_units(&u).as_str())));
+    }
     let mut out = String::new();
     for a in args {
         let n = a.to_number();
@@ -1339,8 +1507,9 @@ pub(crate) fn call_number_static(name: &str, args: &[Value]) -> Option<Value> {
 }
 
 /// Represent a finite integral number as `Int` (nicer `===`), else `Float`.
-fn narrow_number(n: f64) -> Value {
-    if n.is_finite() && n.fract() == 0.0 && n.abs() < i64::MAX as f64 {
+pub(crate) fn narrow_number(n: f64) -> Value {
+    // (0025) Up to 2^53 (past it an `Int` would write digits no number has).
+    if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740992.0 && !(n == 0.0 && n.is_sign_negative()) {
         Value::Int(n as i64)
     } else {
         Value::Float(n)
@@ -1535,12 +1704,21 @@ pub(crate) fn call_array_mutator(
 // ── Object static methods ────────────────────────────────────────────
 
 fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+    // (0025) A proxy: as its target.
+    let unwrapped: Vec<Value>;
+    let args = if args.first().is_some_and(|a| super::ext::proxy_of(a).is_some()) {
+        unwrapped = std::iter::once(super::ext::unwrap_proxy(&args[0])).chain(args[1..].iter().cloned()).collect();
+        &unwrapped[..]
+    } else {
+        args
+    };
     match method {
         "keys" => {
             let obj = args.first().unwrap_or(&Value::Undefined);
             match obj {
                 // (subnet patch) An array's indices.
-                Value::Array(a) => Ok(Some(Value::array((0..a.len()).map(|i| Value::String(Arc::from(i.to_string().as_str()))).collect()))),
+                Value::Array(a) => Ok(Some(Value::array(a.own_keys().into_iter().map(Value::String).collect()))),
+                Value::String(st) => Ok(Some(Value::array((0..crate::utf16::len(st)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).collect()))),
                 Value::Object(map) => {
                     let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
                     Ok(Some(Value::array(keys)))
@@ -1591,8 +1769,8 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             let obj = ObjectRef::from(IndexMap::new());
             set_proto(&obj, &proto)?;
-            if let Some(Value::Object(props)) = args.get(1) {
-                define_properties(&obj, props);
+            if let Some(props @ Value::Object(_)) = args.get(1) {
+                super::objects::define_properties(&Value::Object(obj.clone()), props)?;
             }
             Ok(Some(Value::Object(obj)))
         }
@@ -1611,10 +1789,29 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Ok(Some(target))
         }
-        "freeze" | "seal" => {
-            // No-op in sandbox — return object as-is
-            Ok(args.first().cloned())
+        // (0025) As JavaScript closes objects (assigning, adding or deleting
+        // what they no longer allow is a `TypeError`).
+        "freeze" | "seal" | "preventExtensions" => {
+            let v = args.first().cloned().unwrap_or_default();
+            super::objects::close(&v, match method { "freeze" => 3, "seal" => 2, _ => 1 });
+            Ok(Some(v))
         }
+        "isFrozen" | "isSealed" => Ok(Some(Value::Bool(super::objects::is_closed(args.first().unwrap_or(&Value::Undefined), if method == "isFrozen" { 3 } else { 2 })))),
+        "isExtensible" => Ok(Some(Value::Bool(!super::objects::is_closed(args.first().unwrap_or(&Value::Undefined), 1)))),
+        "defineProperty" => {
+            let t = args.first().cloned().unwrap_or_default();
+            super::objects::define_property(&t, args.get(1).unwrap_or(&Value::Undefined), args.get(2).unwrap_or(&Value::Undefined))?;
+            Ok(Some(t))
+        }
+        "defineProperties" => {
+            let t = args.first().cloned().unwrap_or_default();
+            if !matches!(t, Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_)) {
+                return Err(ZapcodeError::TypeError("Object.defineProperties called on non-object".to_string()));
+            }
+            super::objects::define_properties(&t, args.get(1).unwrap_or(&Value::Undefined))?;
+            Ok(Some(t))
+        }
+        "getOwnPropertyDescriptors" => Ok(Some(super::objects::descriptors(args.first().unwrap_or(&Value::Undefined)))),
         // (0024) `Object.is`: SameValue (`NaN` is itself, `-0` is not `0`).
         "is" => {
             let a = args.first().cloned().unwrap_or_default();
@@ -1629,65 +1826,19 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
                 _ => a.strict_eq(&b),
             })))
         }
-        // (0024) `Object.getOwnPropertyDescriptor(o, k)` (all writable and
-        // configurable here).
-        "getOwnPropertyDescriptor" => {
-            let key = args.get(1).cloned().unwrap_or_default();
-            let mut d = IndexMap::new();
-            let t = |b: bool| Value::Bool(b);
-            match (args.first(), &key) {
-                (Some(Value::Object(o)), Value::Symbol(sym)) => {
-                    let o = o.borrow();
-                    match (o.symbol_accessor(sym), o.symbol(sym)) {
-                        (Some(a), _) => {
-                            d.insert(Arc::from("get"), a.get.clone().unwrap_or_default());
-                            d.insert(Arc::from("set"), a.set.clone().unwrap_or_default());
-                        }
-                        (None, Some(v)) => {
-                            d.insert(Arc::from("value"), v.clone());
-                            d.insert(Arc::from("writable"), t(true));
-                        }
-                        _ => return Ok(Some(Value::Undefined)),
-                    }
-                    d.insert(Arc::from("enumerable"), t(o.is_symbol_enumerable(sym)));
-                }
-                (Some(Value::Object(o)), k) => {
-                    let k = k.to_js_string();
-                    let o = o.borrow();
-                    match (o.accessor(&k), o.get(k.as_str())) {
-                        (Some(a), _) => {
-                            d.insert(Arc::from("get"), a.get.clone().unwrap_or_default());
-                            d.insert(Arc::from("set"), a.set.clone().unwrap_or_default());
-                        }
-                        (None, Some(v)) => {
-                            d.insert(Arc::from("value"), v.clone());
-                            d.insert(Arc::from("writable"), t(true));
-                        }
-                        _ => return Ok(Some(Value::Undefined)),
-                    }
-                    d.insert(Arc::from("enumerable"), t(o.is_enumerable(&k)));
-                }
-                (Some(Value::Array(a)), k) => {
-                    let k = k.to_js_string();
-                    let v = if k == "length" { Some(Value::Int(a.len() as i64)) } else { k.parse::<usize>().ok().and_then(|i| a.get(i)) };
-                    let Some(v) = v else { return Ok(Some(Value::Undefined)) };
-                    d.insert(Arc::from("value"), v);
-                    d.insert(Arc::from("writable"), t(true));
-                    d.insert(Arc::from("enumerable"), t(k != "length"));
-                    d.insert(Arc::from("configurable"), t(k != "length"));
-                    return Ok(Some(Value::object(d)));
-                }
-                _ => return Ok(Some(Value::Undefined)),
-            }
-            d.insert(Arc::from("configurable"), t(true));
-            Ok(Some(Value::object(d)))
-        }
+        // (0025) With the property's real attributes.
+        "getOwnPropertyDescriptor" => Ok(Some(super::objects::descriptor(args.first().unwrap_or(&Value::Undefined), args.get(1).unwrap_or(&Value::Undefined)))),
         // (0024) `Object.hasOwn(o, k)`, `Object.getOwnPropertyNames(o)`.
         "hasOwn" => Ok(object_proto_method(args.first(), "hasOwnProperty", args.get(1..).unwrap_or(&[]))),
         "getOwnPropertyNames" => Ok(Some(Value::array(match args.first() {
             Some(Value::Object(o)) => o.borrow().iter().map(|(k, _)| Value::String(k.clone())).collect(),
-            Some(Value::Array(a)) => (0..a.len()).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain(std::iter::once(Value::String(Arc::from("length")))).collect(),
-            Some(Value::String(st)) => (0..st.chars().count()).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain(std::iter::once(Value::String(Arc::from("length")))).collect(),
+            Some(Value::Array(a)) => {
+                let mut keys: Vec<Value> = a.own_keys().into_iter().map(Value::String).collect();
+                let n = a.borrow().iter().filter(|v| !matches!(v, Value::Hole)).count();
+                keys.insert(n, Value::String(Arc::from("length")));
+                keys
+            }
+            Some(Value::String(st)) => (0..crate::utf16::len(st)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain(std::iter::once(Value::String(Arc::from("length")))).collect(),
             _ => Vec::new(),
         }))),
         _ => Ok(None),
@@ -1732,34 +1883,6 @@ pub(crate) fn set_proto(obj: &ObjectRef, proto: &Value) -> Result<()> {
         None => Some(Value::Null),
     };
     Ok(())
-}
-
-/// (subnet patch) `Object.create`'s second argument: each own enumerable
-/// property a descriptor (`value`, or `get`/`set`; `enumerable` defaults to
-/// false; `writable` and `configurable` are not kept).
-fn define_properties(obj: &ObjectRef, props: &ObjectRef) {
-    let descriptors: Vec<(Arc<str>, Value)> = props.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
-    for (k, d) in descriptors {
-        let Value::Object(d) = d else { continue };
-        let (get, set, value, enumerable) = (d.get("get"), d.get("set"), d.get("value"), d.get("enumerable"));
-        let mut o = obj.borrow_mut();
-        match (get, set) {
-            (None, None) => {
-                o.insert(k.clone(), value.unwrap_or(Value::Undefined));
-            }
-            (get, set) => {
-                if let Some(g) = get {
-                    o.define_accessor(k.clone(), g, false);
-                }
-                if let Some(s) = set {
-                    o.define_accessor(k.clone(), s, true);
-                }
-            }
-        }
-        if !enumerable.is_some_and(|e| e.is_truthy()) {
-            o.hide(k);
-        }
-    }
 }
 
 fn call_array_static_method(
@@ -2595,4 +2718,93 @@ pub(crate) fn call_number_method(receiver: &Value, method: &str, args: &[Value])
         _ => return Ok(None),
     };
     Ok(Some(Value::String(Arc::from(s.as_str()))))
+}
+
+/// (0025) `JSON.stringify(v)` without running anything (for `console.log`'s
+/// `%j`): data properties only; a cycle is `"[Circular]"`, as node writes it.
+pub(crate) fn json_plain(v: &Value) -> Option<String> {
+    fn go(v: &Value, out: &mut String, path: &mut Vec<usize>) -> bool {
+        match v {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int(n) => out.push_str(&n.to_string()),
+            Value::Float(f) if f.is_finite() => out.push_str(&crate::value::js_number(*f)),
+            Value::Float(_) => out.push_str("null"),
+            Value::String(s) => out.push_str(&json_quote(s)),
+            Value::Map(_) => out.push_str("{}"),
+            Value::Array(a) => {
+                if path.contains(&a.addr()) {
+                    return false;
+                }
+                path.push(a.addr());
+                out.push('[');
+                for (i, x) in a.to_vec().iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !go(x, out, path) {
+                        out.push_str("null");
+                    }
+                }
+                out.push(']');
+                path.pop();
+            }
+            Value::Object(o) if o.borrow().class().is_none() => {
+                if path.contains(&o.addr()) {
+                    return false;
+                }
+                path.push(o.addr());
+                out.push('{');
+                let mut first = true;
+                let entries: Vec<(Arc<str>, Value)> = o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (k, x) in entries {
+                    let mut item = String::new();
+                    if go(&x, &mut item, path) {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        out.push_str(&json_quote(&k));
+                        out.push(':');
+                        out.push_str(&item);
+                    }
+                }
+                out.push('}');
+                path.pop();
+            }
+            _ => return false,
+        }
+        true
+    }
+    let mut out = String::new();
+    let mut path = Vec::new();
+    let circular = std::cell::Cell::new(false);
+    let _ = &circular;
+    if go(v, &mut out, &mut path) {
+        Some(out)
+    } else if matches!(v, Value::Array(_) | Value::Object(_)) {
+        Some("[Circular]".to_string())
+    } else {
+        None
+    }
+}
+
+/// (0025) A value's own enumerable string-keyed data properties (an
+/// array's elements and other properties, a string's characters, an
+/// object's or a function's own).
+pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
+    match v {
+        Value::Array(a) => a
+            .own_keys()
+            .into_iter()
+            .map(|k| {
+                let x = if crate::value::is_index_key(&k) { a.get(k.parse().unwrap_or(0)).unwrap_or_default() } else { a.props().and_then(|p| p.borrow().get(&k).cloned()).unwrap_or_default() };
+                (k, x)
+            })
+            .collect(),
+        Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
+        Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
+        Value::Function(f) => f.borrow().properties.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
+        _ => Vec::new(),
+    }
 }

@@ -134,69 +134,60 @@ calls; past a limit it fails.";
 const LANGUAGE: &str = "\
 # The language
 
-Scripts are TypeScript, run by a small interpreter (types are stripped, not checked).
+Scripts are TypeScript, run by a small interpreter (types are stripped, not checked). It aims to behave as node 22 does, \
+with strict mode's semantics.
 
-There: `let`/`const` (block-scoped, as are functions declared in a block; assigning a `const`, a class's name inside it \
-or a named function expression's own name is a `TypeError`), functions (also nested), \
-arrow functions, closures, classes with `extends`, `super(…)`, `super.method()`, `super.x = v` and `instanceof`, fields \
-(`x = 1;`, `static y = 2;`, computed, private `#x` fields and methods, `#x in o`), `static { }` blocks, TypeScript's \
-parameter properties (`constructor(private name: string)`) and enums, getters and \
-setters (in classes and object literals, symbol-keyed too; they may call tools), `async`/`await`, generators, `async` generators \
-(`async function*`, `for await`, `next()` giving a promise; they may await pending promises and call tools), \
-`Symbol.asyncIterator` (an object with `[Symbol.asyncIterator]()` works in `for await`, which falls back to `Symbol.iterator`), \
-`&&=`/`||=`/`??=`, destructuring (nested, with defaults, computed keys and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`, \
-in JavaScript's order), spread (in arrays, objects and calls), optional \
-chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` are iterators), `Object.fromEntries`, \
-`Array.fromAsync` (async and sync iterables and array-likes, each item and `mapFn` result awaited), \
-`Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
-template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`for…in`/`while`/`do`/`switch`, `delete`, the common \
-String, Array, Object, Math and JSON methods (`findLast`, `toSorted`, `with`, `localeCompare`, `Object.hasOwn`, \
-`JSON.stringify(v, null, 2)` and `toJSON` too), numbers' `toFixed`, `toPrecision`, `toString(radix)` and \
-`toLocaleString`, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
-`isNaN`, `isFinite`, `encodeURIComponent`/`decodeURIComponent`, `console.log`, `Error`, `TypeError`, `ReferenceError`, `SyntaxError`, `RangeError` and `URIError` \
-(`new`, `extends Error` with `super(message)`, `name`/`message`/`cause`; what the interpreter throws, \
-like reading a property of `null` or a name declared nowhere, is caught as one of them), `Object.prototype` \
-(`hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toString`, `valueOf`) and `Array.prototype`, \
-`f.call`/`f.apply`/`f.bind`, `constructor` (an instance's class, `Object`, `Array`, …), `Symbol.iterator` (an object \
-with `[Symbol.iterator]()` returning `{ next() }`, or a generator, works in `for…of`, spread, destructuring, `Array.from`, \
-`new Set`/`new Map`; leaving a `for…of` early calls its `return()`, so a generator's `finally` runs), an object's own \
-`toString`/`valueOf`/`[Symbol.toPrimitive]` in `String(x)`, template literals, `+` and the like, an error's `stack`, \
-labelled `break`/`continue` (`outer: for (…)`), promises (`new Promise((resolve, reject) => …)`, `Promise.reject`, \
-`Promise.all`/`allSettled`/`race`; `.then`/`.catch`/`.finally` callbacks and the code after an `await` run as microtasks, after \
-the synchronous code, in order, as in JavaScript; a pending promise can be awaited, and resolving it later, from anywhere, \
-resumes what waits; a thenable is adopted, a promise too in as many turns as in JavaScript; a callback or an `async` function that throws rejects its promise, which `.catch` \
-or `await` in a `try` catches, and one nothing handles by the end fails the run, as does waiting for a promise nothing can \
-settle any more), `Function` (`f instanceof Function`, `Function.prototype`; not \
-`new Function(src)`), `Symbol('desc')` (unique property keys, copied by `{ ...o }`, `Object.assign` and object rest, \
-not in `Object.keys` or JSON; `Object.getOwnPropertySymbols`), `Symbol.toStringTag`, and destructuring that \
-stops early and `yield*` call an iterator's `return()`. The interpreter's common `TypeError`s are worded as node's.
+There: `let`/`const`/`var` (block-scoped `let`/`const` and classes; assigning a `const`, a class's name inside it \
+or a named function expression's own name is a `TypeError`), functions (also nested, with `arguments`), \
+arrow functions, closures, classes (`extends` any expression: `extends ns.Base`, `extends mixin(B)`), class expressions, \
+`super(…)`, `super.method()`, `super.x = v`, `instanceof`, fields \
+(`x = 1;`, `static y = 2;`, computed, private `#x` fields and methods, `#x in o`; a class a factory makes has private names of its own), \
+`static { }` blocks, TypeScript's parameter properties (`constructor(private name: string)`) and enums, getters and \
+setters (in classes and object literals, symbol-keyed too; they may call tools), `async`/`await` (at the top level too, `for await`), \
+generators, `async` generators, `Symbol.iterator`/`Symbol.asyncIterator` (also as getters), `&&=`/`||=`/`??=`, \
+destructuring (nested, defaults, computed keys, `...rest`, assignment to existing names and members), spread, optional chaining, `??`, \
+template literals and tagged templates (``tag`…` ``, `strings.raw`, `String.raw`), labelled `break`/`continue`, \
+`try`/`catch`/`finally`, `for`/`for…of`/`for…in`/`while`/`do`/`switch`, `delete`; \
+**regular expressions** (literals and `new RegExp`, flags `dgimsuvy`, named groups, lookbehind, `\\p{…}`, `exec`/`test`/`lastIndex`, \
+`match`/`matchAll`/`replace`/`replaceAll` (`$1`, `$<name>`, a function)/`split`/`search`), BigInt (`123n`, `BigInt(x)`, \
+`BigInt.asIntN`), `Intl` (NumberFormat with currency/percent/unit/compact, DateTimeFormat with styles and IANA time zones, \
+PluralRules, RelativeTimeFormat, ListFormat, Collator, DisplayNames, Segmenter, Locale) with real locale data, \
+`toLocaleString` of numbers, BigInts and dates and `localeCompare` through it; \
+strings as JavaScript has them (UTF-16: an emoji is two units, `[...s]` iterates code points); arrays with holes; \
+`Set` (with `union`, `intersection`, …), `Map`, `WeakMap`, `WeakSet`, `WeakRef`, `Object.groupBy`/`Map.groupBy`, `structuredClone`, \
+`Object.defineProperty`/`defineProperties`/`getOwnPropertyDescriptor(s)` (writable, enumerable, configurable, getters), \
+`Object.freeze`/`seal`/`preventExtensions` (assigning what they forbid is a `TypeError`), `Object.create`, \
+`Object.getPrototypeOf`/`setPrototypeOf`, `Proxy` (get, set, has, deleteProperty, apply, construct traps) and `Reflect`, \
+typed arrays, `ArrayBuffer`, `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` and `URLSearchParams`, \
+`escape`/`unescape`, `encodeURIComponent` and the like, `Symbol()`/`Symbol.for`, `queueMicrotask`, \
+promises (`new Promise`, `Promise.all`/`allSettled`/`race`/`any`/`withResolvers`, `AggregateError`; callbacks and `await` \
+continuations run as microtasks in JavaScript's order), the String, Array, Object, Math, Number, JSON (`stringify`'s \
+replacer and indentation, `parse`'s reviver) methods, `Error` and its subclasses (`name`, `message`, `cause`, `stack`; \
+what the interpreter throws is caught as one of them, worded as V8 words it), `f.call`/`apply`/`bind`, \
+`String(f)` (a function's source), functions named by where they stand, `-0`.
 
-`Date` is there, in UTC, on the logged clock (`now()`, unix ms); `Math.random()` is `random()`, logged.
+`Date` is there, in UTC, on the logged clock (`now()`, unix ms), with node's parsing, formatting (`toString`, \
+`toISOString`, `toLocaleString` through `Intl`), getters and setters; `Math.random()` is `random()`, logged.
 
-Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `WeakMap`, decorators, tagged templates \
-(``tag`…` ``, `String.raw`), `BigInt`, `Intl`, `structuredClone`, `Object.groupBy`, `Promise.any`, \
-`Object.defineProperty`, and \
-**regular expressions**: a regex literal is an error. Use
+`console.log` (and `info`, `warn`, `error`, `debug`, `dir`, `table`, `assert`, `group`, `count`) writes values as node \
+does (`util.inspect`: `{ a: 1 }`, `[ 1, 'x' ]`, `Map(1) { 'k' => 1 }`, `Point { x: 1 }`, `%s`/`%d`/`%o` too).
 
-- `re.test(pattern, text, flags?)` → boolean
-- `re.match(pattern, text, flags?)` → the first match's groups (`[whole, …groups]`) or `null`
-- `re.matchAll(pattern, text, flags?)` → every match's groups
-- `re.replace(pattern, text, replacement, flags?)` → text with every match replaced (`$1` refers to a group)
-- `re.split(pattern, text, flags?)` → the parts
+The locale is always `en-US` and the time zone always `UTC` unless a script names others: the machine a run is on never \
+shows (a run replays alike anywhere).
 
-(`flags`: `i` for case-insensitive, `m`, `s`.) `Promise.all` works, but runs tool calls one after the \
-other: use `tools.parallel` for calls at once. A tool call may be made anywhere, also in a plain callback \
-(`xs.map((x) => tools.a.b(x))`: there it gives its result, not a promise), a `.then` callback, a getter, \
-setter, `toString()` or `next()`, and a generator's body.\n\
+Not there: `import`/`require`, `eval`/`new Function`, timers (`setTimeout`: use `sleep`), `globalThis`, decorators, \
+subclassing built-ins other than `Error` (`class X extends Map`). \
+The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match`, `re.matchAll`, `re.replace` \
+(`$1` refers to a group), `re.split`. `Promise.all` works, but runs tool calls one after the other: use \
+`tools.parallel` for calls at once. A tool call may be made anywhere, also in a plain callback \
+(`xs.map((x) => tools.a.b(x))`: there it gives its result, not a promise), a sort's comparator, a replacer, a reviver, \
+a `replace` function, a `.then` callback, a getter, setter, `toString()` or `next()`, a proxy's trap, and a generator's body.\n\
 \
 Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
-`TypeError`); an `async` callback gives a promise, as in JavaScript (`await Promise.all(xs.map(async (x) => …))`); \
-`JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
-`console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
-not `writable`; string indices count characters (code points), so they differ from JavaScript's past the first \
-Unicode plane (emoji); `localeCompare` is close to, not exactly, ICU's order, and `toLocaleString` writes `en-US` \
-numbers whatever the locale (no currency style); `JSON.stringify`'s replacer is ignored; a deleted array element \
-is `undefined`, not a hole; a class's private names belong to its source, not to each time it is made.";
+`TypeError`); `arguments` is an array; a proxy's `ownKeys`, `getOwnPropertyDescriptor`, `defineProperty` and \
+`getPrototypeOf` traps aren't called (its target's are used); `%o` in `console.log` shows no hidden properties; \
+errors' `stack` names functions only (`at fetch`), no files; `Intl.Collator`'s `usage: \"search\"` sorts as \
+`\"sort\"`; a string from outside holding U+10F800–U+10FFFF reads those as lone surrogates.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -362,8 +353,21 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          function __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\n\
          function __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\n\
          const __logs = [];\n\
-         function __line(xs) { return xs.map((x) => { if (typeof x === \"string\") { return x; } if (x instanceof Error) { return String(x); } const j = JSON.stringify(x); return j === undefined ? String(x) : j; }).join(\" \"); }\n\
-         const console = { log: (...xs) => { __logs.push(__line(xs)); }, info: (...xs) => { __logs.push(__line(xs)); }, warn: (...xs) => { __logs.push(__line(xs)); }, error: (...xs) => { __logs.push(__line(xs)); } };\n",
+         let __indent = \"\";\n\
+         const __counts = new Map();\n\
+         function __log(text) { __logs.push(__indent === \"\" ? text : text.split(\"\\n\").map((l) => __indent + l).join(\"\\n\")); }\n\
+         const console = {\n\
+         \x20 log: (...xs) => __log(__format(...xs)), info: (...xs) => __log(__format(...xs)), debug: (...xs) => __log(__format(...xs)),\n\
+         \x20 warn: (...xs) => __log(__format(...xs)), error: (...xs) => __log(__format(...xs)), trace: (...xs) => __log(\"Trace: \" + __format(...xs)),\n\
+         \x20 table: (x) => __log(__format(x)),\n\
+         \x20 dir: (x, o) => __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2)),\n\
+         \x20 assert: (ok, ...xs) => { if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __format(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __format(\"Assertion failed:\", ...xs)); } },\n\
+         \x20 group: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
+         \x20 groupCollapsed: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
+         \x20 groupEnd: () => { __indent = __indent.slice(2); },\n\
+         \x20 count: (label) => { const l = label === undefined ? \"default\" : String(label); const n = (__counts.get(l) || 0) + 1; __counts.set(l, n); __log(l + \": \" + n); },\n\
+         \x20 countReset: (label) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
+         };\n",
     );
     js += "const tools = {\n";
     for (server, ts) in by_server(tools, client) {
@@ -392,10 +396,12 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     // `Math` is the script's own object (its `random` the logged one, the rest
     // the built-in's): the engine makes its built-ins afresh on each resume,
     // so `Math.random = …` on the built-in would not outlast the first call.
-    js += "function now() { return Number(__c(\"__now\", {})); }\n\
+    js += "function __now() { return Number(__c(\"__now\", {})); }\n\
+           function now() { return __now(); }\n\
            function random() { return Number(__c(\"__random\", {})); }\n\
            const __Math = Math;\n\
-           Math = { ...__Math, random: () => random() };\n\
+           Math = { random: () => random() };\n\
+           for (const k of [\"PI\", \"E\", \"LN2\", \"LN10\", \"LOG2E\", \"LOG10E\", \"SQRT2\", \"SQRT1_2\"]) { Object.defineProperty(Math, k, { value: __Math[k] }); }\n\
            for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Math[k] = (...a) => __Math[k](...a); }\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\

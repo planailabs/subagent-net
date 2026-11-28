@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub type ClassBodyParts = (Option<Box<FunctionDef>>, Vec<ClassMember>);
 
 /// Span information for error reporting.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct Span {
     pub start: u32,
     pub end: u32,
@@ -31,6 +31,9 @@ impl From<oxc_span::Span> for Span {
 pub struct Program {
     pub body: Vec<Statement>,
     pub functions: Vec<FunctionDef>,
+    /// (0025) The source the spans are in (`String(f)` gives a slice).
+    #[serde(default)]
+    pub source: String,
 }
 
 /// Function definition stored separately (hoisted).
@@ -47,6 +50,14 @@ pub struct FunctionDef {
     /// no constructor.
     #[serde(default)]
     pub is_method: bool,
+    /// (0025) The name an anonymous function gets by where it stands
+    /// (`const f = () => {}`, `{ f: function () {} }`): its `name`, no
+    /// binding.
+    #[serde(default)]
+    pub inferred_name: Option<String>,
+    /// (0025) A function (no arrow) whose body names `arguments`.
+    #[serde(default)]
+    pub uses_arguments: bool,
 }
 
 /// Parameter pattern (simple name or destructuring).
@@ -183,7 +194,7 @@ pub enum Statement {
     },
     ClassDecl {
         name: String,
-        super_class: Option<String>,
+        super_class: Option<Box<Expr>>,
         constructor: Option<Box<FunctionDef>>,
         /// (0024) Its methods, fields and static blocks, in source order.
         members: Vec<ClassMember>,
@@ -304,6 +315,15 @@ pub enum AssignTarget {
 pub enum Expr {
     // Literals
     NumberLit(f64),
+    /// (0025) `123n`, by its decimal digits.
+    BigIntLit(String),
+    /// (0025) A tagged template's strings: one frozen array per `site`
+    /// (the same each time it is evaluated), with its `raw` strings.
+    TemplateObject {
+        site: usize,
+        cooked: Vec<Option<String>>,
+        raw: Vec<String>,
+    },
     StringLit(String),
     BoolLit(bool),
     NullLit,
@@ -424,10 +444,16 @@ pub enum Expr {
     // Classes
     ClassExpr {
         name: Option<String>,
-        super_class: Option<String>,
+        super_class: Option<Box<Expr>>,
         constructor: Option<Box<FunctionDef>>,
         /// (0024) Its methods, fields and static blocks, in source order.
         members: Vec<ClassMember>,
+        /// (0025) The name it gets by where it stands (`const A = class {}`).
+        #[serde(default)]
+        inferred: Option<String>,
+        /// (0025) Where it is in the source.
+        #[serde(default)]
+        span: Span,
     },
 }
 
@@ -484,6 +510,8 @@ pub enum UnaryOp {
     Not,
     BitNot,
     Void,
+    /// (0025) `+x` (a BigInt is a `TypeError`).
+    Plus,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

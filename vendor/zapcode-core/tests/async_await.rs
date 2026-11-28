@@ -944,7 +944,7 @@ fn test_array_for_each_async_empty() {
 
 #[test]
 fn test_array_async_unsupported_methods_filter() {
-    // .filter() with async callback should return a clear error
+    // .filter() with an async callback
     let code = r#"
         const items = [1, 2, 3];
         items.filter(async (item) => {
@@ -960,19 +960,15 @@ fn test_array_async_unsupported_methods_filter() {
         ResourceLimits::default(),
     )
     .unwrap();
-    let result = runner.start(Vec::new());
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("does not support async callbacks"),
-        "expected async guard error, got: {}",
-        err_msg
-    );
+    // (subnet patch 0025) As in JavaScript: the callback gives a promise
+    // (it was an error); here it runs, so the run waits for `check`.
+    let result = runner.start(Vec::new()).unwrap();
+    assert!(matches!(result, VmState::Suspended { ref function_name, .. } if function_name == "check"), "{result:?}");
 }
 
 #[test]
 fn test_array_async_unsupported_methods_reduce() {
-    // .reduce() with async callback should return a clear error
+    // .reduce() with an async callback
     let code = r#"
         const items = [1, 2, 3];
         items.reduce(async (acc, item) => {
@@ -988,14 +984,10 @@ fn test_array_async_unsupported_methods_reduce() {
         ResourceLimits::default(),
     )
     .unwrap();
-    let result = runner.start(Vec::new());
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("does not support async callbacks"),
-        "expected async guard error, got: {}",
-        err_msg
-    );
+    // (subnet patch 0025) As in JavaScript: the callback gives a promise
+    // (it was an error); here it runs, so the run waits for `transform`.
+    let result = runner.start(Vec::new()).unwrap();
+    assert!(matches!(result, VmState::Suspended { ref function_name, .. } if function_name == "transform"), "{result:?}");
 }
 
 #[test]

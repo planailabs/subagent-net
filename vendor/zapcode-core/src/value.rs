@@ -65,12 +65,46 @@ pub enum Value {
     /// skipped variant in front of a live one shifts the tag and makes the
     /// value serialize cleanly and then fail to load.
     Generator(GeneratorObject),
+    /// (0025) A BigInt.
+    BigInt(Arc<num_bigint::BigInt>),
+    /// (0025) A hole in an array (an element never set, or deleted): it
+    /// reads as `undefined`, and what skips holes (`forEach`, `in`,
+    /// `Object.keys`) skips it. Only ever among an array's items.
+    Hole,
+}
+
+/// (0025) `String(x)` of the newer kinds.
+fn ext_text(x: &Ext) -> String {
+    match x {
+        Ext::RegExp(r) => format!("/{}/{}", r.source(), r.flags()),
+        Ext::Url { href, .. } => href.clone(),
+        Ext::Params { pairs, .. } => crate::vm::params_text(pairs),
+        Ext::Boxed(v) => v.to_js_string(),
+        Ext::View { kind, .. } if kind.as_ref() != "DataView" => {
+            let _ = kind;
+            crate::vm::typed_items(&Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Ext(Box::new(x.clone())))))).unwrap_or_default().iter().map(Value::to_js_string).collect::<Vec<_>>().join(",")
+        }
+        Ext::View { .. } => "[object DataView]".to_string(),
+        Ext::Buffer(_) => "[object ArrayBuffer]".to_string(),
+        Ext::WeakRef(_) => "[object WeakRef]".to_string(),
+        Ext::Registry(_) => "[object FinalizationRegistry]".to_string(),
+        Ext::Encoder => "[object TextEncoder]".to_string(),
+        Ext::Decoder { .. } => "[object TextDecoder]".to_string(),
+        Ext::Proxy { target, .. } => target.to_js_string(),
+        Ext::Intl(_) => "[object Object]".to_string(),
+    }
 }
 
 /// (subnet patch) The built-in globals that are functions (constructors):
 /// `typeof` gives `"function"`, their `constructor` is `Function`.
 pub fn is_builtin_function(name: &str) -> bool {
-    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function")
+    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction") || crate::vm::is_ext_constructor(name)
+}
+
+/// (0025) The name a built-in method handle shows (`function max() …`).
+pub fn builtin_shown_name<'a>(object: &'a str, method: &'a str) -> &'a str {
+    let _ = object;
+    method.strip_prefix("@@").map_or(method, |_| "[Symbol.iterator]")
 }
 
 /// (subnet patch) What marks a symbol `Symbol(…)` made (its key starts with
@@ -98,6 +132,14 @@ pub const PRIVATE_MARK: char = '\u{2}';
 /// getter, setter); `class` is the class's name (`anonymous`).
 pub fn private_name_key(site: usize, tag: &str, class: &str, name: &str) -> String {
     format!("{PRIVATE_MARK}{site}{PRIVATE_MARK}{tag}{class}{PRIVATE_MARK}#{name}")
+}
+
+/// (0025) A private name's key for one evaluation of its class (`brand`):
+/// the site becomes `site.brand`.
+pub fn branded(key: &str, brand: &str) -> Arc<str> {
+    let mut parts = key.splitn(3, PRIVATE_MARK);
+    let (_, site, rest) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    Arc::from(format!("{PRIVATE_MARK}{site}.{brand}{PRIVATE_MARK}{rest}").as_str())
 }
 
 /// (0024) What a private name names (see `private_name_key`).
@@ -243,6 +285,47 @@ pub(crate) fn to_string_tag(o: &ObjectRef) -> Option<Arc<str>> {
     None
 }
 
+/// (0025) The running program's source and its functions' places in it,
+/// for `String(f)` (which `to_js_string` gives without the VM at hand).
+#[derive(Debug, Default)]
+pub struct ProgramText {
+    pub source: Arc<str>,
+    pub spans: Vec<(u32, u32)>,
+    pub names: Vec<String>,
+}
+
+thread_local! {
+    static PROGRAM_TEXT: RefCell<Option<Arc<ProgramText>>> = const { RefCell::new(None) };
+}
+
+/// (0025) The program whose functions `String(f)` writes.
+pub fn set_program_text(t: Arc<ProgramText>) {
+    PROGRAM_TEXT.with(|p| *p.borrow_mut() = Some(t));
+}
+
+/// (0025) A built-in function as V8 writes it.
+pub fn native_source(name: &str) -> String {
+    format!("function {name}() {{ [native code] }}")
+}
+
+/// (0025) A source slice, if it is one.
+pub fn source_slice(span: (u32, u32)) -> Option<String> {
+    if span.1 <= span.0 {
+        return None;
+    }
+    PROGRAM_TEXT.with(|p| p.borrow().as_ref().and_then(|t| t.source.get(span.0 as usize..span.1 as usize).map(str::to_string)))
+}
+
+/// (0025) `String(f)` of the program's `id`th function: its source.
+pub fn function_source(id: usize) -> String {
+    let found = PROGRAM_TEXT.with(|p| p.borrow().as_ref().map(|t| (t.spans.get(id).copied(), t.names.get(id).cloned())));
+    match found {
+        Some((Some(span), name)) => source_slice(span).unwrap_or_else(|| native_source(name.as_deref().unwrap_or(""))),
+        Some((None, name)) => native_source(name.as_deref().unwrap_or("")),
+        None => native_source(""),
+    }
+}
+
 /// Identifies a function in the compiled program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FunctionId(pub usize);
@@ -335,9 +418,62 @@ pub trait Contents: Default + Serialize + DeserializeOwned + Send + Sync + 'stat
     fn wrap_weak(weak: Weak<Slot<Self>>) -> WeakContainer;
 }
 
-impl Contents for Vec<Value> {
+/// (0025) What an array holds: its items (holes among them), and its other
+/// properties (`index`, `input`, `groups` of a match, `raw` of a template's
+/// strings, any a script sets), in an object of their own; how far it is
+/// frozen.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArrayData {
+    pub items: Vec<Value>,
+    #[serde(default)]
+    pub props: Option<ObjectRef>,
+    /// 0: as made; 1: not extensible; 2: sealed; 3: frozen.
+    #[serde(default)]
+    pub level: u8,
+}
+
+impl From<Vec<Value>> for ArrayData {
+    fn from(items: Vec<Value>) -> Self {
+        ArrayData { items, props: None, level: 0 }
+    }
+}
+
+impl std::ops::Deref for ArrayData {
+    type Target = Vec<Value>;
+    fn deref(&self) -> &Vec<Value> {
+        &self.items
+    }
+}
+
+impl std::ops::DerefMut for ArrayData {
+    fn deref_mut(&mut self) -> &mut Vec<Value> {
+        &mut self.items
+    }
+}
+
+impl PartialEq<Vec<Value>> for ArrayData {
+    fn eq(&self, other: &Vec<Value>) -> bool {
+        self.items == *other
+    }
+}
+
+impl ArrayData {
+    /// Its other properties' object, made when first needed.
+    pub fn props_mut(&mut self) -> ObjectRef {
+        self.props.get_or_insert_with(|| Shared::new(ObjectData::new(ObjectMap::new(), Some(Value::Null)))).clone()
+    }
+    /// Whether it has holes.
+    pub fn has_holes(&self) -> bool {
+        self.items.iter().any(|v| matches!(v, Value::Hole))
+    }
+}
+
+impl Contents for ArrayData {
     fn drain_values(&mut self, out: &mut Vec<Value>) {
-        out.append(self);
+        out.append(&mut self.items);
+        if let Some(p) = self.props.take() {
+            out.push(Value::Object(p));
+        }
     }
     fn wrap(shared: Shared<Self>) -> Container {
         Container::Array(shared)
@@ -387,6 +523,19 @@ struct Extra {
     symbol_accessors: IndexMap<Arc<str>, Accessor>,
     #[serde(default)]
     hidden_symbols: Vec<Arc<str>>,
+    /// (0025) Own keys that are not writable, not configurable (string
+    /// keys, then symbol keys), and how far the object is closed: 0 open,
+    /// 1 not extensible, 2 sealed, 3 frozen.
+    #[serde(default)]
+    readonly: Vec<Arc<str>>,
+    #[serde(default)]
+    fixed: Vec<Arc<str>>,
+    #[serde(default)]
+    readonly_symbols: Vec<Arc<str>>,
+    #[serde(default)]
+    fixed_symbols: Vec<Arc<str>>,
+    #[serde(default)]
+    level: u8,
 }
 
 /// (subnet patch) An accessor property's functions (either may be missing).
@@ -423,6 +572,40 @@ pub enum ObjectKind {
     Iterator(Box<IterState>),
     /// (subnet patch) A bound function (`f.bind(this, ...args)`).
     Bound(Box<Bound>),
+    /// (0025) One of the newer built-in kinds (`RegExp`, typed arrays,
+    /// `URL`, `Proxy`, `Intl`'s, …).
+    Ext(Box<Ext>),
+}
+
+/// (0025) What an object of one of the newer built-in kinds holds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Ext {
+    /// A regular expression (its `lastIndex` an own property).
+    RegExp(crate::regexp::RegExp),
+    /// `new WeakRef(target)` (held strongly: nothing is collected while a
+    /// run lives).
+    WeakRef(Value),
+    /// `new FinalizationRegistry(f)`: its callback never runs.
+    Registry(Value),
+    /// An `ArrayBuffer`'s bytes.
+    Buffer(Vec<u8>),
+    /// A typed array (or, `kind` "DataView", a `DataView`): a view of
+    /// `len` elements of a buffer object from `offset` bytes on.
+    View { kind: Arc<str>, buffer: Value, offset: usize, len: usize },
+    /// `new TextEncoder()`.
+    Encoder,
+    /// `new TextDecoder(label, { fatal, ignoreBOM })`.
+    Decoder { fatal: bool, ignore_bom: bool },
+    /// A `URL`: its serialization, and its `searchParams` object once made.
+    Url { href: String, params: Option<Value> },
+    /// `URLSearchParams`: its pairs, and the `URL` it belongs to.
+    Params { pairs: Vec<(String, String)>, url: Option<Value> },
+    /// A `Proxy` of `target` with `handler` (`None` once revoked).
+    Proxy { target: Value, handler: Option<Value> },
+    /// An `Intl` object.
+    Intl(Box<crate::intl_object::IntlObject>),
+    /// A boxed primitive (`new Number(1)`, `Object('s')`).
+    Boxed(Value),
 }
 
 /// (subnet patch) What `f.bind(this, ...args)` makes: `f` called with that
@@ -481,6 +664,8 @@ enum IterOf {
     Map,
     Array,
     Custom,
+    /// (0025) `matchAll`'s.
+    RegExp,
     /// (0022) A script's async iterator (from `[Symbol.asyncIterator]()`),
     /// stepped by `for await` and `yield*` in an async generator: its
     /// `next()` gives a promise of the result.
@@ -578,11 +763,18 @@ impl IterState {
     }
 
     /// What `String(it)` says.
+    /// (0025) What `Symbol.toStringTag` it has (`Map Iterator`).
+    pub fn tag_name(&self) -> &'static str {
+        let t = self.tag();
+        &t[8..t.len() - 1]
+    }
+
     fn tag(&self) -> &'static str {
         match self.of {
             IterOf::Set => "[object Set Iterator]",
             IterOf::Map => "[object Map Iterator]",
             IterOf::Array => "[object Array Iterator]",
+            IterOf::RegExp => "[object RegExp String Iterator]",
             IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
         }
     }
@@ -604,6 +796,9 @@ pub struct ClassData {
     /// (0024) Its computed field keys, evaluated with the class.
     #[serde(default)]
     pub field_keys: Vec<Value>,
+    /// (0025) Where it is in the program's source.
+    #[serde(default)]
+    pub span: (u32, u32),
 }
 
 impl std::ops::Deref for ObjectData {
@@ -681,6 +876,22 @@ impl ObjectData {
 
     pub fn is_iterator(&self) -> bool {
         matches!(self.kind(), ObjectKind::Iterator(_))
+    }
+
+    /// (0025) Its newer kind's data, if it is one.
+    pub fn ext(&self) -> Option<&Ext> {
+        match self.kind() {
+            ObjectKind::Ext(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// (0025) The same, to change.
+    pub fn ext_mut(&mut self) -> Option<&mut Ext> {
+        match self.extra.as_mut().map(|e| &mut e.kind) {
+            Some(ObjectKind::Ext(x)) => Some(x),
+            _ => None,
+        }
     }
 
     /// (subnet patch) A bound function's binding, if the object is one.
@@ -812,6 +1023,8 @@ impl ObjectData {
         if let Some(e) = self.extra.as_mut() {
             e.accessors.shift_remove(key);
             e.hidden.retain(|k| k.as_ref() != key);
+            e.readonly.retain(|k| k.as_ref() != key);
+            e.fixed.retain(|k| k.as_ref() != key);
         }
         self.props.shift_remove(key)
     }
@@ -854,6 +1067,65 @@ impl ObjectData {
     /// Whether the object has any accessor of its own.
     pub fn has_accessors(&self) -> bool {
         self.extra.as_ref().is_some_and(|e| !e.accessors.is_empty())
+    }
+
+    /// (0025) How far it is closed (0 open, 1 not extensible, 2 sealed,
+    /// 3 frozen).
+    pub fn level(&self) -> u8 {
+        self.extra.as_ref().map_or(0, |e| e.level)
+    }
+
+    /// (0025) Close it further (`preventExtensions`, `seal`, `freeze`).
+    pub fn close(&mut self, level: u8) {
+        let e = self.extra_mut();
+        e.level = e.level.max(level);
+    }
+
+    /// (0025) Whether the own property `key` (a symbol's if `symbol`) may be
+    /// assigned.
+    pub fn is_writable(&self, key: &str, symbol: bool) -> bool {
+        let Some(e) = &self.extra else { return true };
+        let accessor = if symbol { e.symbol_accessors.contains_key(key) } else { e.accessors.contains_key(key) };
+        if accessor {
+            return true;
+        }
+        let list = if symbol { &e.readonly_symbols } else { &e.readonly };
+        !(e.level >= 3 || list.iter().any(|k| k.as_ref() == key))
+    }
+
+    /// (0025) Whether the own property `key` may be deleted or redefined.
+    pub fn is_configurable(&self, key: &str, symbol: bool) -> bool {
+        let Some(e) = &self.extra else { return true };
+        let list = if symbol { &e.fixed_symbols } else { &e.fixed };
+        !(e.level >= 2 || list.iter().any(|k| k.as_ref() == key))
+    }
+
+    /// (0025) Set the attributes of the own property `key`.
+    pub fn set_attributes(&mut self, key: &Arc<str>, symbol: bool, writable: bool, configurable: bool) {
+        let e = self.extra_mut();
+        let (ro, fx) = if symbol { (&mut e.readonly_symbols, &mut e.fixed_symbols) } else { (&mut e.readonly, &mut e.fixed) };
+        ro.retain(|k| k != key);
+        fx.retain(|k| k != key);
+        if !writable {
+            ro.push(key.clone());
+        }
+        if !configurable {
+            fx.push(key.clone());
+        }
+    }
+
+    /// (0025) Make the symbol key `sym` enumerable again (or not).
+    pub fn show_symbol(&mut self, sym: &str) {
+        if let Some(e) = self.extra.as_mut() {
+            e.hidden_symbols.retain(|k| k.as_ref() != sym);
+        }
+    }
+
+    /// (0025) Make `key` enumerable again.
+    pub fn show(&mut self, key: &str) {
+        if let Some(e) = self.extra.as_mut() {
+            e.hidden.retain(|k| k.as_ref() != key);
+        }
     }
 
     /// Make `key` non-enumerable.
@@ -905,6 +1177,17 @@ impl ObjectData {
                     out.push(b.this.clone());
                     out.extend(b.args.iter().cloned());
                 }
+                ObjectKind::Ext(x) => match &**x {
+                    Ext::WeakRef(v) | Ext::Registry(v) | Ext::Boxed(v) => out.push(v.clone()),
+                    Ext::View { buffer, .. } => out.push(buffer.clone()),
+                    Ext::Url { params: Some(p), .. } => out.push(p.clone()),
+                    Ext::Params { url: Some(u), .. } => out.push(u.clone()),
+                    Ext::Proxy { target, handler } => {
+                        out.push(target.clone());
+                        out.extend(handler.iter().cloned());
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -1002,6 +1285,9 @@ impl Contents for CellData {
 #[derive(Debug, Clone, Default)]
 pub struct MapData {
     pub is_set: bool,
+    /// (0025) A `WeakMap` or `WeakSet`: object keys only, not iterable,
+    /// no `size` (nothing is collected while a run lives).
+    pub weak: bool,
     entries: IndexMap<MapKey, (Value, Value)>,
     /// The entries' stamps, in their order (so ascending).
     stamps: Vec<u64>,
@@ -1051,8 +1337,9 @@ impl MapKey {
             Value::Function(f) => MapKey::Ref(f.addr()),
             Value::BuiltinMethod { object_name, method_name } => MapKey::Builtin(object_name.clone(), method_name.clone()),
             Value::Generator(g) => MapKey::Other(g.id),
-            Value::Uninit => MapKey::Undefined,
+            Value::Uninit | Value::Hole => MapKey::Undefined,
             Value::Spread(_) => MapKey::Other(u64::MAX),
+            Value::BigInt(b) => MapKey::Builtin(Arc::from("#bigint"), Arc::from(b.to_string().as_str())),
         }
     }
 }
@@ -1137,7 +1424,7 @@ impl MapData {
 impl Serialize for MapData {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let entries: Vec<&(Value, Value)> = self.entries.values().collect();
-        (self.is_set, entries, &self.stamps, self.next_stamp).serialize(s)
+        (self.is_set, entries, &self.stamps, self.next_stamp, self.weak).serialize(s)
     }
 }
 
@@ -1145,8 +1432,9 @@ impl<'de> Deserialize<'de> for MapData {
     /// The keys are made again from the entries: a container key is known by
     /// its identity, which is new in a new process.
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let (is_set, entries, stamps, next_stamp): (bool, Vec<(Value, Value)>, Vec<u64>, u64) = Deserialize::deserialize(d)?;
+        let (is_set, entries, stamps, next_stamp, weak): (bool, Vec<(Value, Value)>, Vec<u64>, u64, bool) = Deserialize::deserialize(d)?;
         let mut m = MapData::new(is_set);
+        m.weak = weak;
         for (k, v) in entries {
             m.insert(k, v);
         }
@@ -1266,7 +1554,7 @@ fn unwrap_cell(cell: CellRef, pending: &mut Vec<Value>) {
 pub struct Shared<T: Contents>(Arc<Slot<T>>);
 
 /// A reference to an array.
-pub type ArrayRef = Shared<Vec<Value>>;
+pub type ArrayRef = Shared<ArrayData>;
 /// A reference to an object.
 pub type ObjectRef = Shared<ObjectData>;
 /// (subnet patch) A reference to a function.
@@ -1350,13 +1638,52 @@ impl ArrayRef {
     pub fn is_empty(&self) -> bool {
         self.borrow().is_empty()
     }
-    /// The element at `i` (a reference to it, if it is a container).
+    /// The element at `i` (a reference to it, if it is a container); a
+    /// hole reads as `undefined`.
     pub fn get(&self, i: usize) -> Option<Value> {
-        self.borrow().get(i).cloned()
+        self.borrow().get(i).map(|v| if matches!(v, Value::Hole) { Value::Undefined } else { v.clone() })
     }
-    /// A shallow copy of the elements.
+    /// A shallow copy of the elements (holes as `undefined`).
     pub fn to_vec(&self) -> Vec<Value> {
-        self.borrow().clone()
+        self.borrow().iter().map(|v| if matches!(v, Value::Hole) { Value::Undefined } else { v.clone() }).collect()
+    }
+    /// (0025) A shallow copy of the elements, holes kept.
+    pub fn raw_vec(&self) -> Vec<Value> {
+        self.borrow().items.clone()
+    }
+    /// (0025) Replace the items (its other properties kept), giving back the old.
+    pub fn set_items(&self, items: Vec<Value>) -> Vec<Value> {
+        std::mem::replace(&mut self.borrow_mut().items, items)
+    }
+    /// (0025) Take the items out.
+    pub fn take_items(&self) -> Vec<Value> {
+        std::mem::take(&mut self.borrow_mut().items)
+    }
+    /// (0025) Its own enumerable string keys: the indices that are no
+    /// holes, then its other properties'.
+    pub fn own_keys(&self) -> Vec<Arc<str>> {
+        let d = self.borrow();
+        let mut out: Vec<Arc<str>> = d.items.iter().enumerate().filter(|(_, v)| !matches!(v, Value::Hole)).map(|(i, _)| Arc::from(i.to_string().as_str())).collect();
+        if let Some(p) = &d.props {
+            out.extend(p.borrow().enumerable().map(|(k, _)| k.clone()));
+        }
+        out
+    }
+    /// (0025) Whether it has the own property `key` (an index that is no
+    /// hole, `length`, or one of its other properties).
+    pub fn has_own(&self, key: &str) -> bool {
+        if key == "length" {
+            return true;
+        }
+        let d = self.borrow();
+        if is_index_key(key) {
+            return key.parse::<usize>().ok().and_then(|i| d.items.get(i)).is_some_and(|v| !matches!(v, Value::Hole));
+        }
+        d.props.as_ref().is_some_and(|p| p.borrow().has_own(key))
+    }
+    /// (0025) Its other properties, if it has any.
+    pub fn props(&self) -> Option<ObjectRef> {
+        self.borrow().props.clone()
     }
     pub fn push(&self, v: Value) {
         self.borrow_mut().push(v);
@@ -1509,13 +1836,13 @@ impl CellRef {
 
 impl From<Vec<Value>> for ArrayRef {
     fn from(v: Vec<Value>) -> Self {
-        Shared::new(v)
+        Shared::new(ArrayData::from(v))
     }
 }
 
 impl FromIterator<Value> for ArrayRef {
     fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
-        Shared::new(iter.into_iter().collect())
+        Shared::new(ArrayData::from(iter.into_iter().collect::<Vec<_>>()))
     }
 }
 
@@ -1831,7 +2158,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
             for (c, bytes) in table.iter().zip(&g.entries) {
                 match c {
                     Container::Array(a) => {
-                        let v: Vec<Value> = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+                        let v: ArrayData = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
                         a.replace(v);
                     }
                     Container::Object(o) => {
@@ -1874,7 +2201,7 @@ pub(crate) fn decode_graph<B: DeserializeOwned>(bytes: &[u8]) -> std::result::Re
 
 #[doc(hidden)]
 pub enum WeakContainer {
-    Array(Weak<Slot<Vec<Value>>>),
+    Array(Weak<Slot<ArrayData>>),
     Object(Weak<Slot<ObjectData>>),
     Cell(Weak<Slot<CellData>>),
     Map(Weak<Slot<MapData>>),
@@ -1977,7 +2304,9 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
         match &v {
             Value::Array(a) => {
                 if seen.insert(a.addr()) {
-                    stack.extend(a.borrow().iter().cloned());
+                    let d = a.borrow();
+                    stack.extend(d.iter().cloned());
+                    stack.extend(d.props.iter().map(|p| Value::Object(p.clone())));
                 }
             }
             Value::Object(o) => {
@@ -2098,7 +2427,10 @@ struct Frame {
 impl Frame {
     fn child(&self, i: usize) -> Option<Item> {
         match &self.node {
-            Node::Array(a) => a.borrow().get(i).cloned().map(Item::V),
+            Node::Array(a) => {
+                let d = a.borrow();
+                d.get(i).cloned().or_else(|| (i == d.len()).then(|| d.props.clone().map(Value::Object)).flatten()).map(Item::V)
+            }
             Node::Object(o, links) => o.borrow().child(i, *links).map(Item::V),
             Node::Cell(c) => (i == 0).then(|| Item::V(c.get())),
             Node::Map(m) => m.borrow().child(i).map(Item::V),
@@ -2368,7 +2700,7 @@ pub(crate) fn measure<'a>(
 impl Value {
     /// (subnet patch) A new array holding `items`.
     pub fn array(items: Vec<Value>) -> Value {
-        Value::Array(Shared::new(items))
+        Value::Array(Shared::new(ArrayData::from(items)))
     }
 
     /// (subnet patch) A new, empty `Set` (or `Map`).
@@ -2383,7 +2715,14 @@ impl Value {
         match self {
             Value::Array(a) => Some(a.to_vec()),
             Value::String(s) => Some(s.chars().map(|c| Value::String(Arc::from(c.to_string().as_str()))).collect()),
+            Value::Map(m) if m.borrow().weak => None,
             Value::Map(m) => Some(m.borrow().items()),
+            // (0025) A typed array's elements, URLSearchParams' pairs.
+            Value::Object(o) if matches!(o.borrow().ext(), Some(Ext::View { kind, .. }) if kind.as_ref() != "DataView") => crate::vm::typed_items(self),
+            Value::Object(o) if matches!(o.borrow().ext(), Some(Ext::Params { .. })) => match o.borrow().ext() {
+                Some(Ext::Params { pairs, .. }) => Some(pairs.iter().map(|(k, v)| Value::array(vec![Value::String(Arc::from(k.as_str())), Value::String(Arc::from(v.as_str()))])).collect()),
+                _ => None,
+            },
             // (subnet patch) An iterator: what it has left (it is used up).
             Value::Object(o) if o.borrow().is_iterator() && !matches!(o.borrow().kind(), ObjectKind::Iterator(it) if it.is_custom()) => {
                 let mut items = Vec::new();
@@ -2400,6 +2739,15 @@ impl Value {
         }
     }
 
+    /// (0025) Whether it is an object of a built-in kind that is iterable
+    /// (a typed array, URLSearchParams).
+    pub fn iterable_items_cheap(&self) -> bool {
+        match self {
+            Value::Object(o) => matches!(o.borrow().ext(), Some(Ext::View { kind, .. }) if kind.as_ref() != "DataView") || matches!(o.borrow().ext(), Some(Ext::Params { .. })),
+            _ => false,
+        }
+    }
+
     /// (subnet patch) How many items `iterable_items` would give, cheaply.
     pub fn iterable_len(&self) -> Option<usize> {
         match self {
@@ -2412,6 +2760,16 @@ impl Value {
             },
             _ => None,
         }
+    }
+
+    /// (0025) A new iterator over the array `source`, tagged as `tag` says
+    /// (`RegExp String Iterator`).
+    pub fn iterator_tagged(source: Value, tag: &str) -> Value {
+        let mut st = IterState::new(source, IterKind::Values);
+        if tag == "RegExp String Iterator" {
+            st.of = IterOf::RegExp;
+        }
+        Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(st)))))
     }
 
     /// (subnet patch) A new iterator over `source`.
@@ -2441,6 +2799,11 @@ impl Value {
             // constructors.
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Class(_) | ObjectKind::Bound(_) => "function",
+                // (0025) A proxy is of its target's type.
+                ObjectKind::Ext(x) => match &**x {
+                    Ext::Proxy { target, .. } => target.type_name(),
+                    _ => "object",
+                },
                 ObjectKind::Builtin(n) if is_builtin_function(n) => "function",
                 _ => "object",
             },
@@ -2449,13 +2812,15 @@ impl Value {
             Value::Function(_) | Value::BuiltinMethod { .. } => "function",
             Value::Generator(_) => "object",
             Value::Spread(_) => "object",
-            Value::Uninit => "undefined",
+            Value::Uninit | Value::Hole => "undefined",
+            Value::BigInt(_) => "bigint",
         }
     }
 
     pub fn is_truthy(&self) -> bool {
         match self {
-            Value::Undefined | Value::Null | Value::Uninit => false,
+            Value::Undefined | Value::Null | Value::Uninit | Value::Hole => false,
+            Value::BigInt(b) => !num_traits::Zero::is_zero(&**b),
             Value::Bool(b) => *b,
             Value::Int(n) => *n != 0,
             Value::Float(n) => *n != 0.0 && !n.is_nan(),
@@ -2480,6 +2845,9 @@ impl Value {
             Value::Int(n) => *n as f64,
             Value::Float(n) => *n,
             Value::String(s) => string_to_number(s),
+            Value::BigInt(b) => num_traits::ToPrimitive::to_f64(&**b).unwrap_or(f64::NAN),
+            // (0025) An array as its `join()` reads (`Number([5])` is 5).
+            Value::Array(_) => string_to_number(&self.to_js_string()),
             _ => f64::NAN,
         }
     }
@@ -2528,7 +2896,7 @@ impl Value {
                         out.push(',');
                     }
                     // (subnet patch) `String([null, undefined])` is `","`.
-                    if !matches!(v, Value::Null | Value::Undefined) {
+                    if !matches!(v, Value::Null | Value::Undefined | Value::Hole) {
                         v.write_js(out, active);
                     }
                     if out.len() > MAX_STRING_BYTES {
@@ -2540,7 +2908,12 @@ impl Value {
             }
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Iterator(it) => out.push_str(it.tag()),
-                ObjectKind::Bound(_) => out.push_str("function"),
+                ObjectKind::Bound(_) => out.push_str(&native_source("")),
+                // (0025) A class's source; a built-in constructor's.
+                ObjectKind::Class(c) => out.push_str(&source_slice(c.span).unwrap_or_else(|| native_source(&c.name))),
+                ObjectKind::Builtin(n) if is_builtin_function(n) => out.push_str(&native_source(n.rsplit('.').next().unwrap_or(n))),
+                // (0025) The newer kinds as `String(x)` writes them.
+                ObjectKind::Ext(x) => out.push_str(&ext_text(x)),
                 // (subnet patch) An error reads as `Name: message`.
                 _ if o.is_error() => out.push_str(&o.error_text()),
                 // (0023) A promise, a built-in global (`Math`, `JSON`), or
@@ -2565,9 +2938,17 @@ impl Value {
                 out.push_str(symbol_description(s).unwrap_or(""));
                 out.push(')');
             }
-            Value::Uninit => out.push_str("undefined"),
-            Value::Map(m) => out.push_str(if m.borrow().is_set { "[object Set]" } else { "[object Map]" }),
-            Value::Function(_) | Value::BuiltinMethod { .. } => out.push_str("function"),
+            Value::Uninit | Value::Hole => out.push_str("undefined"),
+            Value::BigInt(b) => out.push_str(&b.to_string()),
+            Value::Map(m) => out.push_str(match (m.borrow().is_set, m.borrow().weak) {
+                (true, false) => "[object Set]",
+                (false, false) => "[object Map]",
+                (true, true) => "[object WeakSet]",
+                (false, true) => "[object WeakMap]",
+            }),
+            // (0025) A function's source, a built-in's as V8 writes it.
+            Value::Function(f) => out.push_str(&function_source(f.func_id().0)),
+            Value::BuiltinMethod { object_name, method_name } => out.push_str(&native_source(builtin_shown_name(object_name, method_name))),
             Value::Generator(g) => out.push_str(if g.is_async { "[object AsyncGenerator]" } else { "[object Generator]" }),
             Value::Spread(_) => out.push_str("[object Spread]"),
         }
@@ -2590,7 +2971,8 @@ impl Value {
     /// Strict equality (===): identity for arrays and objects.
     pub fn strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
-            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+            (Value::Undefined | Value::Hole, Value::Undefined | Value::Hole) | (Value::Null, Value::Null) => true,
+            (Value::BigInt(a), Value::BigInt(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,

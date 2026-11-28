@@ -41,10 +41,15 @@
 
 pub mod compiler;
 pub mod error;
+pub mod inspect;
+pub mod intl;
+pub mod intl_object;
+pub mod regexp;
 pub mod parser;
 pub mod sandbox;
 pub mod snapshot;
 pub mod trace;
+pub mod utf16;
 pub mod value;
 pub mod vm;
 

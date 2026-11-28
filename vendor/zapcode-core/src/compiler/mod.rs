@@ -15,6 +15,9 @@ pub struct CompiledProgram {
     pub instructions: Vec<Instruction>,
     pub functions: Vec<CompiledFunction>,
     pub local_names: Vec<String>,
+    /// (0025) Its source (`String(f)` is a slice of it).
+    #[serde(default)]
+    pub source: std::sync::Arc<str>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -42,6 +45,12 @@ pub struct CompiledFunction {
     /// `async` functions and generators are not).
     #[serde(default)]
     pub is_method: bool,
+    /// (0025) Where it is in the program's source (`(0, 0)`: built in).
+    #[serde(default)]
+    pub span: (u32, u32),
+    /// (0025) Its `arguments` is a local after its parameters.
+    #[serde(default)]
+    pub uses_arguments: bool,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -124,6 +133,13 @@ struct PatSrc {
 /// (after a NUL) when it is `null` or `undefined`.
 fn nested_not_iterable(src: &str) -> String {
     format!("{src} is not iterable (cannot read property Symbol(Symbol.iterator))\0Cannot destructure property 'Symbol(Symbol.iterator)' of '{src}' as it is {{}}.")
+}
+
+/// (0025) The hidden binding holding the brand of the class whose body
+/// has the private name `key`.
+fn brand_name(key: &str) -> Option<String> {
+    let site = key.split(crate::value::PRIVATE_MARK).nth(1)?;
+    Some(format!("%brand{site}"))
 }
 
 /// Global functions dispatched via `Instruction::CallBuiltin`. Kept in sync with
@@ -327,6 +343,39 @@ impl Compiler {
     /// class's, a named function expression's): what `f` leaves on top
     /// initializes it, so the functions made in `f` see that, and can't
     /// assign it.
+    /// (0025) A class's private names are its evaluation's: its body is
+    /// compiled with a hidden `const` holding a fresh brand (made where the
+    /// class is evaluated), which each private name's key is made with.
+    fn with_brand(&mut self, members: &[ClassMember], f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let key = members.iter().find_map(|m| match &m.kind {
+            ClassMemberKind::Method(cm) => cm.private.clone(),
+            ClassMemberKind::Field { key: ClassKey::Private(k), .. } => Some(k.clone()),
+            _ => None,
+        });
+        let Some(name) = key.as_deref().and_then(brand_name) else {
+            return f(self);
+        };
+        let slots = self.open_scope_with(vec![name.clone()], HashSet::from([name]));
+        self.emit(Instruction::NewBrand);
+        self.emit(Instruction::InitLocal(slots[0]));
+        let r = f(self);
+        self.close_scope();
+        r
+    }
+
+    /// (0025) A private name's key for this evaluation of its class.
+    fn emit_private(&mut self, key: &str) {
+        match brand_name(key) {
+            Some(b) if self.binds(&b) => {
+                self.emit_load(&b);
+                self.emit(Instruction::PrivateKey(key.to_string()));
+            }
+            _ => {
+                self.emit(Instruction::PushSymbol(key.to_string()));
+            }
+        }
+    }
+
     fn with_own_name(&mut self, name: Option<&str>, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         self.with_own_name_then(name, f, |_| Ok(()))
     }
@@ -864,7 +913,7 @@ impl Compiler {
         // `compile_closure`), so it knows the variables around it.
         self.defs = Rc::new(program.functions.clone());
         self.functions.borrow_mut().extend(program.functions.iter().map(|f| CompiledFunction {
-            name: f.name.clone(),
+            name: f.name.clone().or_else(|| f.inferred_name.clone()),
             params: vec![],
             instructions: vec![],
             local_count: 0,
@@ -875,6 +924,8 @@ impl Compiler {
             is_arrow: false,
             capture_names: vec![],
             is_method: false,
+            span: (f.span.start, f.span.end),
+            uses_arguments: f.uses_arguments && !f.is_arrow,
         }));
         self.predeclare(&program.body);
         self.uninit_lexicals(&program.body);
@@ -934,7 +985,7 @@ impl Compiler {
         }
 
         Ok(CompiledFunction {
-            name: func.name.clone(),
+            name: func.name.clone().or_else(|| func.inferred_name.clone()),
             params: func.params.clone(),
             instructions: func_compiler.instructions,
             local_count: func_compiler.locals.len(),
@@ -945,6 +996,8 @@ impl Compiler {
             is_arrow: func.is_arrow,
             capture_names,
             is_method: func.is_method,
+            span: (func.span.start, func.span.end),
+            uses_arguments: func.uses_arguments && !func.is_arrow,
         })
     }
 
@@ -972,6 +1025,10 @@ impl Compiler {
                     prologue.push((slot, param));
                 }
             }
+        }
+        // (0025) `arguments`: the local after the parameters.
+        if func.uses_arguments && !func.is_arrow {
+            func_compiler.declare_local("arguments");
         }
         for (slot, param) in prologue {
             func_compiler.emit(Instruction::LoadLocal(slot));
@@ -1508,16 +1565,18 @@ impl Compiler {
                 super_class,
                 constructor,
                 members,
-                ..
+                span,
             } => {
                 // (subnet patch) Inside the class its name is a binding of
                 // its own, a `const` (outside it can be assigned). (0024)
                 // Its static fields and blocks run once it is.
-                self.with_own_name_then(
-                    Some(name),
-                    |c| c.compile_class(Some(name), super_class.as_deref(), constructor.as_deref(), members),
-                    |c| c.compile_class_statics(members),
-                )?;
+                self.with_brand(members, |c| {
+                    c.with_own_name_then(
+                        Some(name),
+                        |c| c.compile_class(Some(name), super_class.as_deref(), constructor.as_deref(), members, (span.start, span.end)),
+                        |c| c.compile_class_statics(members),
+                    )
+                })?;
                 // (subnet patch) A local, captured where it is used.
                 self.emit_init(name);
             }
@@ -1641,6 +1700,12 @@ impl Compiler {
             Expr::StringLit(s) => {
                 self.emit(Instruction::Push(Constant::String(s.clone())));
             }
+            Expr::BigIntLit(s) => {
+                self.emit(Instruction::Push(Constant::BigInt(s.clone())));
+            }
+            Expr::TemplateObject { site, cooked, raw } => {
+                self.emit(Instruction::TemplateObject { site: *site, cooked: cooked.clone(), raw: raw.clone() });
+            }
             Expr::BoolLit(b) => {
                 self.emit(Instruction::Push(Constant::Bool(*b)));
             }
@@ -1669,9 +1734,8 @@ impl Compiler {
                     self.emit(Instruction::ConcatStrings(parts));
                 }
             }
-            Expr::RegExpLit { .. } => {
-                // RegExp not fully supported — push as string for now
-                self.emit(Instruction::Push(Constant::Undefined));
+            Expr::RegExpLit { pattern, flags } => {
+                self.emit(Instruction::NewRegExp { pattern: pattern.clone(), flags: flags.clone() });
             }
             Expr::Ident(name) => {
                 if name == "this" {
@@ -1689,7 +1753,7 @@ impl Compiler {
                             count += 1;
                         }
                         None => {
-                            self.emit(Instruction::Push(Constant::Undefined));
+                            self.emit(Instruction::Push(Constant::Hole));
                             count += 1;
                         }
                     }
@@ -1790,6 +1854,9 @@ impl Compiler {
                     }
                     UnaryOp::Void => {
                         self.emit(Instruction::Void);
+                    }
+                    UnaryOp::Plus => {
+                        self.emit(Instruction::Plus);
                     }
                 }
             }
@@ -2198,13 +2265,18 @@ impl Compiler {
                 super_class,
                 constructor,
                 members,
+                inferred,
+                span,
             } => {
                 // (subnet patch) Its name is its own (`const`) binding inside.
-                self.with_own_name_then(
-                    name.as_deref(),
-                    |c| c.compile_class(name.as_deref(), super_class.as_deref(), constructor.as_deref(), members),
-                    |c| c.compile_class_statics(members),
-                )?;
+                // (0025) An anonymous one is named by where it stands.
+                self.with_brand(members, |c| {
+                    c.with_own_name_then(
+                        name.as_deref(),
+                        |c| c.compile_class(name.as_deref().or(inferred.as_deref()), super_class.as_deref(), constructor.as_deref(), members, (span.start, span.end)),
+                        |c| c.compile_class_statics(members),
+                    )
+                })?;
             }
             Expr::InitFields => {
                 self.emit(Instruction::InitFields);
@@ -2252,9 +2324,7 @@ impl Compiler {
                 self.emit(Instruction::ForInKeys);
             }
             // (0024) A private name: its symbol.
-            Expr::PrivateName(key) => {
-                self.emit(Instruction::PushSymbol(key.clone()));
-            }
+            Expr::PrivateName(key) => self.emit_private(key),
         }
         Ok(())
     }
@@ -2267,15 +2337,16 @@ impl Compiler {
     fn compile_class(
         &mut self,
         name: Option<&str>,
-        super_class: Option<&str>,
+        super_class: Option<&Expr>,
         constructor: Option<&FunctionDef>,
         members: &[ClassMember],
+        span: (u32, u32),
     ) -> Result<()> {
-        let class_name = name.unwrap_or("AnonymousClass").to_string();
+        let class_name = name.unwrap_or("").to_string();
 
         // Push super class if present
         if let Some(sc) = super_class {
-            self.emit_load(sc);
+            self.compile_expr(sc)?;
         }
 
         let mut slots = Vec::new();
@@ -2283,9 +2354,7 @@ impl Compiler {
             match &m.kind {
                 ClassMemberKind::Method(cm) => {
                     match (&cm.private, &cm.key_expr) {
-                        (Some(k), _) => {
-                            self.emit(Instruction::PushSymbol(k.clone()));
-                        }
+                        (Some(k), _) => self.emit_private(k),
                         (None, Some(k)) => self.compile_key(k)?,
                         (None, None) => {
                             self.emit(Instruction::Push(Constant::String(cm.name.clone())));
@@ -2349,6 +2418,7 @@ impl Compiler {
             name: class_name,
             slots,
             has_super: super_class.is_some(),
+            span,
         });
 
         Ok(())
@@ -2367,6 +2437,8 @@ impl Compiler {
             is_arrow: false,
             span: Span { start: 0, end: 0 },
             is_method: true,
+            inferred_name: None,
+            uses_arguments: false,
         };
         let compiled = self.compile_function_def_with(
             &def,
@@ -2387,9 +2459,7 @@ impl Compiler {
                                 ClassKey::Name(n) => {
                                     c.emit(Instruction::Push(Constant::String(n.clone())));
                                 }
-                                ClassKey::Private(k) => {
-                                    c.emit(Instruction::PushSymbol(k.clone()));
-                                }
+                                ClassKey::Private(k) => c.emit_private(k),
                                 ClassKey::Computed(_) => {
                                     c.emit(Instruction::FieldKey(i));
                                 }
@@ -2703,6 +2773,7 @@ fn v8_text(e: &Expr) -> String {
                 UnaryOp::Not => "!",
                 UnaryOp::BitNot => "~",
                 UnaryOp::Void => "void ",
+                UnaryOp::Plus => "+",
             };
             format!("({op}{})", v8_text(operand))
         }
@@ -2922,6 +2993,7 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
         instructions: compiler.instructions,
         functions,
         local_names: compiler.locals,
+        source: std::sync::Arc::from(program.source.as_str()),
     })
 }
 
@@ -2974,5 +3046,6 @@ fn from_async_function() -> Result<CompiledFunction> {
         .next()
         .ok_or_else(|| ZapcodeError::CompileError("Array.fromAsync did not compile".to_string()))?;
     f.name = Some(FROM_ASYNC.to_string());
+    f.span = (0, 0);
     Ok(COMPILED.get_or_init(|| f).clone())
 }

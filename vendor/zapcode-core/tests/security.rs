@@ -744,9 +744,11 @@ fn test_sparse_array_max_safe_integer() {
         arr.length
     "#,
     );
-    // Should not allocate 9007199254740991 elements
+    // Should not allocate 9007199254740991 elements. (subnet patch 0025)
+    // As in JavaScript, a key past 2^32 - 2 is no index but a property of
+    // its own: nothing is allocated, the length stays 0.
     assert!(
-        result.is_err(),
+        matches!(result, Err(_) | Ok(zapcode_core::Value::Int(0))),
         "VULN: sparse array with MAX_SAFE_INTEGER not caught"
     );
 }
