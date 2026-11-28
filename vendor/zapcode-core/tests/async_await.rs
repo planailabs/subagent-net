@@ -734,10 +734,12 @@ fn test_array_map_async_callback_with_external() {
     // The core use case: arr.map(async fn => await external())
     let code = r#"
         const items = ["a", "b", "c"];
-        const results = items.map(async (item) => {
+        // (subnet patch 0020) An async callback gives a promise, as in
+        // JavaScript: `Promise.all` waits for them.
+        const results = await Promise.all(items.map(async (item) => {
             const data = await fetchData(item);
             return data;
-        });
+        }));
         results
     "#;
 
@@ -848,10 +850,12 @@ fn test_array_map_async_single_element() {
     // Edge case: single element
     let code = r#"
         const items = ["only"];
-        const results = items.map(async (item) => {
+        // (subnet patch 0020) An async callback gives a promise, as in
+        // JavaScript: `Promise.all` waits for them.
+        const results = await Promise.all(items.map(async (item) => {
             const data = await fetchData(item);
             return data;
-        });
+        }));
         results
     "#;
 
@@ -1000,10 +1004,11 @@ fn test_callback_result_user_object_not_unwrapped() {
     // unwrapped as if it were an internal promise.
     let code = r#"
         const items = ["x"];
-        items.map(async (item) => {
+        // (subnet patch 0020) The callback's promise, waited for.
+        await Promise.all(items.map(async (item) => {
             const data = await fetchData(item);
             return data;
-        })
+        }))
     "#;
 
     let state = start_with_externals(code, vec!["fetchData"], Vec::new());

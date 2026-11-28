@@ -206,6 +206,30 @@ pub struct SwitchCase {
 pub enum ForBinding {
     Ident(String),
     Destructure(ParamPattern),
+    /// (subnet patch) Existing bindings (or members) assigned each
+    /// iteration: `for (x of xs)`, `for ([k, v] of entries)`.
+    Assign(AssignPattern),
+}
+
+/// (subnet patch) Where a destructuring assignment puts what it takes:
+/// `[a, b] = …`, `({ x, y: z, ...o } = …)`, nested, with defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AssignPattern {
+    /// A name, `o.p` or `o[k]`.
+    Target(Expr),
+    /// `target = default` (when what it takes is `undefined`).
+    Default { target: Box<AssignPattern>, default: Expr },
+    /// `[a, , b, ...rest]`.
+    Array { elems: Vec<Option<AssignPattern>>, rest: Option<Box<AssignPattern>> },
+    /// `{ a, b: c, [k]: d, ...rest }`.
+    Object { props: Vec<(AssignKey, AssignPattern)>, rest: Option<Box<AssignPattern>> },
+}
+
+/// (subnet patch) A key of an object assignment pattern.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AssignKey {
+    Static(String),
+    Computed(Expr),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -285,6 +309,11 @@ pub enum Expr {
     Assignment {
         op: AssignOp,
         target: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// (subnet patch) `pattern = value`: its value is `value`'s.
+    DestructureAssign {
+        pattern: Box<AssignPattern>,
         value: Box<Expr>,
     },
     Sequence(Vec<Expr>),

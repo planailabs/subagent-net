@@ -1969,11 +1969,11 @@ fn a_throwing_callback_rejects_its_promise() {
          async function f() { return 6; } r.push(typeof f().then, await f()); \
          JSON.stringify(r)",
     );
-    // (The callbacks run when they are attached, not later as JavaScript's
-    // microtasks do: "then 1" and "no!" come first.)
+    // (0020: the callbacks run as microtasks, as in JavaScript: the shorter
+    // chain's "no!" comes first. They ran when they were attached before.)
     assert_eq!(
         v,
-        r#"["then 1","no!","caught fin",3,true,"RangeError rej",4,"executor",true,"async","onRejected async","passed","all",[1,2,3],5,"function",6]"#
+        r#"["no!","then 1","caught fin",3,true,"RangeError rej",4,"executor",true,"async","onRejected async","passed","all",[1,2,3],5,"function",6]"#
     );
 }
 
@@ -1998,11 +1998,14 @@ fn an_unhandled_rejection_fails_the_run() {
     let e = eval_ts("async function f() { return null.x; } f()").unwrap_err();
     assert!(matches!(e, ZapcodeError::TypeError(_)), "{e}");
     // Handled later is handled; the run's result is what a promise settled to.
-    assert_eq!(int("const p = Promise.reject(1); let r = 0; p.catch((e) => { r = e + 1; }); r"), 2);
+    // (0020: the callback runs after the script's synchronous code, as in
+    // JavaScript; it ran on the spot before.)
+    assert_eq!(int("const p = Promise.reject(1); let r = 0; p.catch((e) => { r = e + 1; }); r"), 0);
+    assert_eq!(int("const p = Promise.reject(1); let r = 0; await p.catch((e) => { r = e + 1; }); r"), 2);
     assert_eq!(int("async function main() { return 7; } main()"), 7);
-    // A pending promise can't be waited for.
+    // (0020) A promise nothing settles, waited for: a deadlock.
     let e = eval_ts("await new Promise(() => {})").unwrap_err();
-    assert!(e.to_string().contains("still pending"), "{e}");
+    assert!(e.to_string().contains("deadlock"), "{e}");
 }
 
 #[test]
@@ -2108,4 +2111,215 @@ fn yield_star_forwards_across_a_suspension() {
         const o = outer(); log.push(o.next().value, o.next(5).value); o.return(0); log";
     let (v, calls) = run_ext(code);
     assert_eq!((ints(&v), calls), (vec![10, 25, 30], 3));
+}
+
+// ── 0020: destructuring assignment, microtasks, pending promises ─────────
+
+#[test]
+fn destructuring_assignment() {
+    let v = eval_ts_text(
+        "let a = 1, b = 2; [a, b] = [b, a]; \
+         let x, rest; [x, ...rest] = [1, 2, 3]; \
+         const o = { x: 1, y: 2, z: 3, w: 4 }; let ox, z, o2; ({ x: ox, y: z, ...o2 } = o); \
+         let n1, n2, n3; [n1, [n2, { k: n3 = 9 }]] = [1, [2, {}]]; \
+         let d1, d2, d3; [d1 = 'def', , d2 = 'd2', d3 = 'd3'] = [undefined, 'skipped', null]; \
+         const t = { a: 0 }, arr = [0, 0]; [t.a, arr[1]] = [5, 6]; \
+         let k; const key = 'kk'; ({ [key]: k, y: t.b = 'tb' } = { kk: 'computed' }); \
+         let e1; const val = ([e1] = [7, 8]); \
+         let sx, sy; const chained = ({ sx, sy = 'dflt' } = { sx: 's' }); \
+         const ents = []; let kk, vv; for ([kk, vv] of Object.entries({ p: 1, q: 2 })) ents.push(kk + vv); \
+         let it; const seen = []; for (it of 'ab') seen.push(it); \
+         let px, py; for ({ px, py = 0 } of [{ px: 1, py: 2 }, { px: 3 }]) seen.push(px + py); \
+         for ([t.c, arr[0]] of [[1, 2]]) seen.push(t.c + arr[0]); \
+         let s1, s2; [s1, s2] = new Set(['u', 'v', 'w']); \
+         let m; ({ length: m } = 'four'); \
+         JSON.stringify([a, b, x, rest, ox, z, o2, n1, n2, n3, d1, d2, d3, t, arr, k, val, e1, chained, sx, sy, ents, seen, s1, s2, m])",
+    );
+    // As node prints it.
+    assert_eq!(
+        v,
+        r#"[2,1,1,[2,3],1,2,{"z":3,"w":4},1,2,9,"def",null,"d3",{"a":5,"b":"tb","c":1},[2,6],"computed",[7,8],7,{"sx":"s"},"s","dflt",["p1","q2"],["a","b",3,3,3],"u","v",4]"#
+    );
+    // What is not iterable, or not an object, is a TypeError.
+    for (code, msg) in [("let a; [a] = 5", "not iterable"), ("let a; ({ a } = null)", "null")] {
+        let e = eval_ts(code).unwrap_err();
+        assert!(e.to_string().contains(msg), "{code}: {e}");
+    }
+}
+
+#[test]
+fn destructuring_assignment_closes_iterators_and_survives_a_suspension() {
+    let v = eval_ts_text(
+        "const log = []; function* g(n) { try { yield 1; yield 2; yield 3; } finally { log.push('closed ' + n); } } \
+         let a, b, rest; [a] = g(1); [a, b] = g(2); [a, ...rest] = g(3); \
+         const it = { [Symbol.iterator]() { let i = 0; return { next: () => ({ value: ++i, done: false }), return() { log.push('return at ' + i); return {}; } }; } }; \
+         [a, , b] = it; for ([a] of [it]) {} \
+         JSON.stringify([a, b, rest, log])",
+    );
+    assert_eq!(v, r#"[1,3,[2,3],["closed 1","closed 2","closed 3","return at 3","return at 1"]]"#);
+    let code = "let a, b; [a, b] = [ext(1), ext(2)]; let c; ({ c = ext(3) } = {}); \
+        const o = {}; const arr = [0]; [o.x, arr[0] = ext(4)] = [ext(5)]; \
+        function* g() { yield ext(6); yield ext(7); yield 99; } let p, q; [p, q] = g(); \
+        const log = []; function* g2() { try { yield 1; yield 2; } finally { log.push(ext(11)); } } let z; [z] = g2(); \
+        const r = []; let k, v; for ([k, v] of [[ext(8), 1]]) r.push(k + v); \
+        async function h() { let u; [u] = [await Promise.resolve(ext(9))]; return u; } const hu = await h(); \
+        JSON.stringify([a, b, c, o, arr, p, q, z, log, r, hu])";
+    let (v, calls) = run_ext(code);
+    assert_eq!((v.to_js_string(), calls), (r#"[10,20,30,{"x":50},[40],60,70,1,[110],[81],90]"#.to_string(), 10));
+}
+
+#[test]
+fn callbacks_and_await_continuations_are_microtasks() {
+    let v = eval_ts_text(
+        "const log = []; Promise.resolve().then(() => log.push(2)); log.push(1); \
+         const first = JSON.stringify(log); \
+         const log2 = []; \
+         async function a() { log2.push('a1'); await null; log2.push('a2'); await null; log2.push('a3'); } \
+         async function b() { log2.push('b1'); await undefined; log2.push('b2'); } \
+         a(); b(); \
+         Promise.resolve().then(() => log2.push('t1')).then(() => log2.push('t2')); \
+         const p = new Promise((res) => { log2.push('exec'); res(); }); \
+         p.then(() => log2.push('p1')).finally(() => log2.push('fin')); \
+         log2.push('sync'); \
+         await null; log2.push('top'); \
+         const atTop = JSON.stringify(log2); \
+         await null; await null; await null; \
+         JSON.stringify([first, JSON.stringify(log), atTop, log2])",
+    );
+    // As node prints it.
+    assert_eq!(
+        v,
+        r#"["[1]","[1,2]","[\"a1\",\"b1\",\"exec\",\"sync\",\"a2\",\"b2\",\"t1\",\"p1\",\"top\"]",["a1","b1","exec","sync","a2","b2","t1","p1","top","a3","t2","fin"]]"#
+    );
+}
+
+#[test]
+fn microtasks_survive_a_suspension() {
+    // Queued callbacks and waiting functions go through bytes; a tool call
+    // in a microtask suspends as anywhere else.
+    let code = "const log = []; \
+        Promise.resolve().then(() => log.push('t' + ext(1))); \
+        async function f() { log.push('f' + ext(2)); await null; log.push('f' + ext(3)); return 'F'; } \
+        const fp = f(); fp.then((v) => log.push(v + ext(5))); \
+        log.push('s' + ext(4)); await null; log.push('top'); await fp; log.join()";
+    let (v, calls) = run_ext(code);
+    assert_eq!((v.to_js_string(), calls), ("f20,s40,t10,f30,top,F50".to_string(), 5));
+    // A function waiting with a `try`, a `finally` and a method call's
+    // receiver parked, across a suspension.
+    let code = "let res; const p = new Promise((r) => { res = r; }); \
+        async function f() { const s = []; try { s.push(1, await p, ext(3)); } finally { s.push('fin'); } return s; } \
+        const out = f(); const x = ext(1); res(x); JSON.stringify(await out)";
+    let (v, calls) = run_ext(code);
+    assert_eq!((v.to_js_string(), calls), (r#"[1,10,30,"fin"]"#.to_string(), 2));
+}
+
+#[test]
+fn the_queue_drains_before_the_run_ends_and_rejections_are_checked_then() {
+    let v = eval_ts("const log = []; Promise.resolve().then(() => Promise.resolve(1)).then(() => log.push('late')); log").unwrap();
+    assert_eq!(v.to_js_string(), "late");
+    for (code, want) in [
+        ("Promise.resolve().then(() => Promise.reject('late')); 1", "runtime error: late"),
+        ("let rej; new Promise((_, r) => { rej = r; }); Promise.resolve().then(() => rej('later')); 1", "runtime error: later"),
+        ("async function f() { await null; throw 'after await'; } f(); 1", "runtime error: after await"),
+    ] {
+        let e = eval_ts(code).unwrap_err();
+        assert_eq!(e.to_string(), want, "{code}");
+    }
+    // Handled by a microtask before the queue is empty: handled.
+    assert_eq!(int("const p = Promise.reject('x'); Promise.resolve().then(() => { p.catch(() => {}); }); 1"), 1);
+    let (v, _) = run_ext("const p = Promise.reject('x'); const v = ext(1); Promise.resolve().then(() => p.catch(() => {})); v");
+    assert_eq!(v, Value::Int(10));
+    let e = run_ext_result("async function f() { await null; throw new Error('lost ' + ext(2)); } f(); ext(1)").unwrap_err();
+    assert_eq!(e.to_string(), "runtime error: Error: lost 20");
+}
+
+#[test]
+fn pending_promises_can_be_awaited() {
+    let v = eval_ts_text(
+        "let later; const p = new Promise((res) => { later = res; }); \
+         const log = []; \
+         const q = p.then((v) => { log.push('then ' + v); return v + 1; }); \
+         async function waiter() { const v = await p; log.push('awaited ' + v); return v * 2; } \
+         const w = waiter(); \
+         log.push('before'); \
+         later(5); later(6); \
+         log.push('after'); \
+         const results = await Promise.all([q, w]); \
+         let res; const p2 = new Promise((r) => { res = r; }); Promise.resolve().then(() => res('fromThen')); \
+         const fromThen = await p2; \
+         let rej; const p3 = new Promise((_, r) => { rej = r; }); \
+         async function g() { try { await p3; return 'no'; } catch (e) { return 'caught ' + e; } finally { log.push('fin'); } } \
+         const gp = g(); rej('late'); \
+         const caught = await gp; \
+         let r1, r2; const q1 = new Promise((r) => { r1 = r; }); const q2 = new Promise((r) => { r2 = r; }); \
+         const all = Promise.all([q1, q2, 3]); const race = Promise.race([q1, q2]); \
+         const settled = Promise.allSettled([q1, Promise.reject('x'), 4]); \
+         r2('two'); r1('one'); \
+         JSON.stringify([log, results, fromThen, caught, await all, await race, await settled])",
+    );
+    // As node prints it.
+    assert_eq!(
+        v,
+        r#"[["before","after","then 5","awaited 5","fin"],[6,10],"fromThen","caught late",["one","two",3],"two",[{"status":"fulfilled","value":"one"},{"status":"rejected","reason":"x"},{"status":"fulfilled","value":4}]]"#
+    );
+}
+
+#[test]
+fn a_pending_promise_settled_after_a_suspension() {
+    let (v, calls) = run_ext(
+        "let res; const p = new Promise((r) => { res = r; }); \
+         async function w() { const v = await p; return v + ext(2); } const out = w(); \
+         const x = ext(1); res(x); await out",
+    );
+    assert_eq!((v, calls), (Value::Int(30), 2));
+    let (v, calls) = run_ext(
+        "let res; const p = new Promise((r) => { res = r; }); const q = p.then((v) => v + ext(3)); \
+         Promise.resolve().then(() => res(ext(1))); await q",
+    );
+    assert_eq!((v, calls), (Value::Int(40), 2));
+    let (v, calls) = run_ext(
+        "let rej; const p = new Promise((_, r) => { rej = r; }); \
+         async function main() { try { return await p; } catch (e) { return 'caught ' + e + ext(2); } } \
+         const m = main(); rej(ext(1)); m",
+    );
+    assert_eq!((v.to_js_string(), calls), ("caught 1020".to_string(), 2));
+}
+
+#[test]
+fn resolving_with_a_thenable_adopts_it() {
+    let v = eval_ts_text(
+        "const thenable = { then(res, rej) { res(42); } }; \
+         const a = await thenable; \
+         const b = await Promise.resolve(thenable); \
+         let res; const p = new Promise((r) => { res = r; }); res(Promise.resolve('adopted')); const c = await p; \
+         let res2; const p2 = new Promise((r) => { res2 = r; }); let res3; const p3 = new Promise((r) => { res3 = r; }); res2(p3); res3('chain'); const d = await p2; \
+         async function f() { return thenable; } const e = await f(); \
+         const bad = { then(res, rej) { rej('nope'); } }; let g; try { await bad; } catch (err) { g = err; } \
+         const h = await new Promise((r) => r({ then(res) { res('nested'); } })); \
+         const locked = new Promise((r, j) => { r(p3); j('ignored'); }); const i = await locked; \
+         const j = await Promise.resolve(1).then(() => thenable); \
+         const k = await Promise.resolve(1).finally(() => new Promise((r) => r('x'))).then((v) => v + 1); \
+         JSON.stringify([a, b, c, d, e, g, h, i, j, k])",
+    );
+    assert_eq!(v, r#"[42,42,"adopted","chain",42,"nope","nested","chain",42,2]"#);
+    // A thenable whose `then` makes a tool call.
+    let (v, calls) = run_ext("const t = { then(res) { res(ext(4)); } }; const x = await t; x + 1");
+    assert_eq!((v, calls), (Value::Int(41), 1));
+}
+
+#[test]
+fn a_promise_nothing_settles_is_a_deadlock() {
+    for code in [
+        "await new Promise(() => {})",
+        "async function main() { await new Promise(() => {}); } main()",
+        "let r; const p = new Promise((res) => { r = res; }); await p.then(() => 1)",
+        "const a = new Promise(() => {}); await Promise.all([a, 1])",
+    ] {
+        let e = eval_ts(code).unwrap_err();
+        assert!(e.to_string().contains("deadlock"), "{code}: {e}");
+    }
+    let e = run_ext_result("const x = ext(1); async function f() { await new Promise(() => {}); return x; } await f()").unwrap_err();
+    assert!(e.to_string().contains("deadlock"), "{e}");
+    // What nothing waits for may stay pending.
+    assert_eq!(int("new Promise(() => {}); async function f() { await new Promise(() => {}); } f(); 1"), 1);
 }

@@ -1,0 +1,565 @@
+//! (subnet patch) Promises as JavaScript has them. A promise's
+//! `.then`/`.catch`/`.finally` callbacks and `await` continuations run as
+//! microtasks: queued (in `Vm::jobs`, first in first out) when the promise
+//! settles, or at once if it has, and run when the script's synchronous code
+//! is done — when its top level waits at an `await` or has ended. An
+//! `async` function waiting at `await` is off the frame stack (in the
+//! reaction that resumes it), so a promise still pending can be waited for:
+//! whoever settles it later (other code, a callback, after a suspension)
+//! queues what waited. The queue, the reactions and the frames waiting in
+//! them are kept by snapshots. A run whose result (or top level) waits for
+//! a promise nothing can settle any more ends with a deadlock error.
+
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+
+use super::builtins::{self, promise_state, PromiseState};
+use super::tasks::{Pending, Task};
+use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, TryInfo, Vm};
+use crate::error::{Result, ZapcodeError};
+use crate::value::{Closure, FunctionId, ObjectData, ObjectKind, ObjectRef, Value};
+
+/// A `try` handler of a frame waiting at `await`, relative to the frame.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedHandler {
+    catch_ip: usize,
+    stack_offset: usize,
+    receivers_offset: usize,
+    finally: bool,
+    reject: bool,
+}
+
+/// An `async` function's frame waiting at `await`: the frame, its operands,
+/// its handlers (its own rejection boundary among them) and the receivers it
+/// had parked.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AsyncFrame {
+    frame: CallFrame,
+    stack: Vec<Value>,
+    handlers: Vec<SavedHandler>,
+    receivers: Vec<Option<Value>>,
+}
+
+/// What waits for a promise to settle.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Reaction {
+    /// `.then(fulfilled, rejected)` (`.catch(rejected)`): the callback for
+    /// how it settled, its result resolving `derived`; without one, `derived`
+    /// settles as the promise did.
+    Then { fulfilled: Value, rejected: Value, derived: Value },
+    /// `.finally(f)`.
+    Finally { f: Value, derived: Value },
+    /// `.finally`'s callback gave a promise: once that is fulfilled,
+    /// `derived` settles as `original` did (rejected, it rejects `derived`).
+    FinallyPass { original: Value, derived: Value },
+    /// An `async` function waiting at `await`.
+    Await(Box<AsyncFrame>),
+    /// The script's top level waiting at `await`.
+    Top,
+    /// A promise resolved with this one: it settles as this one does.
+    Adopt(Value),
+    /// An element of `Promise.all` (`settled`: `Promise.allSettled`).
+    All { state: Value, index: usize, settled: bool },
+}
+
+/// A microtask.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Job {
+    /// A reaction to `settled`, which has.
+    React { reaction: Reaction, settled: Value },
+    /// A promise resolved with a thenable: `then.call(thenable, resolve, reject)`.
+    Thenable { promise: Value, thenable: Value, then: Value },
+}
+
+/// Where the top level is while microtasks run.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Idle {
+    /// Waiting at `await` (its operands below `base`).
+    Waiting { base: usize },
+    /// Ended, with `value` (the run's result once the queue is empty).
+    Ending { value: Value, base: usize },
+}
+
+impl Idle {
+    fn base(&self) -> usize {
+        match self {
+            Idle::Waiting { base } | Idle::Ending { base, .. } => *base,
+        }
+    }
+}
+
+/// Both values are the one object.
+fn same(a: &Value, b: &Value) -> bool {
+    matches!((a, b), (Value::Object(x), Value::Object(y)) if x.ptr_eq(y))
+}
+
+fn is_pending(p: &Value) -> bool {
+    matches!(promise_state(p), Some(PromiseState::Pending))
+}
+
+/// The `then` of a thenable that is not a promise the VM made.
+pub(crate) fn thenable(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o) if !builtins::is_promise(v) => match lookup(o, "then") {
+            Found::Data(f) if is_callable(&f) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A pair of resolving functions' shared "already resolved": `true` the
+/// first time (and marks it), `false` after.
+pub(crate) fn take_pair(pair: &Value) -> bool {
+    let Value::Object(o) = pair else { return true };
+    if o.borrow().has_own("done") {
+        return false;
+    }
+    let mut data = o.borrow_mut();
+    data.insert(Arc::from("done"), Value::Bool(true));
+    data.hide(Arc::from("done"));
+    true
+}
+
+/// The deadlock: what the run waits for, nothing can settle any more.
+pub(crate) fn deadlock() -> ZapcodeError {
+    ZapcodeError::RuntimeError(
+        "deadlock: the script waits for a promise that nothing can settle any more (its resolve or reject is never called)".to_string(),
+    )
+}
+
+impl Vm {
+    /// `reaction` waits for `p` (queued at once if `p` has settled); `p` is
+    /// handled.
+    pub(crate) fn react(&mut self, p: &Value, reaction: Reaction) -> Result<()> {
+        self.tracker.track_allocation(&self.limits)?;
+        self.handle_promise(p);
+        if is_pending(p) {
+            self.reactions.push((p.clone(), reaction));
+        } else {
+            self.jobs.push_back(Job::React { reaction, settled: p.clone() });
+        }
+        Ok(())
+    }
+
+    /// Settle the pending promise `p` (one settled stays as it is): what
+    /// waits for it is queued; rejected with nothing waiting, it is
+    /// unhandled.
+    pub(crate) fn settle_with(&mut self, p: &Value, state: PromiseState) -> Result<()> {
+        if !is_pending(p) {
+            return Ok(());
+        }
+        let rejected = matches!(state, PromiseState::Rejected(..));
+        builtins::settle_promise(p, state);
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reactions).into_iter().partition(|(q, _)| same(q, p));
+        self.reactions = rest;
+        if rejected && mine.is_empty() {
+            self.unhandled.push(p.clone());
+        }
+        for (_, reaction) in mine {
+            self.jobs.push_back(Job::React { reaction, settled: p.clone() });
+        }
+        Ok(())
+    }
+
+    /// `resolve(v)` of the pending promise `p`: a promise adopted (at once,
+    /// if it has settled), a thenable's `then` called as a microtask, any
+    /// other value fulfilling it.
+    pub(crate) fn resolve_promise(&mut self, p: &Value, v: Value) -> Result<()> {
+        if !is_pending(p) {
+            return Ok(());
+        }
+        if same(p, &v) {
+            let e = builtins::make_error("TypeError", "Chaining cycle detected for promise");
+            return self.settle_with(p, PromiseState::Rejected(e, false));
+        }
+        match promise_state(&v) {
+            Some(PromiseState::Pending) => self.react(&v, Reaction::Adopt(p.clone())),
+            Some(state) => {
+                self.handle_promise(&v);
+                self.settle_with(p, state)
+            }
+            None => match thenable(&v) {
+                Some(then) => {
+                    self.tracker.track_allocation(&self.limits)?;
+                    self.jobs.push_back(Job::Thenable { promise: p.clone(), thenable: v, then });
+                    Ok(())
+                }
+                None => self.settle_with(p, PromiseState::Resolved(v)),
+            },
+        }
+    }
+
+    /// `v` as a promise (`Promise.resolve(v)`): itself if it is one, a
+    /// promise adopting it if it is a thenable, else one fulfilled with it.
+    pub(crate) fn promise_of(&mut self, v: Value) -> Result<Value> {
+        if builtins::is_promise(&v) {
+            return Ok(v);
+        }
+        self.tracker.track_allocation(&self.limits)?;
+        if thenable(&v).is_some() {
+            let p = builtins::pending_promise();
+            self.resolve_promise(&p, v)?;
+            return Ok(p);
+        }
+        Ok(builtins::make_resolved_promise(v))
+    }
+
+    /// A new pending promise.
+    pub(crate) fn new_pending(&mut self) -> Result<Value> {
+        self.tracker.track_allocation(&self.limits)?;
+        Ok(builtins::pending_promise())
+    }
+
+    /// `p`'s resolving functions (`resolve`, `reject`), sharing their
+    /// "already resolved".
+    pub(crate) fn settlers(&mut self, p: &Value) -> Result<(Value, Value, Value)> {
+        self.tracker.track_allocations(&self.limits, 3)?;
+        let pair = Value::Object(ObjectRef::from(IndexMap::new()));
+        let settler = |how: &str| {
+            let bound = crate::value::Bound::new(super::builtin_method("__settle__", how), p.clone(), vec![pair.clone()]);
+            Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(bound)))))
+        };
+        Ok((settler("resolve"), settler("reject"), pair))
+    }
+
+    /// A resolving function of `p` called (`args`: its pair's mark, then
+    /// what it was called with): the first call of the pair counts.
+    pub(crate) fn settle_call(&mut self, p: &Value, reject: bool, args: Vec<Value>) -> Result<()> {
+        let mut args = args.into_iter();
+        let pair = args.next().unwrap_or_default();
+        let v = args.next().unwrap_or_default();
+        if !take_pair(&pair) {
+            return Ok(());
+        }
+        if reject {
+            self.settle_with(p, PromiseState::Rejected(v, false))
+        } else {
+            self.resolve_promise(p, v)
+        }
+    }
+
+    /// What an `async` function that never waited gives for `v`, its
+    /// return value: a promise.
+    pub(crate) fn async_result(&mut self, v: Value) -> Result<Value> {
+        self.promise_of(v)
+    }
+
+    /// The frame on top, an `async` function's, ends with `v` (`None`: it
+    /// threw `reason`): its promise settles, if it waited before (then
+    /// nothing waits for its frame: `true`).
+    pub(crate) fn async_frame_ended(&mut self, frame: &CallFrame, outcome: std::result::Result<Value, (Value, bool)>) -> Result<bool> {
+        let Some(p) = frame.async_promise.clone() else { return Ok(false) };
+        match outcome {
+            Ok(v) => self.resolve_promise(&p, v)?,
+            Err((r, vm)) => self.settle_with(&p, PromiseState::Rejected(r, vm))?,
+        }
+        Ok(true)
+    }
+
+    /// `await v`: the top level waits (microtasks run meanwhile), or the
+    /// `async` function on top waits off the frame stack (its caller, the
+    /// first time, gets its promise); either goes on as a microtask once
+    /// `v` settles. (An `async` generator's `await` takes a settled
+    /// promise's value at once, as before.)
+    pub(crate) fn await_value(&mut self, v: Value) -> Result<()> {
+        let frame = self.current_frame();
+        let func = frame.func_index.map(|i| &self.program.functions[i]);
+        match func {
+            None if self.frames.len() == 1 => {
+                let p = self.promise_of(v)?;
+                self.react(&p, Reaction::Top)?;
+                self.idle = Some(Idle::Waiting { base: self.stack.len() });
+                Ok(())
+            }
+            Some(f) if f.is_async && !f.is_generator && frame.generator.is_none() => {
+                let p = self.promise_of(v)?;
+                self.suspend_async(p)
+            }
+            _ => match promise_state(&v) {
+                Some(PromiseState::Resolved(inner)) => self.push(inner),
+                Some(PromiseState::Rejected(..)) => Err(self.rejection(&v)),
+                Some(PromiseState::Pending) => Err(ZapcodeError::TypeError(
+                    "an async generator cannot wait for a pending promise".to_string(),
+                )),
+                None => self.push(v),
+            },
+        }
+    }
+
+    /// The `async` function's frame on top waits for `p`.
+    fn suspend_async(&mut self, p: Value) -> Result<()> {
+        let depth = self.frames.len();
+        if self.continuations.iter().any(|c| c.frames().1 >= depth) {
+            return Err(ZapcodeError::RuntimeError("cannot wait here: work of this function is still running".to_string()));
+        }
+        let stack_base = self.current_frame().stack_base;
+        let mine: Vec<TryInfo> = self.try_stack.iter().filter(|t| t.frame_depth == depth).cloned().collect();
+        let receivers_base = mine.iter().find(|t| t.reject).map_or(self.receivers.len(), |t| t.receivers_depth).min(self.receivers.len());
+        let operands = self.stack.len().saturating_sub(stack_base);
+        self.tracker.track_allocations(&self.limits, mine.len().saturating_add(operands).saturating_add(1))?;
+        let handlers = mine
+            .iter()
+            .map(|t| SavedHandler {
+                catch_ip: t.catch_ip,
+                stack_offset: t.stack_depth.saturating_sub(stack_base),
+                receivers_offset: t.receivers_depth.saturating_sub(receivers_base),
+                finally: t.finally,
+                reject: t.reject,
+            })
+            .collect();
+        let mut frame = self.pop_call_frame().expect("the async function's frame");
+        let stack: Vec<Value> = self.stack.drain(frame.stack_base.min(self.stack.len())..).collect();
+        // A parked receiver's source names frames by depth, which a resume
+        // changes: the receivers are references, so nothing needs writing back.
+        let receivers = self.receivers.drain(receivers_base..).map(|(r, _)| r).collect();
+        frame.receiver_source = None;
+        self.last_receiver = None;
+        self.last_receiver_source = None;
+        let first = frame.async_promise.is_none();
+        if first {
+            frame.async_promise = Some(self.new_pending()?);
+        }
+        let result = frame.async_promise.clone().unwrap_or_default();
+        self.react(&p, Reaction::Await(Box::new(AsyncFrame { frame, stack, handlers, receivers })))?;
+        if first {
+            self.push_new(result)?;
+        }
+        Ok(())
+    }
+
+    /// Resume a waiting `async` function with how what it waited for settled.
+    fn resume_async(&mut self, saved: AsyncFrame, state: PromiseState) -> Result<()> {
+        self.tracker.track_allocations(&self.limits, saved.handlers.len())?;
+        self.tracker.push_frame();
+        self.tracker.check_stack(&self.limits)?;
+        let AsyncFrame { mut frame, stack, handlers, receivers } = saved;
+        let stack_base = self.stack.len();
+        for v in stack {
+            self.push(v)?;
+        }
+        frame.stack_base = stack_base;
+        self.frames.push(frame);
+        let depth = self.frames.len();
+        let receivers_base = self.receivers.len();
+        self.receivers.extend(receivers.into_iter().map(|r| (r, None::<ReceiverSource>)));
+        self.try_stack.extend(handlers.into_iter().map(|h| TryInfo {
+            catch_ip: h.catch_ip,
+            frame_depth: depth,
+            stack_depth: stack_base + h.stack_offset,
+            receivers_depth: receivers_base + h.receivers_offset,
+            finally: h.finally,
+            reject: h.reject,
+        }));
+        self.last_receiver = None;
+        self.last_receiver_source = None;
+        match state {
+            PromiseState::Resolved(v) => self.push(v),
+            PromiseState::Rejected(r, vm) => Err(rejection_error(r, vm)),
+            PromiseState::Pending => Err(ZapcodeError::RuntimeError("resumed by a promise still pending".to_string())),
+        }
+    }
+
+    /// The top level ended with `v`: microtasks run, then the run ends.
+    pub(crate) fn begin_end(&mut self, v: Value) {
+        self.idle = Some(Idle::Ending { value: v, base: self.stack.len() });
+    }
+
+    /// The top level waits or has ended: run the next microtask (`None`),
+    /// or, with none left, end the run (`Some`).
+    pub(crate) fn idle_step(&mut self) -> Option<Result<super::VmState>> {
+        let base = self.idle.as_ref().map_or(0, Idle::base);
+        self.stack.truncate(base);
+        self.last_receiver = None;
+        self.last_receiver_source = None;
+        if let Some(job) = self.jobs.pop_front() {
+            return match self.run_job(job) {
+                Ok(()) => None,
+                Err(e) => match self.try_handle_error(&e, 0) {
+                    Ok(true) => None,
+                    Ok(false) => Some(Err(e)),
+                    Err(e) => Some(Err(e)),
+                },
+            };
+        }
+        match self.idle.take() {
+            Some(Idle::Ending { value, .. }) => Some(self.complete(value)),
+            Some(Idle::Waiting { .. }) => Some(Err(deadlock())),
+            None => None,
+        }
+    }
+
+    /// Run a microtask.
+    fn run_job(&mut self, job: Job) -> Result<()> {
+        let (reaction, settled) = match job {
+            Job::Thenable { promise, thenable, then } => {
+                let (resolve, reject, pair) = self.settlers(&promise)?;
+                return self.drive_task(Task::executor(Pending::new(then, thenable, vec![resolve, reject]), promise, pair), None);
+            }
+            Job::React { reaction, settled } => (reaction, settled),
+        };
+        let state = promise_state(&settled).unwrap_or(PromiseState::Pending);
+        match reaction {
+            Reaction::Then { fulfilled, rejected, derived } => {
+                let (handler, arg) = match &state {
+                    PromiseState::Resolved(v) => (fulfilled, v.clone()),
+                    PromiseState::Rejected(r, _) => (rejected, r.clone()),
+                    PromiseState::Pending => return Ok(()),
+                };
+                if !is_callable(&handler) {
+                    return self.settle_with(&derived, state);
+                }
+                self.drive_task(Task::then(Pending::new(handler, Value::Undefined, vec![arg]), derived), None)
+            }
+            Reaction::Finally { f, derived } => {
+                if !is_callable(&f) {
+                    return self.settle_with(&derived, state);
+                }
+                self.drive_task(Task::finally(Pending::new(f, Value::Undefined, Vec::new()), settled, derived), None)
+            }
+            Reaction::FinallyPass { original, derived } => match state {
+                PromiseState::Rejected(..) => self.settle_with(&derived, state),
+                _ => {
+                    let state = promise_state(&original).unwrap_or(PromiseState::Pending);
+                    self.settle_with(&derived, state)
+                }
+            },
+            Reaction::Await(frame) => self.resume_async(*frame, state),
+            Reaction::Top => {
+                self.idle = None;
+                match state {
+                    PromiseState::Resolved(v) => self.push(v),
+                    PromiseState::Rejected(r, vm) => Err(rejection_error(r, vm)),
+                    PromiseState::Pending => Err(deadlock()),
+                }
+            }
+            Reaction::Adopt(p) => self.settle_with(&p, state),
+            Reaction::All { state: all, index, settled: all_settled } => self.all_element(&all, index, all_settled, state),
+        }
+    }
+
+    /// `Promise.all(items)` (`settled`: `Promise.allSettled`): a promise
+    /// fulfilled with their values once each is (the first rejection
+    /// rejects it), or with how each settled.
+    pub(crate) fn promise_all(&mut self, items: Vec<Value>, settled: bool) -> Result<Value> {
+        let derived = self.new_pending()?;
+        let n = items.len();
+        let values = crate::value::ArrayRef::new(vec![Value::Undefined; n]);
+        self.tracker.track_allocations(&self.limits, 2)?;
+        let all = Value::array(vec![Value::Array(values.clone()), Value::Int(0), derived.clone()]);
+        let mut remaining = 0;
+        for (index, item) in items.into_iter().enumerate() {
+            if builtins::is_promise(&item) || thenable(&item).is_some() {
+                let p = self.promise_of(item)?;
+                remaining += 1;
+                self.react(&p, Reaction::All { state: all.clone(), index, settled })?;
+            } else {
+                let v = if settled { self.settled_record(PromiseState::Resolved(item))? } else { item };
+                values.borrow_mut()[index] = v;
+            }
+        }
+        if let Value::Array(a) = &all {
+            a.borrow_mut()[1] = Value::Int(remaining);
+        }
+        if remaining == 0 {
+            self.settle_with(&derived, PromiseState::Resolved(Value::Array(values)))?;
+        }
+        Ok(derived)
+    }
+
+    /// `{ status, value }` / `{ status, reason }` (`Promise.allSettled`).
+    fn settled_record(&mut self, state: PromiseState) -> Result<Value> {
+        self.tracker.track_allocation(&self.limits)?;
+        let mut o = IndexMap::new();
+        match state {
+            PromiseState::Rejected(r, _) => {
+                o.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
+                o.insert(Arc::from("reason"), r);
+            }
+            PromiseState::Resolved(v) => {
+                o.insert(Arc::from("status"), Value::String(Arc::from("fulfilled")));
+                o.insert(Arc::from("value"), v);
+            }
+            PromiseState::Pending => {}
+        }
+        Ok(Value::object(o))
+    }
+
+    fn all_element(&mut self, all: &Value, index: usize, settled: bool, state: PromiseState) -> Result<()> {
+        let Value::Array(a) = all else { return Ok(()) };
+        let (values, remaining, derived) = {
+            let items = a.borrow();
+            (items[0].clone(), items[1].clone(), items[2].clone())
+        };
+        let Value::Array(values) = values else { return Ok(()) };
+        let v = match state {
+            PromiseState::Rejected(..) if !settled => return self.settle_with(&derived, state),
+            PromiseState::Resolved(v) if !settled => v,
+            other => self.settled_record(other)?,
+        };
+        if let Some(slot) = values.borrow_mut().get_mut(index) {
+            *slot = v;
+        }
+        let left = match remaining {
+            Value::Int(n) => n - 1,
+            _ => 0,
+        };
+        a.borrow_mut()[1] = Value::Int(left);
+        if left == 0 {
+            self.settle_with(&derived, PromiseState::Resolved(Value::Array(values)))?;
+        }
+        Ok(())
+    }
+
+    /// `Promise.race(items)`: settled as the first of them to settle.
+    pub(crate) fn promise_race(&mut self, items: Vec<Value>) -> Result<Value> {
+        let derived = self.new_pending()?;
+        for item in items {
+            let p = self.promise_of(item)?;
+            self.react(&p, Reaction::Adopt(derived.clone()))?;
+        }
+        Ok(derived)
+    }
+
+    /// The values the queue and the reactions hold (for the memory audit).
+    pub(crate) fn collect_jobs(&self, out: &mut Vec<Value>) {
+        fn frame(f: &AsyncFrame, out: &mut Vec<Value>) {
+            out.extend(f.frame.locals.iter().cloned());
+            out.extend(f.frame.this_value.iter().cloned());
+            out.extend(f.frame.home.iter().cloned());
+            out.extend(f.frame.async_promise.iter().cloned());
+            out.extend(f.stack.iter().cloned());
+            out.extend(f.receivers.iter().flatten().cloned());
+            let cells = f.frame.cells.iter().flatten().chain(f.frame.upvalues.iter()).cloned().collect();
+            out.push(Value::function(Closure::new(FunctionId(0), cells)));
+        }
+        fn reaction(r: &Reaction, out: &mut Vec<Value>) {
+            match r {
+                Reaction::Then { fulfilled, rejected, derived } => out.extend([fulfilled.clone(), rejected.clone(), derived.clone()]),
+                Reaction::Finally { f, derived } => out.extend([f.clone(), derived.clone()]),
+                Reaction::FinallyPass { original, derived } => out.extend([original.clone(), derived.clone()]),
+                Reaction::Await(f) => frame(f, out),
+                Reaction::Top => {}
+                Reaction::Adopt(p) => out.push(p.clone()),
+                Reaction::All { state, .. } => out.push(state.clone()),
+            }
+        }
+        for job in &self.jobs {
+            match job {
+                Job::React { reaction: r, settled } => {
+                    reaction(r, out);
+                    out.push(settled.clone());
+                }
+                Job::Thenable { promise, thenable, then } => out.extend([promise.clone(), thenable.clone(), then.clone()]),
+            }
+        }
+        for (p, r) in &self.reactions {
+            out.push(p.clone());
+            reaction(r, out);
+        }
+        if let Some(Idle::Ending { value, .. }) = &self.idle {
+            out.push(value.clone());
+        }
+    }
+}

@@ -6,7 +6,7 @@ use crate::compiler::CompiledProgram;
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::ResourceLimits;
 use crate::value::{Collector, Value};
-use crate::vm::{CallFrame, Continuation, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
+use crate::vm::{CallFrame, Continuation, Idle, Job, Reaction, ReceiverSource, SuspendedTryHandler, TryInfo, Vm, VmState};
 
 /// Internal serializable representation of VM state at a suspension point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +43,15 @@ struct VmSnapshot {
     unhandled: Vec<Value>,
     #[serde(default)]
     next_symbol_id: u64,
+    /// (subnet patch) The microtask queue, what waits for pending promises
+    /// (`async` functions' frames among them), and whether the top level
+    /// waits or has ended.
+    #[serde(default)]
+    jobs: Vec<Job>,
+    #[serde(default)]
+    reactions: Vec<(Value, Reaction)>,
+    #[serde(default)]
+    idle: Option<Idle>,
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -90,6 +99,9 @@ impl ZapcodeSnapshot {
             generator_try_handlers: vm.generator_try_handlers.iter().map(|(k, v)| (*k, v.clone())).collect(),
             unhandled: vm.unhandled.clone(),
             next_symbol_id: vm.next_symbol_id,
+            jobs: vm.jobs.iter().cloned().collect(),
+            reactions: vm.reactions.clone(),
+            idle: vm.idle.clone(),
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -158,6 +170,9 @@ impl ZapcodeSnapshot {
         vm.generator_try_handlers = vm_snap.generator_try_handlers.into_iter().collect();
         vm.unhandled = vm_snap.unhandled;
         vm.next_symbol_id = vm_snap.next_symbol_id;
+        vm.jobs = vm_snap.jobs.into_iter().collect();
+        vm.reactions = vm_snap.reactions;
+        vm.idle = vm_snap.idle;
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.

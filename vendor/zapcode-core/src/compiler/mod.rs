@@ -475,6 +475,60 @@ impl Compiler {
         Ok(())
     }
 
+    /// (subnet patch) Assign the value on top (consuming it) to an
+    /// assignment pattern: each target stored as an assignment stores it,
+    /// an array pattern taking what it needs of an iterable (closing it if
+    /// it is not done), an object pattern reading properties (getters run).
+    fn compile_assign_pattern(&mut self, pat: &AssignPattern) -> Result<()> {
+        match pat {
+            AssignPattern::Target(target) => self.compile_store(target)?,
+            AssignPattern::Default { target, default } => {
+                self.emit_default(default)?;
+                self.compile_assign_pattern(target)?;
+            }
+            AssignPattern::Array { elems, rest } => {
+                self.emit(Instruction::ToArray(rest.is_none().then_some(elems.len())));
+                for (i, elem) in elems.iter().enumerate() {
+                    if let Some(p) = elem {
+                        self.emit(Instruction::Dup);
+                        self.emit(Instruction::Push(Constant::Int(i as i64)));
+                        self.emit(Instruction::GetIndex);
+                        self.compile_assign_pattern(p)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.emit_rest_of(elems.len());
+                    self.compile_assign_pattern(rest)?;
+                }
+                self.emit(Instruction::Pop);
+            }
+            AssignPattern::Object { props, rest } => {
+                let mut taken = Vec::new();
+                for (key, p) in props {
+                    self.emit(Instruction::Dup);
+                    match key {
+                        AssignKey::Static(k) => {
+                            taken.push(k.clone());
+                            self.emit(Instruction::GetProperty(k.clone()));
+                        }
+                        AssignKey::Computed(e) => {
+                            self.compile_expr(e)?;
+                            self.emit(Instruction::GetIndex);
+                        }
+                    }
+                    self.compile_assign_pattern(p)?;
+                }
+                if let Some(rest) = rest {
+                    self.emit(Instruction::Dup);
+                    self.emit(Instruction::ObjectRest(taken));
+                    self.compile_assign_pattern(rest)?;
+                }
+                self.emit(Instruction::Pop);
+            }
+        }
+        Ok(())
+    }
+
     /// (subnet patch) As `compile_pattern_store`, for a declaration's pattern.
     fn compile_target_store(&mut self, target: &AssignTarget) -> Result<()> {
         match target {
@@ -856,17 +910,27 @@ impl Compiler {
 
                 // Bind the value: (subnet patch) a new binding each iteration,
                 // destructured if it is a pattern.
-                let pattern = match binding {
-                    ForBinding::Ident(name) => ParamPattern::Ident(name.clone()),
-                    ForBinding::Destructure(p) => p.clone(),
-                };
                 // (subnet patch) The binding is the loop's own scope.
-                let mut names = Vec::new();
-                if !is_var {
-                    param_pattern_names(&pattern, &mut names);
+                match binding {
+                    // (subnet patch) Bindings that exist: assigned.
+                    ForBinding::Assign(p) => {
+                        self.open_scope(Vec::new());
+                        self.compile_assign_pattern(p)?;
+                    }
+                    _ => {
+                        let pattern = match binding {
+                            ForBinding::Ident(name) => ParamPattern::Ident(name.clone()),
+                            ForBinding::Destructure(p) => p.clone(),
+                            ForBinding::Assign(_) => unreachable!(),
+                        };
+                        let mut names = Vec::new();
+                        if !is_var {
+                            param_pattern_names(&pattern, &mut names);
+                        }
+                        self.open_scope(names);
+                        self.compile_pattern_store(&pattern)?;
+                    }
                 }
-                self.open_scope(names);
-                self.compile_pattern_store(&pattern)?;
 
                 self.compile_block(body)?;
                 self.close_scope();
@@ -1454,6 +1518,12 @@ impl Compiler {
                     }
                 }
             }
+            // (subnet patch) Destructuring assignment: the value stays.
+            Expr::DestructureAssign { pattern, value } => {
+                self.compile_expr(value)?;
+                self.emit(Instruction::Dup);
+                self.compile_assign_pattern(pattern)?;
+            }
             Expr::Sequence(exprs) => {
                 for (i, e) in exprs.iter().enumerate() {
                     self.compile_expr(e)?;
@@ -1872,6 +1942,7 @@ fn function_scope_names(stmt: &Statement, defs: &[FunctionDef], top: bool, out: 
                 match binding {
                     ForBinding::Ident(name) => out.push(name.clone()),
                     ForBinding::Destructure(p) => param_pattern_names(p, out),
+                    ForBinding::Assign(_) => {}
                 }
             }
             nested(body, out)

@@ -920,7 +920,11 @@ impl<'a> AstLowerer<'a> {
                     return Err(self.unsupported(for_of.span, "empty for-of binding"));
                 }
             }
-            _ => return Err(self.unsupported(for_of.span, "unsupported for-of left-hand side")),
+            // (subnet patch) Existing bindings, members, patterns of them.
+            left => match left.as_assignment_target() {
+                Some(target) => ForBinding::Assign(self.lower_assign_pattern(target)?),
+                None => return Err(self.unsupported(for_of.span, "unsupported for-of left-hand side")),
+            },
         };
         let iterable = self.lower_expr(&for_of.right)?;
         let body = self.lower_statement_as_block(&for_of.body)?;
@@ -1403,6 +1407,12 @@ impl<'a> AstLowerer<'a> {
             }
             ast::Expression::AssignmentExpression(assign) => {
                 let op = lower_assign_op(assign.operator);
+                // (subnet patch) Destructuring assignment.
+                if matches!(assign.left, ast::AssignmentTarget::ArrayAssignmentTarget(_) | ast::AssignmentTarget::ObjectAssignmentTarget(_)) {
+                    let pattern = self.lower_assign_pattern(&assign.left)?;
+                    let value = self.lower_expr(&assign.right)?;
+                    return Ok(Expr::DestructureAssign { pattern: Box::new(pattern), value: Box::new(value) });
+                }
                 let target = self.lower_assignment_target(&assign.left)?;
                 let value = self.lower_expr(&assign.right)?;
                 Ok(Expr::Assignment {
@@ -1611,6 +1621,76 @@ impl<'a> AstLowerer<'a> {
             _ => Err(ZapcodeError::CompileError(
                 "unsupported assignment target".to_string(),
             )),
+        }
+    }
+
+    /// (subnet patch) An assignment's target as a pattern: a name or a
+    /// member, or an array or object pattern of them (nested, with
+    /// defaults and rests).
+    fn lower_assign_pattern(&mut self, target: &ast::AssignmentTarget<'_>) -> Result<AssignPattern> {
+        match target {
+            ast::AssignmentTarget::ArrayAssignmentTarget(arr) => {
+                let mut elems = Vec::new();
+                for elem in &arr.elements {
+                    elems.push(match elem {
+                        Some(e) => Some(self.lower_assign_maybe_default(e)?),
+                        None => None,
+                    });
+                }
+                let rest = match &arr.rest {
+                    Some(r) => Some(Box::new(self.lower_assign_pattern(&r.target)?)),
+                    None => None,
+                };
+                Ok(AssignPattern::Array { elems, rest })
+            }
+            ast::AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                let mut props = Vec::new();
+                for prop in &obj.properties {
+                    match prop {
+                        ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(id) => {
+                            let name = id.binding.name.to_string();
+                            let mut target = AssignPattern::Target(Expr::Ident(name.clone()));
+                            if let Some(init) = &id.init {
+                                target = AssignPattern::Default { target: Box::new(target), default: self.lower_expr(init)? };
+                            }
+                            props.push((AssignKey::Static(name), target));
+                        }
+                        ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
+                            let key = if pp.computed {
+                                match pp.name.as_expression() {
+                                    Some(e) => AssignKey::Computed(self.lower_expr(e)?),
+                                    None => AssignKey::Static(property_key_to_string(&pp.name)),
+                                }
+                            } else {
+                                AssignKey::Static(property_key_to_string(&pp.name))
+                            };
+                            props.push((key, self.lower_assign_maybe_default(&pp.binding)?));
+                        }
+                    }
+                }
+                let rest = match &obj.rest {
+                    Some(r) => Some(Box::new(self.lower_assign_pattern(&r.target)?)),
+                    None => None,
+                };
+                if rest.is_some() && props.iter().any(|(k, _)| matches!(k, AssignKey::Computed(_))) {
+                    return Err(self.unsupported(obj.span, "a rest with computed keys in an object pattern is not supported"));
+                }
+                Ok(AssignPattern::Object { props, rest })
+            }
+            other => Ok(AssignPattern::Target(self.lower_assignment_target(other)?)),
+        }
+    }
+
+    fn lower_assign_maybe_default(&mut self, m: &ast::AssignmentTargetMaybeDefault<'_>) -> Result<AssignPattern> {
+        match m {
+            ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let target = self.lower_assign_pattern(&d.binding)?;
+                Ok(AssignPattern::Default { target: Box::new(target), default: self.lower_expr(&d.init)? })
+            }
+            other => match other.as_assignment_target() {
+                Some(t) => self.lower_assign_pattern(t),
+                None => Err(ZapcodeError::CompileError("unsupported assignment target".to_string())),
+            },
         }
     }
 

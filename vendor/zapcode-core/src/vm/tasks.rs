@@ -59,17 +59,19 @@ pub(crate) enum Task {
     Collect(Box<Collect>),
     /// (subnet patch) An array method's callback run on each element.
     Each(Box<Each>),
-    /// (subnet patch) A promise's `.then`/`.catch` callback: a call, whose
-    /// result is the new promise's value (what it throws rejects it).
-    Then { call: Option<Box<Pending>> },
-    /// (subnet patch) A promise's `.finally` callback: a call; the new
-    /// promise settles as `promise` did, unless the callback throws (or
-    /// gives a rejected promise), which rejects it.
-    Finally { call: Option<Box<Pending>>, promise: Value },
+    /// (subnet patch) A promise's `.then`/`.catch` callback (a microtask):
+    /// a call, whose result resolves `derived` (what it throws rejects it).
+    Then { call: Option<Box<Pending>>, derived: Value },
+    /// (subnet patch) A promise's `.finally` callback (a microtask): a call;
+    /// `derived` settles as `promise` did, unless the callback throws (or
+    /// gives a rejected promise), which rejects it (a pending one is waited
+    /// for).
+    Finally { call: Option<Box<Pending>>, promise: Value, derived: Value },
     /// (subnet patch) `new Promise(executor)`: the executor called with the
     /// promise's `resolve` and `reject`, then the promise pushed; what the
-    /// executor throws rejects it (if it is still pending).
-    Executor { call: Option<Box<Pending>>, promise: Value },
+    /// executor throws rejects it (unless `pair`, the resolving functions'
+    /// mark, says they were called). Also a thenable's `then` adopted.
+    Executor { call: Option<Box<Pending>>, promise: Value, pair: Value },
     /// (subnet patch) A call whose result is pushed as it is.
     Get { call: Option<Box<Pending>> },
     /// (subnet patch) A call (closing an iterator), then this thrown.
@@ -85,16 +87,16 @@ impl Task {
         Task::Call { call: Some(Box::new(call)), then }
     }
 
-    pub(crate) fn then(call: Pending) -> Task {
-        Task::Then { call: Some(Box::new(call)) }
+    pub(crate) fn then(call: Pending, derived: Value) -> Task {
+        Task::Then { call: Some(Box::new(call)), derived }
     }
 
-    pub(crate) fn finally(call: Pending, promise: Value) -> Task {
-        Task::Finally { call: Some(Box::new(call)), promise }
+    pub(crate) fn finally(call: Pending, promise: Value, derived: Value) -> Task {
+        Task::Finally { call: Some(Box::new(call)), promise, derived }
     }
 
-    pub(crate) fn executor(call: Pending, promise: Value) -> Task {
-        Task::Executor { call: Some(Box::new(call)), promise }
+    pub(crate) fn executor(call: Pending, promise: Value, pair: Value) -> Task {
+        Task::Executor { call: Some(Box::new(call)), promise, pair }
     }
 
     pub(crate) fn get(call: Pending) -> Task {
@@ -145,23 +147,38 @@ impl Task {
             Task::Iter(t) => t.step(vm, input),
             Task::Collect(t) => t.step(vm, input),
             Task::Each(t) => t.step(input),
-            Task::Then { call } => match call.take() {
+            Task::Then { call, derived } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
-                None => Ok(Step::New(super::builtins::make_resolved_promise(input.unwrap_or(Value::Undefined)))),
+                None => {
+                    vm.resolve_promise(derived, input.unwrap_or_default())?;
+                    Ok(Step::Done(Vec::new()))
+                }
             },
-            Task::Finally { call, promise } => match call.take() {
+            Task::Finally { call, promise, derived } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => {
                     let r = input.unwrap_or_default();
-                    if matches!(promise_state(&r), Some(PromiseState::Rejected(..))) {
-                        return Ok(Step::Done(vec![r]));
+                    match promise_state(&r) {
+                        Some(state @ PromiseState::Rejected(..)) => {
+                            vm.handle_promise(&r);
+                            vm.settle_with(derived, state)?;
+                        }
+                        Some(PromiseState::Pending) => {
+                            vm.react(&r, super::Reaction::FinallyPass { original: promise.clone(), derived: derived.clone() })?;
+                        }
+                        _ if super::jobs::thenable(&r).is_some() => {
+                            let q = vm.promise_of(r)?;
+                            vm.react(&q, super::Reaction::FinallyPass { original: promise.clone(), derived: derived.clone() })?;
+                        }
+                        _ => {
+                            let state = promise_state(promise).unwrap_or(PromiseState::Pending);
+                            vm.settle_with(derived, state)?;
+                        }
                     }
-                    let promise = std::mem::take(promise);
-                    let state = promise_state(&promise).unwrap_or(PromiseState::Pending);
-                    Ok(Step::Done(vec![vm.passed_on(promise, state)?]))
+                    Ok(Step::Done(Vec::new()))
                 }
             },
-            Task::Executor { call, promise } => match call.take() {
+            Task::Executor { call, promise, pair } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => {
                     let r = input.unwrap_or_default();
@@ -169,9 +186,8 @@ impl Task {
                     // It threw (or, being `async`, gave a rejected promise).
                     if let Some(PromiseState::Rejected(reason, vm_error)) = promise_state(&r) {
                         vm.handle_promise(&r);
-                        if matches!(promise_state(&promise), Some(PromiseState::Pending)) {
-                            super::builtins::settle_promise(&promise, PromiseState::Rejected(reason, vm_error));
-                            vm.unhandled.push(promise.clone());
+                        if super::jobs::take_pair(pair) {
+                            vm.settle_with(&promise, PromiseState::Rejected(reason, vm_error))?;
                         }
                     }
                     Ok(Step::Done(vec![promise]))
@@ -246,10 +262,15 @@ impl Task {
                     out.push(f.clone());
                 }
             }
-            Task::Then { call } | Task::Get { call } => pending(call, out),
-            Task::Finally { call, promise } | Task::Executor { call, promise } => {
+            Task::Get { call } => pending(call, out),
+            Task::Then { call, derived } => {
+                pending(call, out);
+                out.push(derived.clone());
+            }
+            Task::Finally { call, promise, derived: pair } | Task::Executor { call, promise, pair } => {
                 pending(call, out);
                 out.push(promise.clone());
+                out.push(pair.clone());
             }
             Task::Raise { call, raise } => {
                 pending(call, out);
@@ -308,7 +329,7 @@ impl Vm {
                 }
                 // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
                 (Value::BuiltinMethod { object_name, method_name }, p) if object_name.as_ref() == "__settle__" => {
-                    self.settle(&p, method_name.as_ref() == "reject", args.into_iter().next().unwrap_or_default())?;
+                    self.settle_call(&p, method_name.as_ref() == "reject", args)?;
                     input = Some(Value::Undefined);
                 }
                 // (subnet patch) A generator stepped (`next()`, `return()`):

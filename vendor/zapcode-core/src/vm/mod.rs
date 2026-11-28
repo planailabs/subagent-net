@@ -14,8 +14,10 @@ use crate::trace::{ExecutionTrace, SpanBuilder, TraceStatus};
 use crate::value::{self, Accessor, ArrayRef, CellRef, ClassData, Closure, Collector, FunctionId, FunctionRef, GeneratorObject, IterKind, IterState, MapRef, ObjectData, ObjectKind, ObjectRef, SuspendedFrame, Value};
 
 mod builtins;
+mod jobs;
 mod tasks;
 
+pub(crate) use jobs::{Idle, Job, Reaction};
 use tasks::{Pending, Task};
 
 /// The result of VM execution.
@@ -93,6 +95,11 @@ pub(crate) struct CallFrame {
     /// body runs as a frame of the loop, so it may make a tool call.
     #[serde(default)]
     pub(crate) generator: Option<Box<GeneratorObject>>,
+    /// (subnet patch) An `async` function's promise, once it has waited at
+    /// an `await` (its caller got it then): what its return or throw
+    /// settles.
+    #[serde(default)]
+    pub(crate) async_promise: Option<Value>,
 }
 
 impl CallFrame {
@@ -110,6 +117,7 @@ impl CallFrame {
             construct: Construct::No,
             home: None,
             generator: None,
+            async_promise: None,
         }
     }
 
@@ -267,6 +275,13 @@ pub struct Vm {
     pub(crate) unhandled: Vec<Value>,
     /// (subnet patch) The next `Symbol()`'s number: what makes it unique.
     pub(crate) next_symbol_id: u64,
+    /// (subnet patch) The microtask queue (see `jobs`).
+    pub(crate) jobs: std::collections::VecDeque<Job>,
+    /// (subnet patch) What waits for pending promises, by promise.
+    pub(crate) reactions: Vec<(Value, Reaction)>,
+    /// (subnet patch) The top level waits at `await`, or has ended:
+    /// microtasks run.
+    pub(crate) idle: Option<Idle>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -360,6 +375,9 @@ impl Vm {
             receivers: Vec::new(),
             unhandled: Vec::new(),
             next_symbol_id: 0,
+            jobs: std::collections::VecDeque::new(),
+            reactions: Vec::new(),
+            idle: None,
         }
     }
 
@@ -411,6 +429,9 @@ impl Vm {
             receivers: Vec::new(),
             unhandled: Vec::new(),
             next_symbol_id: 0,
+            jobs: std::collections::VecDeque::new(),
+            reactions: Vec::new(),
+            idle: None,
         }
     }
 
@@ -563,6 +584,8 @@ impl Vm {
                     task.collect(&mut held);
                 }
             }
+            self.collect_jobs(&mut held);
+            held.extend(self.frames.iter().filter_map(|f| f.async_promise.clone()));
             let held = Value::array(held);
             roots.push(&held);
             for cont in &self.continuations {
@@ -800,6 +823,11 @@ impl Vm {
             self.unwind_to(&try_info);
             let frame = self.pop_call_frame().expect("the frame the throw rejects");
             self.stack.truncate(frame.stack_base);
+            // (subnet patch) One that waited before: its promise is rejected
+            // (nothing waits for its frame).
+            if self.async_frame_ended(&frame, Err((caught.clone(), kind == CAUGHT_VM_ERROR)))? {
+                return Ok(true);
+            }
             let p = self.reject_promise(caught, kind == CAUGHT_VM_ERROR)?;
             self.push_new(p)?;
             // A task may wait for it.
@@ -1024,35 +1052,6 @@ impl Vm {
         }
     }
 
-    /// (subnet patch) Settle the pending promise `p` (its `resolve(v)` or
-    /// `reject(v)` called); a settled one stays as it is.
-    pub(crate) fn settle(&mut self, p: &Value, reject: bool, v: Value) -> Result<()> {
-        if !matches!(builtins::promise_state(p), Some(builtins::PromiseState::Pending)) {
-            return Ok(());
-        }
-        let outcome = if reject {
-            builtins::PromiseState::Rejected(v, false)
-        } else if matches!((p, &v), (Value::Object(a), Value::Object(b)) if a.ptr_eq(b)) {
-            builtins::PromiseState::Rejected(builtins::make_error("TypeError", "Chaining cycle detected for promise"), false)
-        } else {
-            // A promise it is resolved with is taken as it is.
-            match builtins::promise_state(&v) {
-                Some(builtins::PromiseState::Pending) => return Ok(()),
-                Some(state) => {
-                    self.handle_promise(&v);
-                    state
-                }
-                None => builtins::PromiseState::Resolved(v),
-            }
-        };
-        let rejected = matches!(outcome, builtins::PromiseState::Rejected(..));
-        builtins::settle_promise(p, outcome);
-        if rejected {
-            self.unhandled.push(p.clone());
-        }
-        Ok(())
-    }
-
     /// (subnet patch) What a rejected promise raises where it is awaited:
     /// its reason, thrown (or the VM's own error it was, again). It is handled.
     pub(crate) fn rejection(&mut self, p: &Value) -> ZapcodeError {
@@ -1070,7 +1069,9 @@ impl Vm {
         let v = match builtins::promise_state(&v) {
             Some(builtins::PromiseState::Resolved(inner)) => inner,
             Some(builtins::PromiseState::Rejected(..)) => return Err(self.rejection(&v)),
-            _ => v,
+            // (subnet patch) Nothing is left that could settle it.
+            Some(builtins::PromiseState::Pending) => return Err(jobs::deadlock()),
+            None => v,
         };
         if let Some(p) = self.unhandled.first().cloned() {
             return Err(self.rejection(&p));
@@ -1093,6 +1094,14 @@ impl Vm {
             // Resource checks
             self.tracker.check_time(&self.limits)?;
 
+            // (subnet patch) The top level waits or has ended: microtasks run.
+            if self.idle.is_some() && self.frames.len() == 1 {
+                match self.idle_step() {
+                    Some(state) => return state,
+                    None => continue,
+                }
+            }
+
             let frame = self
                 .frames
                 .last()
@@ -1111,7 +1120,9 @@ impl Vm {
                     } else {
                         self.stack.pop().unwrap_or(Value::Undefined)
                     };
-                    return self.complete(result);
+                    // (subnet patch) Microtasks run first.
+                    self.begin_end(result);
+                    continue;
                 } else {
                     // Return from function
                     self.fall_off()?;
@@ -1158,6 +1169,9 @@ impl Vm {
             return self.push_new(result);
         }
         if frame.func_index.is_some_and(|i| self.program.functions[i].is_async) {
+            if self.async_frame_ended(&frame, Ok(Value::Undefined))? {
+                return Ok(());
+            }
             return self.push_new(builtins::make_resolved_promise(Value::Undefined));
         }
         match frame.this_value {
@@ -1204,30 +1218,8 @@ impl Vm {
             return Ok(true);
         }
 
-        // Unwrap internal promise values: async callbacks return
-        // {status: "resolved", value: X} or {status: "rejected", ...}.
-        // Only unwrap the VM's own promises (subnet patch: marked as such
-        // outside their keys) to avoid mangling user objects.
-        let callback_result = if let Value::Object(map) = callback_result.clone() {
-            if !builtins::is_promise(&callback_result) {
-                // Not an internal promise — leave untouched
-                callback_result
-            } else {
-                match map.get("status") {
-                    Some(Value::String(s)) if s.as_ref() == "resolved" => {
-                        map.get("value").unwrap_or(Value::Undefined)
-                    }
-                    // (subnet patch) A rejected one stays a promise (for
-                    // `Promise.all`, or the run's end, to find), as in
-                    // JavaScript; it was thrown on the spot, as text.
-                    Some(Value::String(s)) if s.as_ref() == "rejected" => callback_result,
-                    _ => callback_result,
-                }
-            }
-        } else {
-            callback_result
-        };
-
+        // (subnet patch) An `async` callback's result is its promise, as
+        // in JavaScript (it was unwrapped when it had settled).
         // Pop the continuation, take ownership to avoid cloning results
         let cont = self.continuations.pop().unwrap();
 
@@ -1595,95 +1587,49 @@ impl Vm {
         self.drive_task(Task::call(Pending::new(ret, source, Vec::new()), Vec::new()), None)
     }
 
-    /// Execute .then(), .catch(), or .finally() on a resolved/rejected promise.
-    /// (subnet patch) The callback runs as a call of the loop (a task), so
-    /// it may make a tool call; its result is the new promise's value. What
-    /// it throws rejects the new promise (it is not thrown on the spot), and
-    /// the promise it was called on is handled.
+    /// `.then()`, `.catch()`, `.finally()` on a promise.
+    /// (0020) A new promise, pending; the callback runs as a microtask once
+    /// the promise has settled (at once queued, if it has), as a call of the
+    /// loop (a task), so it may make a tool call; its result resolves the
+    /// new promise, what it throws rejects it. The promise it was called on
+    /// is handled.
     fn execute_promise_method(
         &mut self,
         promise: Value,
         method: &str,
         args: Vec<Value>,
     ) -> Result<Option<Value>> {
-        let Some(state) = builtins::promise_state(&promise) else {
+        if builtins::promise_state(&promise).is_none() {
             return Err(ZapcodeError::TypeError(format!("{method} called on a value that is not a promise")));
-        };
-        if !matches!(method, "then" | "catch" | "finally") {
-            return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function")));
         }
-        self.handle_promise(&promise);
-        let first = args.first().cloned().unwrap_or(Value::Undefined);
-        let (handler, arg) = match (method, state) {
-            (_, builtins::PromiseState::Pending) => return Err(never_settled()),
-            // finally callback receives no arguments, and passes the
-            // original promise through.
-            ("finally", state) => {
-                if is_callable(&first) {
-                    self.drive_task(Task::finally(Pending::new(first, Value::Undefined, Vec::new()), promise), None)?;
-                    return Ok(None);
-                }
-                return self.passed_on(promise, state).map(Some);
-            }
-            ("then", builtins::PromiseState::Resolved(v)) => (first, v),
-            ("then", builtins::PromiseState::Rejected(r, vm)) => match args.get(1) {
-                Some(h) if is_callable(h) => (h.clone(), r),
-                _ => return self.passed_on(promise, builtins::PromiseState::Rejected(r, vm)).map(Some),
-            },
-            ("catch", builtins::PromiseState::Rejected(r, vm)) => match is_callable(&first) {
-                true => (first, r),
-                false => return self.passed_on(promise, builtins::PromiseState::Rejected(r, vm)).map(Some),
-            },
-            (_, state) => return self.passed_on(promise, state).map(Some),
+        let mut args = args.into_iter();
+        let first = args.next().unwrap_or(Value::Undefined);
+        let second = args.next().unwrap_or(Value::Undefined);
+        let derived = self.new_pending()?;
+        let reaction = match method {
+            "then" => Reaction::Then { fulfilled: first, rejected: second, derived: derived.clone() },
+            "catch" => Reaction::Then { fulfilled: Value::Undefined, rejected: first, derived: derived.clone() },
+            "finally" => Reaction::Finally { f: first, derived: derived.clone() },
+            _ => return Err(ZapcodeError::TypeError(format!("promise.{method} is not a function"))),
         };
-        if !is_callable(&handler) {
-            // No callback — pass through the promise
-            return Ok(Some(promise));
-        }
-        self.drive_task(Task::then(Pending::new(handler, Value::Undefined, vec![arg])), None)?;
-        Ok(None)
+        self.react(&promise, reaction)?;
+        Ok(Some(derived))
     }
 
-    /// (subnet patch) The promise a `.then`/`.catch`/`.finally` without a
-    /// callback for its state gives: the same, if it is resolved; a new
-    /// rejected one (unhandled, as the old one is handled now), if not.
-    pub(crate) fn passed_on(&mut self, promise: Value, state: builtins::PromiseState) -> Result<Value> {
-        match state {
-            builtins::PromiseState::Rejected(r, vm) => self.reject_promise(r, vm),
-            _ => Ok(promise),
-        }
-    }
-
-    /// (subnet patch) `Promise.resolve`, `Promise.reject`, `Promise.all`.
+    /// (subnet patch) `Promise.resolve`, `Promise.reject`, `Promise.all`,
+    /// `Promise.allSettled`, `Promise.race`.
     fn promise_static(&mut self, method: &str, args: Vec<Value>) -> Result<Option<Value>> {
         let arg = args.into_iter().next().unwrap_or(Value::Undefined);
+        let items = |arg: &Value| match arg {
+            Value::Array(a) => Ok(a.to_vec()),
+            other => other.iterable_items().ok_or_else(|| ZapcodeError::TypeError(format!("{} is not iterable", other.type_name()))),
+        };
         Ok(Some(match method {
-            "resolve" => builtins::make_resolved_promise(arg),
+            "resolve" => self.promise_of(arg)?,
             "reject" => self.reject_promise(arg, false)?,
-            "all" => {
-                let items = match &arg {
-                    Value::Array(a) => a.to_vec(),
-                    other => other.iterable_items().ok_or_else(|| ZapcodeError::TypeError(format!("{} is not iterable", other.type_name())))?,
-                };
-                // Each promise is handled; the first rejected one rejects it.
-                let mut values = Vec::with_capacity(items.len());
-                let mut rejected = None;
-                for item in &items {
-                    match builtins::promise_state(item) {
-                        Some(builtins::PromiseState::Resolved(v)) => values.push(v),
-                        Some(builtins::PromiseState::Rejected(r, vm)) => {
-                            self.handle_promise(item);
-                            rejected.get_or_insert((r, vm));
-                        }
-                        Some(builtins::PromiseState::Pending) => return Err(never_settled()),
-                        None => values.push(item.clone()),
-                    }
-                }
-                match rejected {
-                    Some((r, vm)) => self.reject_promise(r, vm)?,
-                    None => builtins::make_resolved_promise(Value::array(values)),
-                }
-            }
+            "all" => self.promise_all(items(&arg)?, false)?,
+            "allSettled" => self.promise_all(items(&arg)?, true)?,
+            "race" => self.promise_race(items(&arg)?)?,
             _ => return Ok(None),
         }))
     }
@@ -1696,15 +1642,10 @@ impl Vm {
         if !is_callable(&executor) {
             return Err(ZapcodeError::TypeError(format!("Promise resolver {} is not a function", executor.to_js_string())));
         }
-        self.tracker.track_allocations(&self.limits, 3)?;
-        let p = builtins::pending_promise();
-        let settler = |how: &str| {
-            let bound = value::Bound::new(builtin_method("__settle__", how), p.clone(), Vec::new());
-            Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(bound)))))
-        };
-        let (resolve, reject) = (settler("resolve"), settler("reject"));
+        let p = self.new_pending()?;
+        let (resolve, reject, pair) = self.settlers(&p)?;
         self.last_receiver = None;
-        self.drive_task(Task::executor(Pending::new(executor, Value::Undefined, vec![resolve, reject]), p), None)
+        self.drive_task(Task::executor(Pending::new(executor, Value::Undefined, vec![resolve, reject]), p, pair), None)
     }
 
     /// What `for … of` iterates `val` with, pushed.
@@ -2251,6 +2192,14 @@ impl Vm {
                 if iterate {
                     return self.drive_task(Task::collecting(v, limit, tasks::After::Array), None).map(|_| None);
                 }
+                // (0020) What is not iterable is a TypeError, as in JavaScript.
+                if !matches!(v, Value::Array(_) | Value::String(_)) {
+                    let what = match &v {
+                        Value::Undefined | Value::Null => v.to_js_string(),
+                        other => other.type_name().to_string(),
+                    };
+                    return Err(ZapcodeError::TypeError(format!("{what} is not iterable")));
+                }
                 self.push(v)?;
             }
             Instruction::In => {
@@ -2368,7 +2317,9 @@ impl Vm {
                 let return_val = self.pop().unwrap_or(Value::Undefined);
 
                 if self.frames.len() <= 1 {
-                    return self.complete(return_val).map(Some);
+                    // (subnet patch) Microtasks run first.
+                    self.begin_end(return_val);
+                    return Ok(None);
                 }
 
                 let mut frame = self.pop_call_frame().unwrap();
@@ -2421,8 +2372,13 @@ impl Vm {
                 self.stack.truncate(frame.stack_base);
                 // (subnet patch) An `async` function gives a promise.
                 if frame.func_index.is_some_and(|i| self.program.functions[i].is_async) {
-                    self.tracker.track_allocation(&self.limits)?;
-                    self.push_new(builtins::make_resolved_promise(actual_return))?;
+                    // (subnet patch) One that waited before settles its
+                    // promise (its caller has it); else its caller gets one.
+                    if self.async_frame_ended(&frame, Ok(actual_return.clone()))? {
+                        return Ok(None);
+                    }
+                    let p = self.async_result(actual_return)?;
+                    self.push_new(p)?;
                     return Ok(None);
                 }
                 self.push(actual_return)?;
@@ -2798,14 +2754,10 @@ impl Vm {
                 // (subnet patch) A rejected promise throws its reason (it is
                 // handled), as in JavaScript; a pending one can't be waited
                 // for (nothing else runs meanwhile that could settle it).
+                // (0020) It waits: what is queued runs first, and a pending
+                // promise can be waited for (see `jobs`).
                 let val = self.pop()?;
-                match builtins::promise_state(&val) {
-                    Some(builtins::PromiseState::Resolved(inner)) => self.push(inner)?,
-                    Some(builtins::PromiseState::Rejected(..)) => return Err(self.rejection(&val)),
-                    Some(builtins::PromiseState::Pending) => return Err(never_settled()),
-                    // Not a promise — pass through (await on non-promise returns the value)
-                    None => self.push(val)?,
-                }
+                self.await_value(val)?;
             }
 
             // Classes
@@ -3059,7 +3011,7 @@ impl Vm {
                     // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
                     "__settle__" => {
                         let p = receiver.unwrap_or_default();
-                        self.settle(&p, method_name.as_ref() == "reject", args.into_iter().next().unwrap_or_default())?;
+                        self.settle_call(&p, method_name.as_ref() == "reject", args)?;
                         Some(Value::Undefined)
                     }
                     // (subnet patch) Rejected promises are kept track of.
@@ -4298,15 +4250,6 @@ fn rejection_error(reason: Value, vm_error: bool) -> ZapcodeError {
         }
         _ => ZapcodeError::Thrown(reason),
     }
-}
-
-/// (subnet patch) A pending promise (one `new Promise(…)` made whose
-/// `resolve`/`reject` were not called yet) waited for: nothing else runs
-/// meanwhile that could settle it.
-fn never_settled() -> ZapcodeError {
-    ZapcodeError::TypeError(
-        "this promise is still pending, and nothing could settle it while it is waited for: call its resolve or reject first".to_string(),
-    )
 }
 
 fn tdz_error(name: &str) -> ZapcodeError {

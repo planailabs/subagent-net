@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 01:14:40 +0100
-Subject: [PATCH 18/19] suspending generators and then, toString, constructor,
+Subject: [PATCH 18/20] suspending generators and then, toString, constructor,
  bind, iterator return, stack
 
 A generator's body runs as a frame of the VM's loop instead of a nested
