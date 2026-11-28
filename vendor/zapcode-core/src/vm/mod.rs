@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::compiler::instruction::{Constant, Instruction, MethodKind, PropTag};
+use crate::compiler::instruction::{ClassSlot, Constant, Instruction, MethodKind, PropTag};
 use crate::compiler::{Capture, CompiledProgram};
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::{
@@ -399,8 +399,8 @@ impl Vm {
 
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
-        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
-          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];
+        &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError",
+          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"];
 
     /// Restore a VM from snapshot state and continue execution.
     /// Builtins are re-registered after restoring user globals.
@@ -1556,7 +1556,25 @@ impl Vm {
         method: &str,
         all_args: Vec<Value>,
     ) -> Result<Option<Value>> {
+        // (0024) `findLast`, `findLastIndex`, `reduceRight`: from the end;
+        // `toSorted`: a sorted copy.
+        let (method, reversed) = match method {
+            "findLast" => ("find", true),
+            "findLastIndex" => ("findIndex", true),
+            "reduceRight" => ("reduce", true),
+            "toSorted" => ("sort", false),
+            m => (m, false),
+        };
+        let mut arr = arr;
+        if reversed {
+            arr.reverse();
+        }
         let callback = all_args.first().cloned().unwrap_or(Value::Undefined);
+        if method == "sort" && matches!(callback, Value::Undefined) {
+            let mut result = arr;
+            result.sort_by_key(|a| a.to_js_string());
+            return Ok(Some(Value::array(result)));
+        }
         if self.is_async_callback(&callback) {
             return match method {
                 "map" => self.start_continuation_map(callback, arr),
@@ -1607,6 +1625,7 @@ impl Vm {
             acc,
             out: Vec::new(),
             waiting: false,
+            reversed,
         };
         self.drive_task(Task::each(each), None)?;
         Ok(None)
@@ -2179,16 +2198,21 @@ impl Vm {
             }
 
             // Comparison
-            Instruction::Eq | Instruction::StrictEq => {
+            Instruction::StrictEq => {
                 let right = self.pop()?;
                 let left = self.pop()?;
                 self.push(Value::Bool(left.strict_eq(&right)))?;
             }
-            Instruction::Neq | Instruction::StrictNeq => {
+            Instruction::StrictNeq => {
                 let right = self.pop()?;
                 let left = self.pop()?;
                 self.push(Value::Bool(!left.strict_eq(&right)))?;
             }
+            // (0024) `==` and `!=` are JavaScript's loose equality (they were
+            // `===`: `undefined == null` was false, `'1' == 1` too); an object
+            // compared with a primitive is converted (its own conversions are
+            // calls of the loop).
+            Instruction::Eq | Instruction::Neq => self.op_loose_eq(instr)?,
 
             // Logical
             Instruction::Not => {
@@ -2264,7 +2288,14 @@ impl Vm {
             Instruction::SpreadIter(msg) => {
                 let v = self.pop()?;
                 if matches!(&v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(&v).is_some() {
-                    return self.drive_task(Task::collecting(v, None, tasks::After::Spread), None).map(|_| None);
+                    // (0024) An array literal's names its source when the
+                    // iterator's `next` is no function.
+                    // A call's names its callee (V8's message).
+                    let msg = match msg {
+                        Some(m) if m.starts_with("Spread syntax") => m.split_once('\u{1}').map(|(_, c)| c.to_string()),
+                        m => m,
+                    };
+                    return self.drive_task(Task::spreading(v, msg), None).map(|_| None);
                 }
                 // (0022) What is not iterable (an async generator too) says
                 // so, as JavaScript does.
@@ -2274,7 +2305,7 @@ impl Vm {
                     _ => false,
                 };
                 if !iterable {
-                    let msg = msg.unwrap_or_else(|| match &v {
+                    let msg = msg.map(|m| m.split('\u{1}').next().unwrap_or_default().to_string()).unwrap_or_else(|| match &v {
                         Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => format!("{} is not iterable", v.to_js_string()),
                         _ => "(intermediate value) is not iterable".to_string(),
                     });
@@ -2323,6 +2354,8 @@ impl Vm {
                         }
                     }
                     Value::Function(f) => f.get(&left.to_js_string()).is_some(),
+                    // (0024) Not an object: a TypeError, as in JavaScript.
+                    Value::Null | Value::Undefined | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Symbol(_) => return Err(in_error(&left, &right)),
                     _ => false,
                     },
                 };
@@ -2516,6 +2549,8 @@ impl Vm {
                     return self.drive_task(Task::prim(args[..1].to_vec(), hint, tasks::PrimOp::Global(Arc::from(name.as_str()))), None).map(|_| None);
                 }
                 symbol_to_number(&name, &args)?;
+                // (0024) A malformed URI is a `URIError`.
+                check_uri(&name, &args)?;
                 match builtins::call_global_function(&name, &args) {
                     Some(val) => self.push_new(val)?,
                     None => {
@@ -3070,13 +3105,15 @@ impl Vm {
             }
 
             // Classes
-            Instruction::CreateClass {
-                name,
-                method_kinds,
-                static_kinds,
-                has_super,
-                ..
-            } => self.op_create_class(&name, &method_kinds, &static_kinds, has_super)?,
+            Instruction::CreateClass { name, slots, has_super } => self.op_create_class(&name, &slots, has_super)?,
+            // (0024) Out of `dispatch`, which stays small.
+            instr @ (Instruction::DeleteProperty
+            | Instruction::ForInKeys
+            | Instruction::PushSymbol(_)
+            | Instruction::DefineField
+            | Instruction::FieldKey(_)
+            | Instruction::InitFields
+            | Instruction::RunStaticInit) => self.op_0024(instr)?,
 
             Instruction::Construct(arg_count) => self.op_construct(arg_count, None)?,
             Instruction::ConstructNamed(arg_count, text) => self.op_construct(arg_count, Some(text))?,
@@ -3224,10 +3261,12 @@ impl Vm {
                                 "values" | "@@iterator" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Values)),
                                 "entries" => Some(Value::iterator(Value::Array(arr.clone()), IterKind::Entries)),
                                 "map" | "filter" | "forEach" | "find" | "findIndex"
-                                | "every" | "some" | "reduce" | "sort" | "flatMap" => {
+                                | "every" | "some" | "reduce" | "sort" | "flatMap"
+                                // (0024)
+                                | "findLast" | "findLastIndex" | "reduceRight" | "toSorted" => {
                                     match self.execute_array_callback_method(
                                         arr.to_vec(),
-                                        Some(arr.clone()),
+                                        (method_name.as_ref() != "toSorted").then(|| arr.clone()),
                                         &method_name,
                                         args,
                                     )? {
@@ -3338,6 +3377,10 @@ impl Vm {
                     "Array" if method_name.as_ref() == "fromAsync" => return self.array_from_async(args),
                     // (subnet patch) `Array.from` of a script's iterable or a
                     // generator iterates it (each `next()` a call of the loop).
+                    // (0024) An `[Symbol.iterator]` that is there but no function.
+                    "Array" if method_name.as_ref() == "from" && matches!(args.first(), Some(Value::Object(o)) if !o.borrow().is_iterator() && matches!(lookup_symbol(o, builtins::ITERATOR), Some(f) if !matches!(f, Value::Undefined | Value::Null) && !is_callable(&f) && !matches!(f, Value::BuiltinMethod { .. }))) => {
+                        return Err(ZapcodeError::TypeError("%Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function".to_string()));
+                    }
                     // (0022) An async generator is not iterable: an array-like
                     // without a length, so `[]`.
                     "Array" if method_name.as_ref() == "from" && args.first().is_some_and(|v| matches!(v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(v).is_some()) => {
@@ -3355,6 +3398,11 @@ impl Vm {
                         }
                     }
                     // (subnet patch) A symbol's `toString()`, `valueOf()`.
+                    "__string_static__" => Some(builtins::string_from_codes(&method_name, &args)?),
+                    "__numproto__" => match &receiver {
+                        Some(r) => builtins::call_number_method(r, &method_name, &args)?,
+                        None => None,
+                    },
                     "__symbol__" => match receiver {
                         Some(Value::Symbol(s)) if method_name.as_ref() == "valueOf" => Some(Value::Symbol(s)),
                         Some(sym @ Value::Symbol(_)) => Some(Value::String(Arc::from(sym.to_js_string().as_str()))),
@@ -3400,6 +3448,22 @@ impl Vm {
                         None => None,
                     },
                     // (subnet patch) `Object.prototype`'s methods, and an error's `toString`.
+                    // (0024) A function's tag says what kind it is; a
+                    // `[Symbol.toStringTag]` getter runs (as a call of the loop).
+                    "Object.prototype" if method_name.as_ref() == "toString" && matches!(&receiver, Some(Value::Function(_))) => {
+                        let Some(Value::Function(c)) = &receiver else { unreachable!() };
+                        let f = &self.program.functions[c.func_id().0];
+                        Some(Value::String(Arc::from(match (f.is_async, f.is_generator) {
+                            (true, true) => "[object AsyncGeneratorFunction]",
+                            (false, true) => "[object GeneratorFunction]",
+                            (true, false) => "[object AsyncFunction]",
+                            _ => "[object Function]",
+                        })))
+                    }
+                    "Object.prototype" if method_name.as_ref() == "toString" && matches!(&receiver, Some(Value::Object(o)) if tag_getter(o).is_some()) => {
+                        let v = receiver.clone().unwrap_or_default();
+                        return self.drive_task(Task::tag(v), None).map(|_| None);
+                    }
                     "Object.prototype" => builtins::object_proto_method(receiver.as_ref(), &method_name, &args),
                     "Error.prototype" => Some(Value::String(Arc::from(match &receiver {
                         Some(Value::Object(o)) => o.error_text(),
@@ -3419,6 +3483,7 @@ impl Vm {
                     }
                     "__global__" => {
                         symbol_to_number(&method_name, &args)?;
+                        check_uri(&method_name, &args)?;
                         builtins::call_global_function(&method_name, &args)
                     }
                     "__number__" => builtins::call_number_static(&method_name, &args),
@@ -3511,6 +3576,20 @@ impl Vm {
             }
             // (subnet patch) `Function(source)` would be eval.
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => return Err(function_constructor()),
+            // (0024) `Array(n)`, `Array(a, b)`: as `new Array(…)`.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Array") => {
+                self.last_receiver = None;
+                let a = self.new_array(args)?;
+                self.push_new(a)?;
+            }
+            // (0024) `Object(v)`: an object (`v` itself if it is one).
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Object") => {
+                self.last_receiver = None;
+                match args.into_iter().next() {
+                    Some(o @ (Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_))) => self.push(o)?,
+                    _ => self.push_new(Value::object(IndexMap::new()))?,
+                }
+            }
             // (subnet patch) A bound function: its target, called with its
             // `this` and its arguments first.
             Value::Object(o) if o.borrow().bound().is_some() => {
@@ -3538,6 +3617,12 @@ impl Vm {
     /// objects without conversions of their own).
     fn binary_value(&mut self, instr: &Instruction, left: Value, right: Value) -> Result<Value> {
         let int_or = |r: Option<i64>, f: f64| r.map_or(Value::Float(f), Value::Int);
+        // (0024) `==`, `!=` (symbols are compared, not converted).
+        match instr {
+            Instruction::Eq => return Ok(Value::Bool(loose_eq(&left, &right))),
+            Instruction::Neq => return Ok(Value::Bool(!loose_eq(&left, &right))),
+            _ => {}
+        }
         // (subnet patch) A symbol is not converted implicitly: (0023) to a
         // string by a `+` with a string, else to a number.
         if matches!(left, Value::Symbol(_)) || matches!(right, Value::Symbol(_)) {
@@ -3588,12 +3673,25 @@ impl Vm {
                 _ => Value::Float(left.to_number() % right.to_number()),
             },
             Instruction::Pow => Value::Float(left.to_number().powf(right.to_number())),
-            Instruction::BitAnd => Value::Int(((left.to_number() as i32) & (right.to_number() as i32)) as i64),
-            Instruction::BitOr => Value::Int(((left.to_number() as i32) | (right.to_number() as i32)) as i64),
-            Instruction::BitXor => Value::Int(((left.to_number() as i32) ^ (right.to_number() as i32)) as i64),
-            Instruction::Shl => Value::Int(((left.to_number() as i32) << ((right.to_number() as u32) & 0x1f)) as i64),
-            Instruction::Shr => Value::Int(((left.to_number() as i32) >> ((right.to_number() as u32) & 0x1f)) as i64),
-            Instruction::Ushr => Value::Int(((left.to_number() as u32) >> ((right.to_number() as u32) & 0x1f)) as i64),
+            // (0024) Operands wrap to 32 bits (`2 ** 31 | 0` is negative), not saturate.
+            Instruction::BitAnd => Value::Int((to_int32(&left) & to_int32(&right)) as i64),
+            Instruction::BitOr => Value::Int((to_int32(&left) | to_int32(&right)) as i64),
+            Instruction::BitXor => Value::Int((to_int32(&left) ^ to_int32(&right)) as i64),
+            Instruction::Shl => Value::Int(to_int32(&left).wrapping_shl(to_uint32(&right) & 0x1f) as i64),
+            Instruction::Shr => Value::Int((to_int32(&left) >> (to_uint32(&right) & 0x1f)) as i64),
+            Instruction::Ushr => Value::Int((to_uint32(&left) >> (to_uint32(&right) & 0x1f)) as i64),
+            // (0024) Two strings compare as strings (by their UTF-16 code
+            // units), not as numbers.
+            Instruction::Lt | Instruction::Lte | Instruction::Gt | Instruction::Gte if matches!((&left, &right), (Value::String(_), Value::String(_))) => {
+                let (Value::String(a), Value::String(b)) = (&left, &right) else { unreachable!() };
+                let o = a.encode_utf16().cmp(b.encode_utf16());
+                Value::Bool(match instr {
+                    Instruction::Lt => o.is_lt(),
+                    Instruction::Lte => o.is_le(),
+                    Instruction::Gt => o.is_gt(),
+                    _ => o.is_ge(),
+                })
+            }
             Instruction::Lt => Value::Bool(left.to_number() < right.to_number()),
             Instruction::Lte => Value::Bool(left.to_number() <= right.to_number()),
             Instruction::Gt => Value::Bool(left.to_number() > right.to_number()),
@@ -3609,7 +3707,7 @@ impl Vm {
             return Err(ZapcodeError::TypeError("Cannot convert a Symbol value to a number".to_string()));
         }
         Ok(match (instr, &val) {
-            (Instruction::BitNot, _) => Value::Int(!(val.to_number() as i32) as i64),
+            (Instruction::BitNot, _) => Value::Int(!to_int32(&val) as i64),
             (Instruction::Increment, Value::Int(n)) => n.checked_add(1).map_or(Value::Float(*n as f64 + 1.0), Value::Int),
             (Instruction::Increment, _) => Value::Float(val.to_number() + 1.0),
             (Instruction::Decrement, Value::Int(n)) => n.checked_sub(1).map_or(Value::Float(*n as f64 - 1.0), Value::Int),
@@ -3617,6 +3715,8 @@ impl Vm {
             // (0022) What `x++` gives: `x` as a number.
             (Instruction::ToNumber, Value::Int(_) | Value::Float(_)) => val,
             (Instruction::ToNumber, _) => Value::Float(val.to_number()),
+            // (0024) `-0` is a number of its own (`Object.is`, `1 / -0`).
+            (_, Value::Int(0)) => Value::Float(-0.0),
             (_, Value::Int(n)) => n.checked_neg().map_or(Value::Float(-(*n as f64)), Value::Int),
             _ => Value::Float(-val.to_number()),
         })
@@ -3652,6 +3752,7 @@ impl Vm {
                 tasks::Step::New(self.binary_value(instr, l, r)?)
             }
             tasks::PrimOp::Unary(instr) => tasks::Step::New(self.unary_value(instr, next())?),
+            tasks::PrimOp::Tag => tasks::Step::New(next()),
             tasks::PrimOp::Key => match next() {
                 sym @ Value::Symbol(_) => tasks::Step::Done(vec![sym]),
                 v => tasks::Step::New(Value::String(Arc::from(v.to_js_string().as_str()))),
@@ -3750,10 +3851,25 @@ impl Vm {
                     .map(|c| Value::String(Arc::from(c.to_string().as_str())))
                     .unwrap_or(Value::Undefined),
             ),
+            // (0024) A private name's brand: the object must have it.
+            (_, Value::Symbol(sym)) if value::is_private_name(sym) && !has_private(&obj, sym) => {
+                return Err(ZapcodeError::TypeError(value::private_missing(sym, false)));
+            }
+            // (0024) V8's words for `null[Symbol.iterator]`.
+            (Value::Null | Value::Undefined, Value::Symbol(sym)) if sym.as_ref() == builtins::ITERATOR => {
+                let what = if matches!(obj, Value::Null) { "object null" } else { "undefined" };
+                return Err(ZapcodeError::TypeError(format!("{what} is not iterable (cannot read property Symbol(Symbol.iterator))")));
+            }
             // (0023) As a named property's: a TypeError.
             (Value::Null | Value::Undefined, _) => {
                 return Err(ZapcodeError::TypeError(format!("Cannot read properties of {} (reading '{}')", obj.to_js_string(), index.to_js_string())));
             }
+            // (0024) A symbol-keyed getter runs.
+            (Value::Object(o), Value::Symbol(sym)) if matches!(lookup_symbol_found(o, sym), Found::Accessor(_)) => match lookup_symbol_found(o, sym) {
+                Found::Accessor(Accessor { get: Some(g), .. }) => Got::Getter(g),
+                _ if value::is_private_name(sym) => return Err(ZapcodeError::TypeError(format!("'{}' was defined without a getter", value::private_name_text(sym)))),
+                _ => Got::Value(Value::Undefined),
+            },
             // (subnet patch) A symbol key (`o[Symbol.iterator]`).
             // (0022) An async generator has `[Symbol.asyncIterator]`, not `[Symbol.iterator]`.
             (Value::Generator(g), Value::Symbol(sym)) if self.is_async_gen(g) => Got::Value(match sym.as_ref() {
@@ -3926,11 +4042,30 @@ impl Vm {
                 drop(items);
                 drop(old);
             }
+            // (0024) A private name's brand: the object must have it.
+            _ if matches!(&index, Value::Symbol(sym) if value::is_private_name(sym) && !has_private(&obj, sym)) => {
+                let Value::Symbol(sym) = &index else { unreachable!() };
+                return Err(ZapcodeError::TypeError(value::private_missing(sym, true)));
+            }
+            // (0024) A private method can't be assigned.
+            _ if matches!(&index, Value::Symbol(sym) if value::is_private_name(sym) && value::private_info(sym).kind == 'm') => {
+                let Value::Symbol(sym) = &index else { unreachable!() };
+                return Err(ZapcodeError::TypeError(format!("Private method '{}' is not writable", value::private_name_text(sym))));
+            }
             // (subnet patch) A symbol key: kept apart from the string keys.
             Value::Object(map) if matches!(index, Value::Symbol(_)) => {
                 let Value::Symbol(sym) = &index else { unreachable!() };
                 if frozen(map) {
                     return Err(frozen_error(map, &index.to_js_string()));
+                }
+                // (0024) A symbol-keyed setter runs (one with only a getter
+                // can't be assigned).
+                if let Found::Accessor(a) = lookup_symbol_found(map, sym) {
+                    return match a.set {
+                        Some(f) => self.drive_task(Task::call(tasks::Pending::new(f, obj.clone(), vec![value]), vec![obj.clone()]), None),
+                        None if value::is_private_name(sym) => Err(ZapcodeError::TypeError(format!("'{}' was defined without a setter", value::private_name_text(sym)))),
+                        None => Err(ZapcodeError::TypeError(format!("Cannot set property {} of {} which has only a getter", index.to_js_string(), self.object_tag(map)))),
+                    };
                 }
                 self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
                 let old = map.borrow_mut().set_symbol(sym.clone(), value);
@@ -4078,29 +4213,32 @@ impl Vm {
     /// (subnet patch) A class: its methods, getters and setters on its
     /// prototype (which inherits from the parent's), its statics on the
     /// class (which inherits from the parent class), none of them
-    /// enumerable; each method knows where it lives, for `super`.
+    /// enumerable; each method knows where it lives, for `super`. (0024)
+    /// Defined in source order (their keys were evaluated so), with its
+    /// instance fields' initializer and computed field keys.
     #[inline(never)]
-    fn op_create_class(&mut self, name: &str, method_kinds: &[MethodKind], static_kinds: &[MethodKind], has_super: bool) -> Result<()> {
-        // Stack layout (top to bottom):
-        // constructor closure (or undefined)
-        // n_methods * (closure, method_name_string) pairs
-        // n_statics * (closure, method_name_string) pairs
-        // [optional super class if has_super]
+    fn op_create_class(&mut self, name: &str, slots: &[ClassSlot], has_super: bool) -> Result<()> {
+        // Stack layout (top to bottom): the fields' initializer (or
+        // undefined), the constructor closure (or undefined), then what
+        // each slot pushed (in source order: last on top), then the super
+        // class if `has_super`.
+        let fields = self.pop()?;
         let constructor = self.pop()?;
-        let mut methods = Vec::with_capacity(method_kinds.len());
-        for _ in 0..method_kinds.len() {
-            let f = self.pop()?;
-            let n = self.pop()?;
-            methods.push((n, f));
+        let mut pushed: Vec<(ClassSlot, Value, Value)> = Vec::with_capacity(slots.len());
+        for slot in slots.iter().rev() {
+            match slot {
+                ClassSlot::Method { .. } => {
+                    let f = self.pop()?;
+                    let n = self.pop()?;
+                    pushed.push((*slot, n, f));
+                }
+                ClassSlot::FieldKey => {
+                    let k = self.pop()?;
+                    pushed.push((*slot, k, Value::Undefined));
+                }
+            }
         }
-        methods.reverse();
-        let mut statics = Vec::with_capacity(static_kinds.len());
-        for _ in 0..static_kinds.len() {
-            let f = self.pop()?;
-            let n = self.pop()?;
-            statics.push((n, f));
-        }
-        statics.reverse();
+        pushed.reverse();
         let super_class = if has_super { Some(self.pop()?) } else { None };
 
         let parent_proto = match &super_class {
@@ -4109,12 +4247,16 @@ impl Vm {
             Some(Value::Function(f)) => Some(self.function_prototype(f)?),
             Some(other) => {
                 return Err(ZapcodeError::TypeError(format!(
-                    "Class extends value {} is not a constructor",
+                    "Class extends value {} is not a constructor or null",
                     other.to_js_string()
                 )))
             }
         };
         let prototype = ObjectRef::new(ObjectData::new(IndexMap::new(), parent_proto));
+        let field_keys: Vec<Value> = pushed.iter().filter(|(s, _, _)| *s == ClassSlot::FieldKey).map(|(_, k, _)| k.clone()).collect();
+        if let Value::Function(c) = &fields {
+            c.borrow_mut().home = Some(Value::Object(prototype.clone()));
+        }
         let class_obj = ObjectRef::new(ObjectData::with_kind(
             IndexMap::new(),
             ObjectKind::Class(Box::new(ClassData {
@@ -4122,6 +4264,8 @@ impl Vm {
                 constructor: constructor.clone(),
                 prototype: Value::Object(prototype.clone()),
                 parent: super_class.clone(),
+                fields: matches!(fields, Value::Function(_)).then_some(fields),
+                field_keys,
             })),
         ));
         // The class inherits the parent's statics.
@@ -4138,14 +4282,63 @@ impl Vm {
             p.insert(Arc::from("constructor"), Value::Object(class_obj.clone()));
             p.hide(Arc::from("constructor"));
         }
-        for ((n, f), kind) in methods.into_iter().zip(method_kinds) {
-            define_member(&prototype, n, f, *kind);
-        }
-        for ((n, f), kind) in statics.into_iter().zip(static_kinds) {
-            define_member(&class_obj, n, f, *kind);
+        for (slot, n, f) in pushed {
+            if let ClassSlot::Method { kind, is_static } = slot {
+                define_member(if is_static { &class_obj } else { &prototype }, n, f, kind);
+            }
         }
         self.tracker.track_allocation(&self.limits)?;
         self.push_new(Value::Object(class_obj))
+    }
+
+    /// (0024) Define a field: an own data property of `obj` (enumerable;
+    /// a private name's is never listed), whatever its chain has.
+    fn define_field(&mut self, obj: &Value, key: Value, value: Value) -> Result<()> {
+        self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+        match (obj, key) {
+            (Value::Object(o), Value::Symbol(sym)) => {
+                let old = o.borrow_mut().set_symbol(sym, value);
+                drop(old);
+            }
+            (Value::Object(o), key) => {
+                let k: Arc<str> = match key {
+                    Value::String(k) => k,
+                    other => Arc::from(other.to_js_string().as_str()),
+                };
+                let old = o.borrow_mut().insert(k, value);
+                drop(old);
+            }
+            (Value::Function(f), key) => {
+                let old = f.insert(Arc::from(key.to_js_string().as_str()), value);
+                drop(old);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// (0024) The instance fields of the class whose constructor runs,
+    /// defined on its `this` by their initializer (a call of the loop, so
+    /// it may suspend); pushes what it returns (`undefined` without one).
+    fn op_init_fields(&mut self) -> Result<()> {
+        let class = self.frames.iter().rev().find_map(|f| f.home_class.as_deref().cloned());
+        let init = class.as_ref().and_then(|c| match c {
+            Value::Object(c) => c.borrow().class().and_then(|c| c.fields.clone()),
+            _ => None,
+        });
+        let this = self.current_frame().this_value.clone().unwrap_or(Value::Undefined);
+        match init {
+            Some(Value::Function(closure)) => {
+                self.last_receiver = None;
+                self.last_receiver_source = None;
+                self.push_call_frame(&closure, &[], Some(this))?;
+                if let Some(f) = self.frames.last_mut() {
+                    f.home_class = class.map(Box::new);
+                }
+                Ok(())
+            }
+            _ => self.push(Value::Undefined),
+        }
     }
 
     #[inline(never)]
@@ -4204,6 +4397,11 @@ impl Vm {
             // (subnet patch) `new Function(source)` would be eval; `Symbol` makes no objects.
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => Err(function_constructor()),
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Symbol") => Err(ZapcodeError::TypeError("Symbol is not a constructor".to_string())),
+            // (0024) `new Array(n)` (`n` empty slots), `new Array(a, b)`.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Array") => {
+                let a = self.new_array(args)?;
+                self.push_new(a)
+            }
             // (0023) `new Object()`: a new object (`new Object(o)` is `o`).
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Object") => match args.into_iter().next() {
                 Some(o @ (Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_))) => self.push(o),
@@ -4221,7 +4419,8 @@ impl Vm {
                 let made = construct_collection(is_set, args.first())?;
                 self.push_new(made)
             }
-            Value::Function(closure) if self.program.functions[closure.func_id().0].is_arrow => Err(ZapcodeError::TypeError(format!(
+            // (0024) Methods, `async` functions and generators are no constructors either.
+            Value::Function(closure) if { let f = &self.program.functions[closure.func_id().0]; f.is_arrow || f.is_method || f.is_async || f.is_generator } => Err(ZapcodeError::TypeError(format!(
                 "{} is not a constructor",
                 text.as_deref().or(self.program.functions[closure.func_id().0].name.as_deref()).unwrap_or("an arrow function")
             ))),
@@ -4246,13 +4445,155 @@ impl Vm {
         }
     }
 
+    /// (0024) `a == b`, `a != b`.
+    #[inline(never)]
+    fn op_loose_eq(&mut self, instr: Instruction) -> Result<()> {
+        let right = self.pop()?;
+        let left = self.pop()?;
+        let primitive = |v: &Value| !matches!(v, Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_) | Value::Generator(_));
+        if (needs_prim(&left) && primitive(&right) && !matches!(right, Value::Null | Value::Undefined))
+            || (needs_prim(&right) && primitive(&left) && !matches!(left, Value::Null | Value::Undefined))
+        {
+            return self.drive_task(Task::prim(vec![left, right], tasks::Hint::Default, tasks::PrimOp::Binary(instr)), None);
+        }
+        let result = self.binary_value(&instr, left, right)?;
+        self.push(result)
+    }
+
+    /// (0024) `delete`, `for … in`'s keys, classes' private names, fields
+    /// and static blocks.
+    #[inline(never)]
+    fn op_0024(&mut self, instr: Instruction) -> Result<()> {
+        match instr {
+            // (0024) `delete o[k]`.
+            Instruction::DeleteProperty => {
+                let key = self.pop()?;
+                let obj = self.pop()?;
+                match (&obj, &key) {
+                    (Value::Null | Value::Undefined, _) => {
+                        return Err(ZapcodeError::TypeError("Cannot convert undefined or null to object".to_string()));
+                    }
+                    (Value::Object(o), _) if frozen(o) => return Err(frozen_error(o, &key.to_js_string())),
+                    (Value::Object(o), Value::Symbol(sym)) => {
+                        let old = o.borrow_mut().remove_symbol(sym);
+                        drop(old);
+                    }
+                    (Value::Object(o), _) => {
+                        let old = o.borrow_mut().remove(&key.to_js_string());
+                        drop(old);
+                    }
+                    // An array keeps its length: the element becomes a hole.
+                    (Value::Array(a), _) => {
+                        if let Ok(i) = key.to_js_string().parse::<usize>() {
+                            let mut items = a.borrow_mut();
+                            if i < items.len() {
+                                let old = std::mem::replace(&mut items[i], Value::Undefined);
+                                drop(items);
+                                drop(old);
+                            }
+                        }
+                    }
+                    (Value::Function(f), _) => {
+                        let old = f.borrow_mut().properties.shift_remove(key.to_js_string().as_str());
+                        drop(old);
+                    }
+                    _ => {}
+                }
+                self.push(Value::Bool(true))?;
+            }
+            Instruction::ForInKeys => {
+                let v = self.pop()?;
+                let keys = for_in_keys(&v);
+                self.tracker.check_alloc_request(keys.len().saturating_mul(std::mem::size_of::<Value>()), &self.limits)?;
+                self.push_new(Value::array(keys))?;
+            }
+            Instruction::PushSymbol(key) => self.push(Value::Symbol(Arc::from(key.as_str())))?,
+            Instruction::DefineField => {
+                let value = self.pop()?;
+                let key = self.pop()?;
+                let obj = self.pop()?;
+                self.define_field(&obj, key, value)?;
+            }
+            Instruction::FieldKey(i) => {
+                let key = self.current_frame().home_class.as_deref().and_then(|c| match c {
+                    Value::Object(c) => c.borrow().class().and_then(|c| c.field_keys.get(i).cloned()),
+                    _ => None,
+                });
+                self.push(key.unwrap_or(Value::Undefined))?;
+            }
+            Instruction::InitFields => self.op_init_fields()?,
+            Instruction::RunStaticInit => {
+                let f = self.pop()?;
+                let class = self.pop()?;
+                match f {
+                    Value::Function(closure) => {
+                        closure.borrow_mut().home = Some(class.clone());
+                        self.last_receiver = None;
+                        self.last_receiver_source = None;
+                        self.push_call_frame(&closure, &[], Some(class.clone()))?;
+                        if let Some(fr) = self.frames.last_mut() {
+                            fr.home_class = Some(Box::new(class));
+                        }
+                    }
+                    _ => self.push(Value::Undefined)?,
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// (0024) A built-in global object's function called as a callback
+    /// (`xs.flatMap(Object.keys)`, `xs.map(Math.abs)`): at once (`None`: it
+    /// is not one of those).
+    pub(super) fn native_builtin(&mut self, object: &str, method: &str, args: &[Value]) -> Result<Option<Value>> {
+        Ok(match object {
+            "Object" if matches!(method, "values" | "entries") => Some(match args.first() {
+                Some(Value::Object(o)) => {
+                    let o = o.borrow();
+                    Value::array(o.enumerable().map(|(k, v)| if method == "values" { v.clone() } else { Value::array(vec![Value::String(k.clone()), v.clone()]) }).collect())
+                }
+                _ => Value::array(Vec::new()),
+            }),
+            "Object" | "Math" | "JSON" | "Array" => builtins::call_global_method(object, method, args, &mut self.stdout, &self.tracker, &self.limits)?,
+            "__number__" => builtins::call_number_static(method, args),
+            "__string_static__" => Some(builtins::string_from_codes(method, args)?),
+            _ => None,
+        })
+    }
+
+    /// (0024) `new Array(…)`: one number is a length (its slots
+    /// `undefined`), else the items.
+    fn new_array(&mut self, args: Vec<Value>) -> Result<Value> {
+        if let [n @ (Value::Int(_) | Value::Float(_))] = args.as_slice() {
+            let len = n.to_number();
+            if len < 0.0 || len.fract() != 0.0 || len > u32::MAX as f64 {
+                return Err(ZapcodeError::RangeError("Invalid array length".to_string()));
+            }
+            let len = len as usize;
+            self.tracker.check_alloc_request(len.saturating_mul(std::mem::size_of::<Value>()), &self.limits)?;
+            return Ok(Value::array(vec![Value::Undefined; len]));
+        }
+        Ok(Value::array(args))
+    }
+
     /// (subnet patch) `JSON.stringify(v)`: own enumerable properties, their
     /// getters run (as calls of the loop: a task).
     #[inline(never)]
     fn json_stringify(&mut self, args: Vec<Value>) -> Result<()> {
-        let val = args.into_iter().next().unwrap_or(Value::Undefined);
+        let mut args = args.into_iter();
+        let val = args.next().unwrap_or(Value::Undefined);
+        // (0024) Its third argument: spaces (up to 10), or a string's first
+        // ten characters, for each level.
+        let _replacer = args.next();
+        let indent = match args.next() {
+            Some(Value::Int(n)) => " ".repeat(n.clamp(0, 10) as usize),
+            Some(Value::Float(f)) if f >= 1.0 => " ".repeat(f.min(10.0) as usize),
+            Some(Value::String(s)) => s.chars().take(10).collect(),
+            _ => String::new(),
+        };
         let cap = MAX_STRING_BYTES.min(self.limits.memory_limit_bytes);
-        self.drive_task(Task::json(val, cap), None)
+        self.drive_task(Task::json(val, cap, indent), None)
     }
 
     /// (subnet patch) `Object.values`, `Object.entries`, `Object.assign`:
@@ -4386,6 +4727,7 @@ impl Vm {
                     acc: None,
                     out: Vec::new(),
                     waiting: false,
+                    reversed: false,
                 };
                 self.drive_task(Task::each(each), None)?;
                 Collected::Started
@@ -4406,7 +4748,7 @@ impl Vm {
     #[inline(never)]
     fn array_from_async(&mut self, args: Vec<Value>) -> Result<Option<VmState>> {
         let Some(idx) = self.program.functions.iter().position(|f| f.name.as_deref() == Some(crate::compiler::FROM_ASYNC)) else {
-            return Err(ZapcodeError::TypeError("Array.fromAsync is only available where the script names it".to_string()));
+            return Err(ZapcodeError::RuntimeError("Array.fromAsync is missing from the program".to_string()));
         };
         let mut args = args.into_iter();
         let items = args.next().unwrap_or_default();
@@ -4624,6 +4966,8 @@ impl Vm {
                 "call" | "apply" | "bind" => builtin_method("__fn__", name),
                 "constructor" => builtins::builtin_constructor("Function"),
                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
+                // (0024) `String.fromCharCode`, `String.fromCodePoint`.
+                "fromCharCode" | "fromCodePoint" if object_name.as_ref() == "__global__" && method_name.as_ref() == "String" => builtin_method("__string_static__", name),
                 _ => Value::Undefined,
             },
             // (subnet patch) A symbol's `description`, `toString()`, `valueOf()`.
@@ -4635,6 +4979,9 @@ impl Vm {
             },
             Value::Int(_) | Value::Float(_) if name == "constructor" => builtins::builtin_constructor("Number"),
             Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
+            // (0024) `Number.prototype`'s methods, a boolean's `toString`/`valueOf`.
+            Value::Int(_) | Value::Float(_) if matches!(name, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => builtin_method("__numproto__", name),
+            Value::Bool(_) if matches!(name, "toString" | "valueOf") => builtin_method("__numproto__", name),
             Value::Function(closure) => {
                 if let Some(val) = closure.get(name) {
                     return Ok(Got::Value(val));
@@ -4649,7 +4996,7 @@ impl Vm {
                     // (subnet patch) `prototype` is made the first time it
                     // is read, and kept: the same object every time. An
                     // arrow has none.
-                    "prototype" if func.is_arrow => Value::Undefined,
+                    "prototype" if func.is_arrow || func.is_method || (func.is_async && !func.is_generator) => Value::Undefined,
                     "prototype" => self.function_prototype(closure)?,
                     "name" => Value::String(Arc::from(func.name.clone().unwrap_or_default().as_str())),
                     "length" => Value::Int(func.params.len() as i64),
@@ -4772,20 +5119,41 @@ fn lookup_default(key: &str) -> Found {
 }
 
 /// (subnet patch) The symbol-keyed property `sym` of `obj`, own or along
-/// its chain (the built-in prototypes' by name).
+/// its chain (the built-in prototypes' by name). (0024) An accessor's value
+/// is not run: `undefined` (see `lookup_symbol_found`).
 fn lookup_symbol(obj: &ObjectRef, sym: &str) -> Option<Value> {
+    match lookup_symbol_found(obj, sym) {
+        Found::Data(v) => Some(v),
+        Found::Accessor(_) => Some(Value::Undefined),
+        Found::Missing => None,
+    }
+}
+
+/// (0024) As `lookup_symbol`, an accessor found as one.
+fn lookup_symbol_found(obj: &ObjectRef, sym: &str) -> Found {
+    match lookup_symbol_data(obj, sym) {
+        Some(Ok(v)) => Found::Data(v),
+        Some(Err(a)) => Found::Accessor(a),
+        None => Found::Missing,
+    }
+}
+
+fn lookup_symbol_data(obj: &ObjectRef, sym: &str) -> Option<std::result::Result<Value, Accessor>> {
     let mut cur = obj.clone();
     for _ in 0..=MAX_VALUE_DEPTH {
         let next = {
             let data = cur.borrow();
+            if let Some(a) = data.symbol_accessor(sym) {
+                return Some(Err(a.clone()));
+            }
             if let Some(v) = data.symbol(sym) {
-                return Some(v.clone());
+                return Some(Ok(v.clone()));
             }
             if let Some(v) = data.builtin_proto().and_then(|p| intrinsic_symbol(p, sym)) {
-                return Some(v);
+                return Some(Ok(v));
             }
             if data.is_iterator() && sym == builtins::ITERATOR {
-                return Some(builtin_method("__iterator__", "@@iterator"));
+                return Some(Ok(builtin_method("__iterator__", "@@iterator")));
             }
             match data.proto_of() {
                 value::Proto::Object(p) => p,
@@ -4795,6 +5163,115 @@ fn lookup_symbol(obj: &ObjectRef, sym: &str) -> Option<Value> {
         cur = next;
     }
     None
+}
+
+/// (0024) The keys `for (k in v)` visits: the enumerable string keys of
+/// `v` and its prototype chain, each once (an own one, enumerable or not,
+/// hides the chain's).
+fn for_in_keys(v: &Value) -> Vec<Value> {
+    let key = |k: &str| Value::String(Arc::from(k));
+    match v {
+        Value::Array(a) => (0..a.len()).map(|i| key(&i.to_string())).collect(),
+        Value::String(s) => (0..s.chars().count()).map(|i| key(&i.to_string())).collect(),
+        Value::Function(f) => f.borrow().properties.keys().map(|k| Value::String(k.clone())).collect(),
+        Value::Object(o) => {
+            let mut out = Vec::new();
+            let mut seen: HashSet<Arc<str>> = HashSet::new();
+            let mut cur = o.clone();
+            for _ in 0..=MAX_VALUE_DEPTH {
+                let next = {
+                    let data = cur.borrow();
+                    if data.builtin_proto().is_some() {
+                        break;
+                    }
+                    for (k, _) in data.iter() {
+                        if seen.insert(k.clone()) && data.is_enumerable(k) {
+                            out.push(Value::String(k.clone()));
+                        }
+                    }
+                    match data.proto_of() {
+                        value::Proto::Object(p) => p,
+                        _ => break,
+                    }
+                };
+                cur = next;
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// (0024) `key in v` of a primitive `v`.
+#[cold]
+fn in_error(key: &Value, v: &Value) -> ZapcodeError {
+    let key = match key {
+        Value::Symbol(s) if value::is_private_name(s) => value::private_name_text(s).to_string(),
+        other => other.to_js_string(),
+    };
+    let what = match v {
+        Value::String(s) => s.to_string(),
+        other => other.to_js_string(),
+    };
+    ZapcodeError::TypeError(format!("Cannot use 'in' operator to search for '{key}' in {what}"))
+}
+
+/// (0024) A malformed URI given to `decodeURI(Component)`: a `URIError`.
+fn check_uri(name: &str, args: &[Value]) -> Result<()> {
+    if matches!(name, "decodeURIComponent" | "decodeURI") && builtins::uri_decode(&args.first().map_or_else(|| "undefined".to_string(), |v| v.to_js_string()), false).is_none() {
+        return Err(ZapcodeError::Thrown(builtins::make_error("URIError", "URI malformed")));
+    }
+    Ok(())
+}
+
+/// (0024) JavaScript's `==` (objects without conversions of their own
+/// compared with a primitive as the VM writes them).
+fn loose_eq(a: &Value, b: &Value) -> bool {
+    let object = |v: &Value| matches!(v, Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_) | Value::Generator(_));
+    match (a, b) {
+        (Value::Null | Value::Undefined, Value::Null | Value::Undefined) => true,
+        (Value::Null | Value::Undefined, _) | (_, Value::Null | Value::Undefined) => false,
+        _ if object(a) && object(b) => a.strict_eq(b),
+        (Value::Symbol(_), _) | (_, Value::Symbol(_)) => a.strict_eq(b),
+        (Value::String(x), Value::String(y)) => x == y,
+        _ if object(a) => loose_eq(&Value::String(Arc::from(a.to_js_string().as_str())), b),
+        _ if object(b) => loose_eq(a, &Value::String(Arc::from(b.to_js_string().as_str()))),
+        // Numbers, strings and booleans: as numbers.
+        _ => a.to_number() == b.to_number(),
+    }
+}
+
+/// (0024) JavaScript's `ToUint32`: the number modulo 2^32 (`NaN` and
+/// infinities 0).
+fn to_uint32(v: &Value) -> u32 {
+    let n = v.to_number();
+    if !n.is_finite() {
+        return 0;
+    }
+    n.trunc().rem_euclid(4294967296.0) as u32
+}
+
+/// (0024) JavaScript's `ToInt32`.
+fn to_int32(v: &Value) -> i32 {
+    to_uint32(v) as i32
+}
+
+/// (0024) The getter of `o`'s `[Symbol.toStringTag]`, own or inherited, if
+/// it is one.
+fn tag_getter(o: &ObjectRef) -> Option<Value> {
+    match lookup_symbol_found(o, value::TO_STRING_TAG) {
+        Found::Accessor(Accessor { get: Some(g), .. }) => Some(g),
+        _ => None,
+    }
+}
+
+/// (0024) Whether `v` has the private name `sym` (a field, or a method or
+/// accessor of its class: on its chain).
+fn has_private(v: &Value, sym: &str) -> bool {
+    match v {
+        Value::Object(o) => !matches!(lookup_symbol_found(o, sym), Found::Missing),
+        _ => false,
+    }
 }
 
 fn builtin_method(object: &str, method: &str) -> Value {
@@ -4847,9 +5324,29 @@ fn symbol_to_number(name: &str, args: &[Value]) -> Result<()> {
     Ok(())
 }
 
+/// (0024) A value as V8 names it where it can't print the source:
+/// `undefined`, `object null`, `number 5`, `string "s"`, `object`.
+fn v8_value_name(v: &Value) -> String {
+    match v {
+        Value::Undefined => "undefined".to_string(),
+        Value::Null => "object null".to_string(),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) => format!("{} {}", v.type_name(), v.to_js_string()),
+        Value::String(s) => format!("string \"{s}\""),
+        other => other.type_name().to_string(),
+    }
+}
+
 /// (0023) What is not iterable: `msg` (the source as V8 writes it), or
-/// V8's message naming the value.
+/// V8's message naming the value. (0024) A `msg` of two parts (split by a
+/// NUL) has the second for `null` and `undefined`, `{}` in it the value.
 fn not_iterable(v: &Value, msg: Option<String>) -> ZapcodeError {
+    let msg = match msg {
+        Some(m) if m.contains('\0') => {
+            let (other, nullish) = m.split_once('\0').unwrap_or((&m, ""));
+            Some(if matches!(v, Value::Null | Value::Undefined) { nullish.replace("{}", &v.to_js_string()) } else { other.to_string() })
+        }
+        m => m,
+    };
     ZapcodeError::TypeError(msg.unwrap_or_else(|| {
         let what = match v {
             Value::Undefined => "undefined".to_string(),
@@ -4879,7 +5376,16 @@ fn define_member(target: &ObjectRef, name: Value, f: Value, kind: MethodKind) {
         if let Value::Function(c) = &f {
             c.borrow_mut().home = Some(Value::Object(target.clone()));
         }
-        target.borrow_mut().set_symbol(sym.clone(), f);
+        // (0024) Getters and setters too, none of them enumerable.
+        let mut t = target.borrow_mut();
+        match kind {
+            MethodKind::Method => {
+                t.set_symbol(sym.clone(), f);
+            }
+            MethodKind::Get => t.define_symbol_accessor(sym.clone(), f, false),
+            MethodKind::Set => t.define_symbol_accessor(sym.clone(), f, true),
+        }
+        t.hide_symbol(sym.clone());
         return;
     }
     let name = match name {
@@ -4936,6 +5442,14 @@ fn is_array_method(name: &str) -> bool {
             | "keys"
             | "values"
             | "toString"
+            // (0024)
+            | "findLast"
+            | "findLastIndex"
+            | "reduceRight"
+            | "toSorted"
+            | "toReversed"
+            | "toSpliced"
+            | "with"
     )
 }
 
@@ -4970,6 +5484,9 @@ fn is_string_method(name: &str) -> bool {
             | "match"
             | "search"
             | "normalize"
+            // (0024)
+            | "localeCompare"
+            | "codePointAt"
     )
 }
 
@@ -4996,6 +5513,10 @@ fn needs_prim(v: &Value) -> bool {
     if lookup_symbol(o, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) {
         return true;
     }
+    // (0024) A `[Symbol.toStringTag]` getter is a call too.
+    if tag_getter(o).is_some() {
+        return true;
+    }
     ["valueOf", "toString"].iter().any(|k| matches!(lookup(o, k), Found::Data(f) if is_callable(&f)))
 }
 
@@ -5003,7 +5524,9 @@ fn needs_prim(v: &Value) -> bool {
 fn is_callable(v: &Value) -> bool {
     match v {
         Value::Function(_) => true,
-        Value::BuiltinMethod { object_name, .. } => object_name.as_ref() == "__global__",
+        // (0024) And the built-in globals' functions (`xs.flatMap(Object.keys)`,
+        // `xs.map(Math.abs)`), which need no `this`.
+        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__"),
         Value::Object(o) => o.borrow().bound().is_some(),
         _ => false,
     }

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Result type for parsing a class body: (constructor, instance methods, static methods).
-pub type ClassBodyParts = (Option<Box<FunctionDef>>, Vec<ClassMethod>, Vec<ClassMethod>);
+/// Result type for parsing a class body: (constructor, its members in
+/// source order).
+pub type ClassBodyParts = (Option<Box<FunctionDef>>, Vec<ClassMember>);
 
 /// Span information for error reporting.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -42,6 +43,10 @@ pub struct FunctionDef {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub span: Span,
+    /// (0024) A method, getter or setter (of a class or an object literal):
+    /// no constructor.
+    #[serde(default)]
+    pub is_method: bool,
 }
 
 /// Parameter pattern (simple name or destructuring).
@@ -180,8 +185,8 @@ pub enum Statement {
         name: String,
         super_class: Option<String>,
         constructor: Option<Box<FunctionDef>>,
-        methods: Vec<ClassMethod>,
-        static_methods: Vec<ClassMethod>,
+        /// (0024) Its methods, fields and static blocks, in source order.
+        members: Vec<ClassMember>,
         span: Span,
     },
 }
@@ -196,6 +201,34 @@ pub struct ClassMethod {
     /// (subnet patch) A computed name (`[Symbol.iterator]() {}`), evaluated.
     #[serde(default)]
     pub key_expr: Option<Box<Expr>>,
+    /// (0024) A private method's (`#m() {}`) key.
+    #[serde(default)]
+    pub private: Option<String>,
+}
+
+/// (0024) A class's member, in source order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassMember {
+    pub is_static: bool,
+    pub kind: ClassMemberKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClassMemberKind {
+    Method(ClassMethod),
+    /// `x = v;`, `x;`, `[k] = v;`, `#x = v;` (`static` ones too).
+    Field { key: ClassKey, value: Option<Expr> },
+    /// `static { … }`.
+    StaticBlock(Vec<Statement>),
+}
+
+/// (0024) A field's key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClassKey {
+    Name(String),
+    Computed(Box<Expr>),
+    /// A private name, by its key (see `value::private_name_key`).
+    Private(String),
 }
 
 /// (subnet patch) What a class member (or an object literal's accessor) is.
@@ -372,13 +405,29 @@ pub enum Expr {
     // Typeof
     TypeOf(Box<Expr>),
 
+    /// (0024) An optional chain (`a?.b.c`): a `?.` on a nullish value ends
+    /// all of it, as `undefined`.
+    Chain(Box<Expr>),
+    /// (0024) Where a constructor with TypeScript's parameter properties
+    /// defines its class's instance fields: after assigning them.
+    InitFields,
+    /// (0024) `delete o.k`, `delete o[k]` (the operand a member).
+    Delete(Box<Expr>),
+    /// (0024) The keys `for (k in o)` visits: `o`'s enumerable string keys,
+    /// own and inherited.
+    ForInKeys(Box<Expr>),
+
+    /// (0024) A class's private name (`#x` in `this.#x`, `#x in o`), by its
+    /// key: a symbol no listing of keys shows.
+    PrivateName(String),
+
     // Classes
     ClassExpr {
         name: Option<String>,
         super_class: Option<String>,
         constructor: Option<Box<FunctionDef>>,
-        methods: Vec<ClassMethod>,
-        static_methods: Vec<ClassMethod>,
+        /// (0024) Its methods, fields and static blocks, in source order.
+        members: Vec<ClassMember>,
     },
 }
 

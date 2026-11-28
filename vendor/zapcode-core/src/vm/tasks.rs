@@ -124,6 +124,12 @@ impl Task {
         Task::Prim(Box::new(Prim { values, hint, op, i: 0, stage: 0, waiting: false }))
     }
 
+    /// (0024) `Object.prototype.toString.call(v)`, `v`'s
+    /// `[Symbol.toStringTag]` a getter (run as a call of the loop).
+    pub(crate) fn tag(v: Value) -> Task {
+        Task::Prim(Box::new(Prim { values: vec![v], hint: Hint::String, op: PrimOp::Tag, i: 0, stage: 6, waiting: false }))
+    }
+
     pub(crate) fn list(obj: ObjectRef, except: Vec<String>, listed: Listed) -> Task {
         Task::List(Box::new(List { own: Own::new(obj, &except), out: Vec::new(), pending: None, listed, except_symbols: Vec::new() }))
     }
@@ -142,8 +148,8 @@ impl Task {
         Task::Literal(Box::new(Literal { obj: ObjectRef::from(IndexMap::new()), entries, next: 0, own: None, pending: None }))
     }
 
-    pub(crate) fn json(root: Value, cap: usize) -> Task {
-        Task::Json(Box::new(Json { root: Some(root), out: String::new(), stack: Vec::new(), cap, pending: None }))
+    pub(crate) fn json(root: Value, cap: usize, indent: String) -> Task {
+        Task::Json(Box::new(Json { root: Some(root), out: String::new(), stack: Vec::new(), cap, pending: None, indent }))
     }
 
     /// Go on, with what the call it waited for returned.
@@ -346,7 +352,38 @@ impl Vm {
                 // (subnet patch) A built-in global function (`Number`,
                 // `String`, `Boolean`, …): called at once.
                 (Value::BuiltinMethod { object_name, method_name }, _) if object_name.as_ref() == "__global__" => {
+                    // (0024) `String(o)`, `Number(o)` convert an object by its
+                    // own methods; a malformed URI is a `URIError`.
+                    // (Its `[Symbol.toPrimitive]`, or its first `toString`/
+                    // `valueOf` of its own, a call whose result is taken as
+                    // it is.)
+                    if let (true, Some(Value::Object(o))) = (matches!(method_name.as_ref(), "String" | "Number"), args.first().filter(|a| super::needs_prim(a))) {
+                        let hint = if method_name.as_ref() == "String" { Hint::String } else { Hint::Number };
+                        let (f, fargs) = match super::lookup_symbol(o, super::builtins::TO_PRIMITIVE) {
+                            Some(f) if super::is_callable(&f) => (f, vec![Value::String(Arc::from(hint.name()))]),
+                            _ => (
+                                hint.order().iter().find_map(|k| match super::lookup(o, k) {
+                                    super::Found::Data(f @ Value::Function(_)) => Some(f),
+                                    _ => None,
+                                }).unwrap_or_default(),
+                                Vec::new(),
+                            ),
+                        };
+                        if let Value::Function(c) = f {
+                            let caller_frame_depth = self.frames.len();
+                            self.last_receiver = None;
+                            self.last_receiver_source = None;
+                            self.push_call_frame(&c, &fargs, Some(Value::Object(o.clone())))?;
+                            self.continuations.push(super::Continuation::Task { task: Box::new(task), caller_frame_depth, callback_frame_index: caller_frame_depth });
+                            return Ok(());
+                        }
+                    }
+                    super::check_uri(&method_name, &args)?;
                     input = super::builtins::call_global_function(&method_name, &args);
+                }
+                // (0024) The built-in global objects' functions.
+                (Value::BuiltinMethod { object_name, method_name }, _) if matches!(object_name.as_ref(), "Object" | "Math" | "JSON" | "Array" | "__number__" | "__string_static__") => {
+                    input = Some(self.native_builtin(&object_name, &method_name, &args)?.unwrap_or(Value::Undefined));
                 }
                 // (subnet patch) A `new Promise` executor's `resolve`/`reject`.
                 (Value::BuiltinMethod { object_name, method_name }, p) if object_name.as_ref() == "__settle__" => {
@@ -637,9 +674,13 @@ impl Literal {
             self.next += 1;
             match std::mem::replace(entry, LitEntry::Spread(Value::Undefined)) {
                 // (subnet patch) A symbol key (`[Symbol.iterator]() {}`).
-                LitEntry::Kv(Value::Symbol(sym), val, _) => {
-                    self.obj.borrow_mut().set_symbol(sym, val);
-                }
+                // (0024) Getters and setters too.
+                LitEntry::Kv(Value::Symbol(sym), val, tag) => match tag {
+                    PropTag::Get | PropTag::Set => self.obj.borrow_mut().define_symbol_accessor(sym, val, tag == PropTag::Set),
+                    _ => {
+                        self.obj.borrow_mut().set_symbol(sym, val);
+                    }
+                },
                 LitEntry::Kv(key, val, tag) => {
                     let k = match key {
                         Value::String(k) => k,
@@ -690,14 +731,37 @@ pub(crate) struct Json {
     /// identity: no addresses are kept, which a snapshot would make stale).
     stack: Vec<JsonFrame>,
     cap: usize,
-    /// The key whose getter runs.
-    pending: Option<Arc<str>>,
+    /// (0024) Where the value a call gives goes (a getter's, a
+    /// `toJSON`'s), and whether it is `toJSON`'s (not called again).
+    pending: Option<(Slot, bool)>,
+    /// (0024) The indentation of a level (`JSON.stringify(v, null, 2)`).
+    #[serde(default)]
+    indent: String,
+}
+
+/// (0024) Where a value `JSON.stringify` writes goes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+enum Slot {
+    Root,
+    Elem { index: usize },
+    Member(Arc<str>),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum JsonFrame {
     Array { arr: ArrayRef, next: usize, len: usize },
     Object { own: Own, first: bool },
+}
+
+/// (0024) An object's `toJSON` (own or inherited), if it is a function.
+fn to_json_fn(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o) => match super::lookup(o, "toJSON") {
+            super::Found::Data(f) if super::is_callable(&f) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// What `JSON.stringify` leaves out: undefined, functions (classes too).
@@ -712,13 +776,17 @@ fn omitted(v: &Value) -> bool {
 impl Json {
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
         if let Some(root) = self.root.take() {
-            if omitted(&root) {
-                return Ok(Step::Done(vec![Value::Undefined]));
+            if let Some(call) = self.place(Slot::Root, root, false)? {
+                return Ok(call);
             }
-            self.value(root)?;
+        } else if let Some((slot, converted)) = self.pending.take() {
+            if let Some(call) = self.place(slot, input.unwrap_or(Value::Undefined), converted)? {
+                return Ok(call);
+            }
         }
-        if let Some(k) = self.pending.take() {
-            self.member(k, input.unwrap_or(Value::Undefined))?;
+        if self.stack.is_empty() && self.out.is_empty() {
+            // The root was left out.
+            return Ok(Step::Done(vec![Value::Undefined]));
         }
         loop {
             if self.out.len() > self.cap {
@@ -732,39 +800,36 @@ impl Json {
                     } else {
                         let v = arr.get(*next).unwrap_or(Value::Undefined);
                         *next += 1;
-                        Some((None, Prop::Value(v), *next == 1))
+                        Some((Slot::Elem { index: *next - 1 }, Prop::Value(v)))
                     }
                 }
                 Some(JsonFrame::Object { own, .. }) => match own.next() {
                     None => None,
                     Some((k, Prop::Getter(g))) => {
                         let call = own.get(g);
-                        self.pending = Some(k);
+                        self.pending = Some((Slot::Member(k), false));
                         return Ok(call);
                     }
-                    Some((k, p)) => Some((Some(k), p, false)),
+                    Some((k, p)) => Some((Slot::Member(k), p)),
                 },
             };
             match next {
-                // An element.
-                Some((None, Prop::Value(v), first)) => {
-                    if !first {
-                        self.out.push(',');
-                    }
-                    if omitted(&v) {
-                        self.out.push_str("null");
-                    } else {
-                        self.value(v)?;
+                Some((slot, Prop::Value(v))) => {
+                    if let Some(call) = self.place(slot, v, false)? {
+                        return Ok(call);
                     }
                 }
-                Some((Some(k), Prop::Value(v), _)) => self.member(k, v)?,
-                Some((_, Prop::Getter(_), _)) => unreachable!("getters are called above"),
+                Some((_, Prop::Getter(_))) => unreachable!("getters are called above"),
                 // The container is written.
                 None => {
-                    let close = match self.stack.pop() {
-                        Some(JsonFrame::Array { .. }) => ']',
-                        _ => '}',
+                    let (close, written) = match self.stack.pop() {
+                        Some(JsonFrame::Array { len, .. }) => (']', len > 0),
+                        Some(JsonFrame::Object { first, .. }) => ('}', !first),
+                        None => ('}', false),
                     };
+                    if written {
+                        self.newline();
+                    }
                     self.out.push(close);
                 }
             }
@@ -774,6 +839,50 @@ impl Json {
         }
         vm.tracker.check_alloc_request(self.out.len(), &vm.limits)?;
         Ok(Step::New(Value::String(Arc::from(std::mem::take(&mut self.out).as_str()))))
+    }
+
+    /// (0024) Write `v` where it goes, after (unless `converted`) its
+    /// `toJSON(key)` (a call: what it gives comes back here).
+    fn place(&mut self, slot: Slot, v: Value, converted: bool) -> Result<Option<Step>> {
+        if !converted {
+            if let Some(f) = to_json_fn(&v) {
+                let key = match &slot {
+                    Slot::Root => Arc::from(""),
+                    Slot::Elem { index } => Arc::from(index.to_string().as_str()),
+                    Slot::Member(k) => k.clone(),
+                };
+                self.pending = Some((slot, true));
+                return Ok(Some(Step::Call(Pending::new(f, v, vec![Value::String(key)]))));
+            }
+        }
+        match slot {
+            Slot::Root if omitted(&v) => {}
+            Slot::Root => self.value(v)?,
+            Slot::Elem { index } => {
+                if index > 0 {
+                    self.out.push(',');
+                }
+                self.newline();
+                if omitted(&v) {
+                    self.out.push_str("null");
+                } else {
+                    self.value(v)?;
+                }
+            }
+            Slot::Member(k) => self.member(k, v)?,
+        }
+        Ok(None)
+    }
+
+    /// (0024) With an indentation, a new line indented to the depth.
+    fn newline(&mut self) {
+        if self.indent.is_empty() {
+            return;
+        }
+        self.out.push('\n');
+        for _ in 0..self.stack.len() {
+            self.out.push_str(&self.indent);
+        }
     }
 
     /// An object's member `k: v` (nothing, if `v` is left out).
@@ -787,8 +896,12 @@ impl Json {
             }
             *first = false;
         }
+        self.newline();
         self.out.push_str(&json_quote(&k));
         self.out.push(':');
+        if !self.indent.is_empty() {
+            self.out.push(' ');
+        }
         self.value(v)
     }
 
@@ -802,7 +915,8 @@ impl Json {
                 if n.is_nan() || n.is_infinite() {
                     self.out.push_str("null")
                 } else {
-                    self.out.push_str(&n.to_string())
+                    // (0024) As JavaScript writes numbers.
+                    self.out.push_str(&crate::value::js_number(n))
                 }
             }
             Value::String(s) => self.out.push_str(&json_quote(&s)),
@@ -919,12 +1033,18 @@ fn as_iterator(r: Value) -> Result<Value> {
                 super::Found::Data(f) => f,
                 _ => Value::Undefined,
             };
+            // (0024) A `next` that is no function: V8's TypeError, when it
+            // would be called first.
+            if !super::is_callable(&next) && !matches!(next, Value::BuiltinMethod { .. }) {
+                return Err(ZapcodeError::TypeError(format!("{} is not a function", super::v8_value_name(&next))));
+            }
             Ok(Value::Object(ObjectRef::new(ObjectData::with_kind(
                 IndexMap::new(),
                 ObjectKind::Iterator(Box::new(IterState::custom(r.clone(), next))),
             ))))
         }
-        other => Err(ZapcodeError::TypeError(format!("Result of the Symbol.iterator method is not an object ({})", other.to_js_string()))),
+        // (0024) As V8 words it.
+        _ => Err(ZapcodeError::TypeError("Result of the Symbol.iterator method is not an object".to_string())),
     }
 }
 
@@ -1046,6 +1166,10 @@ pub(crate) struct Collect {
     /// that returns is not wanted.
     #[serde(default)]
     closing: bool,
+    /// (0024) A spread's message (its source as V8 writes it) for an
+    /// iterator whose `next` is no function.
+    #[serde(default)]
+    msg: Option<String>,
 }
 
 impl Task {
@@ -1070,11 +1194,16 @@ impl Task {
     /// (0021) What is left of a script's iterator (`source`, with `next`),
     /// as an array (an array pattern's `...rest`).
     pub(crate) fn collect_rest(source: Value, next: Value) -> Task {
-        Task::Collect(Box::new(Collect { source: None, iter: Some(source), next: Some(next), out: Vec::new(), limit: None, after: After::Array, closing: false }))
+        Task::Collect(Box::new(Collect { source: None, iter: Some(source), next: Some(next), out: Vec::new(), limit: None, after: After::Array, closing: false, msg: None }))
     }
 
     pub(crate) fn collecting(source: Value, limit: Option<usize>, after: After) -> Task {
-        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false }))
+        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit, after, closing: false, msg: None }))
+    }
+
+    /// (0024) An array literal's spread of `source` (`msg`: V8's text).
+    pub(crate) fn spreading(source: Value, msg: Option<String>) -> Task {
+        Task::Collect(Box::new(Collect { source: Some(source), iter: None, next: None, out: Vec::new(), limit: None, after: After::Spread, closing: false, msg }))
     }
 
     pub(crate) fn each(each: Each) -> Task {
@@ -1173,7 +1302,10 @@ impl Collect {
         }
         match (self.iter.is_some(), input) {
             // What `[Symbol.iterator]()` returned.
-            (false, Some(r)) => match as_iterator(r)? {
+            (false, Some(r)) => match as_iterator(r).map_err(|e| match (&self.msg, e) {
+                (Some(m), ZapcodeError::TypeError(t)) if t.ends_with(" is not a function") => ZapcodeError::TypeError(m.clone()),
+                (_, e) => e,
+            })? {
                 g @ Value::Generator(_) => {
                     self.iter = Some(g);
                     self.next = Some(generator_next());
@@ -1277,17 +1409,26 @@ pub(crate) struct Each {
     pub(crate) out: Vec<Value>,
     /// Whether a call is running (its result due).
     pub(crate) waiting: bool,
+    /// (0024) `items` are the array's from its end (`findLast`,
+    /// `findLastIndex`, `reduceRight`): the indices count back.
+    #[serde(default)]
+    pub(crate) reversed: bool,
 }
 
 impl Each {
+    /// (0024) The array index of `items[i]`.
+    fn index(&self, i: usize) -> i64 {
+        if self.reversed { self.items.len() as i64 - 1 - i as i64 } else { i as i64 }
+    }
+
     fn args(&self) -> Vec<Value> {
         let i = self.i;
         let item = self.items.get(i).cloned().unwrap_or(Value::Undefined);
         let mut args = match self.kind {
-            EachKind::Reduce => vec![self.acc.clone().unwrap_or(Value::Undefined), item, Value::Int(i as i64)],
+            EachKind::Reduce => vec![self.acc.clone().unwrap_or(Value::Undefined), item, Value::Int(self.index(i))],
             EachKind::Entries => vec![item, self.keys.get(i).cloned().unwrap_or(Value::Undefined)],
             EachKind::Sort => return vec![self.items[self.j - 1].clone(), self.items[self.j].clone()],
-            _ => vec![item, Value::Int(i as i64)],
+            _ => vec![item, Value::Int(self.index(i))],
         };
         if !matches!(self.source, Value::Undefined) {
             args.push(self.source.clone());
@@ -1308,7 +1449,7 @@ impl Each {
                 }
                 EachKind::ForEach | EachKind::Entries => {}
                 EachKind::Find if r.is_truthy() => return Ok(Step::Done(vec![self.items[i].clone()])),
-                EachKind::FindIndex if r.is_truthy() => return Ok(Step::Done(vec![Value::Int(i as i64)])),
+                EachKind::FindIndex if r.is_truthy() => return Ok(Step::Done(vec![Value::Int(self.index(i))])),
                 EachKind::Every if !r.is_truthy() => return Ok(Step::Done(vec![Value::Bool(false)])),
                 EachKind::Some if r.is_truthy() => return Ok(Step::Done(vec![Value::Bool(true)])),
                 EachKind::Find | EachKind::FindIndex | EachKind::Every | EachKind::Some => {}
@@ -1413,6 +1554,9 @@ pub(crate) enum PrimOp {
     Console(Arc<str>),
     /// (0023) A computed key: the primitive (a symbol kept, else a string).
     Key,
+    /// (0024) `Object.prototype.toString` of an object whose
+    /// `[Symbol.toStringTag]` is a getter: its string.
+    Tag,
 }
 
 /// (subnet patch) Values converted to primitives one after the other, as
@@ -1452,6 +1596,14 @@ impl Prim {
 
     fn step(&mut self, vm: &mut Vm, mut input: Option<Value>) -> Result<Step> {
         loop {
+            // (0024) What a `[Symbol.toStringTag]` getter gave: the tag.
+            if self.stage == 5 && std::mem::take(&mut self.waiting) {
+                let tag = match input.take() {
+                    Some(Value::String(t)) => format!("[object {t}]"),
+                    _ => "[object Object]".to_string(),
+                };
+                self.done_with(Value::String(Arc::from(tag.as_str())));
+            }
             if std::mem::take(&mut self.waiting) {
                 let r = input.take().unwrap_or(Value::Undefined);
                 if is_primitive(&r) {
@@ -1475,6 +1627,20 @@ impl Prim {
                     continue;
                 }
             };
+            // (0024) Straight to the tag (`Object.prototype.toString.call(o)`).
+            if self.stage == 6 {
+                match super::tag_getter(&o) {
+                    Some(g) => {
+                        self.stage = 5;
+                        self.waiting = true;
+                        return Ok(Step::Call(Pending::new(g, v, Vec::new())));
+                    }
+                    None => {
+                        self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
+                        continue;
+                    }
+                }
+            }
             if self.stage == 0 {
                 match super::lookup_symbol(&o, super::builtins::TO_PRIMITIVE) {
                     Some(f) if super::is_callable(&f) => {
@@ -1496,7 +1662,16 @@ impl Prim {
                     return Ok(Step::Call(Pending::new(f, v, Vec::new())));
                 }
                 // A built-in `toString` (`Object.prototype`'s, an error's).
-                super::Found::Data(Value::BuiltinMethod { .. }) if name == "toString" => {
+                super::Found::Data(Value::BuiltinMethod { object_name, .. }) if name == "toString" => {
+                    // (0024) `Object.prototype.toString` runs a
+                    // `[Symbol.toStringTag]` getter.
+                    if object_name.as_ref() == "Object.prototype" {
+                        if let Some(g) = super::tag_getter(&o) {
+                            self.stage = 5;
+                            self.waiting = true;
+                            return Ok(Step::Call(Pending::new(g, v, Vec::new())));
+                        }
+                    }
                     self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
                 }
                 // `Object.prototype.valueOf` gives the object: no primitive.

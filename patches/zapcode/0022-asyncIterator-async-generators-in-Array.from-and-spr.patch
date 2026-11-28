@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 03:36:00 +0100
-Subject: [PATCH 22/23] asyncIterator, async generators in Array.from and
+Subject: [PATCH 22/24] asyncIterator, async generators in Array.from and
  spread, pattern defaults in order, postfix numbers, rest without computed
  keys
 

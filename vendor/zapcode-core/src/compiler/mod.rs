@@ -38,6 +38,10 @@ pub struct CompiledFunction {
     /// the temporal dead zone's errors).
     #[serde(default)]
     pub capture_names: Vec<String>,
+    /// (0024) A method, getter or setter: no constructor (as arrows,
+    /// `async` functions and generators are not).
+    #[serde(default)]
+    pub is_method: bool,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -90,6 +94,12 @@ struct Compiler {
     /// messages of its `TypeError`s (taken by its outermost array or object
     /// pattern: nested ones have none).
     pattern_src: Option<PatSrc>,
+    /// (0024) The jumps of the `?.`s of the optional chain being compiled
+    /// (to its end, where the nullish value becomes `undefined`).
+    chain_skips: Option<Vec<usize>>,
+    /// (0024) A derived class's constructor (or an arrow in it) whose class
+    /// has instance fields: `super(…)` defines them after it returns.
+    field_init: bool,
     /// Recursion depth of `compile_statement` / `compile_expr`. The IR reaching
     /// the compiler is already depth-bounded by the parser, but this is the
     /// backstop that holds if IR is ever built by another route.
@@ -103,6 +113,17 @@ struct PatSrc {
     not_iterable: Option<String>,
     /// The source as written, when it is `null` or `undefined`.
     text: Option<String>,
+    /// (0024) The source as written for an array pattern that is a
+    /// property's (without a default) of the outermost object pattern
+    /// (without a rest): V8 names that in its messages.
+    nested: Option<String>,
+}
+
+/// (0024) The message of an array pattern nested in the outermost object
+/// pattern of `src` (see `PatSrc::nested`): when it is not iterable, and
+/// (after a NUL) when it is `null` or `undefined`.
+fn nested_not_iterable(src: &str) -> String {
+    format!("{src} is not iterable (cannot read property Symbol(Symbol.iterator))\0Cannot destructure property 'Symbol(Symbol.iterator)' of '{src}' as it is {{}}.")
 }
 
 /// Global functions dispatched via `Instruction::CallBuiltin`. Kept in sync with
@@ -110,7 +131,7 @@ struct PatSrc {
 fn is_global_builtin_fn(name: &str) -> bool {
     matches!(
         name,
-        "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "String" | "Number" | "Boolean"
+        "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "String" | "Number" | "Boolean" | "encodeURIComponent" | "encodeURI" | "decodeURIComponent" | "decodeURI"
     )
 }
 
@@ -176,6 +197,8 @@ impl Compiler {
             pending_labels: Vec::new(),
             external_functions,
             pattern_src: None,
+            chain_skips: None,
+            field_init: false,
             depth: 0,
         }
     }
@@ -305,12 +328,22 @@ impl Compiler {
     /// initializes it, so the functions made in `f` see that, and can't
     /// assign it.
     fn with_own_name(&mut self, name: Option<&str>, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let Some(name) = name else { return f(self) };
+        self.with_own_name_then(name, f, |_| Ok(()))
+    }
+
+    /// (0024) As `with_own_name`, then `then` compiled with the binding
+    /// initialized (a class's static fields and blocks, which may use it).
+    fn with_own_name_then(&mut self, name: Option<&str>, f: impl FnOnce(&mut Self) -> Result<()>, then: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let Some(name) = name else {
+            f(self)?;
+            return then(self);
+        };
         let slots = self.open_scope_with(vec![name.to_string()], HashSet::from([name.to_string()]));
-        let r = f(self);
+        let mut r = f(self);
         if r.is_ok() {
             self.emit(Instruction::Dup);
             self.emit(Instruction::InitLocal(slots[0]));
+            r = then(self);
         }
         self.close_scope();
         r
@@ -468,11 +501,22 @@ impl Compiler {
     /// A call's arguments. (0022) A spread one that is not iterable is a
     /// `TypeError` as JavaScript words it.
     fn compile_args(&mut self, args: &[Expr]) -> Result<()> {
+        self.compile_args_of(args, None)
+    }
+
+    /// (0024) As `compile_args`, for a call of `callee`: V8 names it when a
+    /// spread's iterator has a `next` that is no function.
+    fn compile_args_of(&mut self, args: &[Expr], callee: Option<&Expr>) -> Result<()> {
         for arg in args {
             match arg {
                 Expr::Spread(inner) => {
                     self.compile_expr(inner)?;
-                    self.emit(Instruction::SpreadIter(Some("Spread syntax requires ...iterable[Symbol.iterator] to be a function".to_string())));
+                    let mut msg = "Spread syntax requires ...iterable[Symbol.iterator] to be a function".to_string();
+                    if let Some(c) = callee {
+                        msg.push('\u{1}');
+                        msg.push_str(&format!("{} is not a function", v8_callee(c)));
+                    }
+                    self.emit(Instruction::SpreadIter(Some(msg)));
                 }
                 other => self.compile_expr(other)?,
             }
@@ -484,7 +528,7 @@ impl Compiler {
     /// its `toString`/`[Symbol.toPrimitive]` (a literal needs nothing).
     fn compile_key(&mut self, e: &Expr) -> Result<()> {
         self.compile_expr(e)?;
-        if !matches!(e, Expr::NumberLit(_) | Expr::StringLit(_) | Expr::TemplateLit { .. } | Expr::BoolLit(_) | Expr::NullLit | Expr::UndefinedLit) {
+        if !matches!(e, Expr::NumberLit(_) | Expr::StringLit(_) | Expr::TemplateLit { .. } | Expr::BoolLit(_) | Expr::NullLit | Expr::UndefinedLit | Expr::PrivateName(_)) {
             self.emit(Instruction::ToPropertyKey);
         }
         Ok(())
@@ -614,9 +658,11 @@ impl Compiler {
     /// `{ a, b: c, d = 1, e: { f }, ...g }` of the value on top, consuming it.
     fn compile_fields_store(&mut self, fields: &[DestructureField]) -> Result<()> {
         // (0023) The outermost pattern's value is checked, as V8 words it.
+        let mut nested = None;
         if let Some(src) = self.pattern_src.take() {
             let first = fields.first().filter(|f| !f.rest && f.key_expr.is_none()).map(|f| f.key.clone());
             self.emit(Instruction::CheckDestructure(src.text, first));
+            nested = src.nested;
         }
         let mut taken = Vec::new();
         let mut computed = Vec::new();
@@ -651,7 +697,12 @@ impl Compiler {
             }
             // (subnet patch) Or destructured further.
             if let Some(pattern) = &field.pattern {
+                // (0024) An array pattern here, as V8 words it.
+                if let (Some(src), None, None, ParamPattern::ArrayDestructure(_)) = (&nested, &field.default, &field.key_expr, pattern.as_ref()) {
+                    self.pattern_src = Some(PatSrc { not_iterable: Some(nested_not_iterable(src)), text: None, nested: None });
+                }
                 self.compile_pattern_store(pattern)?;
+                self.pattern_src = None;
                 continue;
             }
             let name = field.alias.as_ref().unwrap_or(&field.key).clone();
@@ -703,18 +754,24 @@ impl Compiler {
             }
             AssignPattern::Object { props, rest } => {
                 // (0023) Checked, as V8 words it.
+                let mut nested = None;
                 if let Some(src) = self.pattern_src.take() {
                     let first = match props.first() {
                         Some((AssignKey::Static(k), _)) => Some(k.clone()),
                         _ => None,
                     };
                     self.emit(Instruction::CheckDestructure(src.text, first));
+                    nested = src.nested;
                 }
                 let source = self.declare_local(&format!("%pat{}", self.locals.len()));
                 self.emit(Instruction::InitLocal(source));
                 let mut taken = Vec::new();
                 let mut computed = Vec::new();
                 for (key, p) in props {
+                    // (0024) An array pattern here, as V8 words it.
+                    if let (Some(src), AssignPattern::Array { .. }, AssignKey::Static(_)) = (&nested, p, key) {
+                        self.pattern_src = Some(PatSrc { not_iterable: Some(nested_not_iterable(src)), text: None, nested: None });
+                    }
                     match key {
                         AssignKey::Static(k) => {
                             taken.push(k.clone());
@@ -817,6 +874,7 @@ impl Compiler {
             captures: vec![],
             is_arrow: false,
             capture_names: vec![],
+            is_method: false,
         }));
         self.predeclare(&program.body);
         self.uninit_lexicals(&program.body);
@@ -846,6 +904,13 @@ impl Compiler {
     }
 
     fn compile_function_def(&mut self, func: &FunctionDef) -> Result<CompiledFunction> {
+        self.compile_function_def_with(func, &mut |_| Ok(()), false)
+    }
+
+    /// (0024) As `compile_function_def`, `prologue` compiled first in its
+    /// body; `field_init`: its `super(…)` calls (an arrow's in it too) run
+    /// the class's field initializer after.
+    fn compile_function_def_with(&mut self, func: &FunctionDef, prologue: &mut dyn FnMut(&mut Self) -> Result<()>, field_init: bool) -> Result<CompiledFunction> {
         // (subnet patch) The function's compiler takes this one's place, with
         // this one as its parent, so names it doesn't declare resolve to the
         // variables of the functions around it.
@@ -854,9 +919,10 @@ impl Compiler {
         child.defs = self.defs.clone();
         child.depth = self.depth;
         child.async_gen = func.is_async && func.is_generator;
+        child.field_init = field_init || (func.is_arrow && self.field_init);
         let parent = std::mem::replace(self, child);
         self.parent = Some(Box::new(parent));
-        let body = self.compile_function_body(func);
+        let body = prologue(self).and_then(|_| self.compile_function_body(func));
         let parent = self.parent.take().expect("the parent compiler");
         let func_compiler = std::mem::replace(self, *parent);
         body?;
@@ -878,6 +944,7 @@ impl Compiler {
             captures: func_compiler.captures,
             is_arrow: func.is_arrow,
             capture_names,
+            is_method: func.is_method,
         })
     }
 
@@ -1149,7 +1216,13 @@ impl Compiler {
                 self.compile_expr(iterable)?;
                 // (subnet patch) `for await`: an async generator as it is.
                 // (0023) What is not iterable named as V8 names it.
-                let msg = (!matches!(iterable, Expr::Conditional { .. })).then(|| not_iterable_msg(iterable));
+                // (0024) Nor an object literal with a computed key.
+                let unprintable = match iterable {
+                    Expr::Conditional { .. } => true,
+                    Expr::Object(props) => props.iter().any(|p| p.key_expr.is_some()),
+                    _ => false,
+                };
+                let msg = (!unprintable).then(|| not_iterable_msg(iterable));
                 self.emit(if *is_await { Instruction::GetAsyncIterator(msg.map(|m| m.replace(" is not iterable", " is not async iterable"))) } else { Instruction::GetIterator(msg) });
                 // (subnet patch) The iterator is kept in a local too, so
                 // leaving the loop early closes it (calls its `return()`):
@@ -1234,7 +1307,9 @@ impl Compiler {
                         }
                         let consts = if *is_const { names.iter().cloned().collect() } else { HashSet::new() };
                         self.open_scope_with(names, consts);
-                        self.pattern_src = Some(PatSrc::default());
+                        // (0024) V8 calls what a `for … of` binding
+                        // destructures `.for`.
+                        self.pattern_src = Some(PatSrc { not_iterable: Some(".for is not iterable".to_string()), text: Some(".for".to_string()), nested: Some(".for".to_string()) });
                         self.compile_pattern_store(&pattern)?;
                         self.pattern_src = None;
                     }
@@ -1432,15 +1507,17 @@ impl Compiler {
                 name,
                 super_class,
                 constructor,
-                methods,
-                static_methods,
+                members,
                 ..
             } => {
                 // (subnet patch) Inside the class its name is a binding of
-                // its own, a `const` (outside it can be assigned).
-                self.with_own_name(Some(name), |c| {
-                    c.compile_class(Some(name), super_class.as_deref(), constructor.as_deref(), methods, static_methods)
-                })?;
+                // its own, a `const` (outside it can be assigned). (0024)
+                // Its static fields and blocks run once it is.
+                self.with_own_name_then(
+                    Some(name),
+                    |c| c.compile_class(Some(name), super_class.as_deref(), constructor.as_deref(), members),
+                    |c| c.compile_class_statics(members),
+                )?;
                 // (subnet patch) A local, captured where it is used.
                 self.emit_init(name);
             }
@@ -1532,9 +1609,13 @@ impl Compiler {
         // (subnet patch) Patterns nest and take defaults.
         // (0023) V8 names a name, a literal or a call it does not find
         // iterable, and any source it cannot destructure.
+        // (0024) And an object literal, a function, a conditional, a unary
+        // operator, `this`.
         self.pattern_src = decl.init.as_ref().map(|e| PatSrc {
-            not_iterable: matches!(e, Expr::Ident(_) | Expr::NullLit | Expr::UndefinedLit | Expr::BoolLit(_) | Expr::NumberLit(_) | Expr::StringLit(_) | Expr::Call { .. } | Expr::New { .. }).then(|| not_iterable_msg(e)),
+            not_iterable: matches!(e, Expr::Ident(_) | Expr::NullLit | Expr::UndefinedLit | Expr::BoolLit(_) | Expr::NumberLit(_) | Expr::StringLit(_) | Expr::Call { .. } | Expr::New { .. } | Expr::Object(_) | Expr::ArrowFunction { .. } | Expr::FunctionExpr { .. } | Expr::Conditional { .. } | Expr::Unary { .. })
+                .then(|| not_iterable_msg(e)),
             text: Some(v8_text(e)),
+            nested: Some(v8_text(e)),
         });
         let r = self.compile_target_store(&decl.pattern);
         self.pattern_src = None;
@@ -1718,8 +1799,8 @@ impl Compiler {
                 operand,
             } => {
                 // (subnet patch) The operand's object (and key) evaluated
-                // once, before it is read.
-                let r = self.compile_ref(operand)?;
+                // once, before it is read. (0024) Its key converted twice.
+                let r = self.compile_ref_with(operand, true)?;
                 self.compile_get_ref(&r)?;
                 if !prefix {
                     // (0022) The old value, as a number.
@@ -1791,7 +1872,10 @@ impl Compiler {
             // (subnet patch) The target's object (and key) evaluated first,
             // once, as JavaScript does (`a[i()] = j()` calls `i` first).
             Expr::Assignment { op, target, value } => {
-                let r = self.compile_ref(target)?;
+                // (0024) A compound one converts a computed key twice (when
+                // it reads it, and when it assigns it), as V8 does.
+                let twice = !matches!(op, AssignOp::Assign);
+                let r = self.compile_ref_with(target, twice)?;
                 match op {
                     AssignOp::Assign => {
                         self.compile_expr(value)?;
@@ -1823,6 +1907,7 @@ impl Compiler {
                         let dropped = match &r {
                             Ref::Prop(_) => Ref::Prop(String::new()),
                             Ref::Index => Ref::Index,
+                            Ref::IndexTwice => Ref::IndexTwice,
                             _ => Ref::Name(String::new()),
                         };
                         self.compile_put_keep(r)?;
@@ -1862,7 +1947,7 @@ impl Compiler {
                 self.compile_expr(value)?;
                 self.emit(Instruction::Dup);
                 // (0023) V8 names the value of an object pattern only.
-                self.pattern_src = Some(PatSrc { not_iterable: None, text: Some(v8_text(value)) });
+                self.pattern_src = Some(PatSrc { not_iterable: None, text: Some(v8_text(value)), nested: Some(v8_text(value)) });
                 self.compile_assign_pattern(pattern)?;
                 self.pattern_src = None;
             }
@@ -1888,7 +1973,12 @@ impl Compiler {
                 optional,
             } => {
                 self.compile_expr(object)?;
-                if *optional {
+                // (0024) In a chain, to its end.
+                if *optional && self.chain_skips.is_some() {
+                    let skip = self.emit(Instruction::JumpIfNullish(0));
+                    self.chain_skips.as_mut().expect("a chain").push(skip);
+                    self.emit(Instruction::GetProperty(property.clone()));
+                } else if *optional {
                     // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
                     // which left the object under the property's value.
                     let skip = self.emit(Instruction::JumpIfNullish(0));
@@ -1910,7 +2000,12 @@ impl Compiler {
                 optional,
             } => {
                 self.compile_expr(object)?;
-                if *optional {
+                if *optional && self.chain_skips.is_some() {
+                    let skip = self.emit(Instruction::JumpIfNullish(0));
+                    self.chain_skips.as_mut().expect("a chain").push(skip);
+                    self.compile_key(property)?;
+                    self.emit(Instruction::GetIndex);
+                } else if *optional {
                     // (subnet patch) `JumpIfNullish` peeks (0011): no `Dup`,
                     // which left the object under the property's value.
                     let skip = self.emit(Instruction::JumpIfNullish(0));
@@ -1934,6 +2029,11 @@ impl Compiler {
                     if name == "super" {
                         self.compile_args(args)?;
                         self.emit(Instruction::CallSuper(args.len()));
+                        // (0024) Then the class's instance fields.
+                        if self.field_init {
+                            self.emit(Instruction::InitFields);
+                            self.emit(Instruction::Pop);
+                        }
                         return Ok(());
                     }
                 }
@@ -1966,24 +2066,27 @@ impl Compiler {
                 match callee.as_ref() {
                     Expr::Member { object, property, optional: true } if !is_super(object) => {
                         self.compile_expr(object)?;
-                        skips.push(self.emit(Instruction::JumpIfNullish(0)));
+                        let j = self.emit(Instruction::JumpIfNullish(0));
+                        self.optional_skip(j, &mut skips);
                         self.emit(Instruction::GetProperty(property.clone()));
                     }
                     Expr::ComputedMember { object, property, optional: true } if !is_super(object) => {
                         self.compile_expr(object)?;
-                        skips.push(self.emit(Instruction::JumpIfNullish(0)));
+                        let j = self.emit(Instruction::JumpIfNullish(0));
+                        self.optional_skip(j, &mut skips);
                         self.compile_key(property)?;
                         self.emit(Instruction::GetIndex);
                     }
                     _ => self.compile_expr(callee)?,
                 }
                 if *optional {
-                    skips.push(self.emit(Instruction::JumpIfNullish(0)));
+                    let j = self.emit(Instruction::JumpIfNullish(0));
+                    self.optional_skip(j, &mut skips);
                 }
                 if method {
                     self.emit(Instruction::SaveReceiver);
                 }
-                self.compile_args(args)?;
+                self.compile_args_of(args, Some(callee))?;
                 if method {
                     self.emit(Instruction::RestoreReceiver);
                 } else {
@@ -2094,25 +2197,79 @@ impl Compiler {
                 name,
                 super_class,
                 constructor,
-                methods,
-                static_methods,
+                members,
             } => {
                 // (subnet patch) Its name is its own (`const`) binding inside.
-                self.with_own_name(name.as_deref(), |c| {
-                    c.compile_class(name.as_deref(), super_class.as_deref(), constructor.as_deref(), methods, static_methods)
-                })?;
+                self.with_own_name_then(
+                    name.as_deref(),
+                    |c| c.compile_class(name.as_deref(), super_class.as_deref(), constructor.as_deref(), members),
+                    |c| c.compile_class_statics(members),
+                )?;
+            }
+            Expr::InitFields => {
+                self.emit(Instruction::InitFields);
+            }
+            // (0024) An optional chain: its `?.`s jump to its end.
+            Expr::Chain(inner) => {
+                let outer = self.chain_skips.replace(Vec::new());
+                let r = self.compile_expr(inner);
+                let skips = std::mem::replace(&mut self.chain_skips, outer).unwrap_or_default();
+                r?;
+                if !skips.is_empty() {
+                    let end = self.emit(Instruction::Jump(0));
+                    let nullish = self.current_offset();
+                    for j in skips {
+                        self.patch_jump(j, nullish);
+                    }
+                    // The nullish value (`JumpIfNullish` peeks) becomes `undefined`.
+                    self.emit(Instruction::Pop);
+                    self.emit(Instruction::Push(Constant::Undefined));
+                    let after = self.current_offset();
+                    self.patch_jump(end, after);
+                }
+            }
+            // (0024) `delete o.k`, `delete o[k]`.
+            Expr::Delete(target) => match target.as_ref() {
+                Expr::Member { object, property, .. } => {
+                    self.compile_expr(object)?;
+                    self.emit(Instruction::Push(Constant::String(property.clone())));
+                    self.emit(Instruction::DeleteProperty);
+                }
+                Expr::ComputedMember { object, property, .. } => {
+                    self.compile_expr(object)?;
+                    self.compile_key(property)?;
+                    self.emit(Instruction::DeleteProperty);
+                }
+                other => {
+                    self.compile_expr(other)?;
+                    self.emit(Instruction::Pop);
+                    self.emit(Instruction::Push(Constant::Bool(true)));
+                }
+            },
+            // (0024) What `for (k in o)` visits.
+            Expr::ForInKeys(object) => {
+                self.compile_expr(object)?;
+                self.emit(Instruction::ForInKeys);
+            }
+            // (0024) A private name: its symbol.
+            Expr::PrivateName(key) => {
+                self.emit(Instruction::PushSymbol(key.clone()));
             }
         }
         Ok(())
     }
 
+    /// (0024) A class: its members' keys and methods pushed in source order
+    /// (each computed key evaluated in its turn, a computed field's kept
+    /// for its initializer), its constructor (running the instance fields'
+    /// initializer first, or after `super(…)` in a derived class) and that
+    /// initializer; `CreateClass` makes it of them.
     fn compile_class(
         &mut self,
         name: Option<&str>,
         super_class: Option<&str>,
         constructor: Option<&FunctionDef>,
-        methods: &[ClassMethod],
-        static_methods: &[ClassMethod],
+        members: &[ClassMember],
     ) -> Result<()> {
         let class_name = name.unwrap_or("AnonymousClass").to_string();
 
@@ -2121,43 +2278,56 @@ impl Compiler {
             self.emit_load(sc);
         }
 
-        // Push static methods: name, closure pairs
-        for sm in static_methods {
-            match &sm.key_expr {
-                Some(k) => self.compile_key(k)?,
-                None => {
-                    self.emit(Instruction::Push(Constant::String(sm.name.clone())));
+        let mut slots = Vec::new();
+        for m in members {
+            match &m.kind {
+                ClassMemberKind::Method(cm) => {
+                    match (&cm.private, &cm.key_expr) {
+                        (Some(k), _) => {
+                            self.emit(Instruction::PushSymbol(k.clone()));
+                        }
+                        (None, Some(k)) => self.compile_key(k)?,
+                        (None, None) => {
+                            self.emit(Instruction::Push(Constant::String(cm.name.clone())));
+                        }
+                    }
+                    let compiled = self.compile_function_def(&cm.func)?;
+                    let func_idx = {
+                        let mut t = self.functions.borrow_mut();
+                        t.push(compiled);
+                        t.len() - 1
+                    };
+                    self.emit(Instruction::CreateClosure(func_idx));
+                    slots.push(ClassSlot::Method { kind: cm.kind, is_static: m.is_static });
                 }
+                ClassMemberKind::Field { key: ClassKey::Computed(k), .. } => {
+                    self.compile_key(k)?;
+                    slots.push(ClassSlot::FieldKey);
+                }
+                _ => {}
             }
-            let compiled = self.compile_function_def(&sm.func)?;
-            let func_idx = {
-                let mut t = self.functions.borrow_mut();
-                t.push(compiled);
-                t.len() - 1
-            };
-            self.emit(Instruction::CreateClosure(func_idx));
         }
 
-        // Push instance methods: name, closure pairs
-        for m in methods {
-            match &m.key_expr {
-                Some(k) => self.compile_key(k)?,
-                None => {
-                    self.emit(Instruction::Push(Constant::String(m.name.clone())));
-                }
-            }
-            let compiled = self.compile_function_def(&m.func)?;
-            let func_idx = {
-                let mut t = self.functions.borrow_mut();
-                t.push(compiled);
-                t.len() - 1
-            };
-            self.emit(Instruction::CreateClosure(func_idx));
-        }
-
+        // (0024) Where the constructor defines them: first (after `super(…)`
+        // in a derived class), or where it says (TypeScript's parameter
+        // properties come first).
+        let has_fields = members.iter().any(|m| !m.is_static && matches!(m.kind, ClassMemberKind::Field { .. }))
+            && !constructor.is_some_and(|c| c.body.iter().any(|s| matches!(s, Statement::Expression { expr: Expr::InitFields, .. })));
+        let has_instance_fields = members.iter().any(|m| !m.is_static && matches!(m.kind, ClassMemberKind::Field { .. }));
+        let derived = super_class.is_some();
         // Push constructor closure (or undefined if none)
         if let Some(ctor) = constructor {
-            let compiled = self.compile_function_def(ctor)?;
+            let compiled = self.compile_function_def_with(
+                ctor,
+                &mut |c| {
+                    if has_fields && !derived {
+                        c.emit(Instruction::InitFields);
+                        c.emit(Instruction::Pop);
+                    }
+                    Ok(())
+                },
+                has_fields && derived,
+            )?;
             let func_idx = {
                 let mut t = self.functions.borrow_mut();
                 t.push(compiled);
@@ -2168,16 +2338,107 @@ impl Compiler {
             self.emit(Instruction::Push(Constant::Undefined));
         }
 
+        // (0024) The instance fields' initializer.
+        if has_instance_fields {
+            self.compile_initializer(members, false)?;
+        } else {
+            self.emit(Instruction::Push(Constant::Undefined));
+        }
+
         self.emit(Instruction::CreateClass {
             name: class_name,
-            n_methods: methods.len(),
-            n_statics: static_methods.len(),
+            slots,
             has_super: super_class.is_some(),
-            method_kinds: methods.iter().map(|m| m.kind).collect(),
-            static_kinds: static_methods.iter().map(|m| m.kind).collect(),
         });
 
         Ok(())
+    }
+
+    /// (0024) A function (made where the class is) defining the instance
+    /// fields (`statics`: the static fields, and running the static
+    /// blocks) in source order on its `this`.
+    fn compile_initializer(&mut self, members: &[ClassMember], statics: bool) -> Result<()> {
+        let def = FunctionDef {
+            name: Some(if statics { "<static_initializer>" } else { "<instance_members_initializer>" }.to_string()),
+            params: Vec::new(),
+            body: Vec::new(),
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            span: Span { start: 0, end: 0 },
+            is_method: true,
+        };
+        let compiled = self.compile_function_def_with(
+            &def,
+            &mut |c| {
+                let mut computed = 0;
+                for m in members {
+                    match &m.kind {
+                        ClassMemberKind::Field { key, value } => {
+                            let i = computed;
+                            if matches!(key, ClassKey::Computed(_)) {
+                                computed += 1;
+                            }
+                            if m.is_static != statics {
+                                continue;
+                            }
+                            c.emit(Instruction::LoadThis);
+                            match key {
+                                ClassKey::Name(n) => {
+                                    c.emit(Instruction::Push(Constant::String(n.clone())));
+                                }
+                                ClassKey::Private(k) => {
+                                    c.emit(Instruction::PushSymbol(k.clone()));
+                                }
+                                ClassKey::Computed(_) => {
+                                    c.emit(Instruction::FieldKey(i));
+                                }
+                            }
+                            match value {
+                                Some(v) => c.compile_expr(v)?,
+                                None => {
+                                    c.emit(Instruction::Push(Constant::Undefined));
+                                }
+                            }
+                            c.emit(Instruction::DefineField);
+                        }
+                        ClassMemberKind::StaticBlock(body) if statics => c.compile_block(body)?,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+            false,
+        )?;
+        let func_idx = {
+            let mut t = self.functions.borrow_mut();
+            t.push(compiled);
+            t.len() - 1
+        };
+        self.emit(Instruction::CreateClosure(func_idx));
+        Ok(())
+    }
+
+    /// (0024) The class on top's static fields and blocks, run in source
+    /// order with the class as `this` (it stays on top).
+    fn compile_class_statics(&mut self, members: &[ClassMember]) -> Result<()> {
+        if !members.iter().any(|m| m.is_static && matches!(m.kind, ClassMemberKind::Field { .. } | ClassMemberKind::StaticBlock(_))) {
+            return Ok(());
+        }
+        self.emit(Instruction::Dup);
+        self.compile_initializer(members, true)?;
+        self.emit(Instruction::RunStaticInit);
+        self.emit(Instruction::Pop);
+        Ok(())
+    }
+
+    /// (0024) A `?.`'s jump `j`: to the end of the chain being compiled,
+    /// else to the end of the call (`local`).
+    fn optional_skip(&mut self, j: usize, local: &mut Vec<usize>) {
+        match self.chain_skips.as_mut() {
+            Some(c) => c.push(j),
+            None => local.push(j),
+        }
     }
 
     /// (subnet patch) A member assignment's object, which `SetProperty`
@@ -2193,7 +2454,19 @@ impl Compiler {
     /// (subnet patch) Evaluate what an assignment's target refers to before
     /// its value is: a member's object (and key) pushed.
     fn compile_ref(&mut self, target: &Expr) -> Result<Ref> {
+        self.compile_ref_with(target, false)
+    }
+
+    /// (0024) As `compile_ref`; `twice`: a computed key converted when it
+    /// is read and again when it is assigned, not before (as V8 does for
+    /// `o[k] += v` and `o[k]++`).
+    fn compile_ref_with(&mut self, target: &Expr, twice: bool) -> Result<Ref> {
         Ok(match target {
+            Expr::ComputedMember { object, property, .. } if twice && !is_super(object) => {
+                self.compile_expr(object)?;
+                self.compile_expr(property)?;
+                Ref::IndexTwice
+            }
             Expr::Ident(name) if name != "this" => Ref::Name(name.clone()),
             Expr::Member { object, property, .. } if !is_super(object) => {
                 self.compile_expr(object)?;
@@ -2220,6 +2493,11 @@ impl Compiler {
                 self.emit(Instruction::Dup2);
                 self.emit(Instruction::GetIndex);
             }
+            Ref::IndexTwice => {
+                self.emit(Instruction::Dup2);
+                self.emit(Instruction::ToPropertyKey);
+                self.emit(Instruction::GetIndex);
+            }
             Ref::Other(e) => self.compile_expr(e)?,
         }
         Ok(())
@@ -2240,6 +2518,12 @@ impl Compiler {
                 self.emit(Instruction::SetIndex);
                 self.emit(Instruction::Pop);
             }
+            Ref::IndexTwice => {
+                self.emit(Instruction::Rotate(3));
+                self.emit(Instruction::ToPropertyKey);
+                self.emit(Instruction::SetIndex);
+                self.emit(Instruction::Pop);
+            }
             Ref::Other(e) => self.compile_store(&e)?,
         }
         Ok(())
@@ -2252,7 +2536,7 @@ impl Compiler {
             Ref::Prop(_) => {
                 self.emit(Instruction::Rotate(3));
             }
-            Ref::Index => {
+            Ref::Index | Ref::IndexTwice => {
                 self.emit(Instruction::Rotate(4));
             }
             _ => {}
@@ -2268,7 +2552,7 @@ impl Compiler {
                 self.emit(Instruction::Rotate(3));
                 self.emit(Instruction::Rotate(3));
             }
-            Ref::Index => {
+            Ref::Index | Ref::IndexTwice => {
                 self.emit(Instruction::Rotate(4));
                 self.emit(Instruction::Rotate(4));
             }
@@ -2283,6 +2567,11 @@ impl Compiler {
                 self.emit(Instruction::SetIndex);
                 self.emit(Instruction::Pop);
             }
+            Ref::IndexTwice => {
+                self.emit(Instruction::ToPropertyKey);
+                self.emit(Instruction::SetIndex);
+                self.emit(Instruction::Pop);
+            }
             Ref::Name(n) => self.emit_store(&n),
             Ref::Other(e) => self.compile_store(&e)?,
         }
@@ -2293,7 +2582,7 @@ impl Compiler {
     fn drop_ref(&mut self, r: &Ref) {
         let n = match r {
             Ref::Prop(_) => 1,
-            Ref::Index => 2,
+            Ref::Index | Ref::IndexTwice => 2,
             _ => 0,
         };
         if n > 0 {
@@ -2353,6 +2642,8 @@ enum Ref {
     Name(String),
     Prop(String),
     Index,
+    /// (0024) Its key converted when read and again when assigned.
+    IndexTwice,
     /// `this`, `super.x`: assigned as before (`compile_store`).
     Other(Expr),
 }
@@ -2371,6 +2662,8 @@ fn v8_text(e: &Expr) -> String {
         Expr::NumberLit(n) => crate::value::Value::Float(*n).to_js_string(),
         Expr::StringLit(s) => format!("\"{s}\""),
         Expr::TemplateLit { quasis, exprs } if exprs.is_empty() => format!("\"{}\"", quasis.concat()),
+        // (0024) V8 writes a template literal as its substitutions only.
+        Expr::TemplateLit { exprs, .. } => exprs.iter().map(v8_text).collect(),
         Expr::Array(items) => {
             let items: Vec<String> = items
                 .iter()
@@ -2415,6 +2708,7 @@ fn v8_text(e: &Expr) -> String {
         }
         Expr::TypeOf(x) => format!("(typeof {})", v8_text(x)),
         Expr::Conditional { .. } => IV.repeat(3),
+        Expr::Chain(e) => v8_text(e),
         Expr::Member { optional: true, .. } | Expr::ComputedMember { optional: true, .. } => IV.to_string(),
         Expr::Member { object, property, .. } => format!("{}.{property}", v8_text(object)),
         Expr::ComputedMember { object, property, .. } => match property.as_ref() {
@@ -2612,21 +2906,18 @@ pub fn compile_with_externals(
     program: &Program,
     external_functions: HashSet<String>,
 ) -> Result<CompiledProgram> {
+    let mut out = compile_alone(program, external_functions)?;
+    // (0023) `Array.fromAsync`'s body, (0024) in every program: it may be
+    // reached by a computed name (`Array['from' + 'Async']`) too.
+    out.functions.push(from_async_function()?);
+    Ok(out)
+}
+
+/// The program's own functions only.
+fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Result<CompiledProgram> {
     let mut compiler = Compiler::new(external_functions);
     compiler.compile_program(program)?;
-
-    let mut functions = compiler.functions.take();
-    // (0023) A program that names `fromAsync` gets `Array.fromAsync`'s body.
-    let names = |is: &[Instruction]| {
-        is.iter().any(|i| match i {
-            Instruction::GetProperty(p) => p == "fromAsync",
-            Instruction::Push(Constant::String(p)) => p == "fromAsync",
-            _ => false,
-        })
-    };
-    if names(&compiler.instructions) || functions.iter().any(|f| names(&f.instructions)) {
-        functions.push(from_async_function()?);
-    }
+    let functions = compiler.functions.take();
     Ok(CompiledProgram {
         instructions: compiler.instructions,
         functions,
@@ -2677,7 +2968,7 @@ fn from_async_function() -> Result<CompiledFunction> {
         return Ok(f.clone());
     }
     let program = crate::parser::parse(FROM_ASYNC_SOURCE)?;
-    let mut f = compile(&program)?
+    let mut f = compile_alone(&program, HashSet::new())?
         .functions
         .into_iter()
         .next()

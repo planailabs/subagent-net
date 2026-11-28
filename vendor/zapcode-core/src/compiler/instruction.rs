@@ -127,20 +127,34 @@ pub enum Instruction {
     DestructureArray(usize),
 
     // Classes
-    /// Create a class: pops constructor closure (or undefined), then n_methods method closures
-    /// with method names, then n_static static closures with names, then optional super class.
+    /// Create a class. (0024) Pops the instance fields' initializer (or
+    /// undefined), the constructor closure (or undefined), then what
+    /// `slots` says was pushed in source order: a method's key and closure,
+    /// a computed field's key; then the super class if `has_super`.
     /// Pushes the class object (subnet patch: an object whose constructor,
     /// prototype and parent are kept outside its properties).
-    /// (subnet patch) `method_kinds`/`static_kinds`: what each method (in
-    /// source order) is: a method, a getter or a setter.
     CreateClass {
         name: String,
-        n_methods: usize,
-        n_statics: usize,
+        slots: Vec<ClassSlot>,
         has_super: bool,
-        method_kinds: Vec<MethodKind>,
-        static_kinds: Vec<MethodKind>,
     },
+    /// (0024) `delete o[k]`: pops the key and the object, pushes `true`.
+    DeleteProperty,
+    /// (0024) Pops an object, pushes an array of the keys `for … in` visits.
+    ForInKeys,
+    /// (0024) Push the symbol keyed `key` (a class's private name).
+    PushSymbol(String),
+    /// (0024) Define an own data property: pops value, key, object (no
+    /// setter runs; an accessor or a private name's absence doesn't matter).
+    DefineField,
+    /// (0024) The `i`th computed field key of the running initializer's class.
+    FieldKey(usize),
+    /// (0024) Run the instance fields' initializer of the running
+    /// constructor's class on `this` (a call); pushes what it returns.
+    InitFields,
+    /// (0024) Pop a function and a class; run the function (the static
+    /// fields and blocks) with the class as `this`; pushes what it returns.
+    RunStaticInit,
     /// Construct: pops class object + args, creates instance, calls constructor, pushes instance.
     Construct(usize),
     /// Load `this` from the current call frame.
@@ -285,6 +299,15 @@ pub enum Instruction {
     /// (0023) Pop what a `for await` loop's `return()` gave (awaited): it
     /// must be an object.
     CheckIterResult,
+}
+
+/// (0024) What a class definition pushed for one of its members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClassSlot {
+    /// A method's (getter's, setter's) key and closure.
+    Method { kind: MethodKind, is_static: bool },
+    /// A computed field's key.
+    FieldKey,
 }
 
 /// (subnet patch) An entry of `CreateObjectWith`.

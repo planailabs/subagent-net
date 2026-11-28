@@ -761,7 +761,8 @@ fn nested_object_patterns_and_object_rest() {
 #[test]
 fn object_from_entries() {
     assert_eq!(text("JSON.stringify(Object.fromEntries([['a', 1], ['b', [2]]]))"), "{\"a\":1,\"b\":[2]}");
-    assert_eq!(text("JSON.stringify(Object.fromEntries(new Map([['x', 1], [2, 'y']])))"), "{\"x\":1,\"2\":\"y\"}");
+    // (0024: an array index key comes first, as in JavaScript.)
+    assert_eq!(text("JSON.stringify(Object.fromEntries(new Map([['x', 1], [2, 'y']])))"), "{\"2\":\"y\",\"x\":1}");
     assert_eq!(text("const o = { a: 1, b: 2 }; JSON.stringify(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v * 10])))"), "{\"a\":10,\"b\":20}");
 }
 
@@ -1446,9 +1447,10 @@ fn errors_of_the_vm_are_built_in_errors() {
          JSON.stringify(r)",
     );
     // (0023: the callee is named as node names it; it was "undefined is not a function".)
+    // (0024: `JSON.parse` words its errors as V8; it said "Invalid JSON: nope".)
     assert_eq!(
         v,
-        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","f is not a function","TypeError: f is not a function","TypeError: f is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Invalid JSON: nope","SyntaxError: Invalid JSON: nope","SyntaxError: Invalid JSON: nope",true],[true,"Error","array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0",true]]"#
+        r#"[[true,"TypeError","Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')","TypeError: Cannot read properties of null (reading 'x')",true],[true,"TypeError","f is not a function","TypeError: f is not a function","TypeError: f is not a function",true],[true,"ReferenceError","missing is not defined","ReferenceError: missing is not defined","ReferenceError: missing is not defined",true],[true,"ReferenceError","Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization","ReferenceError: Cannot access 'late' before initialization",true],[true,"SyntaxError","Unexpected token 'o', \"nope\" is not valid JSON","SyntaxError: Unexpected token 'o', \"nope\" is not valid JSON","SyntaxError: Unexpected token 'o', \"nope\" is not valid JSON",true],[true,"Error","array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0","Error: array index 10000 too far beyond length 0",true]]"#
     );
     // Each is an instance of its own class and of Error, not of the others;
     // `typeof name` of a name declared nowhere is still no error.
@@ -3032,4 +3034,903 @@ fn array_from_async_suspends_through_bytes() {
 "#,
     );
     assert_eq!((v.to_js_string(), calls), (r#"[[20,40],[300,40],[50,6]]"#.to_string(), 9));
+}
+
+// ── 0024: class fields, private names, static blocks, number formatting, for…in, delete, V8's messages ──
+
+#[test]
+fn array_from_async_by_computed_name() {
+    // `Array.fromAsync` is there however it is reached (a computed name, a
+    // variable).
+    as_node(
+        r#"
+        const name = 'from' + 'Async';
+        const f = Array[name];
+        const a = await Array[name]([1, Promise.resolve(2)]);
+        const b = await f.call(Array, [3]);
+        JSON.stringify([typeof f, a, b])
+"#,
+        r#"["function",[1,2],[3]]"#,
+    );
+}
+
+#[test]
+fn class_fields_and_static_blocks_as_node() {
+    // Instance fields (named, computed, without a value) defined in source order
+    // with the instance as `this` (arrows in them keep it), before a base
+    // class's constructor body and right after `super(…)` in a derived one (also
+    // with the implicit constructor); static fields and blocks run once the
+    // class is made (its name bound); computed keys evaluated in source order
+    // with the methods'; `super.x` in a field; fields of a class made by a
+    // factory; of a subclass of `Error`.
+    as_node(
+        r#"
+        const log = [];
+        const k = (n) => { log.push('key ' + n); return n; };
+        class A {
+          static [k('s1')]() { return 's1'; }
+          [k('m1')]() { return 'm1'; }
+          x = (log.push('x init ' + typeof this), 1);
+          [k('f1')] = 'f1v';
+          y;
+          static sy = (log.push('static sy ' + A.name), 2);
+          static { log.push('static block ' + this.sy); }
+          arrow = () => this.x;
+          constructor(z) { log.push('ctor ' + this.x + ' ' + z); this.z = z; }
+        }
+        const a = new A(9);
+        log.push(JSON.stringify(a), Object.keys(a).join(), a.arrow.call(null), a.f1, a.y === undefined && 'y' in a, A.s1(), a.m1(), A.sy);
+        class B extends A {
+          w = (log.push('B field ' + this.x), 'w');
+          constructor() { log.push('B before super'); super(1); log.push('B after super ' + this.w); }
+        }
+        log.push(JSON.stringify(new B()));
+        class C extends A { c = 1; }
+        log.push(JSON.stringify(new C(2)));
+        class D { static count = 0; id = ++D.count; }
+        new D(); new D();
+        log.push(D.count, new D().id);
+        class E { ['a' + 'b'] = 1; 'quoted' = 2; 3 = 'three'; static ['s' + 1] = 's1'; }
+        log.push(JSON.stringify(new E()), E.s1);
+        class Base { greet() { return 'hi'; } }
+        class Kid extends Base { msg = super.greet() + '!'; static make = () => new Kid(); }
+        const factory = (n) => class { v = n * 2; };
+        const K1 = factory(1), K2 = factory(2);
+        class Ord { a = this.b; b = 2; c = this.b + 1; }
+        class Err2 extends Error { code = 'E1'; }
+        const e = new Err2('boom');
+        log.push(Kid.make().msg, new K1().v, new K2().v, JSON.stringify(new Ord()), e.message, e.code, e instanceof Error);
+        JSON.stringify(log)
+"#,
+        r#"["key s1","key m1","key f1","static sy A","static block 2","x init object","ctor 1 9","{\"x\":1,\"f1\":\"f1v\",\"z\":9}","x,f1,y,arrow,z",1,"f1v",true,"s1","m1",2,"B before super","x init object","ctor 1 1","B field 1","B after super w","{\"x\":1,\"f1\":\"f1v\",\"z\":1,\"w\":\"w\"}","x init object","ctor 1 2","{\"x\":1,\"f1\":\"f1v\",\"z\":2,\"c\":1}",2,3,"{\"3\":\"three\",\"ab\":1,\"quoted\":2}","s1","hi!",2,4,"{\"b\":2,\"c\":3}","boom","E1",true]"#,
+    );
+}
+
+#[test]
+fn class_members_in_order_and_not_enumerable() {
+    // Computed keys of methods and fields (static or not) evaluated in source
+    // order; class methods, getters and symbol-keyed ones not enumerable (not
+    // copied by spread); symbol-keyed getters and setters (an object literal's
+    // too) run.
+    as_node(
+        r#"
+        const log = [];
+        const s = Symbol('s');
+        class C { static [(log.push('a'), 'a')]() {} [(log.push('b'), 'b')]() {} static [(log.push('c'), 'c')] = 1; [(log.push('d'), 'd')] = 2; [s]() { return 1; } static [s]() {} get g() { return 1; } *[Symbol.iterator]() { yield 1; } }
+        const c = new C(); c.own = 1;
+        const spreadProto = { ...C.prototype }; const spreadClass = { ...C };
+        log.push(Object.keys(c).join(), Object.getOwnPropertySymbols(spreadClass).length, Object.getOwnPropertySymbols(spreadProto).length, Object.getOwnPropertySymbols(C.prototype).length, Object.keys(C.prototype).length, Object.keys(spreadClass).join(), C.prototype.propertyIsEnumerable(s), ({ [s]: 1 }).propertyIsEnumerable(s), [...c].join());
+        const o = { get [s]() { return 'got'; }, set [s](v) { log.push('set ' + v); } };
+        o[s] = 5;
+        log.push(o[s]);
+        JSON.stringify(log)
+"#,
+        r#"["a","b","c","d","d,own",0,0,2,0,"c",false,true,"1","set 5","got"]"#,
+    );
+}
+
+#[test]
+fn compound_assignment_converts_keys_twice() {
+    // `o[k] += v`, `o[k]++`, `--o[k]` and the logical assignments convert an
+    // object key when they read it and again when they assign it (after the
+    // right side), as V8 does; plain assignments and patterns once.
+    as_node(
+        r#"
+        const log = []; const k = { toString() { log.push('ts'); return 'a'; } }; const o = { a: 1 };
+        o[k] += (log.push('rhs'), 1); log.push('|'); o[k]++; log.push('|'); --o[k]; log.push('|'); o[k] ??= 5; log.push('|'); o[k] ||= 5; log.push('|'); o[k] &&= 2; log.push('|'); o[k] = 7; log.push('|'); [o[k]] = [3]; log.push('|'); ({ x: o[k] } = { x: 4 }); log.push('|'); o[k] *= 2;
+        JSON.stringify([log.join(','), o])
+"#,
+        r#"["ts,rhs,ts,|,ts,ts,|,ts,ts,|,ts,|,ts,|,ts,ts,|,ts,|,ts,|,ts,|,ts,ts",{"a":8}]"#,
+    );
+}
+
+#[test]
+fn for_in_and_delete() {
+    // `for … in` (own and inherited enumerable string keys, each once; arrays'
+    // and strings' indices; nothing for `null`; labels) and `delete`; array-
+    // index keys listed first, ascending, as in JavaScript.
+    as_node(
+        r#"
+        const o = { a: 1, b: 2, [Symbol('s')]: 3 };
+        const c = Object.create(o); c.own = 1; c.a = 5;
+        class P { x = 1; m() {} static s = 2; }
+        const r = [];
+        for (const k in o) r.push(k);
+        for (const k in c) r.push(k);
+        for (const k in new P()) r.push(k);
+        for (const k in [10, 20]) r.push(typeof k + k);
+        for (const k in 'ab') r.push(k);
+        for (const k in null) r.push('never');
+        for (let k in P) r.push(k);
+        for (const k in { 2: 'b', z: 1, 1: 'a' }) r.push(k);
+        let key; for (key in { z: 1 }) r.push(key);
+        const d = { p: 1, q: 2, r: 3 }; delete d.q; const del = delete d['r']; r.push(JSON.stringify(d), del, delete d.nope, Object.keys(d).join());
+        const arr = [1, 2, 3]; delete arr[1]; r.push(arr.length, JSON.stringify(arr));
+        const s = Symbol('t'); const e = { [s]: 1 }; delete e[s]; r.push(e[s] === undefined);
+        const g = { get x() { return 1; } }; delete g.x; r.push('x' in g);
+        outer: for (const k in { a: 1, b: 2 }) { for (const j in { c: 1 }) { if (k === 'a') continue outer; r.push(k + j); } }
+        try { delete null.x; } catch (err) { r.push(err.name + ': ' + err.message); }
+        const counts = {}; for (const w of ['b', 'a', 'b', '10', '9']) counts[w] = (counts[w] || 0) + 1;
+        r.push(JSON.stringify(counts), Object.keys(JSON.parse('{"x":1,"2":2,"1":3}')).join());
+        JSON.stringify(r)
+"#,
+        r#"["a","b","own","a","b","x","string0","string1","0","1","s","1","2","z","z","{\"p\":1}",true,true,"p",3,"[1,null,3]",true,false,"bc","TypeError: Cannot convert undefined or null to object","{\"9\":1,\"10\":1,\"b\":2,\"a\":1}","1,2,x"]"#,
+    );
+}
+
+#[test]
+fn methods_are_not_constructors() {
+    // Methods (of classes and object literals, getters, statics), arrows,
+    // `async` functions and generators are no constructors (V8's `TypeError`);
+    // they (but generators) have no `prototype`.
+    as_node(
+        r#"
+        const r = []; const t = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.name + ': ' + e.message); } };
+        const o = { m() {}, get g() { return 1; }, f: function () {}, a: () => 1, async am() {}, *gm() {} };
+        class A { m() {} static s() {} }
+        const a = new A();
+        async function af() {} function* gf() {} const ag = async function* () {};
+        t(() => new o.m()); t(() => new a.m()); t(() => new A.s()); t(() => new o.a()); t(() => new af()); t(() => new gf()); t(() => new ag()); t(() => new o.am()); t(() => new o.gm()); t(() => new o.f());
+        r.push(typeof o.m.prototype, typeof o.f.prototype, typeof af.prototype, typeof gf.prototype);
+        JSON.stringify(r)
+"#,
+        r#"["TypeError: o.m is not a constructor","TypeError: a.m is not a constructor","TypeError: A.s is not a constructor","TypeError: o.a is not a constructor","TypeError: af is not a constructor","TypeError: gf is not a constructor","TypeError: ag is not a constructor","TypeError: o.am is not a constructor","TypeError: o.gm is not a constructor","ok","undefined","object","undefined","object"]"#,
+    );
+}
+
+#[test]
+fn numbers_as_javascript_writes_them() {
+    // Numbers as JavaScript writes them (`1e+21`, `1e-7`, `-0` as `0`), and
+    // `toFixed`, `toPrecision`, `toExponential`, `toString(radix)`,
+    // `toLocaleString('en-US', …)`, `valueOf`, a boolean's `toString`; their
+    // `RangeError`s; `Object.is`.
+    as_node(
+        r#"
+        const r = [];
+        const xs = [0, -0, 1, -1, 0.5, 2.5, -2.5, 1.005, 1.255, 0.1, 0.000001, 1e-7, 1.23e-18, 1e21, 1.5e21, 123456789.123, 2 ** 53, 2 ** 70, 255 / 7, -1e-10, 5e-324, 1.7976931348623157e308, 0.1 + 0.2, 1234.5678, 99.995, 9.995, 0.045, 1e20];
+        for (const x of xs) {
+          r.push([String(x), x.toFixed(2), x.toFixed(0), x.toPrecision(3), x.toExponential(2), x.toExponential(), x.toString(2), x.toString(16), x.toString(36), x.toLocaleString('en-US'), x.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), JSON.stringify(x), `${x}`].join(' '));
+        }
+        r.push([(1).toFixed(20), (0.1).toFixed(20), (123.456).toFixed(10), (1e-10).toPrecision(2), (123456).toPrecision(2), (0.00001234).toPrecision(2), (true).toString(), (5).valueOf(), (1 / 3).toString(3), (-255).toString(16), (0.5).toString(36), NaN.toFixed(2), Infinity.toString(2), 1 / -0, Object.is(-0, 0), JSON.stringify({ [1e21]: 1, [1.5]: 2 })].join(' '));
+        for (const f of [() => (1).toFixed(101), () => (1).toPrecision(0), () => (1).toString(1), () => (1).toString(37)]) { try { f(); } catch (e) { r.push(e.name + ': ' + e.message); } }
+        r.join('\n')
+"#,
+        r#"0 0.00 0 0.00 0.00e+0 0e+0 0 0 0 0 0.00 0 0
+0 0.00 0 0.00 0.00e+0 0e+0 0 0 0 -0 -0.00 0 0
+1 1.00 1 1.00 1.00e+0 1e+0 1 1 1 1 1.00 1 1
+-1 -1.00 -1 -1.00 -1.00e+0 -1e+0 -1 -1 -1 -1 -1.00 -1 -1
+0.5 0.50 1 0.500 5.00e-1 5e-1 0.1 0.8 0.i 0.5 0.50 0.5 0.5
+2.5 2.50 3 2.50 2.50e+0 2.5e+0 10.1 2.8 2.i 2.5 2.50 2.5 2.5
+-2.5 -2.50 -3 -2.50 -2.50e+0 -2.5e+0 -10.1 -2.8 -2.i -2.5 -2.50 -2.5 -2.5
+1.005 1.00 1 1.00 1.00e+0 1.005e+0 1.00000001010001111010111000010100011110101110000101 1.0147ae147ae14 1.06ha2voha2i 1.005 1.01 1.005 1.005
+1.255 1.25 1 1.25 1.25e+0 1.255e+0 1.01000001010001111010111000010100011110101110000101 1.4147ae147ae14 1.96ha2voha2i 1.255 1.26 1.255 1.255
+0.1 0.10 0 0.100 1.00e-1 1e-1 0.0001100110011001100110011001100110011001100110011001101 0.1999999999999a 0.3lllllllllm 0.1 0.10 0.1 0.1
+0.000001 0.00 0 0.00000100 1.00e-6 1e-6 0.000000000000000000010000110001101111011110100000101101011110110110001101 0.000010c6f7a0b5ed8d 0.0001ogs5wo29m8 0 0.00 0.000001 0.000001
+1e-7 0.00 0 1.00e-7 1.00e-7 1e-7 0.0000000000000000000000011010110101111111001010011010101111001010111101001 0.000001ad7f29abcaf48 0.000061oezo085tl 0 0.00 1e-7 1e-7
+1.23e-18 0.00 0 1.23e-18 1.23e-18 1.23e-18 0.000000000000000000000000000000000000000000000000000000000001011010110000100000101100001000010100100010111000111 0.0000000000000016b082c2148b8e 0.000000000005ttcx5y55sh 0 0.00 1.23e-18 1.23e-18
+1e+21 1e+21 1e+21 1.00e+21 1.00e+21 1e+21 1101100011010111001001101011011100010111011110101000000000000000000000 3635c9adc5dea00000 5v1j4f4ds7c000 1,000,000,000,000,000,000,000 1,000,000,000,000,000,000,000.00 1e+21 1e+21
+1.5e+21 1.5e+21 1.5e+21 1.50e+21 1.50e+21 1.5e+21 10100010101000010101110100001001010100011001101111100000000000000000000 5150ae84a8cdf00000 8skaomokoaw000 1,500,000,000,000,000,000,000 1,500,000,000,000,000,000,000.00 1.5e+21 1.5e+21
+123456789.123 123456789.12 123456789 1.23e+8 1.23e+8 1.23456789123e+8 111010110111100110100010101.0001111101111100111011011 75bcd15.1f7ced8 21i3v9.4feor 123,456,789.123 123,456,789.12 123456789.123 123456789.123
+9007199254740992 9007199254740992.00 9007199254740992 9.01e+15 9.01e+15 9.007199254740992e+15 100000000000000000000000000000000000000000000000000000 20000000000000 2gosa7pa2gw 9,007,199,254,740,992 9,007,199,254,740,992.00 9007199254740992 9007199254740992
+1.1805916207174113e+21 1.1805916207174113e+21 1.1805916207174113e+21 1.18e+21 1.18e+21 1.1805916207174113e+21 10000000000000000000000000000000000000000000000000000000000000000000000 400000000000000000 6x5kxtvuwik000 1,180,591,620,717,411,300,000 1,180,591,620,717,411,300,000.00 1.1805916207174113e+21 1.1805916207174113e+21
+36.42857142857143 36.43 36 36.4 3.64e+1 3.642857142857143e+1 100100.0110110110110110110110110110110110110110110111 24.6db6db6db6dc 10.fffffffffn 36.429 36.43 36.42857142857143 36.42857142857143
+-1e-10 -0.00 -0 -1.00e-10 -1.00e-10 -1e-10 -0.00000000000000000000000000000000011011011111001101111111011001110101111011110110111011 -0.000000006df37f675ef6ec -0.0000007u3zudtyhc3 -0 -0.00 -1e-10 -1e-10
+5e-324 0.00 0 4.94e-324 4.94e-324 5e-324 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001 0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004 0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003 0 0.00 5e-324 5e-324
+1.7976931348623157e+308 1.7976931348623157e+308 1.7976931348623157e+308 1.80e+308 1.80e+308 1.7976931348623157e+308 1111111111111111111111111111111111111111111111111111100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 fffffffffffff800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 1a1e4vngaiqo0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 179,769,313,486,231,570,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000 179,769,313,486,231,570,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000.00 1.7976931348623157e+308 1.7976931348623157e+308
+0.30000000000000004 0.30 0 0.300 3.00e-1 3.0000000000000004e-1 0.0100110011001100110011001100110011001100110011001101 0.4cccccccccccd 0.asssssssssv 0.3 0.30 0.30000000000000004 0.30000000000000004
+1234.5678 1234.57 1235 1.23e+3 1.23e+3 1.2345678e+3 10011010010.100100010101101101010111001111101010101101 4d2.915b573eab4 ya.kfv9yqdpm 1,234.568 1,234.57 1234.5678 1234.5678
+99.995 100.00 100 100 1.00e+2 9.9995e+1 1100011.1111111010111000010100011110101110000101001 63.feb851eb852 2r.ztipx4biq 99.995 100.00 99.995 99.995
+9.995 9.99 10 9.99 9.99e+0 9.995e+0 1001.1111111010111000010100011110101110000101000111101 9.feb851eb851e8 9.ztipx4bipu 9.995 10.00 9.995 9.995
+0.045 0.04 0 0.0450 4.50e-2 4.5e-2 0.00001011100001010001111010111000010100011110101110000101 0.0b851eb851eb85 0.1mbipx4bipx 0.045 0.05 0.045 0.045
+100000000000000000000 100000000000000000000.00 100000000000000000000 1.00e+20 1.00e+20 1e+20 1010110101111000111010111100010110101100011000100000000000000000000 56bc75e2d63100000 l3r41ifs0p800 100,000,000,000,000,000,000 100,000,000,000,000,000,000.00 100000000000000000000 100000000000000000000
+1.00000000000000000000 0.10000000000000000555 123.4560000000 1.0e-10 1.2e+5 0.000012 true 5 0.1 -ff 0.i NaN Infinity -Infinity false {"1e+21":1,"1.5":2}
+RangeError: toFixed() digits argument must be between 0 and 100
+RangeError: toPrecision() argument must be between 1 and 100
+RangeError: toString() radix argument must be between 2 and 36
+RangeError: toString() radix argument must be between 2 and 36"#,
+    );
+}
+
+#[test]
+fn private_names_as_node() {
+    // Private fields, methods, getters and setters (static ones too), `#x in o`,
+    // nested classes' own `#x`; never listed (keys, JSON, spread, symbols); V8's
+    // `TypeError`s for an object without them, a private method assigned, an
+    // accessor without its half, `in` of a primitive.
+    as_node(
+        r#"
+        const r = []; const t = (f) => { try { r.push(String(f())); } catch (e) { r.push(e.name + ': ' + e.message); } };
+        class A {
+          #p = 3; static #sp = 5; #m() { return 'pm' + this.#p; } static #sm() { return 'sm'; }
+          get #g() { return 'g' + this.#p; } set #s(v) { this.#p = v; }
+          static { r.push('block ' + A.#sp + A.#sm()); }
+          getP() { return this.#p; } callM() { return this.#m(); } readG() { return this.#g; } writeS(v) { this.#s = v; return this.#p; }
+          static has(o) { return #p in o; }
+          inc = () => ++this.#p;
+          static run(o) {
+            t(() => o.#m()); t(() => o.#g); t(() => { o.#s = 1; }); t(() => o.#p); t(() => { o.#p = 2; }); t(() => o.#sm()); t(() => o.#sp);
+            t(() => { o.#m = 1; }); t(() => { const a = new A(); a.#m = 5; }); t(() => { const a = new A(); a.#g = 5; }); t(() => { const a = new A(); return a.#s; }); t(() => #p in 5);
+          }
+        }
+        const a = new A();
+        t(() => a.getP()); t(() => a.callM()); t(() => a.readG()); t(() => a.writeS(7)); t(() => A.has(a)); t(() => A.has({})); t(() => a.inc());
+        t(() => JSON.stringify(a)); t(() => Object.keys(a).join()); t(() => Object.getOwnPropertySymbols(a).length); t(() => JSON.stringify({ ...a }).length);
+        A.run({});
+        const B = class { #m() {} static run(o) { t(() => o.#m()); } }; B.run({});
+        class Outer { #x = 'outer'; static peek(o) { class Inner { #x = 'inner'; static get(i) { return i.#x; } } return o.#x + Inner.get(new Inner()); } }
+        t(() => Outer.peek(new Outer()));
+        t(() => 'x' in 'abc'); t(() => 'x' in null);
+        JSON.stringify(r)
+"#,
+        r#"["block 5sm","3","pm3","g3","7","true","false","8","{}","inc","0","2","TypeError: Receiver must be an instance of class A","TypeError: Receiver must be an instance of class A","TypeError: Receiver must be an instance of class A","TypeError: Cannot read private member #p from an object whose class did not declare it","TypeError: Cannot write private member #p to an object whose class did not declare it","TypeError: Receiver must be class A","TypeError: Cannot read private member #sp from an object whose class did not declare it","TypeError: Receiver must be an instance of class A","TypeError: Private method '#m' is not writable","TypeError: '#g' was defined without a setter","TypeError: '#s' was defined without a getter","TypeError: Cannot use 'in' operator to search for '#p' in 5","TypeError: Receiver must be an instance of class anonymous","outerinner","TypeError: Cannot use 'in' operator to search for 'x' in abc","TypeError: Cannot use 'in' operator to search for 'x' in null"]"#,
+    );
+}
+
+#[test]
+fn to_string_tag_getters_and_function_tags() {
+    // A `[Symbol.toStringTag]` getter (own, inherited, an object literal's; one
+    // giving no string) runs for `String(x)`, template literals, `+` and
+    // `Object.prototype.toString`; `async` functions, generators and async
+    // generators have their own tags.
+    as_node(
+        r#"
+        const ts = Object.prototype.toString;
+        class T { get [Symbol.toStringTag]() { return 'Tee'; } }
+        class U extends T {}
+        const lit = { get [Symbol.toStringTag]() { return 'Lit'; } };
+        const bad = { get [Symbol.toStringTag]() { return 5; } };
+        JSON.stringify([String(new T()), ts.call(new T()), `${new T()}`, '' + new U(), ts.call(lit), String(bad), ts.call(async () => 1), ts.call(async function () {}), ts.call(function* () {}), ts.call(async function* () {}), ts.call(() => 1), ts.call(function () {}), ts.call(class {}), ts.call({ m() {} }.m)])
+"#,
+        r#"["[object Tee]","[object Tee]","[object Tee]","[object Tee]","[object Lit]","[object Object]","[object AsyncFunction]","[object AsyncFunction]","[object GeneratorFunction]","[object AsyncGeneratorFunction]","[object Function]","[object Function]","[object Function]","[object Function]"]"#,
+    );
+}
+
+#[test]
+fn typescript_parameter_properties() {
+    // TypeScript's parameter properties (assigned first, then the fields, after
+    // `super(…)` in a derived class); `declare` and abstract fields and abstract
+    // methods left out; `(o as T).x = v` and `o!.y = v` as targets.
+    as_node(
+        r#"
+        class Svc { private count: number = 0; readonly tag?: string; constructor(private readonly name: string, public level = 1) { this.count++; } describe(): string { return `${this.name}:${this.level}:${this.count}`; } }
+        class Sub extends Svc { extra: string[] = []; constructor(n: string, protected z: number) { super(n, 2); this.extra.push('e' + this.z); } }
+        abstract class Sh { abstract area(): number; declare kind: string; label = 'shape'; }
+        class Sq extends Sh { constructor(public side: number) { super(); } area() { return this.side ** 2; } }
+        const obj: any = {}; (obj as any).x = 1; obj!.y = 2;
+        JSON.stringify([new Svc('a').describe(), new Sub('x', 7).describe(), new Sub('x', 7), new Sq(3), new Sq(3).area(), obj])
+"#,
+        r#"["a:1:1","x:2:1",{"name":"x","level":2,"count":1,"z":7,"extra":["e7"]},{"label":"shape","side":3},9,{"x":1,"y":2}]"#,
+    );
+}
+
+#[test]
+fn v8_messages_m() {
+    // V8's wording: `.for` for what a `for … of` binding pattern destructures, a
+    // template literal as its substitutions, `null[Symbol.iterator]`, an object
+    // literal with a computed key in `for … of`, an iterator whose `next` is no
+    // function, a `[Symbol.iterator]()` giving no object.
+    as_node(
+        r#"
+        const r = []; const t = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.message); } };
+        let u; const o = { a: 1, n: null }; const x = 5;
+        t(() => { for (const { a } of [null]) {} });
+        t(() => { for (const [a] of [null]) {} });
+        t(() => { for (const { a } of [u]) {} });
+        t(() => { let a; for ({ a } of [null]) {} });
+        t(() => { const [{ a }] = [null]; });
+        t(() => { const { p: { a } } = { p: u }; });
+        t(() => { const { p: [a] } = { p: 5 }; });
+        t(() => { const [[a]] = [5]; });
+        t(() => { function h([{ a }]) {} h([null]); });
+        t(() => { for (const v of `a${x}`.length) {} });
+        t(() => { [...`${x}`.length]; });
+        t(() => { const [a] = `${x}`.length; });
+        t(() => { `${x}`.length(); });
+        t(() => { new `a`.length(); });
+        t(() => { for (const v of (1).length) {} });
+        t(() => { null[Symbol.iterator]; });
+        t(() => { u[Symbol.iterator](); });
+        t(() => { o.n[Symbol.iterator]; });
+        t(() => { const s = Symbol.iterator; null[s]; });
+        t(() => { null[Symbol.asyncIterator]; });
+        t(() => { u[Symbol.toPrimitive]; });
+        t(() => { for (const v of { [Symbol.iterator]: null }) {} });
+        t(() => { for (const v of { [Symbol.iterator]: 5 }) {} });
+        t(() => { for (const v of { [Symbol.iterator]() { return 5; } }) {} });
+        t(() => { for (const v of { [Symbol.iterator]() { return {}; } }) {} });
+        t(() => { const [{ a }, { b }] = [{a: 1}, null]; });
+        t(() => { const { a: { b: { c } } } = { a: { b: null } }; });
+        t(() => { let a; [{ a }] = [null]; });
+        t(() => { let a; ({ p: { a } } = { p: null }); });
+        r.join("\n")
+"#,
+        r#"Cannot destructure property 'a' of '.for' as it is null.
+.for is not iterable
+Cannot destructure property 'a' of '.for' as it is undefined.
+Cannot read properties of null (reading 'a')
+Cannot read properties of null (reading 'a')
+Cannot read properties of undefined (reading 'a')
+{(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+Cannot read properties of null (reading 'a')
+x.length is not iterable
+x.length is not iterable
+number 1 is not iterable (cannot read property Symbol(Symbol.iterator))
+x.length is not a function
+"a".length is not a constructor
+1.length is not iterable
+object null is not iterable (cannot read property Symbol(Symbol.iterator))
+undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+object null is not iterable (cannot read property Symbol(Symbol.iterator))
+object null is not iterable (cannot read property Symbol(Symbol.iterator))
+Cannot read properties of null (reading 'Symbol(Symbol.asyncIterator)')
+Cannot read properties of undefined (reading 'Symbol(Symbol.toPrimitive)')
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+Result of the Symbol.iterator method is not an object
+undefined is not a function
+Cannot read properties of null (reading 'b')
+Cannot read properties of null (reading 'c')
+Cannot read properties of null (reading 'a')
+Cannot read properties of null (reading 'a')"#,
+    );
+}
+
+#[test]
+fn v8_messages_m2() {
+    // V8's wording, more of it: an array pattern in the outermost object pattern
+    // named by the whole source (`q`, `f(...)`, `{(intermediate value)}`),
+    // template literals in members and calls.
+    as_node(
+        r#"
+        const r = []; const t = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.message); } };
+        let u; const o = { a: 1, n: null }; const x = 5; const q = { p: 5 }; function f() { return q; }
+        t(() => { for (const v of { [Symbol.iterator]: undefined }) {} });
+        t(() => { const it = { [Symbol.iterator]: 5 }; for (const v of it) {} });
+        t(() => { const it = { [Symbol.iterator]: 5 }; [...it]; });
+        t(() => { const it = { [Symbol.iterator]: 5 }; const [a] = it; });
+        t(() => { const it = { [Symbol.iterator]: undefined }; const [a] = it; });
+        t(() => { const { p: [a] } = q; });
+        t(() => { const { p: [a] } = f(); });
+        t(() => { const { p: { z: [a] } } = { p: { z: 5 } }; });
+        t(() => { const [{ p: [a] }] = [{ p: 5 }]; });
+        t(() => { const { p: [a] } = { p: null }; });
+        t(() => { const { p: [a] = 1 } = { p: 5 }; });
+        t(() => { function h({ p: [a] }) {} h({ p: 5 }); });
+        t(() => { let a; ({ p: [a] } = { p: 5 }); });
+        t(() => { for (const { p: [a] } of [{ p: 5 }]) {} });
+        t(() => { for (const [[a]] of [[5]]) {} });
+        t(() => { for (const [a] of [5]) {} });
+        t(() => { for (const [a] of [u]) {} });
+        t(() => { for (const {a} of [5]) {} });
+        t(() => { for (const [a, b] of [null]) {} });
+        t(() => { for (const {a, b} of [null]) {} });
+        t(() => { for (const {} of [null]) {} });
+        t(() => { for (const [a] of [{}]) {} });
+        t(() => { u[Symbol.iterator] = 1; });
+        t(() => { [...`${x}`]; for (const v of `${x}${x}`.length) {} });
+        t(() => { for (const v of `${x + 1}`.length) {} });
+        t(() => { for (const v of `${o.a}`.length) {} });
+        t(() => { for (const v of `a${x}b${o.a}`.length) {} });
+        t(() => { [...`${x}`.foo]; });
+        t(() => { `${x}`.foo(); });
+        t(() => { `a`.foo(); });
+        t(() => { (`a` + x).foo(); });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; [...it]; });
+        t(() => { const it = { [Symbol.iterator]() { return { next: 5 }; } }; [...it]; });
+        t(() => { const it = { [Symbol.iterator]() { return { next() { return 5; } }; } }; [...it]; });
+        t(() => { const it = { [Symbol.iterator]() { return 5; } }; const [a] = it; });
+        r.join("\n")
+"#,
+        r#"object is not iterable (cannot read property Symbol(Symbol.iterator))
+it is not iterable
+it is not iterable
+it is not iterable
+it is not iterable
+q is not iterable (cannot read property Symbol(Symbol.iterator))
+f(...) is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+Cannot destructure property 'Symbol(Symbol.iterator)' of '{(intermediate value)}' as it is null.
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+.for is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+.for is not iterable
+.for is not iterable
+ok
+.for is not iterable
+Cannot destructure property 'a' of '.for' as it is null.
+Cannot destructure '.for' as it is null.
+.for is not iterable
+Cannot set properties of undefined (setting 'Symbol(Symbol.iterator)')
+xx.length is not iterable
+(x + 1).length is not iterable
+o.a.length is not iterable
+xo.a.length is not iterable
+x.foo is not iterable
+x.foo is not a function
+"a".foo is not a function
+("a" + x).foo is not a function
+it is not iterable
+it is not iterable
+Iterator result 5 is not an object
+Result of the Symbol.iterator method is not an object"#,
+    );
+}
+
+#[test]
+fn v8_messages_m3() {
+    // V8's wording, more of it: spreads of iterators whose `next` is no function
+    // (an array literal names its source, a call its callee), `Array.from` of a
+    // `[Symbol.iterator]` that is no function.
+    as_node(
+        r#"
+        const r = []; const t = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.message); } };
+        let u; const o = { a: 1, n: null }; const x = 5; const k = 'a';
+        t(() => { [...{ [k]: 1 }]; });
+        t(() => { [...{ a: 1, [k]: 2 }]; });
+        t(() => { [...{ a() {} }]; });
+        t(() => { [...{ ...o }]; });
+        t(() => { [...{ get a() { return 1; } }]; });
+        t(() => { [...{ a }]; var a; });
+        t(() => { for (const v of { [k]: 1 }) {} });
+        t(() => { const [z] = { [k]: 1 }; });
+        t(() => { ({ [k]: 1 }).foo(); });
+        t(() => { const it = { [Symbol.iterator]() { return { next: 5 }; } }; for (const v of it) {} });
+        t(() => { const it = { [Symbol.iterator]() { return { next: 5 }; } }; const [a] = it; });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; for (const v of it) {} });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; const [a] = it; });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; let a; [a] = it; });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; new Set(it); });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; Array.from(it); });
+        t(() => { const it = { [Symbol.iterator]() { return {}; } }; Math.max(...it); });
+        t(() => { const it = { [Symbol.iterator]() { return 5; } }; for (const v of it) {} });
+        t(() => { const it = { [Symbol.iterator]() { return 5; } }; [...it]; });
+        t(() => { const it = { [Symbol.iterator]() { return 5; } }; new Map(it); });
+        t(() => { const it = { [Symbol.iterator]() { return { next() { return 5; } }; } }; for (const v of it) {} });
+        t(() => { const { p: [a] } = { p: u }; });
+        t(() => { const { p: [a], q: [b] } = { p: [1], q: 5 }; });
+        t(() => { const { p: [a] } = o.n; });
+        t(() => { let a; for ([a] of [5]) {} });
+        t(() => { let a; for ({ a } of [null]) {} });
+        t(() => { for (let [a] of [5]) {} });
+        t(() => { for (const [a] of new Set([5])) {} });
+        t(() => { const it = { [Symbol.iterator]: 5 }; new Set(it); });
+        t(() => { const it = { [Symbol.iterator]: 5 }; Array.from(it); });
+        t(() => { const it = { [Symbol.iterator]: null }; [...it]; });
+        r.join("\n")
+"#,
+        r#"{(intermediate value)} is not iterable
+{(intermediate value)(intermediate value)} is not iterable
+{(intermediate value)} is not iterable
+{(intermediate value)} is not iterable
+{(intermediate value)} is not iterable
+{(intermediate value)} is not iterable
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)} is not iterable
+{(intermediate value)}.foo is not a function
+number 5 is not a function
+number 5 is not a function
+undefined is not a function
+undefined is not a function
+undefined is not a function
+undefined is not a function
+undefined is not a function
+Math.max is not a function
+Result of the Symbol.iterator method is not an object
+Result of the Symbol.iterator method is not an object
+Result of the Symbol.iterator method is not an object
+Iterator result 5 is not an object
+Cannot destructure property 'Symbol(Symbol.iterator)' of '{(intermediate value)}' as it is undefined.
+{(intermediate value)(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+Cannot destructure property 'p' of 'o.n' as it is null.
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+Cannot read properties of null (reading 'a')
+.for is not iterable
+.for is not iterable
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+%Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function
+it is not iterable"#,
+    );
+}
+
+#[test]
+fn v8_messages_m4() {
+    // V8's wording for array patterns of declarations: object literals,
+    // functions, conditionals, unary operators and `this` named; members, binary
+    // operators and sequences by their value; nested in the outermost object
+    // pattern, defaults, rests and computed keys.
+    as_node(
+        r#"
+        const r = []; const t = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.message); } };
+        let u; const o = { a: 1, n: null, p: {} }; const x = 5; const k = 'a'; class Foo {}
+        t(() => { const [a] = { a: 1 }; });
+        t(() => { const [a] = {}; });
+        t(() => { const [a] = () => 1; });
+        t(() => { const [a] = (1, x); });
+        t(() => { const [a] = x ? o : o; });
+        t(() => { const [a] = !x; });
+        t(() => { const [a] = -x; });
+        t(() => { const [a] = x + 1; });
+        t(() => { const [a] = new Foo(); });
+        t(() => { const [a] = o.p; });
+        t(() => { const [a] = o['p']; });
+        t(() => { const [a] = this; });
+        t(() => { const [a, ...b] = { a: 1 }; });
+        t(() => { const [a = 1] = { a: 1 }; });
+        t(() => { let a; [a] = { a: 1 }; });
+        t(() => { let a; [a] = x; });
+        t(() => { let a; [a] = o.p; });
+        t(() => { const { p: [a] } = { p: 5 }, z = 1; });
+        t(() => { const { p: [a] } = o; });
+        t(() => { const { a: [z] } = o; });
+        t(() => { const { p: [a] } = o.p.q ?? { p: 1 }; });
+        t(() => { const { p: [a] } = { p: 1, ...o }; });
+        t(() => { const { p: [a, b = 1] } = { p: 5 }; });
+        t(() => { const { p: [...a] } = { p: 5 }; });
+        t(() => { const { [k]: [a] } = { a: 5 }; });
+        t(() => { const { p: [a], ...rest } = { p: 5 }; });
+        r.join("\n")
+"#,
+        r#"{(intermediate value)} is not iterable
+{} is not iterable
+(intermediate value) is not iterable
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+(intermediate value)(intermediate value)(intermediate value) is not iterable
+(!x) is not iterable
+(-x) is not iterable
+number 6 is not iterable (cannot read property Symbol(Symbol.iterator))
+Foo is not a function or its return value is not iterable
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+this is not iterable
+{(intermediate value)} is not iterable
+{(intermediate value)} is not iterable
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+object is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+o is not iterable (cannot read property Symbol(Symbol.iterator))
+o is not iterable (cannot read property Symbol(Symbol.iterator))
+(o.p.q ?? {(intermediate value)}) is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))
+number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+{(intermediate value)} is not iterable (cannot read property Symbol(Symbol.iterator))"#,
+    );
+}
+
+#[test]
+fn class_members_suspend_through_bytes() {
+    // Tool calls in instance fields (a base class's, a private one, a
+    // derived class's after `super(…)`), a static field, a static block, a
+    // `[Symbol.toStringTag]` getter, a private method, an arrow made in a
+    // field, a key's `toString` (twice for `+=`) and a symbol-keyed getter.
+    // Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+        const log = [];
+        class A {
+          x = ext(1);
+          static s = ext(2);
+          static { log.push(ext(3)); }
+          #p = ext(4);
+          get [Symbol.toStringTag]() { return 'T' + ext(5); }
+          #m() { return ext(6) + this.#p; }
+          call() { return this.#m(); }
+          f = () => ext(this.x);
+        }
+        class B extends A { y = ext(7) + this.x; constructor() { super(); log.push(this.y); } }
+        const b = new B();
+        const k = { toString() { return 'k' + ext(8); } };
+        const o = { k80: 1 };
+        o[k] += 1;
+        const sym = Symbol('g'); const g = { get [sym]() { return ext(9); } };
+        JSON.stringify([b.x, A.s, log, String(b), b.call(), b.f(), b.y, o, g[sym]])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[10,20,[30,80],"[object T50]",100,100,80,{"k80":2},90]"#.to_string(), 11));
+}
+#[test]
+fn array_methods_from_the_end_and_copying() {
+    // `findLast`, `findLastIndex`, `reduceRight` (indices counting back),
+    // `toSorted`, `toReversed`, `with`, `toSpliced`, `flat(depth)`, `new
+    // Array(n)`, `Array(…)` and their errors.
+    as_node(
+        r#"
+        const nums = [5, 3, 8, 1, 9, 2];
+        const r = [nums.findLast((n) => n < 5), nums.findLastIndex((n) => n < 5), nums.findLast((n) => n > 100), nums.findLastIndex((n) => n > 100), nums.reduceRight((a, b) => a + '-' + b), [1, 2, 3].reduceRight((acc, x, i) => acc + x * i, 0), nums.toSorted((a, b) => a - b), nums.toSorted(), nums.toReversed(), nums.with(0, 99), nums.with(-1, 0), nums.toSpliced(1, 2, 'a', 'b', 'c'), nums.toSpliced(2), nums];
+        const idx = []; nums.findLast((n, i, a) => { idx.push(i + ':' + (a === nums)); return false; });
+        r.push(idx, [[1, [2, [3, [4]]]]].flat(), [[1, [2, [3, [4]]]]].flat(2), [[1, [2, [3, [4]]]]].flat(Infinity), [1, [2]].flat(0));
+        r.push(new Array(3).fill(0), new Array(2).length, new Array('a', 'b'), Array(3).length, Array(1, 2), [...Array(4).keys()], new Array(), Array.from(new Array(2)));
+        for (const f of [() => new Array(-1), () => new Array(1.5), () => nums.with(10, 1), () => [].reduceRight((a, b) => a)]) { try { f(); } catch (e) { r.push(e.name + ': ' + e.message); } }
+        JSON.stringify(r)
+"#,
+        r#"[2,5,null,-1,"2-9-1-8-3-5",8,[1,2,3,5,8,9],[1,2,3,5,8,9],[2,9,1,8,3,5],[99,3,8,1,9,2],[5,3,8,1,9,0],[5,"a","b","c",1,9,2],[5,3],[5,3,8,1,9,2],["5:true","4:true","3:true","2:true","1:true","0:true"],[1,[2,[3,[4]]]],[1,2,[3,[4]]],[1,2,3,4],[1,[2]],[0,0,0],2,["a","b"],3,[1,2],[0,1,2,3],[],[null,null],"RangeError: Invalid array length","RangeError: Invalid array length","RangeError: Invalid index : 10","TypeError: Reduce of empty array with no initial value"]"#,
+    );
+}
+
+#[test]
+fn comparisons_bits_and_number_conversion() {
+    // Two strings compare as strings with `<`, `<=`, `>`, `>=` (they compared as
+    // numbers: always false); bitwise operators wrap to 32 bits; strings convert
+    // to numbers as JavaScript reads them (whitespace, empty, `0x`/`0b`/`0o`,
+    // not `inf`); `Math.round` rounds a half up; more of `Math`; `Object.is`.
+    as_node(
+        r#"
+        const r = [];
+        r.push('a' < 'b', 'abc' < 'abd', '10' < '9', 'B' < 'a', 'ab' <= 'ab', 'b' > 'a', 'Z' >= 'a', '2' > 1, 'x' < 1, null >= 0, undefined < 1, ['zoe', 'adam', 'bob', 'ève'].sort((a, b) => (a < b ? -1 : 1)).join());
+        const big = 2 ** 31; const neg = -5;
+        r.push(big | 0, big >>> 0, neg >>> 0, neg >> 1, 1 << 31, ~big, (2 ** 32 + 5) | 0, NaN | 0, Infinity >>> 0, -1 >>> 28);
+        const xs = ['', ' 12 ', '0x1f', '0b101', '0o17', '1e3', '.5', '5.', '-3', '+4', 'inf', 'Infinity', '-Infinity', 'NaN', '12px', '1_0', '\n7\t', '1e', '--1', '0x', 'e5', '-.5e-2'];
+        r.push(xs.map((x) => [Number(x), +x, x * 1, isNaN(x)]));
+        r.push(Math.round(-2.5), Math.round(2.5), Math.round(-0.4), Math.round(0.49999999999999994), Math.round(-3.7), Math.hypot(3, 4, 12), Math.imul(3, 4), Math.clz32(1), Math.fround(5.5), Math.sinh(0), Math.log1p(0), Object.is(NaN, NaN), Object.is(0, -0), Object.is(-0, -0), Object.is('a', 'a'), Object.is({}, {}));
+        JSON.stringify(r)
+"#,
+        r#"[true,true,true,true,true,true,false,true,false,true,false,"adam,bob,zoe,ève",-2147483648,2147483648,4294967291,-3,-2147483648,2147483647,5,0,0,15,[[0,0,0,false],[12,12,12,false],[31,31,31,false],[5,5,5,false],[15,15,15,false],[1000,1000,1000,false],[0.5,0.5,0.5,false],[5,5,5,false],[-3,-3,-3,false],[4,4,4,false],[null,null,null,true],[null,null,null,false],[null,null,null,false],[null,null,null,true],[null,null,null,true],[null,null,null,true],[7,7,7,false],[null,null,null,true],[null,null,null,true],[null,null,null,true],[null,null,null,true],[-0.005,-0.005,-0.005,false]],-2,3,0,0,-4,13,12,31,5.5,0,0,true,false,true,true,false]"#,
+    );
+}
+
+#[test]
+fn json_parse_as_v8() {
+    // `JSON.parse` by JSON's grammar, strictly (it took `{bad}` and `[1,]`), its
+    // escapes (`\u00e9`, surrogate pairs, `\\n`) decoded, its argument converted
+    // to a string, its `SyntaxError`s worded as V8's (positions, lines and
+    // columns, the source quoted or cut around the token).
+    as_node(
+        r#"
+        const out = [];
+        for (const s of ["{bad}", "", "[1,]", "{\"a\":1,}", "abc", "{\"a\" 1}", "[1 2]", "{\"a\":1 \"b\"}", "\"abc", "1 2", "\"a\tb\"", "\"\\x\"", "[", "{", "{\"a\":", "tru", "01", "1.", "-", "1e", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,x]", "x23456789012345678901234567890123456789", "{\"a\":1}\n{", "[\n1,\n]", "nul", "\"\\u12\"", "  ", "NaN", "-Infinity", "[-]", "1}", "[1,2,3,4,5,6,7,8,9,10,x,12,13,14,15,16,17,18,19,20,21,22]"]) {
+          try { JSON.parse(s); out.push("ok " + JSON.stringify(s)); } catch (e) { out.push(JSON.stringify(s) + " => " + e.name + ": " + e.message); }
+        }
+        out.push(JSON.stringify(JSON.parse("{\"a\\u00e9\\n\":\"C:\\\\new\\\\x \\u00e9 \\ud83d\\ude00 \\/ \\b\\f\\r\",\"n\":-1.5e3,\"z\":-0,\"big\":12345678901234567890,\"d\":1.0,\"__proto__\":{\"x\":1},\"e\":[],\"o\":{},\"t\":[true,false,null]}")));
+        out.push(JSON.parse(5), JSON.parse(null), JSON.parse('"x"'), JSON.parse(' [1] ').length, Object.keys(JSON.parse('{"__proto__":1}')).join(), JSON.parse('{"a":1,"a":2}').a);
+        try { JSON.parse({}); } catch (e) { out.push(e.message); }
+        try { JSON.parse(undefined); } catch (e) { out.push(e.message); }
+        out.join("\n")
+"#,
+        r#""{bad}" => SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+"" => SyntaxError: Unexpected end of JSON input
+"[1,]" => SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+"{\"a\":1,}" => SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+"abc" => SyntaxError: Unexpected token 'a', "abc" is not valid JSON
+"{\"a\" 1}" => SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)
+"[1 2]" => SyntaxError: Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)
+"{\"a\":1 \"b\"}" => SyntaxError: Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)
+"\"abc" => SyntaxError: Unterminated string in JSON at position 4 (line 1 column 5)
+"1 2" => SyntaxError: Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)
+"\"a\tb\"" => SyntaxError: Bad control character in string literal in JSON at position 2 (line 1 column 3)
+"\"\\x\"" => SyntaxError: Bad escaped character in JSON at position 2 (line 1 column 3)
+"[" => SyntaxError: Unexpected end of JSON input
+"{" => SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+"{\"a\":" => SyntaxError: Unexpected end of JSON input
+"tru" => SyntaxError: Unexpected end of JSON input
+"01" => SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)
+"1." => SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+"-" => SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+"1e" => SyntaxError: Exponent part is missing a number in JSON at position 2 (line 1 column 3)
+"[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,x]" => SyntaxError: Unexpected token 'x', ...",20,21,22,x]" is not valid JSON
+"x23456789012345678901234567890123456789" => SyntaxError: Unexpected token 'x', "x234567890"... is not valid JSON
+"{\"a\":1}\n{" => SyntaxError: Unexpected non-whitespace character after JSON at position 8 (line 2 column 1)
+"[\n1,\n]" => SyntaxError: Unexpected token ']', "[
+1,
+]" is not valid JSON
+"nul" => SyntaxError: Unexpected end of JSON input
+"\"\\u12\"" => SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)
+"  " => SyntaxError: Unexpected end of JSON input
+"NaN" => SyntaxError: "NaN" is not valid JSON
+"-Infinity" => SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+"[-]" => SyntaxError: No number after minus sign in JSON at position 2 (line 1 column 3)
+"1}" => SyntaxError: Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)
+"[1,2,3,4,5,6,7,8,9,10,x,12,13,14,15,16,17,18,19,20,21,22]" => SyntaxError: Unexpected token 'x', ...",7,8,9,10,x,12,13,14"... is not valid JSON
+{"aé\n":"C:\\new\\x é 😀 / \b\f\r","n":-1500,"z":0,"big":12345678901234567000,"d":1,"__proto__":{"x":1},"e":[],"o":{},"t":[true,false,null]}
+5
+
+x
+1
+__proto__
+2
+"[object Object]" is not valid JSON
+"undefined" is not valid JSON"#,
+    );
+}
+
+#[test]
+fn json_stringify_indent_and_to_json() {
+    // `JSON.stringify`'s indentation (a number of spaces, at most 10, or a
+    // string), and `toJSON(key)` (a class's, an object literal's, one giving
+    // `undefined`).
+    as_node(
+        r#"
+        class Money { constructor(c) { this.c = c; } toJSON(key) { return `$${(this.c / 100).toFixed(2)}@${key}`; } }
+        const o = { a: [1, { b: 2 }, []], e: {}, m: new Money(1234), list: [new Money(5)], s: 'x', n: null, u: undefined, f() {}, nested: { toJSON() { return { inner: true }; } }, gone: { toJSON() { return undefined; } } };
+        JSON.stringify([JSON.stringify(o, null, 2), JSON.stringify(o, null, '\t'), JSON.stringify([], null, 2), JSON.stringify({}, null, 4), JSON.stringify([1, [2, [3]]], null, 1), JSON.stringify(o, null, 20).split('\n')[1], JSON.stringify('s', null, 2), JSON.stringify(new Money(1)), JSON.stringify({ toJSON() { return undefined; } }), JSON.stringify(o, undefined, 'ab')])
+"#,
+        r#"["{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    },\n    []\n  ],\n  \"e\": {},\n  \"m\": \"$12.34@m\",\n  \"list\": [\n    \"$0.05@0\"\n  ],\n  \"s\": \"x\",\n  \"n\": null,\n  \"nested\": {\n    \"inner\": true\n  }\n}","{\n\t\"a\": [\n\t\t1,\n\t\t{\n\t\t\t\"b\": 2\n\t\t},\n\t\t[]\n\t],\n\t\"e\": {},\n\t\"m\": \"$12.34@m\",\n\t\"list\": [\n\t\t\"$0.05@0\"\n\t],\n\t\"s\": \"x\",\n\t\"n\": null,\n\t\"nested\": {\n\t\t\"inner\": true\n\t}\n}","[]","{}","[\n 1,\n [\n  2,\n  [\n   3\n  ]\n ]\n]","          \"a\": [","\"s\"","\"$0.01@\"",null,"{\nab\"a\": [\nabab1,\nabab{\nababab\"b\": 2\nabab},\nabab[]\nab],\nab\"e\": {},\nab\"m\": \"$12.34@m\",\nab\"list\": [\nabab\"$0.05@0\"\nab],\nab\"s\": \"x\",\nab\"n\": null,\nab\"nested\": {\nabab\"inner\": true\nab}\n}"]"#,
+    );
+}
+
+#[test]
+fn optional_chains_short_circuit() {
+    // A `?.` on `null` or `undefined` ends the whole chain (`a?.b.c`, calls and
+    // computed members in it, their arguments not evaluated); parentheses end a
+    // chain.
+    as_node(
+        r#"
+        const u = { profile: { emails: [], f: null, g() { return { h: 1 }; } }, s: undefined, arr: null };
+        const r = [u.s?.a.b.c, u.s?.a.b(), u.s?.[0].x, u.profile?.emails?.[0]?.x.y, u.arr?.map((x) => x.y).join(), u.profile.f?.().z, u.profile.nope?.(1).x, u.s?.a?.b, typeof u.s?.a.b, u?.profile.emails.length, [1].map((x) => u.s?.k ?? x), u.profile?.g().h, u.profile.g?.().h];
+        let n = 0; const side = () => { n++; return 1; }; u.s?.[side()].z; u.s?.a(side()); r.push(n);
+        const f = (o) => o?.a.b ?? 'dflt'; r.push(f(null), f({ a: { b: 2 } }), f({ a: { b: null } }));
+        try { (u.s?.a).b; } catch (e) { r.push(e.message); }
+        try { u.profile.nope.x?.y; } catch (e) { r.push(e.message); }
+        JSON.stringify(r)
+"#,
+        r#"[null,null,null,null,null,null,null,null,"undefined",0,[1],1,1,0,"dflt",2,"dflt","Cannot read properties of undefined (reading 'b')","Cannot read properties of undefined (reading 'x')"]"#,
+    );
+}
+
+#[test]
+fn strings_by_characters_and_locale_compare() {
+    // String methods count characters, not bytes (a non-ASCII string could
+    // panic), and take their position arguments; `split`'s limit; `codePointAt`,
+    // `String.fromCharCode`/`fromCodePoint`; `localeCompare` close to ICU's root
+    // collation (base letters, then accents, then case; `numeric`,
+    // `sensitivity`).
+    as_node(
+        r#"
+        const s = 'héllo wörld';
+        const r = [s.length, s.indexOf('l'), s.lastIndexOf('l'), s.slice(1, 4), s.slice(-3), s.substring(2, 5), s.substr(1, 3), s.indexOf('o', 5), s.lastIndexOf('o', 5), s.includes('ö', 8), s.startsWith('llo', 2), s.endsWith('hé', 2), s.charAt(1), s.at(-1), s.split('ö'), s.padStart(13, 'é'), 'abc'.indexOf('', 1), 'aXbXc'.split('X', 2), 'abc'.split(), 'x'.codePointAt(0), 'é'.charCodeAt(0), String.fromCharCode(72, 105), String.fromCodePoint(233, 128512)];
+        const people = ['Zoe', 'adam', 'Bob', 'Ève', 'émile', 'Emil', 'bob', 'item10', 'item9', 'Item2', '_x', '10', '9', 'a b', 'ab'];
+        r.push([...people].sort((a, b) => a.localeCompare(b)), [...people].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), 'a'.localeCompare('B'), 'b'.localeCompare('a'), 'a'.localeCompare('a'), 'a'.localeCompare('A'), 'é'.localeCompare('e'), 'é'.localeCompare('E', undefined, { sensitivity: 'base' }), 'a'.localeCompare('A', 'en', { sensitivity: 'accent' }));
+        JSON.stringify(r)
+"#,
+        r#"[11,2,9,"éll","rld","llo","éll",-1,4,false,true,true,"é","d",["héllo w","rld"],"ééhéllo wörld",1,["a","b"],["abc"],120,233,"Hi","é😀",["_x","10","9","a b","ab","adam","bob","Bob","Emil","émile","Ève","item10","Item2","item9","Zoe"],["_x","9","10","a b","ab","adam","bob","Bob","Emil","émile","Ève","Item2","item9","item10","Zoe"],-1,1,0,-1,1,0,0]"#,
+    );
+}
+
+#[test]
+fn typescript_enums() {
+    // TypeScript enums as TypeScript compiles them: numbered on (from an
+    // initializer too), numbers mapped back to names, string members,
+    // initializers seeing earlier members, `const enum`, `declare enum`.
+    as_node(
+        r#"
+        enum Color { Red, Green = 5, Blue }
+        enum Dir { Up = 'UP', Down = 'DOWN' }
+        enum Mixed { A = 1, B = A * 2, C, 'with space' = 9 }
+        const enum K { X = 3 }
+        declare enum Ambient { Z }
+        function paint(c: Color): string { return Color[c]; }
+        JSON.stringify([Color, Dir, Mixed, K.X, paint(Color.Blue), Object.keys(Dir), Color.Green, Mixed['with space'], typeof Color])
+"#,
+        r#"[{"0":"Red","5":"Green","6":"Blue","Red":0,"Green":5,"Blue":6},{"Up":"UP","Down":"DOWN"},{"1":"A","2":"B","3":"C","9":"with space","A":1,"B":2,"C":3,"with space":9},3,"Blue",["Up","Down"],5,9,"object"]"#,
+    );
+}
+
+#[test]
+fn uri_functions_and_object_helpers() {
+    // `encodeURIComponent`, `encodeURI`, `decodeURIComponent`, `decodeURI` (a
+    // malformed one a `URIError`), `Object.getOwnPropertyDescriptor`,
+    // `Object.hasOwn`, `Object.getOwnPropertyNames`.
+    as_node(
+        r#"
+        const r = [encodeURIComponent('a b&c/é?=#😀'), decodeURIComponent('%C3%A9%20x%2F'), encodeURI('http://x.y/a b?q=1&é#f'), decodeURI('%3F%20%C3%A9'), typeof encodeURIComponent, [' x', 'y&'].map(encodeURIComponent)];
+        try { decodeURIComponent('%'); } catch (e) { r.push(e.name + ' ' + e.message + ' ' + (e instanceof Error) + ' ' + (e instanceof URIError)); }
+        const s = Symbol('s');
+        class C { m() {} get g() { return 1; } }
+        r.push(Object.getOwnPropertyDescriptor({ a: 1 }, 'a'), typeof Object.getOwnPropertyDescriptor({ get g() { return 1; } }, 'g').get, Object.getOwnPropertyDescriptor([7], 0), Object.getOwnPropertyDescriptor([], 'length'), Object.getOwnPropertyDescriptor({}, 'x') === undefined, Object.getOwnPropertyDescriptor({ [s]: 2 }, s), Object.getOwnPropertyDescriptor(C.prototype, 'm').enumerable, Object.getOwnPropertyDescriptor(C.prototype, 'g').enumerable);
+        r.push(Object.hasOwn({ a: 1 }, 'a'), Object.hasOwn({ a: 1 }, 'b'), Object.getOwnPropertyNames({ b: 1, a: 2 }), Object.getOwnPropertyNames([1, 2]), Object.getOwnPropertyNames(C.prototype));
+        JSON.stringify(r)
+"#,
+        r#"["a%20b%26c%2F%C3%A9%3F%3D%23%F0%9F%98%80","é x/","http://x.y/a%20b?q=1&%C3%A9#f","%3F é","function",["%20x","y%26"],"URIError URI malformed true true",{"value":1,"writable":true,"enumerable":true,"configurable":true},"function",{"value":7,"writable":true,"enumerable":true,"configurable":true},{"value":0,"writable":true,"enumerable":false,"configurable":false},true,{"value":2,"writable":true,"enumerable":true,"configurable":true},false,false,true,false,["b","a"],["0","1","length"],["constructor","m","g"]]"#,
+    );
+}
+
+#[test]
+fn callbacks_and_to_json_suspend_through_bytes() {
+    // Tool calls in `findLast`'s, `findLastIndex`'s, `reduceRight`'s and
+    // `toSorted`'s callbacks, in a `toJSON` and in a `localeCompare` sort's
+    // comparator. Every suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+        const xs = [1, 2, 3];
+        const a = xs.findLast((x) => ext(x) > 15);
+        const b = xs.findLastIndex((x) => ext(x) < 15);
+        const c = xs.reduceRight((acc, x) => acc + ext(x), 0);
+        const d = xs.toSorted((p, q) => ext(q) - ext(p));
+        const e = JSON.stringify({ t: { toJSON() { return ext(7); } } }, null, 1);
+        const f = ['b', 'a'].sort((p, q) => (ext(1) && p.localeCompare(q)));
+        JSON.stringify([a, b, c, d, xs, e, f])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[3,0,60,[3,2,1],[1,2,3],"{\n \"t\": 70\n}",["a","b"]]"#.to_string(), 1 + 3 + 3 + 6 + 1 + 1));
+}
+#[test]
+fn builtins_as_callbacks() {
+    // The built-in functions as callbacks: `String`/`Number` running an object's
+    // own conversions, `Object.keys`/`values`/`entries`, `Math.abs`,
+    // `Number.isInteger`, `JSON.parse`, `Array.isArray`, `encodeURIComponent`.
+    as_node(
+        r#"
+        class P { constructor(n) { this.n = n; } toString() { return 'P' + this.n; } valueOf() { return this.n * 10; } }
+        const ps = [new P(1), new P(2)];
+        const objs = [{ a: 1, b: 2 }, { c: 3 }];
+        JSON.stringify([ps.map(String), ps.map(Number), objs.flatMap(Object.keys), objs.map(Object.values), objs.map(Object.entries), [-1, 2.5].map(Math.abs), ['1', '2'].map(Number), [1.5, 2].map(Number.isInteger), ['[1]', '{"a":2}'].map(JSON.parse), [72, 105].map((c) => String.fromCharCode(c)), [[1], 2].map(Array.isArray), ['a', 'b'].map(encodeURIComponent)])
+"#,
+        r#"[["P1","P2"],[10,20],["a","b","c"],[[1,2],[3]],[[["a",1],["b",2]],[["c",3]]],[1,2.5],[1,2],[false,true],[[1],{"a":2}],["H","i"],[true,false],["a","b"]]"#,
+    );
+}
+
+#[test]
+fn loose_equality_as_node() {
+    // `==` and `!=` are JavaScript's loose equality (they were `===`): `null`
+    // and `undefined` equal each other only, numbers, strings and booleans
+    // compare as numbers, an object with a primitive by its conversion (its own
+    // `valueOf`/`toString` run), objects and symbols by identity.
+    as_node(
+        r#"
+        const o = {}; const s = Symbol('s'); const p = { valueOf() { return 42; } }; const t = { toString() { return 'x'; } };
+        const pairs = [[undefined, null], [null, 0], [undefined, 0], ['', 0], ['1', 1], ['1.0', 1], [true, 1], [false, ''], [true, '1'], [NaN, NaN], [[1], 1], [[1, 2], '1,2'], [{}, '[object Object]'], [o, o], [o, {}], [s, s], [p, 42], [t, 'x'], [42, p], [null, false], [' \n', 0], ['0x10', 16], [[], ''], [[], 0], [[0], false]];
+        const f = (v) => (v == null ? 'E' : 'N');
+        JSON.stringify([pairs.map(([a, b]) => [a == b, a != b, b == a]), f(undefined), f(o.x), f(null), f(0), f('')])
+"#,
+        r#"[[[true,false,true],[false,true,false],[false,true,false],[true,false,true],[true,false,true],[true,false,true],[true,false,true],[true,false,true],[true,false,true],[false,true,false],[true,false,true],[true,false,true],[true,false,true],[true,false,true],[false,true,false],[true,false,true],[true,false,true],[true,false,true],[true,false,true],[false,true,false],[true,false,true],[true,false,true],[true,false,true],[true,false,true],[true,false,true]],"E","E","E","N","N"]"#,
+    );
+}
+
+#[test]
+fn conversions_in_equality_and_callbacks_suspend_through_bytes() {
+    // Tool calls in an object's `valueOf` that `==` runs, and in its
+    // `toString` that `String` as a `map` callback runs. Every suspension
+    // goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+        class P { constructor(n) { this.n = n; } toString() { return 'P' + ext(this.n); } valueOf() { return ext(this.n); } }
+        const ps = [new P(1), new P(2)];
+        JSON.stringify([ps.map(String), ps[0] == 10, 20 != ps[1], ps.map(Number)])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[["P10","P20"],true,false,[10,20]]"#.to_string(), 6));
+}
+#[test]
+fn catch_patterns_and_array_positions() {
+    // A `catch` parameter that is a pattern is destructured (it was dropped: its
+    // names were undefined); arrays' `indexOf`, `lastIndexOf` and `includes`
+    // take a position, and `includes` finds `NaN`.
+    as_node(
+        r#"
+        const r = [];
+        try { throw { code: 7, info: { a: [1, 2] } }; } catch ({ code, info: { a: [, second] } }) { r.push(code, second); }
+        try { null.x; } catch ({ name, message }) { r.push(name, message); }
+        try { throw [1, 2]; } catch ([p, q]) { r.push(p + q); }
+        try { throw new Error('m1'); } catch ({ message: m = 'none', stack }) { r.push(m, typeof stack); }
+        const a = [1, 2, NaN, 1, 2];
+        r.push(a.includes(NaN), a.indexOf(NaN), a.indexOf(1, 1), a.indexOf(2, -2), a.lastIndexOf(1), a.lastIndexOf(1, 2), a.lastIndexOf(2, -4), a.includes(1, 4), a.includes(2, -1), [].lastIndexOf(1), a.indexOf(1, 99), a.lastIndexOf(2, -99));
+        JSON.stringify(r)
+"#,
+        r#"[7,2,"TypeError","Cannot read properties of null (reading 'x')",3,"m1","string",true,-1,3,4,3,0,1,false,true,-1,-1,-1]"#,
+    );
 }

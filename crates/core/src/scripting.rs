@@ -138,8 +138,10 @@ Scripts are TypeScript, run by a small interpreter (types are stripped, not chec
 
 There: `let`/`const` (block-scoped, as are functions declared in a block; assigning a `const`, a class's name inside it \
 or a named function expression's own name is a `TypeError`), functions (also nested), \
-arrow functions, closures, classes with `extends`, `super(…)`, `super.method()`, `super.x = v` and `instanceof`, getters and \
-setters (in classes and object literals; they may call tools), `async`/`await`, generators, `async` generators \
+arrow functions, closures, classes with `extends`, `super(…)`, `super.method()`, `super.x = v` and `instanceof`, fields \
+(`x = 1;`, `static y = 2;`, computed, private `#x` fields and methods, `#x in o`), `static { }` blocks, TypeScript's \
+parameter properties (`constructor(private name: string)`) and enums, getters and \
+setters (in classes and object literals, symbol-keyed too; they may call tools), `async`/`await`, generators, `async` generators \
 (`async function*`, `for await`, `next()` giving a promise; they may await pending promises and call tools), \
 `Symbol.asyncIterator` (an object with `[Symbol.asyncIterator]()` works in `for await`, which falls back to `Symbol.iterator`), \
 `&&=`/`||=`/`??=`, destructuring (nested, with defaults, computed keys and `...rest`; also assigning to existing names and members: `[a, b] = [b, a]`, `({ x, y: o.y } = p)`, `for ([k, v] of …)`, \
@@ -147,9 +149,11 @@ in JavaScript's order), spread (in arrays, objects and calls), optional \
 chaining, `??`, `Set`, `Map` (their and arrays' `keys()`/`values()`/`entries()` are iterators), `Object.fromEntries`, \
 `Array.fromAsync` (async and sync iterables and array-likes, each item and `mapFn` result awaited), \
 `Object.create`, `Object.getPrototypeOf`/`setPrototypeOf` and `__proto__`, \
-template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`while`/`do`/`switch`, the common \
-String, Array, Object, Math and JSON methods, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
-`isNaN`, `isFinite`, `console.log`, `Error`, `TypeError`, `ReferenceError`, `SyntaxError` and `RangeError` \
+template literals, `try`/`catch`/`finally`, `throw`, `for`/`for…of`/`for…in`/`while`/`do`/`switch`, `delete`, the common \
+String, Array, Object, Math and JSON methods (`findLast`, `toSorted`, `with`, `localeCompare`, `Object.hasOwn`, \
+`JSON.stringify(v, null, 2)` and `toJSON` too), numbers' `toFixed`, `toPrecision`, `toString(radix)` and \
+`toLocaleString`, `parseInt`, `parseFloat`, `Number`, `String`, `Boolean`, \
+`isNaN`, `isFinite`, `encodeURIComponent`/`decodeURIComponent`, `console.log`, `Error`, `TypeError`, `ReferenceError`, `SyntaxError`, `RangeError` and `URIError` \
 (`new`, `extends Error` with `super(message)`, `name`/`message`/`cause`; what the interpreter throws, \
 like reading a property of `null` or a name declared nowhere, is caught as one of them), `Object.prototype` \
 (`hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toString`, `valueOf`) and `Array.prototype`, \
@@ -169,7 +173,9 @@ stops early and `yield*` call an iterator's `return()`. The interpreter's common
 
 `Date` is there, in UTC, on the logged clock (`now()`, unix ms); `Math.random()` is `random()`, logged.
 
-Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `WeakMap`, decorators, and \
+Not there: `var`, `import`/`require`, `eval`, timers (use `sleep`), `WeakMap`, decorators, tagged templates \
+(``tag`…` ``, `String.raw`), `BigInt`, `Intl`, `structuredClone`, `Object.groupBy`, `Promise.any`, \
+`Object.defineProperty`, and \
 **regular expressions**: a regex literal is an error. Use
 
 - `re.test(pattern, text, flags?)` → boolean
@@ -187,7 +193,10 @@ Known limits: the built-in prototypes and error classes can't be changed (`Array
 `TypeError`); an `async` callback gives a promise, as in JavaScript (`await Promise.all(xs.map(async (x) => …))`); \
 `JSON.stringify(err)` is `{}` (its `message` isn't enumerable, as in JavaScript; \
 `console.log(err)` prints `Name: message`); `Object.create`'s descriptors keep `value`, `get`, `set` and `enumerable`, \
-not `writable`.";
+not `writable`; string indices count characters (code points), so they differ from JavaScript's past the first \
+Unicode plane (emoji); `localeCompare` is close to, not exactly, ICU's order, and `toLocaleString` writes `en-US` \
+numbers whatever the locale (no currency style); `JSON.stringify`'s replacer is ignored; a deleted array element \
+is `undefined`, not a hole; a class's private names belong to its source, not to each time it is made.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -387,7 +396,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
            function random() { return Number(__c(\"__random\", {})); }\n\
            const __Math = Math;\n\
            Math = { ...__Math, random: () => random() };\n\
-           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\"]) { Math[k] = (...a) => __Math[k](...a); }\n\
+           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Math[k] = (...a) => __Math[k](...a); }\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\
            const re = {\n\

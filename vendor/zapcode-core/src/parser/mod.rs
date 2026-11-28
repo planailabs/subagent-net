@@ -523,6 +523,10 @@ struct AstLowerer<'a> {
     source: &'a str,
     body: Vec<Statement>,
     functions: Vec<FunctionDef>,
+    /// (0024) The private names of the classes being lowered, innermost
+    /// last (`#x` → its key), and how many class bodies there were.
+    private_scopes: Vec<std::collections::HashMap<String, String>>,
+    class_sites: usize,
     /// Current recursion depth of `lower_statement` / `lower_expr`.
     ///
     /// `syntax_guard` bounds *bracket* nesting before parsing, but oxc parses
@@ -539,6 +543,8 @@ impl<'a> AstLowerer<'a> {
             source,
             body: Vec::new(),
             functions: Vec::new(),
+            private_scopes: Vec::new(),
+            class_sites: 0,
             depth: 0,
         }
     }
@@ -621,9 +627,7 @@ impl<'a> AstLowerer<'a> {
                 Ok(Statement::DoWhile { body, test, span })
             }
             ast::Statement::ForStatement(for_stmt) => self.lower_for(for_stmt),
-            ast::Statement::ForInStatement(s) => {
-                Err(self.unsupported(s.span, "for...in loops are not supported, use for...of"))
-            }
+            ast::Statement::ForInStatement(s) => self.lower_for_in(s),
             ast::Statement::ForOfStatement(for_of) => self.lower_for_of(for_of),
             ast::Statement::BlockStatement(block) => {
                 let span = self.span(block.span);
@@ -673,9 +677,7 @@ impl<'a> AstLowerer<'a> {
                 expr: Expr::UndefinedLit,
                 span: self.span(s.span),
             }),
-            ast::Statement::TSEnumDeclaration(s) => {
-                Err(self.unsupported(s.span, "TypeScript enums are not supported"))
-            }
+            ast::Statement::TSEnumDeclaration(s) => self.lower_enum(s),
             ast::Statement::ImportDeclaration(s) => Err(ZapcodeError::SandboxViolation(format!(
                 "import declarations are forbidden in the sandbox (at {}..{})",
                 s.span.start, s.span.end
@@ -904,6 +906,92 @@ impl<'a> AstLowerer<'a> {
         })
     }
 
+    /// (0024) A TypeScript `enum`, as TypeScript compiles it: a `const` object
+    /// of its members (numbered on from the last number, or 0), each number
+    /// also mapped back to its name; a member's initializer sees the earlier
+    /// members by name.
+    fn lower_enum(&mut self, e: &ast::TSEnumDeclaration<'_>) -> Result<Statement> {
+        let span = self.span(e.span);
+        if e.declare {
+            return Ok(Statement::Expression { expr: Expr::UndefinedLit, span });
+        }
+        let name = e.id.name.to_string();
+        let obj = "%enum".to_string();
+        let ident = |n: &str| Expr::Ident(n.to_string());
+        let member = |key: &str| Expr::ComputedMember { object: Box::new(Expr::Ident("%enum".to_string())), property: Box::new(Expr::StringLit(key.to_string())), optional: false };
+        let assign = |target: Expr, value: Expr| Statement::Expression { expr: Expr::Assignment { op: AssignOp::Assign, target: Box::new(target), value: Box::new(value) }, span };
+        let mut body = vec![Statement::VariableDecl { kind: VarKind::Const, declarations: vec![VarDeclarator { pattern: AssignTarget::Ident(obj.clone()), init: Some(Expr::Object(Vec::new())) }], span }];
+        let mut prev: Option<String> = None;
+        for m in &e.body.members {
+            let key = match &m.id {
+                ast::TSEnumMemberName::Identifier(id) => id.name.to_string(),
+                ast::TSEnumMemberName::String(s) | ast::TSEnumMemberName::ComputedString(s) => s.value.to_string(),
+                ast::TSEnumMemberName::ComputedTemplateString(t) => t.quasis.iter().map(|q| q.value.raw.to_string()).collect(),
+            };
+            let value = match &m.initializer {
+                Some(init) => self.lower_expr(init)?,
+                None => match &prev {
+                    None => Expr::NumberLit(0.0),
+                    Some(p) => Expr::Binary { op: BinOp::Add, left: Box::new(member(p)), right: Box::new(Expr::NumberLit(1.0)) },
+                },
+            };
+            body.push(assign(member(&key), value));
+            // Numbers map back to their names.
+            body.push(Statement::If {
+                test: Expr::Binary { op: BinOp::StrictEq, left: Box::new(Expr::TypeOf(Box::new(member(&key)))), right: Box::new(Expr::StringLit("number".to_string())) },
+                consequent: vec![assign(Expr::ComputedMember { object: Box::new(ident(&obj)), property: Box::new(member(&key)), optional: false }, Expr::StringLit(key.clone()))],
+                alternate: None,
+                span,
+            });
+            // Later initializers see it by name.
+            let is_ident = key.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+            if is_ident && key != name {
+                body.push(Statement::VariableDecl { kind: VarKind::Const, declarations: vec![VarDeclarator { pattern: AssignTarget::Ident(key.clone()), init: Some(member(&key)) }], span });
+            }
+            prev = Some(key);
+        }
+        body.push(Statement::Return { value: Some(ident(&obj)), span });
+        let func_index = self.functions.len();
+        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false });
+        Ok(Statement::VariableDecl {
+            kind: VarKind::Const,
+            declarations: vec![VarDeclarator {
+                pattern: AssignTarget::Ident(name),
+                init: Some(Expr::Call { callee: Box::new(Expr::ArrowFunction { func_index }), args: Vec::new(), optional: false }),
+            }],
+            span,
+        })
+    }
+
+    /// (0024) `for (k in o)`: as `for (k of <o's keys>)`.
+    fn lower_for_in(&mut self, s: &ast::ForInStatement<'_>) -> Result<Statement> {
+        let span = self.span(s.span);
+        let is_var = matches!(&s.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Var);
+        let is_const = matches!(&s.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Const);
+        let binding = match &s.left {
+            ast::ForStatementLeft::VariableDeclaration(decl) => match decl.declarations.first().map(|d| &d.id) {
+                Some(ast::BindingPattern::BindingIdentifier(id)) => ForBinding::Ident(id.name.to_string()),
+                Some(p) => ForBinding::Destructure(self.lower_binding_pattern_to_param(p)?),
+                None => return Err(self.unsupported(s.span, "empty for-in binding")),
+            },
+            left => match left.as_assignment_target() {
+                Some(target) => ForBinding::Assign(self.lower_assign_pattern(target)?),
+                None => return Err(self.unsupported(s.span, "unsupported for-in left-hand side")),
+            },
+        };
+        let object = self.lower_expr(&s.right)?;
+        let body = self.lower_statement_as_block(&s.body)?;
+        Ok(Statement::ForOf {
+            binding,
+            iterable: Expr::ForInKeys(Box::new(object)),
+            body,
+            span,
+            is_var,
+            is_const,
+            is_await: false,
+        })
+    }
+
     fn lower_for_of(&mut self, for_of: &ast::ForOfStatement<'_>) -> Result<Statement> {
         let span = self.span(for_of.span);
         let is_var = matches!(&for_of.left, ast::ForStatementLeft::VariableDeclaration(d) if d.kind == ast::VariableDeclarationKind::Var);
@@ -948,11 +1036,23 @@ impl<'a> AstLowerer<'a> {
         let try_body = self.lower_statements(&try_stmt.block.body)?;
         let (catch_param, catch_body) = match &try_stmt.handler {
             Some(handler) => {
-                let param = handler.param.as_ref().and_then(|p| match &p.pattern {
-                    ast::BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-                    _ => None,
-                });
-                let body = self.lower_statements(&handler.body.body)?;
+                let mut body = Vec::new();
+                let param = match handler.param.as_ref().map(|p| &p.pattern) {
+                    None => None,
+                    Some(ast::BindingPattern::BindingIdentifier(id)) => Some(id.name.to_string()),
+                    // (0024) `catch ({ message })`: destructured (it was
+                    // dropped, its names left undefined).
+                    Some(pat) => {
+                        let pattern = self.lower_binding_pattern(pat)?;
+                        body.push(Statement::VariableDecl {
+                            kind: VarKind::Let,
+                            declarations: vec![VarDeclarator { pattern, init: Some(Expr::Ident("%caught".to_string())) }],
+                            span: self.span(handler.span),
+                        });
+                        Some("%caught".to_string())
+                    }
+                };
+                body.extend(self.lower_statements(&handler.body.body)?);
                 (param, body)
             }
             None => (None, Vec::new()),
@@ -979,6 +1079,15 @@ impl<'a> AstLowerer<'a> {
         Ok(Statement::FunctionDecl { func_index, span })
     }
 
+    /// (0024) The function `value` makes is a method (no constructor).
+    fn mark_method(&mut self, value: &Expr) {
+        if let Expr::FunctionExpr { func_index } = value {
+            if let Some(f) = self.functions.get_mut(*func_index) {
+                f.is_method = true;
+            }
+        }
+    }
+
     fn lower_function(&mut self, func: &ast::Function<'_>) -> Result<FunctionDef> {
         let name = func.id.as_ref().map(|id| id.name.to_string());
         let params = self.lower_formal_params(&func.params)?;
@@ -994,6 +1103,7 @@ impl<'a> AstLowerer<'a> {
             is_generator: func.generator,
             is_arrow: false,
             span: self.span(func.span),
+            is_method: false,
         })
     }
 
@@ -1048,14 +1158,13 @@ impl<'a> AstLowerer<'a> {
             None => None,
         };
 
-        let (constructor, methods, static_methods) = self.lower_class_body(&class.body)?;
+        let (constructor, members) = self.lower_class_body(&class.body, super_class.is_some(), class.id.as_ref().map(|id| id.name.as_str()))?;
 
         Ok(Statement::ClassDecl {
             name,
             super_class,
             constructor,
-            methods,
-            static_methods,
+            members,
             span,
         })
     }
@@ -1077,42 +1186,129 @@ impl<'a> AstLowerer<'a> {
             None => None,
         };
 
-        let (constructor, methods, static_methods) = self.lower_class_body(&class.body)?;
+        let (constructor, members) = self.lower_class_body(&class.body, super_class.is_some(), name.as_deref())?;
 
         Ok(Expr::ClassExpr {
             name,
             super_class,
             constructor,
-            methods,
-            static_methods,
+            members,
         })
     }
 
-    fn lower_class_body(&mut self, body: &ast::ClassBody<'_>) -> Result<ClassBodyParts> {
-        let mut constructor = None;
-        let mut methods = Vec::new();
-        let mut static_methods = Vec::new();
+    /// (0024) The private name `#name` where it is used: the key of the
+    /// innermost class declaring it.
+    fn private_key(&self, span: oxc_span::Span, name: &str) -> Result<String> {
+        self.private_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+            .ok_or_else(|| ZapcodeError::ParseError(format!("Private field '#{name}' must be declared in an enclosing class at {}..{}", span.start, span.end)))
+    }
+
+    /// (0024) A class member's key: a name, a computed key, or a private
+    /// name.
+    fn lower_class_key(&mut self, key: &ast::PropertyKey<'_>, computed: bool, span: oxc_span::Span) -> Result<ClassKey> {
+        Ok(match key {
+            ast::PropertyKey::StaticIdentifier(id) if !computed => ClassKey::Name(id.name.to_string()),
+            ast::PropertyKey::StringLiteral(s) if !computed => ClassKey::Name(s.value.to_string()),
+            ast::PropertyKey::NumericLiteral(n) if !computed => ClassKey::Name(crate::value::js_number(n.value)),
+            ast::PropertyKey::PrivateIdentifier(p) => ClassKey::Private(self.private_key(p.span, &p.name)?),
+            k => match k.as_expression() {
+                Some(e) => ClassKey::Computed(Box::new(self.lower_expr(e)?)),
+                None => return Err(self.unsupported(span, "this class member name is not supported")),
+            },
+        })
+    }
+
+    fn lower_class_body(&mut self, body: &ast::ClassBody<'_>, derived: bool, class_name: Option<&str>) -> Result<ClassBodyParts> {
+        // (0024) Its private names, known in all of it (and in classes
+        // inside it), each a key of this class body's own.
+        let site = self.class_sites;
+        self.class_sites += 1;
+        // What each names (a field, a method, an accessor with a getter or
+        // a setter), for V8's messages.
+        let mut tags: Vec<(String, [u8; 4])> = Vec::new();
+        for element in &body.body {
+            let (key, kind, is_static) = match element {
+                ast::ClassElement::MethodDefinition(m) => (&m.key, Some(m.kind), m.r#static),
+                ast::ClassElement::PropertyDefinition(p) => (&p.key, None, p.r#static),
+                _ => continue,
+            };
+            let ast::PropertyKey::PrivateIdentifier(p) = key else { continue };
+            let name = p.name.to_string();
+            let i = match tags.iter().position(|(n, _)| *n == name) {
+                Some(i) => i,
+                None => {
+                    tags.push((name, *b"f---"));
+                    tags.len() - 1
+                }
+            };
+            let t = &mut tags[i].1;
+            t[1] = if is_static { b'S' } else { b'I' };
+            match kind {
+                None => t[0] = b'f',
+                Some(ast::MethodDefinitionKind::Get) => {
+                    t[0] = b'a';
+                    t[2] = b'G';
+                }
+                Some(ast::MethodDefinitionKind::Set) => {
+                    t[0] = b'a';
+                    t[3] = b'T';
+                }
+                Some(_) => t[0] = b'm',
+            }
+        }
+        let class = class_name.unwrap_or("anonymous");
+        let names: std::collections::HashMap<String, String> = tags
+            .into_iter()
+            .map(|(n, t)| {
+                let key = crate::value::private_name_key(site, std::str::from_utf8(&t).unwrap_or("f---"), class, &n);
+                (n, key)
+            })
+            .collect();
+        self.private_scopes.push(names);
+        let out = self.lower_class_members(body, derived);
+        self.private_scopes.pop();
+        out
+    }
+
+    fn lower_class_members(&mut self, body: &ast::ClassBody<'_>, derived: bool) -> Result<ClassBodyParts> {
+        let mut constructor: Option<Box<FunctionDef>> = None;
+        let mut members = Vec::new();
+        // (0024) TypeScript's parameter properties (`constructor(private x)`).
+        let mut param_props: Vec<String> = Vec::new();
 
         for element in &body.body {
             match element {
                 ast::ClassElement::MethodDefinition(method) => {
                     // (subnet patch) A computed name is evaluated (it was
                     // skipped, silently).
-                    let (method_name, key_expr) = match &method.key {
-                        ast::PropertyKey::StaticIdentifier(id) if !method.computed => (id.name.to_string(), None),
-                        ast::PropertyKey::StringLiteral(s) if !method.computed => (s.value.to_string(), None),
-                        k => match k.as_expression() {
-                            Some(e) => ("<computed>".to_string(), Some(Box::new(self.lower_expr(e)?))),
-                            None => return Err(self.unsupported(method.span, "this class member name is not supported")),
-                        },
+                    let (method_name, key_expr, private) = match self.lower_class_key(&method.key, method.computed, method.span)? {
+                        ClassKey::Name(n) => (n, None, None),
+                        ClassKey::Computed(e) => ("<computed>".to_string(), Some(e), None),
+                        ClassKey::Private(k) => (crate::value::private_name_text(&k).to_string(), None, Some(k)),
                     };
 
                     let func = &method.value;
                     let params = self.lower_formal_params(&func.params)?;
+                    if matches!(method.kind, ast::MethodDefinitionKind::Constructor) {
+                        for p in &func.params.items {
+                            if p.accessibility.is_some() || p.readonly || p.r#override {
+                                if let ast::BindingPattern::BindingIdentifier(id) = &p.pattern {
+                                    param_props.push(id.name.to_string());
+                                }
+                            }
+                        }
+                    }
                     let body_stmts = match &func.body {
                         Some(body) => self.lower_statements(&body.statements)?,
                         None => Vec::new(),
                     };
+                    // TypeScript's overloads and abstract methods have no body.
+                    if func.body.is_none() {
+                        continue;
+                    }
 
                     let func_def = FunctionDef {
                         name: Some(method_name.clone()),
@@ -1123,6 +1319,7 @@ impl<'a> AstLowerer<'a> {
                         is_generator: func.generator,
                         is_arrow: false,
                         span: self.span(func.span),
+                        is_method: !matches!(method.kind, ast::MethodDefinitionKind::Constructor),
                     };
 
                     match method.kind {
@@ -1138,24 +1335,25 @@ impl<'a> AstLowerer<'a> {
                                 ast::MethodDefinitionKind::Set => MethodKind::Set,
                                 _ => MethodKind::Method,
                             };
-                            let m = ClassMethod {
-                                name: method_name,
-                                func: func_def,
-                                kind,
-                                key_expr,
-                            };
-                            if method.r#static {
-                                static_methods.push(m);
-                            } else {
-                                methods.push(m);
-                            }
+                            members.push(ClassMember {
+                                is_static: method.r#static,
+                                kind: ClassMemberKind::Method(ClassMethod { name: method_name, func: func_def, kind, key_expr, private }),
+                            });
                         }
                     }
                 }
-                ast::ClassElement::PropertyDefinition(_) => {
-                    // Class property declarations (e.g., `name: string;`) are type-level
-                    // and are handled at runtime through constructor assignments.
-                    // Skip them in the IR.
+                // (0024) Fields, in their order (they were dropped). Not
+                // TypeScript's `declare x: T;` or abstract ones.
+                ast::ClassElement::PropertyDefinition(p) => {
+                    if p.declare || matches!(p.r#type, ast::PropertyDefinitionType::TSAbstractPropertyDefinition) {
+                        continue;
+                    }
+                    let key = self.lower_class_key(&p.key, p.computed, p.span)?;
+                    let value = match &p.value {
+                        Some(v) => Some(self.lower_expr(v)?),
+                        None => None,
+                    };
+                    members.push(ClassMember { is_static: p.r#static, kind: ClassMemberKind::Field { key, value } });
                 }
                 ast::ClassElement::AccessorProperty(s) => {
                     return Err(self
@@ -1164,13 +1362,76 @@ impl<'a> AstLowerer<'a> {
                 ast::ClassElement::TSIndexSignature(_) => {
                     // TypeScript-only, skip
                 }
+                // (0024) Static blocks.
                 ast::ClassElement::StaticBlock(s) => {
-                    return Err(self.unsupported(s.span, "static blocks are not supported"));
+                    let body = self.lower_statements(&s.body)?;
+                    members.push(ClassMember { is_static: true, kind: ClassMemberKind::StaticBlock(body) });
                 }
             }
         }
 
-        Ok((constructor, methods, static_methods))
+        // (0024) A parameter property is assigned first in the constructor
+        // (after `super(…)` in a derived class), then the instance fields
+        // are defined, as TypeScript does.
+        let has_fields = members.iter().any(|m| !m.is_static && matches!(m.kind, ClassMemberKind::Field { .. }));
+        if let Some(ctor) = constructor.as_mut() {
+            if !param_props.is_empty() {
+                let span = ctor.span;
+                let assigns: Vec<Statement> = param_props
+                    .iter()
+                    .map(|n| Statement::Expression {
+                        expr: Expr::Assignment {
+                            op: AssignOp::Assign,
+                            target: Box::new(Expr::Member { object: Box::new(Expr::Ident("this".to_string())), property: n.clone(), optional: false }),
+                            value: Box::new(Expr::Ident(n.clone())),
+                        },
+                        span,
+                    })
+                    .collect();
+                let mut assigns = assigns;
+                if has_fields {
+                    assigns.push(Statement::Expression { expr: Expr::InitFields, span });
+                }
+                let at = if derived {
+                    ctor.body
+                        .iter()
+                        .position(|s| matches!(s, Statement::Expression { expr: Expr::Call { callee, .. }, .. } if matches!(callee.as_ref(), Expr::Ident(n) if n == "super")))
+                        .map_or(0, |i| i + 1)
+                } else {
+                    0
+                };
+                ctor.body.splice(at..at, assigns);
+            }
+        }
+
+        // (0024) Instance fields need a constructor to run them in: the
+        // implicit one (`constructor(...args) { super(...args); }`).
+        if has_fields && constructor.is_none() {
+            let span = Span { start: body.span.start, end: body.span.end };
+            constructor = Some(Box::new(FunctionDef {
+                name: Some("constructor".to_string()),
+                params: if derived { vec![ParamPattern::Rest("args".to_string())] } else { Vec::new() },
+                body: if derived {
+                    vec![Statement::Expression {
+                        expr: Expr::Call {
+                            callee: Box::new(Expr::Ident("super".to_string())),
+                            args: vec![Expr::Spread(Box::new(Expr::Ident("args".to_string())))],
+                            optional: false,
+                        },
+                        span,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                is_async: false,
+                is_generator: false,
+                is_arrow: false,
+                span,
+                is_method: false,
+            }));
+        }
+
+        Ok((constructor, members))
     }
 
     fn lower_switch(&mut self, switch: &ast::SwitchStatement<'_>) -> Result<Statement> {
@@ -1296,6 +1557,7 @@ impl<'a> AstLowerer<'a> {
                                 });
                             } else if p.method {
                                 let value = self.lower_expr(&p.value)?;
+                                self.mark_method(&value);
                                 props.push(ObjProperty {
                                     kind: PropKind::Method,
                                     key,
@@ -1311,6 +1573,9 @@ impl<'a> AstLowerer<'a> {
                                     ast::PropertyKind::Init => PropKind::Init,
                                 };
                                 let value = self.lower_expr(&p.value)?;
+                                if !matches!(kind, PropKind::Init) {
+                                    self.mark_method(&value);
+                                }
                                 props.push(ObjProperty {
                                     kind,
                                     key,
@@ -1349,8 +1614,15 @@ impl<'a> AstLowerer<'a> {
                     let operand = self.lower_expr(&unary.argument)?;
                     return Ok(Expr::TypeOf(Box::new(operand)));
                 }
+                // (0024) `delete o.k`, `delete o[k]`.
                 if matches!(unary.operator, ast::UnaryOperator::Delete) {
-                    return Err(self.unsupported(unary.span, "delete operator is not supported"));
+                    let operand = self.lower_expr(&unary.argument)?;
+                    return match operand {
+                        Expr::Member { .. } | Expr::ComputedMember { .. } => Ok(Expr::Delete(Box::new(operand))),
+                        // Deleting what is no property is `true`.
+                        Expr::Ident(_) => Err(self.unsupported(unary.span, "delete of a name is not allowed in strict mode")),
+                        other => Ok(Expr::Sequence(vec![other, Expr::BoolLit(true)])),
+                    };
                 }
                 let op = match unary.operator {
                     ast::UnaryOperator::UnaryNegation => UnaryOp::Neg,
@@ -1467,8 +1739,17 @@ impl<'a> AstLowerer<'a> {
                     optional: member.optional,
                 })
             }
+            // (0024) `o.#x`: a member keyed by the private name.
             ast::Expression::PrivateFieldExpression(s) => {
-                Err(self.unsupported(s.span, "private fields are not supported"))
+                let object = self.lower_expr(&s.object)?;
+                let key = self.private_key(s.field.span, &s.field.name)?;
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: s.optional })
+            }
+            // (0024) `#x in o`.
+            ast::Expression::PrivateInExpression(p) => {
+                let key = self.private_key(p.left.span, &p.left.name)?;
+                let right = self.lower_expr(&p.right)?;
+                Ok(Expr::Binary { op: BinOp::In, left: Box::new(Expr::PrivateName(key)), right: Box::new(right) })
             }
             ast::Expression::ArrowFunctionExpression(arrow) => {
                 let params = self.lower_formal_params(&arrow.params)?;
@@ -1495,6 +1776,7 @@ impl<'a> AstLowerer<'a> {
                     is_generator: false,
                     is_arrow: true,
                     span: self.span(arrow.span),
+                    is_method: false,
                 });
                 Ok(Expr::ArrowFunction { func_index })
             }
@@ -1509,7 +1791,8 @@ impl<'a> AstLowerer<'a> {
                 Ok(Expr::Await(Box::new(expr)))
             }
             ast::Expression::ParenthesizedExpression(paren) => self.lower_expr(&paren.expression),
-            ast::Expression::ChainExpression(chain) => self.lower_chain_expr(&chain.expression),
+            // (0024) Marked as a chain: a `?.` in it ends all of it.
+            ast::Expression::ChainExpression(chain) => Ok(Expr::Chain(Box::new(self.lower_chain_expr(&chain.expression)?))),
             ast::Expression::TaggedTemplateExpression(s) => {
                 Err(self.unsupported(s.span, "tagged template expressions are not supported"))
             }
@@ -1574,7 +1857,9 @@ impl<'a> AstLowerer<'a> {
                 })
             }
             ast::ChainElement::PrivateFieldExpression(s) => {
-                Err(self.unsupported(s.span, "private fields are not supported"))
+                let object = self.lower_expr(&s.object)?;
+                let key = self.private_key(s.field.span, &s.field.name)?;
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: s.optional })
             }
             ast::ChainElement::TSNonNullExpression(ts) => self.lower_expr(&ts.expression),
         }
@@ -1624,6 +1909,17 @@ impl<'a> AstLowerer<'a> {
                     optional: false,
                 })
             }
+            // (0024) `this.#x = v`.
+            ast::AssignmentTarget::PrivateFieldExpression(s) => {
+                let object = self.lower_expr(&s.object)?;
+                let key = self.private_key(s.field.span, &s.field.name)?;
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: false })
+            }
+            // (0024) TypeScript's `(o as T).x = v`, `x! = v`: the target inside.
+            ast::AssignmentTarget::TSAsExpression(e) => self.lower_ts_target(&e.expression),
+            ast::AssignmentTarget::TSSatisfiesExpression(e) => self.lower_ts_target(&e.expression),
+            ast::AssignmentTarget::TSNonNullExpression(e) => self.lower_ts_target(&e.expression),
+            ast::AssignmentTarget::TSTypeAssertion(e) => self.lower_ts_target(&e.expression),
             _ => Err(ZapcodeError::CompileError(
                 "unsupported assignment target".to_string(),
             )),
@@ -1697,6 +1993,14 @@ impl<'a> AstLowerer<'a> {
         }
     }
 
+    /// (0024) An assignment target inside TypeScript's wrapping.
+    fn lower_ts_target(&mut self, e: &ast::Expression<'_>) -> Result<Expr> {
+        match self.lower_expr(e)? {
+            t @ (Expr::Ident(_) | Expr::Member { .. } | Expr::ComputedMember { .. }) => Ok(t),
+            _ => Err(ZapcodeError::CompileError("unsupported assignment target".to_string())),
+        }
+    }
+
     fn lower_simple_assign_target(
         &mut self,
         target: &ast::SimpleAssignmentTarget<'_>,
@@ -1722,9 +2026,17 @@ impl<'a> AstLowerer<'a> {
                     optional: false,
                 })
             }
-            _ => Err(ZapcodeError::CompileError(
-                "unsupported update target".to_string(),
-            )),
+            // (0024) `this.#x = v`.
+            ast::SimpleAssignmentTarget::PrivateFieldExpression(s) => {
+                let object = self.lower_expr(&s.object)?;
+                let key = self.private_key(s.field.span, &s.field.name)?;
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: false })
+            }
+            // (0024) TypeScript's `(o as T).x = v`, `x! = v`: the target inside.
+            ast::SimpleAssignmentTarget::TSAsExpression(e) => self.lower_ts_target(&e.expression),
+            ast::SimpleAssignmentTarget::TSSatisfiesExpression(e) => self.lower_ts_target(&e.expression),
+            ast::SimpleAssignmentTarget::TSNonNullExpression(e) => self.lower_ts_target(&e.expression),
+            ast::SimpleAssignmentTarget::TSTypeAssertion(e) => self.lower_ts_target(&e.expression),
         }
     }
 }
@@ -1737,7 +2049,7 @@ fn property_key_to_string_from_key(key: &ast::PropertyKey<'_>) -> String {
     match key {
         ast::PropertyKey::StaticIdentifier(id) => id.name.to_string(),
         ast::PropertyKey::StringLiteral(s) => s.value.to_string(),
-        ast::PropertyKey::NumericLiteral(n) => n.value.to_string(),
+        ast::PropertyKey::NumericLiteral(n) => crate::value::js_number(n.value),
         _ => "<computed>".to_string(),
     }
 }

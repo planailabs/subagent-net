@@ -87,12 +87,134 @@ pub fn new_symbol_key(id: u64, description: Option<&str>) -> Arc<str> {
     }
 }
 
+/// (0024) What marks a class's private name (`#x`): a symbol key of its
+/// own, which no listing of keys shows.
+pub const PRIVATE_MARK: char = '\u{2}';
+
+/// (0024) The key of the private name `#name` of the class body `site` (a
+/// number unique in the program), which says what it names (for V8's
+/// messages): `tag` is `f` (a field), `m` (a method) or `a` (an accessor),
+/// then `S`/`I` (static or not), then `G`/`-` and `T`/`-` (an accessor's
+/// getter, setter); `class` is the class's name (`anonymous`).
+pub fn private_name_key(site: usize, tag: &str, class: &str, name: &str) -> String {
+    format!("{PRIVATE_MARK}{site}{PRIVATE_MARK}{tag}{class}{PRIVATE_MARK}#{name}")
+}
+
+/// (0024) What a private name names (see `private_name_key`).
+pub struct PrivateInfo<'a> {
+    pub kind: char,
+    pub is_static: bool,
+    pub getter: bool,
+    pub setter: bool,
+    pub class: &'a str,
+}
+
+pub fn private_info(key: &str) -> PrivateInfo<'_> {
+    let mid = key.split(PRIVATE_MARK).nth(2).unwrap_or("");
+    let b = mid.as_bytes();
+    let at = |i: usize| b.get(i).copied().unwrap_or(b'-');
+    PrivateInfo { kind: char::from(at(0)), is_static: at(1) == b'S', getter: at(2) == b'G', setter: at(3) == b'T', class: mid.get(4..).unwrap_or("") }
+}
+
+/// (0024) V8's `TypeError` for an object without the private name `key`.
+pub fn private_missing(key: &str, writing: bool) -> String {
+    let info = private_info(key);
+    let name = private_name_text(key);
+    match info.kind {
+        'f' if writing => format!("Cannot write private member {name} to an object whose class did not declare it"),
+        'f' => format!("Cannot read private member {name} from an object whose class did not declare it"),
+        _ if info.is_static => format!("Receiver must be class {}", info.class),
+        _ => format!("Receiver must be an instance of class {}", info.class),
+    }
+}
+
+/// (0024) Whether a symbol key is a private name.
+pub fn is_private_name(key: &str) -> bool {
+    key.starts_with(PRIVATE_MARK)
+}
+
+/// (0024) A private name as written (`#x`).
+pub fn private_name_text(key: &str) -> &str {
+    key.rsplit(PRIVATE_MARK).next().unwrap_or(key)
+}
+
 /// (subnet patch) A symbol's `description` (`None`: `undefined`).
 pub fn symbol_description(key: &str) -> Option<&str> {
     match key.strip_prefix(SYMBOL_MARK) {
         Some(rest) => rest.split_once(SYMBOL_MARK).map(|(_, d)| d),
         None => Some(key),
     }
+}
+
+/// (0024) A string as a number, as JavaScript reads it: whitespace around
+/// it ignored, empty as `0`, `0x`/`0o`/`0b` integers, `Infinity`, else a
+/// decimal literal (or `NaN`).
+pub fn string_to_number(s: &str) -> f64 {
+    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    if t.is_empty() {
+        return 0.0;
+    }
+    let radix = |digits: &str, r: u32| -> f64 {
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        digits.chars().try_fold(0.0f64, |acc, c| c.to_digit(r).map(|d| acc * f64::from(r) + f64::from(d))).unwrap_or(f64::NAN)
+    };
+    match t.get(..2) {
+        Some("0x" | "0X") => return radix(&t[2..], 16),
+        Some("0o" | "0O") => return radix(&t[2..], 8),
+        Some("0b" | "0B") => return radix(&t[2..], 2),
+        _ => {}
+    }
+    match t {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    // Only a decimal literal: Rust would take `inf`, `nan` too.
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')) || !body.as_bytes()[0].is_ascii_digit() && body.as_bytes()[0] != b'.' {
+        return f64::NAN;
+    }
+    t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// (0024) A number as JavaScript's `Number::toString` writes it: the
+/// shortest digits that read back as it, in plain notation from 1e-7 up to
+/// 1e21 (exclusive), else as `1.5e+21`/`1e-7`; `-0` is `"0"`.
+pub fn js_number(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    let sign = if n < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` gives the shortest round-trip digits.
+    let sci = format!("{:e}", n.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let k = digits.len() as i64;
+    let e: i64 = exp.parse().unwrap_or(0);
+    let pos = e + 1; // the decimal point's position after the first digit
+    let body = if k <= pos && pos <= 21 {
+        format!("{digits}{}", "0".repeat((pos - k) as usize))
+    } else if 0 < pos && pos <= 21 {
+        format!("{}.{}", &digits[..pos as usize], &digits[pos as usize..])
+    } else if -6 < pos && pos <= 0 {
+        format!("0.{}{digits}", "0".repeat((-pos) as usize))
+    } else {
+        let exp = if e >= 0 { format!("+{e}") } else { e.to_string() };
+        if k == 1 {
+            format!("{digits}e{exp}")
+        } else {
+            format!("{}.{}e{exp}", &digits[..1], &digits[1..])
+        }
+    };
+    format!("{sign}{body}")
 }
 
 /// (0023) The well-known symbol `Symbol.toStringTag`, by its description.
@@ -258,6 +380,13 @@ struct Extra {
     /// description): never enumerable, never listed with the string keys.
     #[serde(default)]
     symbols: IndexMap<Arc<str>, Value>,
+    /// (0024) Symbol-keyed accessors (the key is in `symbols` too, holding
+    /// `undefined`), and the symbol keys that are not enumerable (class
+    /// members).
+    #[serde(default)]
+    symbol_accessors: IndexMap<Arc<str>, Accessor>,
+    #[serde(default)]
+    hidden_symbols: Vec<Arc<str>>,
 }
 
 /// (subnet patch) An accessor property's functions (either may be missing).
@@ -469,6 +598,12 @@ pub struct ClassData {
     pub prototype: Value,
     /// The class (or function) it extends.
     pub parent: Option<Value>,
+    /// (0024) The function defining its instance fields, if it has any.
+    #[serde(default)]
+    pub fields: Option<Value>,
+    /// (0024) Its computed field keys, evaluated with the class.
+    #[serde(default)]
+    pub field_keys: Vec<Value>,
 }
 
 impl std::ops::Deref for ObjectData {
@@ -481,13 +616,37 @@ impl std::ops::Deref for ObjectData {
 
 impl From<ObjectMap> for ObjectData {
     fn from(props: ObjectMap) -> Self {
-        ObjectData { props, proto: None, extra: None }
+        ObjectData { props: index_keys_first(props), proto: None, extra: None }
     }
+}
+
+/// (0024) Whether `key` is an array index (`"0"`, `"17"`, not `"01"` or
+/// `"-1"`): JavaScript lists such keys first, in ascending order.
+pub fn is_index_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    !b.is_empty() && b.len() <= 10 && b.iter().all(u8::is_ascii_digit) && (b.len() == 1 || b[0] != b'0') && key.parse::<u64>().is_ok_and(|n| n < u32::MAX as u64)
+}
+
+fn index_of(key: &str) -> u64 {
+    key.parse().unwrap_or(u64::MAX)
+}
+
+/// (0024) `props` with its array-index keys first, ascending (the others
+/// keep their order), as JavaScript orders an object's keys.
+fn index_keys_first(props: ObjectMap) -> ObjectMap {
+    let n = props.keys().take_while(|k| is_index_key(k)).count();
+    let sorted = props.keys().take(n).map(|k| index_of(k)).collect::<Vec<_>>().windows(2).all(|w| w[0] < w[1]);
+    if sorted && !props.keys().skip(n).any(|k| is_index_key(k)) {
+        return props;
+    }
+    let (mut idx, rest): (Vec<_>, Vec<_>) = props.into_iter().partition(|(k, _)| is_index_key(k));
+    idx.sort_by_key(|(k, _)| index_of(k));
+    idx.into_iter().chain(rest).collect()
 }
 
 impl ObjectData {
     pub fn new(props: ObjectMap, proto: Option<Value>) -> Self {
-        ObjectData { props, proto, extra: None }
+        ObjectData { props: index_keys_first(props), proto, extra: None }
     }
 
     pub fn with_kind(props: ObjectMap, kind: ObjectKind) -> Self {
@@ -543,14 +702,45 @@ impl ObjectData {
         if let Some(e) = self.extra.as_mut() {
             e.accessors.shift_remove(&key);
         }
-        self.props.insert(key, v)
+        self.put(key, v)
+    }
+
+    /// (0024) Set `key` in `props`; a new array-index key goes where
+    /// JavaScript lists it (among the index keys first, ascending).
+    fn put(&mut self, key: Arc<str>, v: Value) -> Option<Value> {
+        if self.props.contains_key(&key) || !is_index_key(&key) {
+            return self.props.insert(key, v);
+        }
+        // The index keys are a sorted prefix: find where it ends, then
+        // where this one goes in it.
+        let (mut lo, mut hi) = (0, self.props.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.props.get_index(mid).is_some_and(|(k, _)| is_index_key(k)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let n = index_of(&key);
+        let (mut a, mut b) = (0, lo);
+        while a < b {
+            let mid = (a + b) / 2;
+            if self.props.get_index(mid).is_some_and(|(k, _)| index_of(k) < n) {
+                a = mid + 1;
+            } else {
+                b = mid;
+            }
+        }
+        self.props.shift_insert(a, key, v);
+        None
     }
 
     /// Define the getter (or the setter) of an accessor property, keeping
     /// its other half if it has one.
     pub fn define_accessor(&mut self, key: Arc<str>, f: Value, is_setter: bool) {
         if !self.props.contains_key(&key) {
-            self.props.insert(key.clone(), Value::Undefined);
+            self.put(key.clone(), Value::Undefined);
         }
         let e = self.extra_mut();
         let acc = e.accessors.entry(key).or_default();
@@ -571,14 +761,75 @@ impl ObjectData {
         self.extra.as_ref().and_then(|e| e.symbols.get(sym))
     }
 
-    /// (0023) Its own symbol-keyed properties, in the order they were made.
+    /// (0023) Its own enumerable symbol-keyed properties, in the order they
+    /// were made. (0024) Not class members (not enumerable) nor private names.
     pub fn symbol_entries(&self) -> Vec<(Arc<str>, Value)> {
-        self.extra.as_ref().map(|e| e.symbols.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+        self.extra
+            .as_ref()
+            .map(|e| e.symbols.iter().filter(|(k, _)| !is_private_name(k) && !e.hidden_symbols.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    /// (0024) Its own symbol keys, enumerable or not (no private names).
+    pub fn own_symbols(&self) -> Vec<Arc<str>> {
+        self.extra.as_ref().map(|e| e.symbols.keys().filter(|k| !is_private_name(k)).cloned().collect()).unwrap_or_default()
+    }
+
+    /// (0024) Whether the own symbol-keyed property `sym` is enumerable.
+    pub fn is_symbol_enumerable(&self, sym: &str) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.symbols.contains_key(sym) && !is_private_name(sym) && !e.hidden_symbols.iter().any(|k| k.as_ref() == sym))
     }
 
     /// (subnet patch) Set the own property keyed by the symbol `sym`.
+    /// (0024) A data property replaces an accessor.
     pub fn set_symbol(&mut self, sym: Arc<str>, v: Value) -> Option<Value> {
-        self.extra_mut().symbols.insert(sym, v)
+        let e = self.extra_mut();
+        e.symbol_accessors.shift_remove(&sym);
+        e.symbols.insert(sym, v)
+    }
+
+    /// (0024) Define the getter (or setter) of a symbol-keyed accessor.
+    pub fn define_symbol_accessor(&mut self, sym: Arc<str>, f: Value, is_setter: bool) {
+        let e = self.extra_mut();
+        if !e.symbols.contains_key(&sym) {
+            e.symbols.insert(sym.clone(), Value::Undefined);
+        }
+        let acc = e.symbol_accessors.entry(sym).or_default();
+        if is_setter {
+            acc.set = Some(f);
+        } else {
+            acc.get = Some(f);
+        }
+    }
+
+    /// (0024) The own accessor keyed by the symbol `sym`, if it is one.
+    pub fn symbol_accessor(&self, sym: &str) -> Option<&Accessor> {
+        self.extra.as_ref().and_then(|e| e.symbol_accessors.get(sym))
+    }
+
+    /// (0024) Remove the own property `key` (data or accessor).
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        if let Some(e) = self.extra.as_mut() {
+            e.accessors.shift_remove(key);
+            e.hidden.retain(|k| k.as_ref() != key);
+        }
+        self.props.shift_remove(key)
+    }
+
+    /// (0024) Remove the own property keyed by the symbol `sym`.
+    pub fn remove_symbol(&mut self, sym: &str) -> Option<Value> {
+        let e = self.extra.as_mut()?;
+        e.symbol_accessors.shift_remove(sym);
+        e.hidden_symbols.retain(|k| k.as_ref() != sym);
+        e.symbols.shift_remove(sym)
+    }
+
+    /// (0024) Make the symbol key `sym` non-enumerable.
+    pub fn hide_symbol(&mut self, sym: Arc<str>) {
+        let e = self.extra_mut();
+        if !e.hidden_symbols.contains(&sym) {
+            e.hidden_symbols.push(sym);
+        }
     }
 
     /// (subnet patch) Its prototype: the default (`Object.prototype`),
@@ -633,11 +884,17 @@ impl ObjectData {
                 out.extend(a.set.iter().cloned());
             }
             out.extend(e.symbols.values().cloned());
+            for a in e.symbol_accessors.values() {
+                out.extend(a.get.iter().cloned());
+                out.extend(a.set.iter().cloned());
+            }
             match &e.kind {
                 ObjectKind::Class(c) => {
                     out.push(c.constructor.clone());
                     out.push(c.prototype.clone());
                     out.extend(c.parent.iter().cloned());
+                    out.extend(c.fields.iter().cloned());
+                    out.extend(c.field_keys.iter().cloned());
                 }
                 ObjectKind::Iterator(it) => {
                     out.push(it.source.clone());
@@ -2222,7 +2479,7 @@ impl Value {
             Value::Bool(false) => 0.0,
             Value::Int(n) => *n as f64,
             Value::Float(n) => *n,
-            Value::String(s) => s.parse::<f64>().unwrap_or(f64::NAN),
+            Value::String(s) => string_to_number(s),
             _ => f64::NAN,
         }
     }
@@ -2255,7 +2512,8 @@ impl Value {
                 } else if n.is_nan() {
                     out.push_str("NaN")
                 } else {
-                    out.push_str(&n.to_string())
+                    // (0024) As JavaScript's `Number::toString`.
+                    out.push_str(&js_number(*n))
                 }
             }
             Value::String(s) => out.push_str(s),

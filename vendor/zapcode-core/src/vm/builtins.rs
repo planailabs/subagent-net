@@ -80,10 +80,10 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
 }
 
 /// (subnet patch) The built-in global functions.
-pub(crate) const GLOBAL_FUNCTIONS: [&str; 7] = ["parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean"];
+pub(crate) const GLOBAL_FUNCTIONS: [&str; 11] = ["parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"];
 
 /// (subnet patch) The built-in error classes.
-pub(crate) const ERRORS: [&str; 5] = ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError"];
+pub(crate) const ERRORS: [&str; 6] = ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError"];
 
 /// (subnet patch) A built-in prototype (`Object.prototype`, `Array.prototype`,
 /// `Error.prototype`, `TypeError.prototype`, …), made afresh: it is known by
@@ -123,6 +123,8 @@ pub(crate) fn error_class(name: &str) -> Value {
             constructor: Value::BuiltinMethod { object_name: Arc::from("__error__"), method_name: Arc::from(name) },
             prototype: builtin_proto(&format!("{name}.prototype")),
             parent: parent.clone(),
+            fields: None,
+            field_keys: Vec::new(),
         })),
     );
     // Its statics are the parent's (as a class's are).
@@ -190,7 +192,7 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
         "hasOwnProperty" | "propertyIsEnumerable" => {
             let enumerable = method == "propertyIsEnumerable";
             Value::Bool(match (this, args.first()) {
-                (Value::Object(o), Some(Value::Symbol(s))) => !enumerable && o.borrow().symbol(s).is_some(),
+                (Value::Object(o), Some(Value::Symbol(s))) => if enumerable { o.borrow().is_symbol_enumerable(s) } else { o.borrow().symbol(s).is_some() && !crate::value::is_private_name(s) },
                 (Value::Object(o), _) => {
                     let o = o.borrow();
                     o.has_own(&key) && (!enumerable || o.is_enumerable(&key))
@@ -331,10 +333,26 @@ fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             let n = arg_num(args, 0);
             Value::Float(n.ceil())
         }
+        // (0024) A half rounds up (to +∞): `Math.round(-2.5)` is `-2`.
         "round" => {
             let n = arg_num(args, 0);
-            Value::Float(n.round())
+            let f = n.floor();
+            let r = if n - f >= 0.5 { f + 1.0 } else { f };
+            Value::Float(if r == 0.0 && n.is_sign_negative() { -0.0 } else { r })
         }
+        // (0024) The rest of `Math`'s functions.
+        "hypot" => Value::Float(args.iter().map(|a| a.to_number()).fold(0.0f64, |acc, x| acc.hypot(x))),
+        "log1p" => Value::Float(arg_num(args, 0).ln_1p()),
+        "expm1" => Value::Float(arg_num(args, 0).exp_m1()),
+        "sinh" => Value::Float(arg_num(args, 0).sinh()),
+        "cosh" => Value::Float(arg_num(args, 0).cosh()),
+        "tanh" => Value::Float(arg_num(args, 0).tanh()),
+        "asinh" => Value::Float(arg_num(args, 0).asinh()),
+        "acosh" => Value::Float(arg_num(args, 0).acosh()),
+        "atanh" => Value::Float(arg_num(args, 0).atanh()),
+        "fround" => Value::Float(arg_num(args, 0) as f32 as f64),
+        "clz32" => Value::Int(i64::from((arg_num(args, 0) as i64 as u32).leading_zeros())),
+        "imul" => Value::Int(i64::from((arg_num(args, 0) as i64 as i32).wrapping_mul(arg_num(args, 1) as i64 as i32))),
         "trunc" => {
             let n = arg_num(args, 0);
             Value::Float(n.trunc())
@@ -452,14 +470,12 @@ fn call_math_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
 fn call_json_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
     match method {
         // (subnet patch) `stringify` is the VM's (`tasks`): it runs getters.
+        // (0024) Its argument as a string (`JSON.parse(5)` is 5).
         "parse" => {
             let s = match args.first() {
                 Some(Value::String(s)) => s.to_string(),
-                _ => {
-                    return Err(ZapcodeError::TypeError(
-                        "JSON.parse requires a string argument".to_string(),
-                    ))
-                }
+                Some(v) => v.to_js_string(),
+                None => "undefined".to_string(),
             };
             let val = json_to_value(&s)?;
             Ok(Some(val))
@@ -493,144 +509,275 @@ pub(crate) fn json_quote(s: &str) -> String {
 /// cap so that anything `JSON.parse` accepts can also be constructed.
 const JSON_MAX_DEPTH: usize = MAX_VALUE_DEPTH;
 
+/// (0024) `JSON.parse`'s grammar, strictly, with V8's `SyntaxError`s
+/// (it took `{bad}` and `[1,]`, and mangled escapes: `\u00e9`, `\\n`).
 fn json_to_value(s: &str) -> Result<Value> {
-    json_to_value_depth(s, 0)
+    let chars: Vec<char> = s.chars().collect();
+    let mut p = JsonParser { s: &chars, src: s, i: 0 };
+    p.ws();
+    let v = p.value(0)?;
+    p.ws();
+    if p.i < chars.len() {
+        return Err(p.at_pos("Unexpected non-whitespace character after JSON", p.i));
+    }
+    Ok(v)
 }
 
-fn json_to_value_depth(s: &str, depth: usize) -> Result<Value> {
-    if depth > JSON_MAX_DEPTH {
-        return Err(ZapcodeError::SyntaxError(format!(
-            "JSON nesting depth exceeded (max {JSON_MAX_DEPTH})"
-        )));
-    }
-    let s = s.trim();
-    if s == "null" {
-        return Ok(Value::Null);
-    }
-    if s == "true" {
-        return Ok(Value::Bool(true));
-    }
-    if s == "false" {
-        return Ok(Value::Bool(false));
-    }
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        let inner = &s[1..s.len() - 1];
-        let unescaped = inner
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-            .replace("\\n", "\n")
-            .replace("\\t", "\t");
-        return Ok(Value::String(Arc::from(unescaped.as_str())));
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        return Ok(Value::Int(n));
-    }
-    if let Ok(n) = s.parse::<f64>() {
-        return Ok(Value::Float(n));
-    }
-    if s.starts_with('[') {
-        return parse_json_array(s, depth);
-    }
-    if s.starts_with('{') {
-        return parse_json_object(s, depth);
-    }
-    Err(ZapcodeError::SyntaxError(format!("Invalid JSON: {}", s)))
+struct JsonParser<'a> {
+    s: &'a [char],
+    src: &'a str,
+    i: usize,
 }
 
-fn parse_json_array(s: &str, depth: usize) -> Result<Value> {
-    let inner = &s[1..s.len() - 1].trim();
-    if inner.is_empty() {
-        return Ok(Value::array(Vec::new()));
-    }
-    let mut items = Vec::new();
-    for part in split_json_top_level(inner) {
-        items.push(json_to_value_depth(part.trim(), depth + 1)?);
-    }
-    Ok(Value::array(items))
-}
-
-fn parse_json_object(s: &str, depth: usize) -> Result<Value> {
-    let inner = &s[1..s.len() - 1].trim();
-    if inner.is_empty() {
-        return Ok(Value::object(IndexMap::new()));
-    }
-    let mut map = IndexMap::new();
-    for part in split_json_top_level(inner) {
-        let part = part.trim();
-        if let Some(colon_pos) = find_json_colon(part) {
-            let key = part[..colon_pos].trim();
-            let val = part[colon_pos + 1..].trim();
-            let key = if key.starts_with('"') && key.ends_with('"') {
-                &key[1..key.len() - 1]
-            } else {
-                key
-            };
-            map.insert(Arc::from(key), json_to_value_depth(val, depth + 1)?);
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], ' ' | '\t' | '\n' | '\r') {
+            self.i += 1;
         }
     }
-    Ok(Value::object(map))
-}
 
-/// Count consecutive backslashes preceding position `i` in `bytes`.
-/// A quote is escaped only if preceded by an odd number of backslashes.
-fn count_preceding_backslashes(bytes: &[u8], i: usize) -> usize {
-    let mut count = 0;
-    let mut pos = i;
-    while pos > 0 {
-        pos -= 1;
-        if bytes[pos] == b'\\' {
-            count += 1;
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+
+    /// `msg in JSON at position N (line L column C)`.
+    fn at(&self, msg: &str, pos: usize) -> ZapcodeError {
+        self.at_pos(&format!("{msg} in JSON"), pos)
+    }
+
+    /// `msg at position N (line L column C)`.
+    fn at_pos(&self, msg: &str, pos: usize) -> ZapcodeError {
+        let before = &self.s[..pos.min(self.s.len())];
+        let line = before.iter().filter(|c| **c == '\n').count() + 1;
+        let col = pos - before.iter().rposition(|c| *c == '\n').map_or(0, |n| n + 1) + 1;
+        ZapcodeError::SyntaxError(format!("{msg} at position {pos} (line {line} column {col})"))
+    }
+
+    /// What V8 says of an unexpected character (or the end).
+    fn unexpected(&self) -> ZapcodeError {
+        let Some(c) = self.peek() else {
+            return ZapcodeError::SyntaxError("Unexpected end of JSON input".to_string());
+        };
+        if matches!(self.src, "NaN" | "Infinity" | "undefined" | "[object Object]") {
+            return ZapcodeError::SyntaxError(format!("\"{}\" is not valid JSON", self.src));
+        }
+        let n = self.s.len();
+        let pos = self.i;
+        const CTX: usize = 10;
+        let sub = |a: usize, b: usize| self.s[a..b.min(n)].iter().collect::<String>();
+        let ctx = if n <= 2 * CTX + 1 {
+            format!("\"{}\"", self.src)
+        } else if pos < CTX {
+            format!("\"{}\"...", sub(0, pos + CTX))
+        } else if pos < n - CTX {
+            format!("...\"{}\"...", sub(pos - CTX, pos + CTX))
         } else {
-            break;
+            format!("...\"{}\"", sub(pos - CTX, n))
+        };
+        ZapcodeError::SyntaxError(format!("Unexpected token '{c}', {ctx} is not valid JSON"))
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value> {
+        if depth > JSON_MAX_DEPTH {
+            return Err(ZapcodeError::SyntaxError(format!("JSON nesting depth exceeded (max {JSON_MAX_DEPTH})")));
+        }
+        match self.peek() {
+            Some('{') => self.object(depth),
+            Some('[') => self.array(depth),
+            Some('"') => Ok(Value::String(Arc::from(self.string()?.as_str()))),
+            Some('-' | '0'..='9') => self.number(),
+            Some('t') => self.word("true", Value::Bool(true)),
+            Some('f') => self.word("false", Value::Bool(false)),
+            Some('n') => self.word("null", Value::Null),
+            _ => Err(self.unexpected()),
         }
     }
-    count
-}
 
-/// Returns true if the quote at position `i` is NOT escaped.
-fn is_unescaped_quote(bytes: &[u8], i: usize) -> bool {
-    count_preceding_backslashes(bytes, i).is_multiple_of(2)
-}
-
-fn split_json_top_level(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0;
-    let mut in_string = false;
-    let mut start = 0;
-    let bytes = s.as_bytes();
-
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'"' if !in_string => in_string = true,
-            b'"' if in_string && is_unescaped_quote(bytes, i) => in_string = false,
-            b'[' | b'{' if !in_string => depth += 1,
-            b']' | b'}' if !in_string => depth -= 1,
-            b',' if !in_string && depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
+    fn word(&mut self, w: &str, v: Value) -> Result<Value> {
+        for expected in w.chars() {
+            if self.peek() != Some(expected) {
+                return Err(self.unexpected());
             }
-            _ => {}
+            self.i += 1;
+        }
+        Ok(v)
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        self.i - start
+    }
+
+    fn number(&mut self) -> Result<Value> {
+        let start = self.i;
+        if self.peek() == Some('-') {
+            self.i += 1;
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Err(self.at("No number after minus sign", self.i));
+            }
+        }
+        if self.peek() == Some('0') {
+            self.i += 1;
+            if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Err(self.at("Unexpected number", self.i));
+            }
+        } else {
+            self.digits();
+        }
+        if self.peek() == Some('.') {
+            self.i += 1;
+            if self.digits() == 0 {
+                return Err(self.at("Unterminated fractional number", self.i));
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.i += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.at("Exponent part is missing a number", self.i));
+            }
+        }
+        let text: String = self.s[start..self.i].iter().collect();
+        let n: f64 = text.parse().unwrap_or(f64::NAN);
+        Ok(if n.fract() == 0.0 && n.abs() < 9007199254740992.0 && !(n == 0.0 && n.is_sign_negative()) { Value::Int(n as i64) } else { Value::Float(n) })
+    }
+
+    fn string(&mut self) -> Result<String> {
+        // At the opening quote.
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(self.at("Unterminated string", self.i));
+            };
+            match c {
+                '"' => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                '\\' => {
+                    self.i += 1;
+                    let Some(e) = self.peek() else {
+                        return Err(self.at("Unterminated string", self.i));
+                    };
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let unit = |p: &mut Self| -> Result<u32> {
+                                let mut v = 0;
+                                for _ in 0..4 {
+                                    p.i += 1;
+                                    match p.peek().and_then(|h| h.to_digit(16)) {
+                                        Some(d) => v = v * 16 + d,
+                                        None => return Err(p.at("Bad Unicode escape", p.i)),
+                                    }
+                                }
+                                Ok(v)
+                            };
+                            let hi = unit(self)?;
+                            // A surrogate pair makes one character.
+                            if (0xD800..0xDC00).contains(&hi) && self.s.get(self.i + 1) == Some(&'\\') && self.s.get(self.i + 2) == Some(&'u') {
+                                let save = self.i;
+                                self.i += 2;
+                                let lo = unit(self)?;
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    out.push(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    self.i = save;
+                                    out.push('\u{FFFD}');
+                                }
+                            } else {
+                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => return Err(self.at("Bad escaped character", self.i)),
+                    }
+                    self.i += 1;
+                }
+                c if (c as u32) < 0x20 => return Err(self.at("Bad control character in string literal", self.i)),
+                c => {
+                    out.push(c);
+                    self.i += 1;
+                }
+            }
         }
     }
-    if start < s.len() {
-        parts.push(&s[start..]);
+
+    fn array(&mut self, depth: usize) -> Result<Value> {
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(']') {
+            self.i += 1;
+            return Ok(Value::array(items));
+        }
+        loop {
+            self.ws();
+            items.push(self.value(depth + 1)?);
+            self.ws();
+            match self.peek() {
+                Some(',') => self.i += 1,
+                Some(']') => {
+                    self.i += 1;
+                    return Ok(Value::array(items));
+                }
+                None => return Err(self.unexpected()),
+                _ => return Err(self.at("Expected ',' or ']' after array element", self.i)),
+            }
+        }
     }
-    parts
+
+    fn object(&mut self, depth: usize) -> Result<Value> {
+        self.i += 1;
+        let mut map = IndexMap::new();
+        self.ws();
+        if self.peek() == Some('}') {
+            self.i += 1;
+            return Ok(Value::object(map));
+        }
+        let mut first = true;
+        loop {
+            self.ws();
+            if self.peek() != Some('"') {
+                let msg = if first { "Expected property name or '}'" } else { "Expected double-quoted property name" };
+                return Err(self.at(msg, self.i));
+            }
+            first = false;
+            let key = self.string()?;
+            self.ws();
+            if self.peek() != Some(':') {
+                return Err(self.at("Expected ':' after property name", self.i));
+            }
+            self.i += 1;
+            self.ws();
+            let v = self.value(depth + 1)?;
+            map.insert(Arc::from(key.as_str()), v);
+            self.ws();
+            match self.peek() {
+                Some(',') => self.i += 1,
+                Some('}') => {
+                    self.i += 1;
+                    return Ok(Value::object(map));
+                }
+                None => return Err(self.unexpected()),
+                _ => return Err(self.at("Expected ',' or '}' after property value", self.i)),
+            }
+        }
+    }
 }
 
-fn find_json_colon(s: &str) -> Option<usize> {
-    let mut in_string = false;
-    let bytes = s.as_bytes();
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'"' if !in_string => in_string = true,
-            b'"' if in_string && is_unescaped_quote(bytes, i) => in_string = false,
-            b':' if !in_string => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
 
 // ── String methods ───────────────────────────────────────────────────
 
@@ -641,8 +788,12 @@ fn call_string_method(
     tracker: &ResourceTracker,
     limits: &ResourceLimits,
 ) -> Result<Option<Value>> {
+    // (0024) Indices count characters (code points), not bytes.
+    if let Some(v) = string_method_by_chars(s, method, args, tracker, limits)? {
+        return Ok(Some(v));
+    }
     let result = match method {
-        "length" => Value::Int(s.len() as i64),
+        "length" => Value::Int(s.chars().count() as i64),
         "charAt" => {
             let idx = arg_int(args, 0) as usize;
             match s.chars().nth(idx) {
@@ -862,19 +1013,27 @@ fn call_string_method(
 fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Option<Value>> {
     let result = match method {
         "length" => Value::Int(arr.len() as i64),
+        // (0024) From a position (relative to the end when negative);
+        // `includes` finds `NaN` (SameValueZero).
         "indexOf" => {
             let search = args.first().unwrap_or(&Value::Undefined);
-            let pos = arr.iter().position(|v| v.strict_eq(search));
+            let from = rel_index(pos_arg(args, 1, 0.0), arr.len());
+            let pos = arr.iter().skip(from).position(|v| v.strict_eq(search)).map(|p| p + from);
             Value::Int(pos.map(|p| p as i64).unwrap_or(-1))
         }
         "lastIndexOf" => {
             let search = args.first().unwrap_or(&Value::Undefined);
-            let pos = arr.iter().rposition(|v| v.strict_eq(search));
+            let len = arr.len() as f64;
+            let from = pos_arg(args, 1, len - 1.0);
+            let from = if from < 0.0 { len + from } else { from.min(len - 1.0) };
+            let pos = if from < 0.0 { None } else { arr[..=from as usize].iter().rposition(|v| v.strict_eq(search)) };
             Value::Int(pos.map(|p| p as i64).unwrap_or(-1))
         }
         "includes" => {
             let search = args.first().unwrap_or(&Value::Undefined);
-            Value::Bool(arr.iter().any(|v| v.strict_eq(search)))
+            let from = rel_index(pos_arg(args, 1, 0.0), arr.len());
+            let nan = |v: &Value| matches!(v, Value::Float(f) if f.is_nan());
+            Value::Bool(arr.iter().skip(from).any(|v| v.strict_eq(search) || (nan(v) && nan(search))))
         }
         // (subnet patch) As arrays rather than iterators: what `for … of`
         // and spreading take.
@@ -942,14 +1101,58 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             result.reverse();
             Value::array(result)
         }
+        // (0024) To a depth (1, or the argument's: `Infinity` too).
         "flat" => {
-            let mut result = Vec::new();
-            for item in arr {
-                match item {
-                    Value::Array(inner) => result.extend(inner.to_vec()),
-                    other => result.push(other.clone()),
+            let depth = match args.first() {
+                None | Some(Value::Undefined) => 1.0,
+                Some(v) => v.to_number(),
+            };
+            fn flat_into(out: &mut Vec<Value>, items: &[Value], depth: f64, level: usize) {
+                for item in items {
+                    match item {
+                        Value::Array(inner) if depth >= 1.0 && level < MAX_VALUE_DEPTH => flat_into(out, &inner.to_vec(), depth - 1.0, level + 1),
+                        other => out.push(other.clone()),
+                    }
                 }
             }
+            let mut result = Vec::new();
+            flat_into(&mut result, arr, if depth.is_nan() { 0.0 } else { depth }, 0);
+            Value::array(result)
+        }
+        // (0024) The copying methods.
+        "toReversed" => {
+            let mut result = arr.to_vec();
+            result.reverse();
+            Value::array(result)
+        }
+        "with" => {
+            let len = arr.len() as i64;
+            let i = arg_int(args, 0);
+            let i = if i < 0 { len + i } else { i };
+            if i < 0 || i >= len {
+                return Err(ZapcodeError::RangeError("Invalid index : ".to_string() + &args.first().map(|v| v.to_js_string()).unwrap_or_default()));
+            }
+            let mut result = arr.to_vec();
+            result[i as usize] = args.get(1).cloned().unwrap_or(Value::Undefined);
+            Value::array(result)
+        }
+        "toSpliced" => {
+            let len = arr.len() as i64;
+            let start = match args.first() {
+                None => len,
+                Some(_) => {
+                    let s = arg_int(args, 0);
+                    if s < 0 { (len + s).max(0) } else { s.min(len) }
+                }
+            } as usize;
+            let count = match args.get(1) {
+                None if args.is_empty() => 0,
+                None => arr.len() - start,
+                Some(_) => (arg_int(args, 1).max(0) as usize).min(arr.len() - start),
+            };
+            let mut result = arr[..start].to_vec();
+            result.extend(args.iter().skip(2).cloned());
+            result.extend(arr[start + count..].iter().cloned());
             Value::array(result)
         }
         "at" => {
@@ -1034,9 +1237,70 @@ pub fn call_global_function(name: &str, args: &[Value]) -> Option<Value> {
             None => Value::Int(0),
         },
         "Boolean" => Value::Bool(args.first().map(|v| v.is_truthy()).unwrap_or(false)),
+        // (0024) URI encoding (UTF-8); a malformed one decodes as it is
+        // (see `uri_malformed`).
+        "encodeURIComponent" | "encodeURI" => {
+            let keep: &[u8] = if name == "encodeURI" { b"-_.!~*'();/?:@&=+$,#" } else { b"-_.!~*'()" };
+            let s = args.first().map_or_else(|| "undefined".to_string(), |v| v.to_js_string());
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || keep.contains(&b) {
+                    out.push(char::from(b));
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            Value::String(Arc::from(out.as_str()))
+        }
+        "decodeURIComponent" | "decodeURI" => {
+            let s = args.first().map_or_else(|| "undefined".to_string(), |v| v.to_js_string());
+            Value::String(Arc::from(uri_decode(&s, name == "decodeURI").unwrap_or(s).as_str()))
+        }
         _ => return None,
     };
     Some(value)
+}
+
+/// (0024) `String.fromCharCode(…)`, `String.fromCodePoint(…)`.
+pub(crate) fn string_from_codes(method: &str, args: &[Value]) -> Result<Value> {
+    let mut out = String::new();
+    for a in args {
+        let n = a.to_number();
+        let ch = if method == "fromCodePoint" {
+            if n.fract() != 0.0 || !(0.0..=1114111.0).contains(&n) {
+                return Err(ZapcodeError::RangeError(format!("Invalid code point {}", a.to_js_string())));
+            }
+            char::from_u32(n as u32)
+        } else {
+            char::from_u32((n as i64 as u32) & 0xFFFF)
+        };
+        out.push(ch.unwrap_or('\u{FFFD}'));
+    }
+    Ok(Value::String(Arc::from(out.as_str())))
+}
+
+/// (0024) `%XX` escapes decoded as UTF-8 (`reserved`: `decodeURI` keeps
+/// the escapes of `;/?:@&=+$,#`); `None` if malformed.
+pub(crate) fn uri_decode(s: &str, reserved: bool) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            let v = u8::from_str_radix(hex, 16).ok()?;
+            if reserved && b";/?:@&=+$,#".contains(&v) {
+                out.extend_from_slice(&b[i..i + 3]);
+            } else {
+                out.push(v);
+            }
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// (subnet patch) `Number.x`.
@@ -1286,7 +1550,7 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         // (0023) Its own symbol keys.
         "getOwnPropertySymbols" => Ok(Some(Value::array(match args.first() {
-            Some(Value::Object(map)) => map.borrow().symbol_entries().into_iter().map(|(k, _)| Value::Symbol(k)).collect(),
+            Some(Value::Object(map)) => map.borrow().own_symbols().into_iter().map(Value::Symbol).collect(),
             _ => Vec::new(),
         }))),
         // (subnet patch) `values`, `entries` and `assign` are the VM's: they
@@ -1351,6 +1615,81 @@ fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             // No-op in sandbox — return object as-is
             Ok(args.first().cloned())
         }
+        // (0024) `Object.is`: SameValue (`NaN` is itself, `-0` is not `0`).
+        "is" => {
+            let a = args.first().cloned().unwrap_or_default();
+            let b = args.get(1).cloned().unwrap_or_default();
+            let num = |v: &Value| match v {
+                Value::Int(n) => Some(*n as f64),
+                Value::Float(f) => Some(*f),
+                _ => None,
+            };
+            Ok(Some(Value::Bool(match (num(&a), num(&b)) {
+                (Some(x), Some(y)) => (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative()),
+                _ => a.strict_eq(&b),
+            })))
+        }
+        // (0024) `Object.getOwnPropertyDescriptor(o, k)` (all writable and
+        // configurable here).
+        "getOwnPropertyDescriptor" => {
+            let key = args.get(1).cloned().unwrap_or_default();
+            let mut d = IndexMap::new();
+            let t = |b: bool| Value::Bool(b);
+            match (args.first(), &key) {
+                (Some(Value::Object(o)), Value::Symbol(sym)) => {
+                    let o = o.borrow();
+                    match (o.symbol_accessor(sym), o.symbol(sym)) {
+                        (Some(a), _) => {
+                            d.insert(Arc::from("get"), a.get.clone().unwrap_or_default());
+                            d.insert(Arc::from("set"), a.set.clone().unwrap_or_default());
+                        }
+                        (None, Some(v)) => {
+                            d.insert(Arc::from("value"), v.clone());
+                            d.insert(Arc::from("writable"), t(true));
+                        }
+                        _ => return Ok(Some(Value::Undefined)),
+                    }
+                    d.insert(Arc::from("enumerable"), t(o.is_symbol_enumerable(sym)));
+                }
+                (Some(Value::Object(o)), k) => {
+                    let k = k.to_js_string();
+                    let o = o.borrow();
+                    match (o.accessor(&k), o.get(k.as_str())) {
+                        (Some(a), _) => {
+                            d.insert(Arc::from("get"), a.get.clone().unwrap_or_default());
+                            d.insert(Arc::from("set"), a.set.clone().unwrap_or_default());
+                        }
+                        (None, Some(v)) => {
+                            d.insert(Arc::from("value"), v.clone());
+                            d.insert(Arc::from("writable"), t(true));
+                        }
+                        _ => return Ok(Some(Value::Undefined)),
+                    }
+                    d.insert(Arc::from("enumerable"), t(o.is_enumerable(&k)));
+                }
+                (Some(Value::Array(a)), k) => {
+                    let k = k.to_js_string();
+                    let v = if k == "length" { Some(Value::Int(a.len() as i64)) } else { k.parse::<usize>().ok().and_then(|i| a.get(i)) };
+                    let Some(v) = v else { return Ok(Some(Value::Undefined)) };
+                    d.insert(Arc::from("value"), v);
+                    d.insert(Arc::from("writable"), t(true));
+                    d.insert(Arc::from("enumerable"), t(k != "length"));
+                    d.insert(Arc::from("configurable"), t(k != "length"));
+                    return Ok(Some(Value::object(d)));
+                }
+                _ => return Ok(Some(Value::Undefined)),
+            }
+            d.insert(Arc::from("configurable"), t(true));
+            Ok(Some(Value::object(d)))
+        }
+        // (0024) `Object.hasOwn(o, k)`, `Object.getOwnPropertyNames(o)`.
+        "hasOwn" => Ok(object_proto_method(args.first(), "hasOwnProperty", args.get(1..).unwrap_or(&[]))),
+        "getOwnPropertyNames" => Ok(Some(Value::array(match args.first() {
+            Some(Value::Object(o)) => o.borrow().iter().map(|(k, _)| Value::String(k.clone())).collect(),
+            Some(Value::Array(a)) => (0..a.len()).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain(std::iter::once(Value::String(Arc::from("length")))).collect(),
+            Some(Value::String(st)) => (0..st.chars().count()).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain(std::iter::once(Value::String(Arc::from("length")))).collect(),
+            _ => Vec::new(),
+        }))),
         _ => Ok(None),
     }
 }
@@ -1645,4 +1984,615 @@ fn normalize_index(idx: i64, len: i64) -> usize {
     } else {
         idx as usize
     }
+}
+
+// ── (0024) Strings by characters ────────────────────────────────────
+
+/// (0024) A position argument: `undefined` (or none) is `dflt`, `NaN` is 0,
+/// else truncated.
+fn pos_arg(args: &[Value], i: usize, dflt: f64) -> f64 {
+    match args.get(i) {
+        None | Some(Value::Undefined) => dflt,
+        Some(v) => {
+            let n = v.to_number();
+            if n.is_nan() { 0.0 } else { n.trunc() }
+        }
+    }
+}
+
+/// (0024) A relative index (negative from the end) clamped to `0..=len`.
+fn rel_index(n: f64, len: usize) -> usize {
+    let len_f = len as f64;
+    (if n < 0.0 { (len_f + n).max(0.0) } else { n.min(len_f) }) as usize
+}
+
+fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(from.min(hay.len()));
+    }
+    (from..=hay.len().saturating_sub(needle.len())).find(|&i| i + needle.len() <= hay.len() && hay[i..i + needle.len()] == *needle)
+}
+
+fn chars_str(c: &[char]) -> Value {
+    Value::String(Arc::from(c.iter().collect::<String>().as_str()))
+}
+
+/// (0024) The string methods whose indices are positions: by characters
+/// (they went by bytes, and a non-ASCII string could panic), with their
+/// position arguments.
+fn string_method_by_chars(s: &Arc<str>, method: &str, args: &[Value], tracker: &ResourceTracker, limits: &ResourceLimits) -> Result<Option<Value>> {
+    if !matches!(method, "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith" | "slice" | "substring" | "substr" | "at" | "padStart" | "padEnd" | "charCodeAt" | "codePointAt" | "localeCompare" | "normalize" | "split") {
+        return Ok(None);
+    }
+    let c: Vec<char> = s.chars().collect();
+    let len = c.len();
+    let needle = || -> Vec<char> { arg_str(args, 0).chars().collect() };
+    Ok(Some(match method {
+        "indexOf" => {
+            let from = pos_arg(args, 1, 0.0).clamp(0.0, len as f64) as usize;
+            Value::Int(find_chars(&c, &needle(), from).map_or(-1, |i| i as i64))
+        }
+        "lastIndexOf" => {
+            let n = needle();
+            let from = match args.get(1) {
+                None | Some(Value::Undefined) => len as f64,
+                Some(v) => {
+                    let x = v.to_number();
+                    if x.is_nan() { len as f64 } else { x.trunc() }
+                }
+            };
+            let from = from.clamp(0.0, len as f64) as usize;
+            let last = len.checked_sub(n.len()).map(|m| m.min(from));
+            Value::Int(last.and_then(|m| (0..=m).rev().find(|&i| c[i..i + n.len()] == *n)).map_or(-1, |i| i as i64))
+        }
+        "includes" => {
+            let from = pos_arg(args, 1, 0.0).clamp(0.0, len as f64) as usize;
+            Value::Bool(find_chars(&c, &needle(), from).is_some())
+        }
+        "startsWith" => {
+            let n = needle();
+            let from = pos_arg(args, 1, 0.0).clamp(0.0, len as f64) as usize;
+            Value::Bool(from + n.len() <= len && c[from..from + n.len()] == *n)
+        }
+        "endsWith" => {
+            let n = needle();
+            let end = pos_arg(args, 1, len as f64).clamp(0.0, len as f64) as usize;
+            Value::Bool(n.len() <= end && c[end - n.len()..end] == *n)
+        }
+        "slice" => {
+            let start = rel_index(pos_arg(args, 0, 0.0), len);
+            let end = rel_index(pos_arg(args, 1, len as f64), len);
+            if start >= end { Value::String(Arc::from("")) } else { chars_str(&c[start..end]) }
+        }
+        "substring" => {
+            let a = pos_arg(args, 0, 0.0).clamp(0.0, len as f64) as usize;
+            let b = pos_arg(args, 1, len as f64).clamp(0.0, len as f64) as usize;
+            let (a, b) = if a > b { (b, a) } else { (a, b) };
+            chars_str(&c[a..b])
+        }
+        "substr" => {
+            let start = rel_index(pos_arg(args, 0, 0.0), len);
+            let n = pos_arg(args, 1, len as f64).clamp(0.0, (len - start) as f64) as usize;
+            chars_str(&c[start..start + n])
+        }
+        "at" => {
+            let i = pos_arg(args, 0, 0.0);
+            let i = if i < 0.0 { len as f64 + i } else { i };
+            if i < 0.0 || i >= len as f64 { Value::Undefined } else { chars_str(&c[i as usize..i as usize + 1]) }
+        }
+        "padStart" | "padEnd" => {
+            let target = pos_arg(args, 0, 0.0).max(0.0);
+            if target > MAX_STRING_BYTES as f64 {
+                return Err(ZapcodeError::AllocationLimitExceeded);
+            }
+            let target = target as usize;
+            let pad: Vec<char> = match args.get(1) {
+                None | Some(Value::Undefined) => vec![' '],
+                Some(v) => v.to_js_string().chars().collect(),
+            };
+            if target <= len || pad.is_empty() {
+                Value::String(s.clone())
+            } else {
+                let padding: String = pad.iter().cycle().take(target - len).collect();
+                Value::String(Arc::from(if method == "padStart" { format!("{padding}{s}") } else { format!("{s}{padding}") }.as_str()))
+            }
+        }
+        // A character outside the first plane gives its first UTF-16 unit.
+        "charCodeAt" => {
+            let i = pos_arg(args, 0, 0.0);
+            match (i >= 0.0).then(|| c.get(i as usize)).flatten() {
+                Some(&ch) if (ch as u32) > 0xFFFF => Value::Int(i64::from(0xD800 + ((ch as u32 - 0x10000) >> 10))),
+                Some(&ch) => Value::Int(ch as i64),
+                None => Value::Float(f64::NAN),
+            }
+        }
+        "codePointAt" => {
+            let i = pos_arg(args, 0, 0.0);
+            match (i >= 0.0).then(|| c.get(i as usize)).flatten() {
+                Some(&ch) => Value::Int(ch as i64),
+                None => Value::Undefined,
+            }
+        }
+        "localeCompare" => Value::Int(locale_compare(s, &arg_str(args, 0), args.get(2)) as i64),
+        // No Unicode tables here: as it is.
+        "normalize" => Value::String(s.clone()),
+        "split" => {
+            let limit = match args.get(1) {
+                None | Some(Value::Undefined) => usize::MAX,
+                Some(v) => v.to_number().max(0.0) as usize,
+            };
+            let parts: Vec<Value> = match args.first() {
+                None | Some(Value::Undefined) => vec![Value::String(s.clone())],
+                Some(sep) => {
+                    let sep = sep.to_js_string();
+                    let count = if sep.is_empty() { len } else { s.matches(sep.as_str()).count().saturating_add(1) };
+                    let estimate = count.min(limit).saturating_mul(2 * std::mem::size_of::<Value>()).saturating_add(s.len());
+                    tracker.check_alloc_request(estimate, limits)?;
+                    if sep.is_empty() {
+                        c.iter().take(limit).map(|ch| Value::String(Arc::from(ch.to_string().as_str()))).collect()
+                    } else {
+                        s.split(sep.as_str()).take(limit).map(|p| Value::String(Arc::from(p))).collect()
+                    }
+                }
+            };
+            Value::array(parts)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// (0024) A letter's base (lowercase, without its accent), for collation.
+fn base_letter(c: char) -> (String, bool) {
+    let l: String = c.to_lowercase().collect();
+    let b = match l.as_str() {
+        "à" | "á" | "â" | "ã" | "ä" | "å" | "ā" | "ă" | "ą" => "a",
+        "ç" | "ć" | "č" | "ĉ" => "c",
+        "ď" | "đ" => "d",
+        "è" | "é" | "ê" | "ë" | "ē" | "ė" | "ę" | "ě" => "e",
+        "ğ" | "ĝ" => "g",
+        "ì" | "í" | "î" | "ï" | "ī" | "į" | "ı" => "i",
+        "ł" | "ľ" | "ĺ" => "l",
+        "ñ" | "ń" | "ň" => "n",
+        "ò" | "ó" | "ô" | "õ" | "ö" | "ø" | "ō" | "ő" => "o",
+        "ŕ" | "ř" => "r",
+        "ś" | "š" | "ş" | "ș" => "s",
+        "ť" | "ţ" | "ț" => "t",
+        "ù" | "ú" | "û" | "ü" | "ū" | "ů" | "ű" | "ų" => "u",
+        "ý" | "ÿ" => "y",
+        "ź" | "ż" | "ž" => "z",
+        "ß" => "ss",
+        "æ" => "ae",
+        "œ" => "oe",
+        _ => return (l, false),
+    };
+    (b.to_string(), true)
+}
+
+/// (0024) `a.localeCompare(b, locale, options)` without `Intl`: close to
+/// ICU's root collation for Latin text: spaces and punctuation before
+/// digits before letters; letters by their base, then accents (none
+/// first), then case (lowercase first). `options`: `numeric` (digit runs
+/// as numbers) and `sensitivity` (`base`, `accent`, `case`, `variant`).
+pub(crate) fn locale_compare(a: &str, b: &str, options: Option<&Value>) -> i32 {
+    let opt = |k: &str| match options {
+        Some(Value::Object(o)) => o.lookup_data(k),
+        _ => None,
+    };
+    let numeric = opt("numeric").is_some_and(|v| v.is_truthy());
+    let sensitivity = opt("sensitivity").map(|v| v.to_js_string()).unwrap_or_else(|| "variant".to_string());
+    #[derive(PartialEq, PartialOrd)]
+    enum Unit {
+        Space,
+        Punct(u32),
+        Num(f64),
+        Digit(u32),
+        Letter(String),
+    }
+    let units = |s: &str| -> (Vec<Unit>, Vec<u8>, Vec<u8>) {
+        let mut prim = Vec::new();
+        let mut accents = Vec::new();
+        let mut cases = Vec::new();
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if numeric && ch.is_ascii_digit() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let run: String = chars[start..i].iter().collect();
+                prim.push(Unit::Num(run.parse().unwrap_or(0.0)));
+                continue;
+            }
+            if ch.is_alphabetic() {
+                let (base, accented) = base_letter(ch);
+                for bc in base.chars() {
+                    prim.push(Unit::Letter(bc.to_string()));
+                    accents.push(u8::from(accented));
+                    cases.push(u8::from(ch.is_uppercase()));
+                }
+            } else if ch.is_ascii_digit() {
+                prim.push(Unit::Digit(ch as u32));
+            } else if ch.is_whitespace() {
+                prim.push(Unit::Space);
+            } else {
+                prim.push(Unit::Punct(ch as u32));
+            }
+            i += 1;
+        }
+        (prim, accents, cases)
+    };
+    let (pa, aa, ca) = units(a);
+    let (pb, ab, cb) = units(b);
+    let ord = |o: Option<std::cmp::Ordering>| match o {
+        Some(std::cmp::Ordering::Less) => -1,
+        Some(std::cmp::Ordering::Greater) => 1,
+        _ => 0,
+    };
+    let p = ord(pa.partial_cmp(&pb));
+    if p != 0 || sensitivity == "base" {
+        return p;
+    }
+    if sensitivity != "case" {
+        let x = ord(aa.partial_cmp(&ab));
+        if x != 0 || sensitivity == "accent" {
+            return x;
+        }
+    }
+    ord(ca.partial_cmp(&cb))
+}
+
+// ── (0024) Number.prototype ─────────────────────────────────────────
+
+/// (0024) The exact decimal digits of `|x|` (finite) and where the decimal
+/// point is: `x = 0.d1d2d3… × 10^point`. No leading zeros (empty for 0).
+fn exact_digits(x: f64) -> (Vec<u8>, i64) {
+    // A double has at most 1074 decimal places: this is exact.
+    let s = format!("{:.1100}", x.abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).map(|b| b - b'0').collect();
+    let mut point = int.len() as i64;
+    let lead = digits.iter().take_while(|d| **d == 0).count();
+    digits.drain(..lead);
+    point -= lead as i64;
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        point = 0;
+    }
+    (digits, point)
+}
+
+/// (0024) `digits` (`0.d1d2… × 10^point`) rounded to the first `keep`
+/// digits, a tie going up (to the larger), as `toFixed`/`toPrecision` do;
+/// padded with zeros to `keep`. `point` grows when it rounds up to a new
+/// digit (`9.99` → `10.0`).
+fn round_digits(mut digits: Vec<u8>, mut point: i64, keep: usize) -> (Vec<u8>, i64) {
+    if digits.len() > keep {
+        let up = digits[keep] >= 5;
+        digits.truncate(keep);
+        if up {
+            let mut i = keep;
+            loop {
+                if i == 0 {
+                    digits.insert(0, 1);
+                    digits.truncate(keep.max(1));
+                    point += 1;
+                    break;
+                }
+                i -= 1;
+                if digits[i] == 9 {
+                    digits[i] = 0;
+                } else {
+                    digits[i] += 1;
+                    break;
+                }
+            }
+        }
+    }
+    digits.resize(keep, 0);
+    (digits, point)
+}
+
+fn digit_str(d: &[u8]) -> String {
+    d.iter().map(|d| char::from(b'0' + d)).collect()
+}
+
+/// (0024) `0.d1d2… × 10^point` with `f` decimals (digits past them dropped,
+/// missing ones zeros).
+fn layout(d: &[u8], point: i64, f: usize) -> String {
+    let s = digit_str(d);
+    let (int, frac) = if point <= 0 {
+        ("0".to_string(), format!("{}{s}", "0".repeat((-point) as usize)))
+    } else {
+        let p = point as usize;
+        let s = if s.len() < p { format!("{s}{}", "0".repeat(p - s.len())) } else { s };
+        (s[..p].to_string(), s[p..].to_string())
+    };
+    let mut frac: String = frac.chars().take(f).collect();
+    while frac.len() < f {
+        frac.push('0');
+    }
+    if f == 0 { int } else { format!("{int}.{frac}") }
+}
+
+/// (0024) `x.toFixed(f)`.
+pub(crate) fn to_fixed(x: f64, f: usize) -> String {
+    if !x.is_finite() || x.abs() >= 1e21 {
+        return crate::value::js_number(x);
+    }
+    let (digits, point) = exact_digits(x);
+    // Digits before the point, then `f` after it.
+    let keep = point + f as i64;
+    let (d, point) = if keep <= 0 {
+        // Below the last place kept: 0, or (at least half) one unit there.
+        let up = keep == 0 && digits.first().is_some_and(|d| *d >= 5);
+        if up { (vec![1], 1 - f as i64) } else { (Vec::new(), 0) }
+    } else {
+        round_digits(digits, point, keep as usize)
+    };
+    let mut out = String::from(if x < 0.0 { "-" } else { "" });
+    out.push_str(&layout(&d, point, f));
+    out
+}
+
+/// (0024) Exponential notation of `digits` (`p` of them, the first before
+/// the point), for exponent `e`.
+fn exp_form(digits: &[u8], e: i64) -> String {
+    let s = digit_str(digits);
+    let exp = if e >= 0 { format!("+{e}") } else { e.to_string() };
+    if s.len() == 1 {
+        format!("{s}e{exp}")
+    } else {
+        format!("{}.{}e{exp}", &s[..1], &s[1..])
+    }
+}
+
+/// (0024) `x.toPrecision(p)`.
+pub(crate) fn to_precision(x: f64, p: usize) -> String {
+    if !x.is_finite() {
+        return crate::value::js_number(x);
+    }
+    let sign = if x < 0.0 { "-" } else { "" };
+    if x == 0.0 {
+        return if p == 1 { "0".to_string() } else { format!("0.{}", "0".repeat(p - 1)) };
+    }
+    let (digits, point) = exact_digits(x);
+    let (d, point) = round_digits(digits, point, p);
+    let e = point - 1;
+    if e < -6 || e >= p as i64 {
+        return format!("{sign}{}", exp_form(&d, e));
+    }
+    let s = digit_str(&d);
+    let body = if e >= 0 {
+        let e = e as usize;
+        if e + 1 >= p { s } else { format!("{}.{}", &s[..=e], &s[e + 1..]) }
+    } else {
+        format!("0.{}{s}", "0".repeat((-e - 1) as usize))
+    };
+    format!("{sign}{body}")
+}
+
+/// (0024) `x.toExponential(f)` (`None`: as many digits as it takes).
+pub(crate) fn to_exponential(x: f64, f: Option<usize>) -> String {
+    if !x.is_finite() {
+        return crate::value::js_number(x);
+    }
+    let sign = if x < 0.0 { "-" } else { "" };
+    if x == 0.0 {
+        let f = f.unwrap_or(0);
+        return if f == 0 { "0e+0".to_string() } else { format!("0.{}e+0", "0".repeat(f)) };
+    }
+    let (d, e) = match f {
+        Some(f) => {
+            let (digits, point) = exact_digits(x);
+            let (d, point) = round_digits(digits, point, f + 1);
+            (d, point - 1)
+        }
+        None => {
+            let sci = format!("{:e}", x.abs());
+            let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+            (m.bytes().filter(|b| b.is_ascii_digit()).map(|b| b - b'0').collect(), e.parse().unwrap_or(0))
+        }
+    };
+    format!("{sign}{}", exp_form(&d, e))
+}
+
+/// (0024) `x.toString(radix)`, as V8 writes it.
+pub(crate) fn to_radix(x: f64, radix: u32) -> String {
+    if radix == 10 || !x.is_finite() {
+        return crate::value::js_number(x);
+    }
+    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let neg = x < 0.0;
+    let value = x.abs();
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    let next = |v: f64| f64::from_bits(v.to_bits() + 1);
+    let mut delta = (0.5 * (next(value) - value)).max(next(0.0));
+    let r = f64::from(radix);
+    let mut frac_digits: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        loop {
+            fraction *= r;
+            delta *= r;
+            let digit = fraction as usize;
+            frac_digits.push(CHARS[digit]);
+            fraction -= digit as f64;
+            if (fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1)) && fraction + delta > 1.0 {
+                // Round up, carrying.
+                loop {
+                    match frac_digits.pop() {
+                        None => {
+                            integer += 1.0;
+                            break;
+                        }
+                        Some(c) => {
+                            let d = if c > b'9' { (c - b'a' + 10) as u32 } else { (c - b'0') as u32 };
+                            if d + 1 < radix {
+                                frac_digits.push(CHARS[(d + 1) as usize]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+    let mut int_digits: Vec<u8> = Vec::new();
+    while integer / r >= 9007199254740992.0 {
+        integer /= r;
+        int_digits.push(b'0');
+    }
+    loop {
+        let rem = integer % r;
+        int_digits.push(CHARS[rem as usize]);
+        integer = (integer - rem) / r;
+        if integer <= 0.0 {
+            break;
+        }
+    }
+    int_digits.reverse();
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&int_digits).unwrap_or("0"));
+    if !frac_digits.is_empty() {
+        out.push('.');
+        out.push_str(std::str::from_utf8(&frac_digits).unwrap_or(""));
+    }
+    out
+}
+
+/// (0024) `x.toLocaleString(locale?, options?)` as `en-US` writes it (no
+/// `Intl` here): grouped thousands, `minimumFractionDigits` (0) and
+/// `maximumFractionDigits` (3) of the options.
+fn to_locale(x: f64, options: Option<&Value>) -> Result<String> {
+    if x.is_nan() {
+        return Ok("NaN".to_string());
+    }
+    if x.is_infinite() {
+        return Ok(if x > 0.0 { "∞" } else { "-∞" }.to_string());
+    }
+    let opt = |k: &str| match options {
+        Some(Value::Object(o)) => o.lookup_data(k).and_then(|v| match v {
+            Value::Int(n) => Some(n as f64),
+            Value::Float(f) => Some(f),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let min = opt("minimumFractionDigits");
+    let max = opt("maximumFractionDigits");
+    for v in [min, max].into_iter().flatten() {
+        if !(0.0..=100.0).contains(&v) {
+            return Err(ZapcodeError::RangeError("maximumFractionDigits value is out of range.".to_string()));
+        }
+    }
+    let min = min.map_or(0, |v| v as usize);
+    let max = max.map_or(3usize.max(min), |v| v as usize);
+    if min > max {
+        return Err(ZapcodeError::RangeError("maximumFractionDigits value is out of range.".to_string()));
+    }
+    // As `Intl` does: the shortest digits rounded (a tie away from zero).
+    let (d, point) = if x == 0.0 {
+        (Vec::new(), 0)
+    } else {
+        let sci = format!("{:e}", x.abs());
+        let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+        let digits: Vec<u8> = m.bytes().filter(|b| b.is_ascii_digit()).map(|b| b - b'0').collect();
+        let point = e.parse::<i64>().unwrap_or(0) + 1;
+        let keep = point + max as i64;
+        if keep < 0 {
+            (Vec::new(), 0)
+        } else if keep == 0 {
+            if digits[0] >= 5 { (vec![1], point + 1) } else { (Vec::new(), 0) }
+        } else {
+            round_digits(digits, point, keep as usize)
+        }
+    };
+    let fixed = layout(&d, point, max);
+    let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
+    let mut frac = frac.trim_end_matches('0').to_string();
+    while frac.len() < min {
+        frac.push('0');
+    }
+    let mut grouped = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    Ok(if frac.is_empty() { format!("{sign}{grouped}") } else { format!("{sign}{grouped}.{frac}") })
+}
+
+/// (0024) A number's (or a boolean's) methods: `toFixed`, `toPrecision`,
+/// `toExponential`, `toString(radix)`, `toLocaleString`, `valueOf`.
+pub(crate) fn call_number_method(receiver: &Value, method: &str, args: &[Value]) -> Result<Option<Value>> {
+    let x = match receiver {
+        Value::Int(n) => *n as f64,
+        Value::Float(f) => *f,
+        Value::Bool(b) => {
+            return Ok(Some(match method {
+                "valueOf" => Value::Bool(*b),
+                _ => Value::String(Arc::from(if *b { "true" } else { "false" })),
+            }))
+        }
+        _ => return Ok(None),
+    };
+    let arg = |i: usize| match args.get(i) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_number()),
+    };
+    let digits = |v: Option<f64>, lo: f64, what: &str| -> Result<Option<usize>> {
+        match v {
+            None => Ok(None),
+            Some(d) => {
+                let d = if d.is_nan() { 0.0 } else { d.trunc() };
+                if !(lo..=100.0).contains(&d) {
+                    return Err(ZapcodeError::RangeError(format!("{what} argument must be between {lo} and 100")));
+                }
+                Ok(Some(d as usize))
+            }
+        }
+    };
+    let s = match method {
+        "valueOf" => return Ok(Some(receiver.clone())),
+        "toFixed" => {
+            let f = digits(arg(0), 0.0, "toFixed() digits")?.unwrap_or(0);
+            to_fixed(x, f)
+        }
+        "toPrecision" => match arg(0) {
+            None => crate::value::js_number(x),
+            Some(_) if !x.is_finite() => crate::value::js_number(x),
+            p => to_precision(x, digits(p, 1.0, "toPrecision()")?.unwrap_or(1)),
+        },
+        "toExponential" => {
+            let f = arg(0);
+            if !x.is_finite() {
+                crate::value::js_number(x)
+            } else {
+                to_exponential(x, digits(f, 0.0, "toExponential()")?)
+            }
+        }
+        "toString" => {
+            let r = arg(0).map_or(10.0, f64::trunc);
+            if !(2.0..=36.0).contains(&r) {
+                return Err(ZapcodeError::RangeError("toString() radix argument must be between 2 and 36".to_string()));
+            }
+            to_radix(x, r as u32)
+        }
+        "toLocaleString" => to_locale(x, args.get(1))?,
+        _ => return Ok(None),
+    };
+    Ok(Some(Value::String(Arc::from(s.as_str()))))
 }
