@@ -1021,7 +1021,7 @@ impl<'a> AstLowerer<'a> {
             kind: VarKind::Const,
             declarations: vec![VarDeclarator {
                 pattern: AssignTarget::Ident(name),
-                init: Some(Expr::Call { callee: Box::new(Expr::ArrowFunction { func_index }), args: Vec::new(), optional: false }),
+                init: Some(Expr::Call { callee: Box::new(Expr::ArrowFunction { func_index }), args: Vec::new(), optional: false, pos: 0 }),
             }],
             span,
         })
@@ -1166,7 +1166,7 @@ impl<'a> AstLowerer<'a> {
         text.match_indices("arguments").any(|(i, _)| {
             let before = text[..i].chars().next_back();
             let after = text[i + 9..].chars().next();
-            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            (!before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') || text[..i].ends_with("...")) && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
         })
     }
 
@@ -1523,6 +1523,7 @@ impl<'a> AstLowerer<'a> {
                             callee: Box::new(Expr::Ident("super".to_string())),
                             args: vec![Expr::Spread(Box::new(Expr::Ident("args".to_string())))],
                             optional: false,
+                            pos: 0,
                         },
                         span,
                     }]
@@ -1611,9 +1612,6 @@ impl<'a> AstLowerer<'a> {
                     // eval, is refused where it is called.
                     "process" => Err(ZapcodeError::SandboxViolation(
                         "process is forbidden in the sandbox".to_string(),
-                    )),
-                    "globalThis" | "global" => Err(ZapcodeError::SandboxViolation(
-                        "globalThis/global is forbidden in the sandbox".to_string(),
                     )),
                     "require" => Err(ZapcodeError::SandboxViolation(
                         "require is forbidden in the sandbox".to_string(),
@@ -1829,6 +1827,7 @@ impl<'a> AstLowerer<'a> {
                     callee: Box::new(callee),
                     args,
                     optional: call.optional,
+                    pos: call_pos(&call.callee),
                 })
             }
             ast::Expression::NewExpression(new_expr) => {
@@ -1837,6 +1836,7 @@ impl<'a> AstLowerer<'a> {
                 Ok(Expr::New {
                     callee: Box::new(callee),
                     args,
+                    pos: new_expr.span.start,
                 })
             }
             ast::Expression::StaticMemberExpression(member) => {
@@ -1928,7 +1928,7 @@ impl<'a> AstLowerer<'a> {
                 for e in &t.quasi.expressions {
                     args.push(self.lower_expr(e)?);
                 }
-                Ok(Expr::Call { callee: Box::new(callee), args, optional: false })
+                Ok(Expr::Call { callee: Box::new(callee), args, optional: false, pos: t.span.start })
             }
             ast::Expression::ThisExpression(_) => Ok(Expr::Ident("this".to_string())),
             ast::Expression::Super(_) => Ok(Expr::Ident("super".to_string())),
@@ -1971,6 +1971,7 @@ impl<'a> AstLowerer<'a> {
                     callee: Box::new(callee),
                     args,
                     optional: call.optional,
+                    pos: call_pos(&call.callee),
                 })
             }
             ast::ChainElement::StaticMemberExpression(member) => {
@@ -2233,5 +2234,16 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
         ast::AssignmentOperator::LogicalNullish => AssignOp::NullishAssign,
         ast::AssignmentOperator::LogicalAnd => AssignOp::AndAssign,
         ast::AssignmentOperator::LogicalOr => AssignOp::OrAssign,
+    }
+}
+
+/// (0026) Where V8 places a call in an error's `stack`: a method's property
+/// name, else the callee's start.
+fn call_pos(callee: &ast::Expression<'_>) -> u32 {
+    use oxc_span::GetSpan;
+    match callee {
+        ast::Expression::StaticMemberExpression(m) => m.property.span.start,
+        ast::Expression::PrivateFieldExpression(m) => m.field.span.start,
+        e => e.span().start,
     }
 }

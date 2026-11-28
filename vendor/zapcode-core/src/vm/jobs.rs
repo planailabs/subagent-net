@@ -436,6 +436,10 @@ impl Vm {
                 },
             };
         }
+        // (0026) Timers, once no microtask is left.
+        if let Some(r) = self.timer_turn() {
+            return r;
+        }
         match self.idle.take() {
             Some(Idle::Ending { value, .. }) => Some(self.complete(value)),
             Some(Idle::Waiting { .. }) => Some(Err(deadlock())),

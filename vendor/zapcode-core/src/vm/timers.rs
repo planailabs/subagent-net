@@ -1,0 +1,437 @@
+//! (0026) Timers: `setTimeout`, `setInterval`, `setImmediate` and their
+//! `clear…`, as node runs them. A timer's callback runs once the microtask
+//! queue is empty and the script's synchronous code is done (its top level
+//! waits at `await`, or has ended): due timers in deadline order (ties in
+//! the order they were set), each followed by the microtasks it queued,
+//! then the immediates queued before that check began. A run doesn't end
+//! while timers it holds (`ref()`ed ones) are pending.
+//!
+//! The clock is never the machine's. A script that defines `__now()` (the
+//! host's logged clock) is read through it, once per turn (as node reads
+//! its loop's time once per iteration): a timer's deadline is that reading
+//! plus its delay. With nothing runnable but timers, the VM waits for the
+//! earliest deadline by calling the script's `__wait(until)` once (the
+//! host's durable sleep, a call the VM suspends at like any): what it gives
+//! back is the time it woke (at least `until`). Without these hooks the VM
+//! keeps a clock of its own that only waiting moves. Both are calls of the
+//! loop, so the timers, their callbacks and where the wait is are kept by a
+//! snapshot; the reading of the clock isn't (time passes while a run is
+//! suspended), so a resumed run reads it again when it needs it.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+
+use super::tasks::{Pending, Step, Task};
+use super::{is_callable, Vm};
+use crate::error::{Result, ZapcodeError};
+use crate::value::{Ext, ObjectData, ObjectKind, ObjectRef, Value};
+
+/// The longest delay node takes (a longer one, or one under 1 ms, is 1 ms).
+const TIMEOUT_MAX: f64 = 2147483647.0;
+
+/// What kind of timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Kind {
+    Timeout,
+    Interval,
+    Immediate,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Timer {
+    id: u64,
+    pub(crate) kind: Kind,
+    /// When it is due (ms on the clock).
+    at: f64,
+    /// The order it was (re)armed in: equal deadlines fire in this order.
+    seq: u64,
+    pub(crate) f: Value,
+    pub(crate) args: Vec<Value>,
+    pub(crate) delay: f64,
+    /// Whether it keeps the run going (`unref()` says no).
+    refed: bool,
+}
+
+/// The timers a run holds.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Timers {
+    /// Timeouts and intervals, armed.
+    list: Vec<Timer>,
+    /// Immediates queued for the next check.
+    immediates: VecDeque<Timer>,
+    /// The immediates of the check under way.
+    running: VecDeque<Timer>,
+    next_id: u64,
+    seq: u64,
+    /// The VM's own clock (no `__now`): moved only by waiting.
+    virt: f64,
+    /// `__idle()`'s promises: fulfilled once nothing is left to run.
+    waiters: Vec<Value>,
+    /// The clock read this turn (none after a suspension).
+    #[serde(skip)]
+    clock: Option<f64>,
+}
+
+impl Timers {
+    /// The values timers hold (for the memory audit).
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        for t in self.list.iter().chain(&self.immediates).chain(&self.running) {
+            out.push(t.f.clone());
+            out.extend(t.args.iter().cloned());
+        }
+        out.extend(self.waiters.iter().cloned());
+    }
+
+    pub(crate) fn find(&self, id: u64) -> Option<&Timer> {
+        self.list.iter().chain(&self.immediates).chain(&self.running).find(|t| t.id == id)
+    }
+
+    fn find_mut(&mut self, id: u64) -> Option<&mut Timer> {
+        self.list.iter_mut().chain(self.immediates.iter_mut()).chain(self.running.iter_mut()).find(|t| t.id == id)
+    }
+
+    fn keeps_alive(&self) -> bool {
+        self.list.iter().chain(&self.immediates).chain(&self.running).any(|t| t.refed)
+    }
+}
+
+/// The timer functions (globals).
+pub(crate) const FUNCTIONS: [&str; 7] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle"];
+
+/// Where a `Task::Clock` is.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Clock {
+    /// A timer waits for the clock to be read, to be armed.
+    Arm { timer: Box<Timer>, waiting: bool, refresh: bool },
+    /// The run waits until `until`.
+    Wait { until: f64, waiting: bool },
+    /// `__now()` read for a caller (`Intl.DateTimeFormat#format()`): then
+    /// `then` is called with the time (`this` and its other arguments).
+    Read { then: Box<Pending>, waiting: bool, called: bool },
+}
+
+impl Clock {
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        match self {
+            Clock::Arm { timer, .. } => {
+                out.push(timer.f.clone());
+                out.extend(timer.args.iter().cloned());
+            }
+            Clock::Wait { .. } => {}
+            Clock::Read { then, .. } => then.collect(out),
+        }
+    }
+
+    pub(crate) fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
+        match self {
+            Clock::Arm { timer, waiting, refresh } => {
+                if *waiting {
+                    vm.timers.clock = Some(reading(input));
+                } else if vm.timers.clock.is_none() {
+                    if let Some(f) = vm.hook("__now") {
+                        *waiting = true;
+                        return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
+                    }
+                    vm.timers.clock = Some(vm.timers.virt);
+                }
+                let now = vm.timers.clock.unwrap_or_default();
+                let mut t = (**timer).clone();
+                t.at = now + t.delay;
+                t.seq = vm.timers.next_seq();
+                let (id, kind) = (t.id, t.kind);
+                if *refresh {
+                    vm.timers.list.retain(|x| x.id != id);
+                }
+                vm.timers.list.push(t);
+                Ok(Step::Done(vec![timer_object(id, kind)]))
+            }
+            Clock::Wait { until, waiting } => {
+                if !*waiting {
+                    if let Some(f) = vm.hook("__wait") {
+                        *waiting = true;
+                        return Ok(Step::Call(Pending::new(f, Value::Undefined, vec![number(*until)])));
+                    }
+                    vm.timers.virt = vm.timers.virt.max(*until);
+                    vm.timers.clock = Some(vm.timers.virt);
+                    return Ok(Step::Done(Vec::new()));
+                }
+                // It woke at the time it says (at least `until`).
+                let t = reading(input);
+                vm.timers.clock = Some(if t >= *until { t } else { *until });
+                Ok(Step::Done(Vec::new()))
+            }
+            Clock::Read { then, waiting, called } => {
+                if *called {
+                    return Ok(Step::Done(vec![input.unwrap_or_default()]));
+                }
+                let t = if *waiting {
+                    reading(input)
+                } else if let Some(c) = vm.timers.clock {
+                    c
+                } else if let Some(f) = vm.hook("__now") {
+                    *waiting = true;
+                    return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
+                } else {
+                    vm.timers.virt
+                };
+                vm.timers.clock = Some(t);
+                let mut call = (**then).clone();
+                call.push_arg(number(t));
+                *called = true;
+                Ok(Step::Call(call))
+            }
+        }
+    }
+}
+
+/// A time as the clock gave it (a number, or text of one).
+fn reading(v: Option<Value>) -> f64 {
+    let n = v.unwrap_or_default().to_number();
+    if n.is_finite() {
+        n
+    } else {
+        0.0
+    }
+}
+
+fn number(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9.0e15 {
+        Value::Int(n as i64)
+    } else {
+        Value::Float(n)
+    }
+}
+
+/// What `setTimeout` & co. give: a `Timeout` (or `Immediate`) object.
+pub(crate) fn timer_object(id: u64, kind: Kind) -> Value {
+    let o = ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Timer { id, kind }))));
+    // Its number as a primitive (`+t`): a function of its own (bound to it).
+    let to_prim = super::ext::bound_call(super::builtin_method("__ext__", "@@toPrimitive"), Value::Object(o.clone()), Vec::new());
+    {
+        let mut data = o.borrow_mut();
+        data.set_symbol(Arc::from(super::builtins::TO_PRIMITIVE), to_prim);
+        data.hide_symbol(Arc::from(super::builtins::TO_PRIMITIVE));
+    }
+    Value::Object(o)
+}
+
+/// The timer `v` names: a `Timeout` object, or its number.
+fn id_of(v: &Value) -> Option<u64> {
+    match v {
+        Value::Object(o) => match o.borrow().ext() {
+            Some(Ext::Timer { id, .. }) => Some(*id),
+            _ => None,
+        },
+        Value::Int(n) if *n > 0 => Some(*n as u64),
+        Value::Float(f) if *f > 0.0 && f.fract() == 0.0 => Some(*f as u64),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// node's `ERR_INVALID_ARG_TYPE` for a callback that is no function.
+fn not_a_function(v: &Value) -> ZapcodeError {
+    let received = match v {
+        Value::Undefined => "undefined".to_string(),
+        Value::Null => "null".to_string(),
+        Value::String(s) => {
+            let s = crate::utf16::display(s);
+            let shown: String = if s.chars().count() > 25 { format!("{}...", s.chars().take(25).collect::<String>()) } else { s.to_string() };
+            format!("type string ('{shown}')")
+        }
+        Value::Int(_) | Value::Float(_) => format!("type number ({})", v.to_js_string()),
+        Value::Bool(b) => format!("type boolean ({b})"),
+        Value::BigInt(b) => format!("type bigint ({b}n)"),
+        Value::Symbol(_) => format!("type symbol ({})", v.to_js_string()),
+        Value::Array(_) => "an instance of Array".to_string(),
+        Value::Map(m) => format!("an instance of {}", if m.borrow().is_set { "Set" } else { "Map" }),
+        _ => "an instance of Object".to_string(),
+    };
+    ZapcodeError::TypeError(format!("The \"callback\" argument must be of type function. Received {received}"))
+}
+
+impl Timers {
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+}
+
+impl Vm {
+    /// A function the script defines (`__now`, `__wait`), if it does.
+    pub(crate) fn hook(&self, name: &str) -> Option<Value> {
+        let slot = self.program.local_names.iter().position(|n| n == name);
+        let v = match (slot, self.frames.first()) {
+            (Some(i), Some(top)) => Some(top.local(i)),
+            _ => self.globals.get(name).cloned(),
+        };
+        v.filter(|f| matches!(f, Value::Function(_)) || (is_callable(f) && !super::is_builtin_global(f)))
+    }
+
+    /// `setTimeout(f, delay, ...args)` and the rest: what it gives (pushed
+    /// by the caller), or `None` when a task started (to read the clock)
+    /// pushes it.
+    pub(crate) fn timer_call(&mut self, name: &str, args: Vec<Value>) -> Result<Option<Value>> {
+        let mut args = args.into_iter();
+        match name {
+            "setTimeout" | "setInterval" | "setImmediate" => {
+                let f = args.next().unwrap_or_default();
+                if !is_callable(&f) {
+                    return Err(not_a_function(&f));
+                }
+                let kind = match name {
+                    "setTimeout" => Kind::Timeout,
+                    "setInterval" => Kind::Interval,
+                    _ => Kind::Immediate,
+                };
+                let delay = if kind == Kind::Immediate {
+                    0.0
+                } else {
+                    let d = args.next().unwrap_or_default().to_number();
+                    if d >= 1.0 && d <= TIMEOUT_MAX {
+                        d
+                    } else {
+                        1.0
+                    }
+                };
+                self.tracker.track_allocations(&self.limits, 2)?;
+                self.timers.next_id += 1;
+                let id = self.timers.next_id;
+                let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true };
+                if kind == Kind::Immediate {
+                    self.timers.immediates.push_back(timer);
+                    return Ok(Some(timer_object(id, kind)));
+                }
+                self.drive_task(Task::Clock(Box::new(Clock::Arm { timer: Box::new(timer), waiting: false, refresh: false })), None)?;
+                Ok(None)
+            }
+            "clearTimeout" | "clearInterval" => {
+                if let Some(id) = args.next().as_ref().and_then(id_of) {
+                    self.timers.list.retain(|t| t.id != id);
+                }
+                Ok(Some(Value::Undefined))
+            }
+            "clearImmediate" => {
+                if let Some(id) = args.next().as_ref().and_then(id_of) {
+                    self.timers.immediates.retain(|t| t.id != id);
+                    self.timers.running.retain(|t| t.id != id);
+                }
+                Ok(Some(Value::Undefined))
+            }
+            // The host's: a promise fulfilled once nothing is left to run
+            // (no microtask, no timer): a program's result is made after it.
+            _ => {
+                let p = self.new_pending()?;
+                self.timers.waiters.push(p.clone());
+                Ok(Some(p))
+            }
+        }
+    }
+
+    /// A `Timeout`'s (or `Immediate`'s) methods: what one gives (`Ok(None)`:
+    /// a task pushes it; `Err` of a method it has not).
+    pub(crate) fn timer_method(&mut self, this: &Value, id: u64, kind: Kind, method: &str) -> Result<Option<Value>> {
+        Ok(Some(match method {
+            "ref" | "unref" => {
+                if let Some(t) = self.timers.find_mut(id) {
+                    t.refed = method == "ref";
+                }
+                this.clone()
+            }
+            "hasRef" => Value::Bool(self.timers.find(id).is_some_and(|t| t.refed)),
+            "close" => {
+                self.timers.list.retain(|t| t.id != id);
+                this.clone()
+            }
+            "refresh" if kind != Kind::Immediate => {
+                let Some(t) = self.timers.list.iter().find(|t| t.id == id).cloned() else { return Ok(Some(this.clone())) };
+                // What it gives (the timer) the task pushes.
+                self.drive_task(Task::Clock(Box::new(Clock::Arm { timer: Box::new(t), waiting: false, refresh: true })), None)?;
+                return Ok(None);
+            }
+            "@@toPrimitive" => Value::Int(id as i64),
+            _ => return Err(ZapcodeError::TypeError(format!("timer.{method} is not a function"))),
+        }))
+    }
+
+    /// `f(…args, now)` with the clock read first (a task: `f`'s result is
+    /// pushed).
+    pub(crate) fn with_clock(&mut self, then: Pending) -> Result<()> {
+        self.drive_task(Task::Clock(Box::new(Clock::Read { then: Box::new(then), waiting: false, called: false })), None)
+    }
+
+    /// The top level waits or has ended and no microtask is left: the next
+    /// timer, immediate or wait (`Some(None)`: go on), the end of the run
+    /// (`Some(Some(…))`), or nothing to do with timers (`None`).
+    pub(crate) fn timer_turn(&mut self) -> Option<Option<Result<super::VmState>>> {
+        if !self.timers.keeps_alive() {
+            if self.timers.waiters.is_empty() {
+                return None;
+            }
+            for p in std::mem::take(&mut self.timers.waiters) {
+                if let Err(e) = self.resolve_promise(&p, Value::Undefined) {
+                    return Some(Some(Err(e)));
+                }
+            }
+            return Some(None);
+        }
+        // As node: a rejection nothing handled by the time the microtasks
+        // ran ends the run, timers or not.
+        if let Some(p) = self.unhandled.first().cloned() {
+            return Some(Some(Err(self.rejection(&p))));
+        }
+        if let Some(t) = self.timers.running.pop_front() {
+            return self.fire(t);
+        }
+        let now = self.timers.clock.or_else(|| self.hook("__now").is_none().then_some(self.timers.virt));
+        let earliest = self.timers.list.iter().enumerate().min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at).then(a.seq.cmp(&b.seq))).map(|(i, t)| (i, t.at));
+        if let (Some(now), Some((i, at))) = (now, earliest) {
+            if at <= now {
+                let mut t = self.timers.list.remove(i);
+                if t.kind == Kind::Interval {
+                    let mut again = t.clone();
+                    again.at = now + t.delay;
+                    again.seq = self.timers.next_seq();
+                    self.timers.list.push(again);
+                }
+                t.args.shrink_to_fit();
+                return self.fire(t);
+            }
+        }
+        if !self.timers.immediates.is_empty() {
+            self.timers.running = std::mem::take(&mut self.timers.immediates);
+            let t = self.timers.running.pop_front().expect("an immediate");
+            return self.fire(t);
+        }
+        let (_, at) = earliest?;
+        // Due within the millisecond node's timers take at least: no wait.
+        if let Some(now) = now {
+            if at <= now + 1.0 {
+                self.timers.clock = Some(now.max(at));
+                if self.hook("__now").is_none() {
+                    self.timers.virt = self.timers.virt.max(at);
+                }
+                return Some(None);
+            }
+        }
+        match self.drive_task(Task::Clock(Box::new(Clock::Wait { until: at, waiting: false })), None) {
+            Ok(()) => Some(None),
+            Err(e) => Some(Some(Err(e))),
+        }
+    }
+
+    /// Run a timer's callback (`this` its timer object, as in node).
+    fn fire(&mut self, t: Timer) -> Option<Option<Result<super::VmState>>> {
+        let this = timer_object(t.id, t.kind);
+        match self.drive_task(Task::call(Pending::new(t.f, this, t.args), Vec::new()), None) {
+            Ok(()) => Some(None),
+            Err(e) => match self.try_handle_error(&e, 0) {
+                Ok(true) => Some(None),
+                Ok(false) => Some(Some(Err(e))),
+                Err(e) => Some(Some(Err(e))),
+            },
+        }
+    }
+}

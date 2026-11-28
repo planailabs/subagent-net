@@ -374,6 +374,9 @@ impl Vm {
             reversed: false,
             merge: None,
             typed: None,
+            species: None,
+            made: None,
+            constructing: false,
         };
         self.drive_task(super::Task::each(each), None)
     }
@@ -383,8 +386,24 @@ impl Vm {
     /// `structuredClone` of the VM's own kinds of objects (none yet that
     /// need more than their properties).
     pub(super) fn clone_special(&mut self, o: &ObjectRef) -> Result<Option<Value>> {
-        let _ = o;
-        Ok(None)
+        // (0026) A regexp (its `lastIndex` 0), an `ArrayBuffer` (its bytes
+        // copied), a typed array or `DataView` (of a copy of its buffer).
+        let ext = o.borrow().ext().cloned();
+        Ok(match ext {
+            Some(Ext::RegExp(_)) => Some(self.construct_regexp(&[Value::Object(o.clone())])?),
+            Some(Ext::Buffer(b)) => Some(super::binary::buffer(b)),
+            Some(Ext::View { kind, buffer, offset, len }) => {
+                let bytes = match &buffer {
+                    Value::Object(b) => match b.borrow().ext() {
+                        Some(Ext::Buffer(bytes)) => bytes.clone(),
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                Some(super::binary::view(&kind, super::binary::buffer(bytes), offset, len))
+            }
+            _ => None,
+        })
     }
 }
 
@@ -500,6 +519,13 @@ impl Vm {
             },
             Ext::Intl(x) => Ok(self.intl_get(o, x, name).map(super::Got::Value)),
             Ext::Proxy { .. } => Ok(None),
+            Ext::Arguments => Ok(None),
+            // (0026) A timer's methods.
+            Ext::Timer { kind, .. } => match name {
+                "ref" | "unref" | "hasRef" => Ok(Some(ext_method(name))),
+                "refresh" | "close" if *kind != super::timers::Kind::Immediate => Ok(Some(ext_method(name))),
+                _ => Ok(None),
+            },
         }
     }
 
@@ -515,6 +541,12 @@ impl Vm {
         };
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         Ok(match ext {
+            Ext::Arguments => return Err(ZapcodeError::TypeError(format!("arguments.{method} is not a function"))),
+            // (0026) A timer's methods.
+            Ext::Timer { id, kind } => match self.timer_method(&this, id, kind, method)? {
+                Some(v) => Called::Existing(v),
+                None => Called::Started,
+            },
             Ext::WeakRef(t) => Called::Existing(t),
             Ext::Registry(_) => Called::Value(Value::Undefined),
             Ext::Buffer(b) => {
@@ -585,6 +617,9 @@ impl Vm {
                     reversed: false,
                     merge: None,
                     typed: None,
+                    species: None,
+                    made: None,
+                    constructing: false,
                 };
                 self.drive_task(super::Task::each(each), None)?;
                 Called::Started
@@ -854,6 +889,15 @@ impl Vm {
                 self.op_get_index()?;
                 return Ok(None);
             }
+            // (0026) A proxy's trap: what it says (no error for `false`).
+            ("Reflect", "deleteProperty" | "set") if matches!(proxy_of(&arg(0)), Some((_, Some(h))) if trap(&h, method).is_some()) => {
+                let Some((target, Some(h))) = proxy_of(&arg(0)) else { unreachable!() };
+                let f = trap(&h, method).unwrap_or_default();
+                let key = if matches!(arg(1), Value::Symbol(_)) { arg(1) } else { Value::String(Arc::from(arg(1).to_js_string().as_str())) };
+                let args = if method == "set" { vec![target, key, arg(2), args.get(3).cloned().unwrap_or_else(|| arg(0))] } else { vec![target, key] };
+                self.drive_task(super::Task::get(super::tasks::Pending::new(f, h, args)), None)?;
+                return Ok(None);
+            }
             ("Reflect", "set") => {
                 need_object(&arg(0), method)?;
                 match arg(0) {
@@ -951,6 +995,7 @@ impl Vm {
                 let f = arg(0);
                 let list = match arg(2) {
                     Value::Array(a) => a.to_vec(),
+                    v @ (Value::Object(_) | Value::Function(_)) => super::array_like(&v),
                     v => v.iterable_items().ok_or_else(|| ZapcodeError::TypeError("CreateListFromArrayLike called on non-object".to_string()))?,
                 };
                 let this = arg(1);
@@ -962,6 +1007,7 @@ impl Vm {
             ("Reflect", "construct") => {
                 let list = match arg(1) {
                     Value::Array(a) => a.to_vec(),
+                    v @ (Value::Object(_) | Value::Function(_)) => super::array_like(&v),
                     v => v.iterable_items().ok_or_else(|| ZapcodeError::TypeError("CreateListFromArrayLike called on non-object".to_string()))?,
                 };
                 let n = list.len();
@@ -1066,7 +1112,13 @@ impl Vm {
     /// then the proxy pushed.
     pub(super) fn proxy_set(&mut self, proxy: Value, target: Value, handler: Value, key: Value, value: Value) -> Result<()> {
         match trap(&handler, "set") {
-            Some(t) => self.drive_task(super::Task::call(super::tasks::Pending::new(t, handler, vec![target, key, value, proxy.clone()]), vec![proxy]), None),
+            // (0026) What it gives must be truthy (strict mode).
+            Some(t) => {
+                let error = format!("'set' on proxy: trap returned falsish for property '{}'", key.to_js_string());
+                self.drive_task(super::Task::Trap { call: Some(Box::new(super::tasks::Pending::new(t, handler, vec![target, key, value, proxy.clone()]))), then: Some(proxy), error }, None)
+            }
+            // (0026) No `set` trap but a `defineProperty` one: that defines it.
+            None if self.proxy_assign(&proxy, key.clone(), value.clone())? => Ok(()),
             None => match &target {
                 Value::Object(o) => match key {
                     Value::Symbol(sym) => {

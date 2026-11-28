@@ -108,7 +108,7 @@ function __parse(s) {
   if (pm !== null) h = (h % 12) + (pm ? 12 : 0);
   return __clip(__makeDate(y, mo, d, h, mi, sec, ms) - off * 60000);
 }
-class Date {
+var Date = class Date {
   constructor(...a) {
     let t;
     if (a.length === 0) {
@@ -222,4 +222,4 @@ class Date {
     if (hint === "string" || hint === "default") return this.toString();
     throw new TypeError("Invalid hint: " + hint);
   }
-}
+};

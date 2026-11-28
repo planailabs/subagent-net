@@ -23,11 +23,30 @@ pub(crate) struct Pending {
     f: Value,
     this: Value,
     args: Vec<Value>,
+    /// (0026) `new f(...args)`, not a call.
+    #[serde(default)]
+    construct: bool,
 }
 
 impl Pending {
     pub(crate) fn new(f: Value, this: Value, args: Vec<Value>) -> Self {
-        Pending { f, this, args }
+        Pending { f, this, args, construct: false }
+    }
+
+    /// (0026) `new f(...args)` (a species' constructor).
+    pub(crate) fn construct(f: Value, args: Vec<Value>) -> Self {
+        Pending { f, this: Value::Undefined, args, construct: true }
+    }
+
+    /// (0026) One more argument, last.
+    pub(crate) fn push_arg(&mut self, v: Value) {
+        self.args.push(v);
+    }
+
+    /// (0026) What it holds (for the memory audit).
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        out.extend([self.f.clone(), self.this.clone()]);
+        out.extend(self.args.iter().cloned());
     }
 }
 
@@ -76,6 +95,9 @@ pub(crate) enum Task {
     Executor { call: Option<Box<Pending>>, promise: Value, pair: Value },
     /// (subnet patch) A call whose result is pushed as it is.
     Get { call: Option<Box<Pending>> },
+    /// (0026) A getter of `this`: what it gives is pushed, and if it is a
+    /// function, `this` is its receiver (a method call of it).
+    Getter { call: Option<Box<Pending>>, this: Value },
     /// (subnet patch) A call (closing an iterator), then this thrown.
     Raise { call: Option<Box<Pending>>, raise: Value },
     /// (subnet patch) Values converted to primitives (an object's
@@ -92,6 +114,23 @@ pub(crate) enum Task {
     Clone(Box<super::clone::CloneTask>),
     /// (0025) `s.replace(pattern, f)`: `f` on each match.
     Replace(Box<super::re::Replace>),
+    /// (0026) The clock read or waited for (timers).
+    Clock(Box<super::timers::Clock>),
+    /// (0026) A proxy's traps (`ownKeys` & co.).
+    Proxy(Box<super::proxy::ProxyTask>),
+    /// (0026) A species `new`ed (`slice` of a subclass's array), then
+    /// given these items.
+    Fill { call: Option<Box<Pending>>, items: Vec<Value> },
+    /// (0026) Calls made in turn (what they give dropped), then `result`
+    /// pushed.
+    Seq { calls: Vec<Pending>, next: usize, result: Value },
+    /// (0026) A proxy's `set` or `deleteProperty` trap: what it gives must
+    /// be truthy (else this `TypeError`, as strict mode has it); then `then`
+    /// pushed (`true` without it).
+    Trap { call: Option<Box<Pending>>, then: Option<Value>, error: String },
+    /// (0026) `super(entries)` of a subclass of `Map` (`Set`) whose `set`
+    /// (`add`) is its own: that called with each, then `this` pushed.
+    Feed { f: Value, this: Value, items: Vec<Value>, next: usize, pairs: bool },
 }
 
 /// (0025) Where `JSON.parse`'s reviver is: the values being walked, each
@@ -240,14 +279,14 @@ impl Task {
     }
 
     pub(crate) fn literal(entries: Vec<LitEntry>) -> Task {
-        Task::Literal(Box::new(Literal { obj: ObjectRef::from(IndexMap::new()), entries, next: 0, own: None, pending: None }))
+        Task::Literal(Box::new(Literal { obj: ObjectRef::from(IndexMap::new()), entries, next: 0, own: None, pending: None, view: false }))
     }
 
     /// (0025) `JSON.stringify(v, replacer, indent)`: a function replacer, or
     /// an array of the keys to keep.
     pub(crate) fn json_with(root: Value, cap: usize, indent: String, replacer: Option<Value>, allow: Option<Vec<Arc<str>>>) -> Task {
         let holder = replacer.as_ref().map(|_| ObjectRef::from(IndexMap::from([(Arc::from(""), root.clone())])));
-        Task::Json(Box::new(Json { root: Some(root), out: String::new(), stack: Vec::new(), cap, pending: None, indent, replacer, allow, holder }))
+        Task::Json(Box::new(Json { root: Some(root), out: String::new(), stack: Vec::new(), cap, pending: None, indent, replacer, allow, holder, proxy: None }))
     }
 
     /// Go on, with what the call it waited for returned.
@@ -312,6 +351,17 @@ impl Task {
                 Some(c) => Ok(Step::Call(*c)),
                 None => Ok(Step::Done(vec![input.unwrap_or_default()])),
             },
+            Task::Getter { call, this } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => {
+                    let v = input.unwrap_or_default();
+                    if super::is_callable(&v) || matches!(v, Value::BuiltinMethod { .. }) {
+                        vm.last_receiver = Some(std::mem::take(this));
+                        vm.last_receiver_source = None;
+                    }
+                    Ok(Step::Done(vec![v]))
+                }
+            },
             Task::Raise { call, raise } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => Err(ZapcodeError::Thrown(std::mem::take(raise))),
@@ -320,6 +370,46 @@ impl Task {
             Task::Revive(t) => t.step(input),
             Task::Clone(t) => t.step(vm, input),
             Task::Replace(t) => t.step(input),
+            Task::Clock(t) => t.step(vm, input),
+            Task::Proxy(t) => t.step(vm, input),
+            Task::Seq { calls, next, result } => match calls.get(*next).cloned() {
+                Some(c) => {
+                    *next += 1;
+                    Ok(Step::Call(c))
+                }
+                None => Ok(Step::Done(vec![std::mem::take(result)])),
+            },
+            Task::Trap { call, then, error } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None if !input.unwrap_or_default().is_truthy() => Err(ZapcodeError::TypeError(std::mem::take(error))),
+                None => Ok(Step::Done(vec![then.take().unwrap_or(Value::Bool(true))])),
+            },
+            Task::Feed { f, this, items, next, pairs } => {
+                let Some(item) = items.get(*next).cloned() else {
+                    return Ok(Step::Done(vec![this.clone()]));
+                };
+                *next += 1;
+                let args = if *pairs {
+                    match &item {
+                        Value::Array(p) => vec![p.get(0).unwrap_or_default(), p.get(1).unwrap_or_default()],
+                        other => return Err(ZapcodeError::TypeError(format!("Iterator value {} is not an entry object", other.to_js_string()))),
+                    }
+                } else {
+                    vec![item]
+                };
+                Ok(Step::Call(Pending::new(f.clone(), this.clone(), args)))
+            }
+            Task::Fill { call, items } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => {
+                    let made = input.unwrap_or_default();
+                    if let Value::Array(a) = &made {
+                        let old = a.set_items(std::mem::take(items));
+                        drop(old);
+                    }
+                    Ok(Step::Done(vec![made]))
+                }
+            },
         }
     }
 
@@ -384,6 +474,10 @@ impl Task {
                 }
             }
             Task::Get { call } => pending(call, out),
+            Task::Getter { call, this } => {
+                pending(call, out);
+                out.push(this.clone());
+            }
             Task::Then { call, derived } => {
                 pending(call, out);
                 out.push(derived.clone());
@@ -400,6 +494,26 @@ impl Task {
             Task::Prim(t) => out.extend(t.values.iter().cloned()),
             Task::Clone(t) => t.collect(out),
             Task::Replace(t) => t.collect(out),
+            Task::Clock(t) => t.collect(out),
+            Task::Proxy(t) => t.collect(out),
+            Task::Fill { call, items } => {
+                pending(call, out);
+                out.extend(items.iter().cloned());
+            }
+            Task::Seq { calls, result, .. } => {
+                for c in calls {
+                    c.collect(out);
+                }
+                out.push(result.clone());
+            }
+            Task::Trap { call, then, .. } => {
+                pending(call, out);
+                out.extend(then.iter().cloned());
+            }
+            Task::Feed { f, this, items, .. } => {
+                out.extend([f.clone(), this.clone()]);
+                out.extend(items.iter().cloned());
+            }
             Task::Revive(t) => {
                 out.push(t.reviver.clone());
                 for f in &t.stack {
@@ -444,10 +558,28 @@ impl Vm {
             };
             // (subnet patch) A bound function: its target, with its `this`
             // and arguments (bound once: a binding of a binding is flat).
-            let Pending { f, this, args } = match &call.f {
+            // (0026) `new f(...args)`: its frame waited for (what it makes the input).
+            if call.construct {
+                let depth = self.frames.len();
+                let conts = self.continuations.len();
+                let height = self.stack.len();
+                let n = call.args.len();
+                self.push(call.f)?;
+                for a in call.args {
+                    self.push(a)?;
+                }
+                self.op_construct(n, None)?;
+                if self.frames.len() == depth && self.continuations.len() == conts && self.stack.len() == height + 1 {
+                    input = Some(self.pop()?);
+                    continue;
+                }
+                self.continuations.insert(conts, super::Continuation::Task { task: Box::new(task), caller_frame_depth: depth, callback_frame_index: depth });
+                return Ok(());
+            }
+            let Pending { f, this, args, .. } = match &call.f {
                 Value::Object(o) if o.borrow().bound().is_some() => {
                     let (f, this, args) = o.borrow().bound().expect("bound").call(call.args);
-                    Pending { f, this, args }
+                    Pending { f, this, args, construct: false }
                 }
                 _ => call,
             };
@@ -843,10 +975,18 @@ pub(crate) struct Literal {
     next: usize,
     own: Option<Own>,
     pending: Option<Arc<str>>,
+    /// (0026) A proxy's properties are being read (by its traps): what
+    /// comes back is a plain object of them, spread next.
+    #[serde(default)]
+    view: bool,
 }
 
 impl Literal {
     fn step(&mut self, input: Option<Value>) -> Result<Step> {
+        if std::mem::take(&mut self.view) {
+            self.own = Own::of_value(&input.unwrap_or_default());
+            return self.step(None);
+        }
         if let Some(k) = self.pending.take() {
             match sym_key(&k) {
                 Some(sym) => drop(self.obj.borrow_mut().set_symbol(sym, input.unwrap_or(Value::Undefined))),
@@ -901,6 +1041,11 @@ impl Literal {
                 // Merge the source's own enumerable properties; a later
                 // key overrides an earlier one (keeping its position).
                 LitEntry::Spread(src) => match super::ext::unwrap_proxy(&src) {
+                    // (0026) One with `ownKeys`/`getOwnPropertyDescriptor` traps: read by them first.
+                    Value::Object(_) if super::proxy::listed_by_traps(&src) => {
+                        self.view = true;
+                        return Ok(Step::Call(Pending::new(super::builtin_method("__proxy__", "spread"), Value::Undefined, vec![src])));
+                    }
                     Value::Object(_) if super::ext::proxy_of(&src).is_some() => self.own = Own::of_value(&src),
                     Value::Object(map) => self.own = Some(Own::new(map, &[]).with_symbols(&[])),
                     // (0025) An array's elements (not its holes) and other
@@ -947,6 +1092,9 @@ pub(crate) struct Json {
     /// (0025) The root's holder (`{ "": value }`), for the replacer.
     #[serde(default)]
     holder: Option<ObjectRef>,
+    /// (0026) A proxy whose `toJSON` was asked for (through its `get` trap).
+    #[serde(default)]
+    proxy: Option<Value>,
 }
 
 /// (0024) Where a value `JSON.stringify` writes goes.
@@ -1063,6 +1211,27 @@ impl Json {
                 Slot::Member(k) => k.clone(),
             }
         };
+        // (0026) A proxy: its `toJSON` read through its `get` trap first.
+        if stage == 0 {
+            if let Some((target, Some(handler))) = super::ext::proxy_of(&v) {
+                if let Some(get) = super::ext::trap(&handler, "get") {
+                    self.proxy = Some(v.clone());
+                    self.pending = Some((slot, 5));
+                    return Ok(Some(Step::Call(Pending::new(get, handler, vec![target, Value::String(Arc::from("toJSON")), v]))));
+                }
+            }
+        }
+        let (v, stage) = if stage == 5 {
+            let p = self.proxy.take().unwrap_or_default();
+            if super::is_callable(&v) {
+                let k = key();
+                self.pending = Some((slot, 1));
+                return Ok(Some(Step::Call(Pending::new(v, p, vec![Value::String(k)]))));
+            }
+            (p, 1)
+        } else {
+            (v, stage)
+        };
         if stage == 0 {
             if let Some(f) = to_json_fn(&v) {
                 let k = key();
@@ -1083,6 +1252,12 @@ impl Json {
                 self.pending = Some((slot, 2));
                 return Ok(Some(Step::Call(Pending::new(f, holder, vec![Value::String(k), v]))));
             }
+        }
+        // (0026) A proxy with `ownKeys`/`getOwnPropertyDescriptor` traps:
+        // its properties read by them first (into a plain object).
+        if stage < 3 && super::proxy::listed_by_traps(&v) {
+            self.pending = Some((slot, 3));
+            return Ok(Some(Step::Call(Pending::new(super::builtin_method("__proxy__", "json"), Value::Undefined, vec![v]))));
         }
         match slot {
             Slot::Root if omitted(&v) => {}
@@ -1244,6 +1419,8 @@ pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
     match v {
         Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ITERATOR) {
             Some(f @ Value::Function(_)) => Some(f),
+            // (0026) A built-in one (`arguments`' is `Array.prototype.values`), a bound one.
+            Some(f) if super::is_callable(&f) || matches!(f, Value::BuiltinMethod { .. }) => Some(f),
             _ => None,
         },
         _ => None,
@@ -1426,6 +1603,8 @@ pub(crate) enum After {
     ArrayFrom(Option<Value>),
     /// (0025) `Object.groupBy(it, f)` (`false`), `Map.groupBy` (`true`).
     Group(Value, bool),
+    /// (0026) `X.from(it, f?)` of a subclass `X` of `Array`: an `X`.
+    ArrayFromOf(Option<Value>, Value),
 }
 
 /// Iterating `source` into an array: a generator stepped, a script's
@@ -1637,7 +1816,7 @@ impl Collect {
         Ok(Step::Call(Pending::new(next.unwrap_or(Value::Undefined), target, Vec::new())))
     }
 
-    fn finish(&mut self, _vm: &mut Vm) -> Result<Step> {
+    fn finish(&mut self, vm: &mut Vm) -> Result<Step> {
         let items = std::mem::take(&mut self.out);
         Ok(match std::mem::replace(&mut self.after, After::Array) {
             After::Array => Step::New(Value::array(items)),
@@ -1645,6 +1824,17 @@ impl Collect {
             After::Collection(is_set) => Step::New(super::construct_collection(is_set, Some(&Value::array(items)))?),
             After::ArrayFrom(None) => Step::New(Value::array(items)),
             After::ArrayFrom(Some(f)) => Step::Map(items, f),
+            After::ArrayFromOf(None, class) => {
+                let a = Value::array(items);
+                if let Some(p) = super::subclass::class_proto(&class) {
+                    super::subclass::set_proto_of(&a, &p);
+                }
+                Step::New(a)
+            }
+            After::ArrayFromOf(Some(f), class) => {
+                vm.from_species = Some(class);
+                Step::Map(items, f)
+            }
             After::Group(f, map) => Step::Group(items, f, map),
         })
     }
@@ -1724,6 +1914,16 @@ pub(crate) struct Each {
     /// kind, or (sorting) written back into this one.
     #[serde(default)]
     pub(crate) typed: Option<(Arc<str>, Option<Value>)>,
+    /// (0026) `map`, `filter`, `flatMap` of a subclass's array whose class
+    /// has a constructor of its own: that class, `new`ed first (with the
+    /// length the result starts with); then what it made, which gets the
+    /// results.
+    #[serde(default)]
+    pub(crate) species: Option<(Value, usize)>,
+    #[serde(default)]
+    pub(crate) made: Option<Value>,
+    #[serde(default)]
+    pub(crate) constructing: bool,
 }
 
 /// (0025) Where a bottom-up merge sort is: merging `items[lo..mid]` with
@@ -1885,10 +2085,26 @@ impl Each {
         args
     }
 
+    /// (0026) Its result a plain array (a species that is `Array`).
+    pub(crate) fn source_species_plain(&mut self) {
+        self.made = Some(Value::Null);
+    }
+
     fn step(&mut self, input: Option<Value>) -> Result<Step> {
         if self.kind == EachKind::Sort {
             return self.sort_step(input);
         }
+        // (0026) The species' constructor first.
+        if let Some((c, len)) = self.species.take() {
+            self.constructing = true;
+            return Ok(Step::Call(Pending::construct(c, vec![Value::Int(len as i64)])));
+        }
+        let input = if std::mem::take(&mut self.constructing) {
+            self.made = input;
+            None
+        } else {
+            input
+        };
         if std::mem::take(&mut self.waiting) {
             let r = input.unwrap_or(Value::Undefined);
             let i = self.i;
@@ -1963,7 +2179,23 @@ impl Each {
             return Ok(Step::New(super::binary::typed_of(kind, &out)?));
         }
         Ok(match self.kind {
-            EachKind::Map | EachKind::Filter | EachKind::FlatMap => Step::New(Value::array(out)),
+            EachKind::Map | EachKind::Filter | EachKind::FlatMap => match self.made.take() {
+                // (0026) What the species' constructor made gets the results.
+                Some(Value::Array(m)) => {
+                    let old = m.set_items(out);
+                    drop(old);
+                    Step::Done(vec![Value::Array(m)])
+                }
+                Some(Value::Null) => Step::New(Value::array(out)),
+                _ => {
+                    let a = Value::array(out);
+                    // (0026) A subclass's instance makes one of its own.
+                    if let Some(p) = super::subclass::custom_proto(&self.source) {
+                        super::subclass::set_proto_of(&a, &p);
+                    }
+                    Step::New(a)
+                }
+            },
             EachKind::ForEach | EachKind::Entries => Step::Done(vec![Value::Undefined]),
             EachKind::Find => Step::Done(vec![Value::Undefined]),
             EachKind::FindIndex => Step::Done(vec![Value::Int(-1)]),
@@ -2027,6 +2259,9 @@ pub(crate) enum PrimOp {
     /// (0024) `Object.prototype.toString` of an object whose
     /// `[Symbol.toStringTag]` is a getter: its string.
     Tag,
+    /// (0026) `xs.join(sep)` (`xs.toString()`) of elements converted to
+    /// strings by their own `toString`.
+    Join(Arc<str>),
 }
 
 /// (subnet patch) Values converted to primitives one after the other, as
@@ -2091,6 +2326,8 @@ impl Prim {
             }
             let o = match &v {
                 Value::Object(o) if super::needs_prim(&v) => o.clone(),
+                // (0026) A subclass's array, Set or Map: its class's methods.
+                Value::Array(_) | Value::Map(_) if super::needs_prim(&v) => super::subclass::custom_proto(&v).expect("a subclass's"),
                 // Without methods of its own: as the VM writes it.
                 _ => {
                     self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
@@ -2142,6 +2379,11 @@ impl Prim {
                             return Ok(Step::Call(Pending::new(g, v, Vec::new())));
                         }
                     }
+                    self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
+                }
+                // (0026) A subclass's array, Set or Map without a `toString`
+                // of its class's: the built-in's.
+                super::Found::Missing if name == "toString" && !matches!(v, Value::Object(_)) => {
                     self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
                 }
                 // `Object.prototype.valueOf` gives the object: no primitive.

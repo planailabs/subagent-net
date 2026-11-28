@@ -29,7 +29,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // (subnet patch) The built-in global functions, as values
     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
     // compiled to `CallBuiltin`.
-    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__dateLocale", "queueMicrotask", "structuredClone"]) {
+    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
         globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(*name) });
     }
     // (subnet patch) The built-in error classes.
@@ -41,6 +41,8 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     for name in EXT_GLOBALS {
         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
     }
+    // (0026) node's other name for it.
+    globals.insert("global".to_string(), builtin("globalThis", IndexMap::new()));
     let intl: IndexMap<Arc<str>, Value> = ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeFormat", "ListFormat", "Collator", "DisplayNames", "Segmenter", "Locale"]
         .iter()
         .map(|n| (Arc::from(*n), builtin(&format!("Intl.{n}"), IndexMap::new())))
@@ -218,6 +220,8 @@ pub(crate) fn proto_value(v: &Value) -> Value {
             Proto::Null => Value::Null,
             Proto::Object(p) => Value::Object(p),
         },
+        // (0026) A subclass's instance: its class's prototype.
+        Value::Array(_) | Value::Map(_) if super::subclass::custom_proto(v).is_some() => Value::Object(super::subclass::custom_proto(v).expect("a prototype")),
         Value::Array(_) => builtin_proto("Array.prototype"),
         Value::Function(_) | Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
         Value::Null | Value::Undefined => Value::Null,
@@ -303,6 +307,7 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                     Some(crate::value::Ext::WeakRef(_)) => "WeakRef".to_string(),
                     Some(crate::value::Ext::Registry(_)) => "FinalizationRegistry".to_string(),
                     Some(crate::value::Ext::Encoder) => "TextEncoder".to_string(),
+                    Some(crate::value::Ext::Arguments) => "Arguments".to_string(),
                     Some(crate::value::Ext::Decoder { .. }) => "TextDecoder".to_string(),
                     Some(crate::value::Ext::Intl(x)) => format!("Intl.{}", x.kind_name()),
                     Some(crate::value::Ext::Boxed(v)) => match v {
@@ -1551,6 +1556,7 @@ fn parse_int(args: &[Value]) -> Value {
 
     let mut value = 0.0;
     let mut any = false;
+    let start = i;
     while i < chars.len() {
         match chars[i].to_digit(36) {
             Some(d) if (d as i64) < radix => {
@@ -1563,6 +1569,12 @@ fn parse_int(args: &[Value]) -> Value {
     }
     if !any {
         return Value::Float(f64::NAN);
+    }
+    // (0026) Decimal digits as JavaScript reads them: correctly rounded.
+    if radix == 10 && i - start > 15 {
+        if let Ok(v) = chars[start..i].iter().collect::<String>().parse::<f64>() {
+            value = v;
+        }
     }
     narrow_number(sign * value)
 }
@@ -1894,7 +1906,8 @@ fn call_array_static_method(
     match method {
         "isArray" => {
             let val = args.first().unwrap_or(&Value::Undefined);
-            Ok(Some(Value::Bool(matches!(val, Value::Array(_)))))
+            // (0026) A proxy of an array is one too.
+            Ok(Some(Value::Bool(matches!(val, Value::Array(_)) || matches!(super::ext::proxy_of(val), Some((Value::Array(_), _))))))
         }
         "from" => {
             let val = args.first().unwrap_or(&Value::Undefined);
@@ -2805,6 +2818,8 @@ pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
         Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
         Value::Function(f) => f.borrow().properties.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
+        // (0026) A Set's or Map's own properties (a subclass's fields).
+        Value::Map(m) => m.borrow().props.as_ref().map(|p| p.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect()).unwrap_or_default(),
         _ => Vec::new(),
     }
 }

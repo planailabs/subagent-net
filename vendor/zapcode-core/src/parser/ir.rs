@@ -399,10 +399,17 @@ pub enum Expr {
         callee: Box<Expr>,
         args: Vec<Expr>,
         optional: bool,
+        /// (0026) Where V8 says the call is (the callee's name, a method's
+        /// property): an error's `stack` names it.
+        #[serde(default)]
+        pos: u32,
     },
     New {
         callee: Box<Expr>,
         args: Vec<Expr>,
+        /// (0026) Where it starts (`new`).
+        #[serde(default)]
+        pos: u32,
     },
 
     // Functions

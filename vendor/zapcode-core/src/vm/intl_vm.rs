@@ -95,6 +95,12 @@ fn made(x: IntlObject) -> Value {
 }
 
 /// A time value: a number, or the prelude's `Date` (its `t`).
+/// (0026) `format()`/`formatToParts()` of a `DateTimeFormat` without a
+/// date: it formats now (read from the script's clock first).
+pub(super) fn needs_clock(this: Option<&Value>, method: &str, args: &[Value]) -> bool {
+    matches!(method, "format" | "formatToParts") && matches!(args.first(), None | Some(Value::Undefined)) && matches!(this.and_then(intl_of), Some(IntlObject::DateTimeFormat(_)))
+}
+
 fn time_of(v: &Value) -> f64 {
     match v {
         Value::Object(o) => o.borrow().get("t").map_or(f64::NAN, Value::to_number),

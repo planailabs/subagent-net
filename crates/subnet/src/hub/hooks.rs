@@ -131,18 +131,20 @@ impl Hub {
         Ok(Done::OK)
     }
 
-    /// A script's `sleep`: its result at `until` (unix ms), if it still
-    /// sleeps then (a cancel, or a timer started again by a recovery, finds
-    /// it done).
+    /// A script's `sleep` (or its timers' wait): its result at `until` (unix
+    /// ms), if it still sleeps then (a cancel, or a timer started again by a
+    /// recovery, finds it done). The result is the time it woke (the clock
+    /// a script's timers go on from).
     pub(crate) fn start_sleep(self: Arc<Self>, agent: AgentId, call_id: String, until: u64) {
         tokio::spawn(async move {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-            tokio::time::sleep(Duration::from_millis(until.saturating_sub(now))).await;
+            let unix_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            tokio::time::sleep(Duration::from_millis(until.saturating_sub(unix_ms()))).await;
             let mut st = self.st.lock().await;
             if !st.agents.get(&agent).is_some_and(|r| r.a.sleeps().iter().any(|(c, _)| *c == call_id)) {
                 return;
             }
-            let ev = Event::ToolResult { call_id: call_id.clone(), content: String::new(), is_error: false, usage: None };
+            let woke = unix_ms().max(until);
+            let ev = Event::ToolResult { call_id: call_id.clone(), content: woke.to_string(), is_error: false, usage: None };
             if let Err(e) = self.commit(&mut st, agent, vec![ev]).await {
                 tracing::error!(%agent, %call_id, error = %e, "ending a script's sleep failed");
             }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::builtins::{promise_state, PromiseState};
 use super::{lookup, Found, Vm};
 use crate::inspect::{self, Key, Kind, Node, Obj, Prop, PropValue};
+use crate::parser::ir::ParamPattern;
 use crate::value::{self, ObjectKind, ObjectRef, Proto, Value};
 
 struct Build {
@@ -15,6 +16,8 @@ struct Build {
     max: usize,
     ids: HashMap<usize, usize>,
     path: Vec<usize>,
+    /// (0026) `showHidden` (`%o`): keys that are not enumerable too.
+    hidden: bool,
 }
 
 impl Build {
@@ -53,17 +56,40 @@ pub(crate) fn civil(z: i64) -> (i64, i64, i64) {
 impl Vm {
     /// `v` as inspect's tree, cut past `depth`.
     pub(crate) fn to_node(&self, v: &Value, depth: usize) -> Node {
-        let mut b = Build { depth, max: 100, ids: HashMap::new(), path: Vec::new() };
+        let mut b = Build { depth, max: 100, ids: HashMap::new(), path: Vec::new(), hidden: false };
+        self.node(v, 0, &mut b)
+    }
+
+    /// (0026) `v` as `%o` shows it: `showHidden`, depth 4.
+    fn to_node_hidden(&self, v: &Value) -> Node {
+        let mut b = Build { depth: 4, max: 100, ids: HashMap::new(), path: Vec::new(), hidden: true };
         self.node(v, 0, &mut b)
     }
 
     /// What `console.log(...args)` writes (without the newline).
     pub(crate) fn format_args(&self, args: &[Value]) -> String {
-        let depth = match args.first() {
-            Some(Value::String(s)) if s.contains("%o") => 4,
-            _ => 2,
-        };
-        let nodes: Vec<Node> = args.iter().map(|a| self.to_node(a, depth)).collect();
+        // (0026) The arguments a `%o` takes (by their place).
+        let mut with_o = Vec::new();
+        if let Some(Value::String(f)) = args.first() {
+            let f = f.as_bytes();
+            let (mut i, mut a) = (0, 0);
+            while i + 1 < f.len() {
+                if f[i] == b'%' {
+                    match f[i + 1] {
+                        b's' | b'd' | b'i' | b'f' | b'j' | b'O' | b'c' => a += 1,
+                        b'o' => {
+                            a += 1;
+                            with_o.push(a);
+                        }
+                        _ => {}
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let nodes: Vec<Node> = args.iter().enumerate().map(|(i, a)| if with_o.contains(&i) { self.to_node_hidden(a) } else { self.to_node(a, 2) }).collect();
         let text = inspect::format_log_with(&nodes, &inspect::Options::default(), &mut |i, how| match (how, args.get(i)) {
             // A function's `String()` is its source.
             (inspect::Coerce::StringIfCustom, Some(f @ (Value::Function(_) | Value::BuiltinMethod { .. }))) => Some(Node::String(f.to_js_string())),
@@ -127,16 +153,17 @@ impl Vm {
     fn props_of(&self, o: &ObjectRef, level: usize, shallow: bool, b: &mut Build, skip: &[&str]) -> Vec<Prop> {
         let (strings, symbols) = {
             let d = o.borrow();
-            let strings: Vec<(Arc<str>, Option<value::Accessor>, Value)> = d
-                .enumerable()
-                .filter(|(k, _)| !skip.contains(&k.as_ref()))
-                .map(|(k, v)| (k.clone(), d.accessor(k).cloned(), v.clone()))
-                .collect();
+            let strings: Vec<(Arc<str>, Option<value::Accessor>, Value)> = if b.hidden {
+                d.keys().filter(|k| !skip.contains(&k.as_ref())).map(|k| (k.clone(), d.accessor(k).cloned(), d.get(k).cloned().unwrap_or_default())).collect()
+            } else {
+                d.enumerable().filter(|(k, _)| !skip.contains(&k.as_ref())).map(|(k, v)| (k.clone(), d.accessor(k).cloned(), v.clone())).collect()
+            };
+            let enumerable: Vec<Arc<str>> = d.enumerable().map(|(k, _)| k.clone()).collect();
             let symbols: Vec<(Arc<str>, Option<value::Accessor>, Value)> = d.symbol_entries().into_iter().map(|(k, v)| (k.clone(), d.symbol_accessor(&k).cloned(), v)).collect();
-            (strings, symbols)
+            (strings.into_iter().map(|(k, a, v)| (if enumerable.contains(&k) { Key::Str(k.to_string()) } else { Key::Hidden(k.to_string()) }, a, v)).collect::<Vec<_>>(), symbols)
         };
         let mut out = Vec::new();
-        for (k, acc, v) in strings.into_iter().map(|(k, a, v)| (Key::Str(k.to_string()), a, v)).chain(symbols.into_iter().map(|(k, a, v)| (Key::Symbol(value::symbol_description(&k).map(str::to_string)), a, v))) {
+        for (k, acc, v) in strings.into_iter().chain(symbols.into_iter().map(|(k, a, v)| (Key::Symbol(value::symbol_description(&k).map(str::to_string)), a, v))) {
             let value = match acc {
                 Some(a) => match (a.get.is_some(), a.set.is_some()) {
                     (true, true) => PropValue::GetterSetter,
@@ -149,6 +176,14 @@ impl Vm {
             out.push(Prop { key: k, value });
         }
         out
+    }
+
+    /// (0026) The name of the class whose prototype `p` is.
+    fn ctor_of_proto(&self, p: &ObjectRef) -> Option<String> {
+        match lookup(p, "constructor") {
+            Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()),
+            _ => None,
+        }
     }
 
     /// The name of the constructor an object's chain has (node's
@@ -181,7 +216,13 @@ impl Vm {
                     a.borrow().iter().enumerate().filter(|(_, x)| !matches!(x, Value::Hole)).take(want).map(|(i, x)| (i, x.clone())).collect()
                 };
                 let items = items.into_iter().map(|(i, x)| (i, self.node(&x, level + 1, b))).collect();
-                plain(Some("Array".to_string()), None, Kind::Array { items, len: a.len() }, props)
+                let mut props = props;
+                if b.hidden {
+                    props.push(Prop { key: Key::Hidden("length".into()), value: PropValue::Value(Node::Number(a.len() as f64)) });
+                }
+                // (0026) A subclass's: its name (`Stack(2) [ … ]`).
+                let ctor = super::subclass::custom_proto(v).and_then(|p| self.ctor_of_proto(&p)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Array".to_string());
+                plain(Some(ctor), None, Kind::Array { items, len: a.len() }, props)
             }
             Value::Map(m) => {
                 if m.borrow().weak {
@@ -192,12 +233,20 @@ impl Vm {
                     let d = m.borrow();
                     (d.is_set, d.len(), if shallow { Vec::new() } else { d.entries().take(b.max).map(|(k, v)| (k.clone(), v.clone())).collect() })
                 };
+                // (0026) A subclass's: its name, and its own properties.
+                let kind_name = if is_set { "Set" } else { "Map" };
+                let sub = super::subclass::custom_proto(v).and_then(|p| self.ctor_of_proto(&p)).filter(|n| n != kind_name && !n.is_empty());
+                let props = m.borrow().props.clone().map(|p| self.props_of(&p, level, shallow, b, &[])).unwrap_or_default();
+                let (ctor, tag) = match sub {
+                    Some(n) => (n, Some(kind_name.to_string())),
+                    None => (kind_name.to_string(), None),
+                };
                 if is_set {
                     let items = entries.iter().map(|(k, _)| self.node(k, level + 1, b)).collect();
-                    plain(Some("Set".to_string()), None, Kind::Set { items, size }, Vec::new())
+                    plain(Some(ctor), tag, Kind::Set { items, size }, props)
                 } else {
                     let entries = entries.iter().map(|(k, x)| (self.node(k, level + 1, b), self.node(x, level + 1, b))).collect();
-                    plain(Some("Map".to_string()), None, Kind::Map { entries, size }, Vec::new())
+                    plain(Some(ctor), tag, Kind::Map { entries, size }, props)
                 }
             }
             Value::Function(f) => {
@@ -211,7 +260,34 @@ impl Vm {
                     _ => "Function",
                 };
                 let props: Vec<(Arc<str>, Value)> = f.borrow().properties.iter().filter(|(k, _)| k.as_ref() != "prototype").map(|(k, v)| (k.clone(), v.clone())).collect();
-                let props = props.into_iter().map(|(k, x)| Prop { key: Key::Str(k.to_string()), value: PropValue::Value(self.child(&x, level, shallow, b)) }).collect();
+                let mut props: Vec<Prop> = props.into_iter().map(|(k, x)| Prop { key: Key::Str(k.to_string()), value: PropValue::Value(self.child(&x, level, shallow, b)) }).collect();
+                // (0026) `%o`: its `length` and `name` (and a plain
+                // function's `prototype`, its `constructor` the function).
+                if b.hidden {
+                    let func = func.cloned();
+                    let length = func.as_ref().map_or(0, |f| f.params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count());
+                    props.insert(0, Prop { key: Key::Hidden("length".into()), value: PropValue::Value(Node::Number(length as f64)) });
+                    props.insert(1, Prop { key: Key::Hidden("name".into()), value: PropValue::Value(Node::String(name.clone())) });
+                    let tag_key = || Key::Symbol(Some("Symbol.toStringTag".into()));
+                    if func.as_ref().is_some_and(|f| !f.is_arrow && !f.is_method && !f.is_async || f.is_generator) && !shallow {
+                        let proto = match f.borrow().properties.get("prototype").cloned() {
+                            Some(p) => self.child(&p, level, shallow, b),
+                            None if generator => {
+                                let t = if is_async { "AsyncGenerator" } else { "Generator" };
+                                let props = vec![Prop { key: tag_key(), value: PropValue::Value(Node::String(t.into())) }];
+                                Node::Object(Box::new(Obj { id: usize::MAX - id, ctor: Some("Object".to_string()), tag: Some(t.to_string()), kind: Kind::Plain, props }))
+                            }
+                            None => {
+                                let ctor = Prop { key: Key::Hidden("constructor".into()), value: PropValue::Value(Node::Circular(id)) };
+                                Node::Object(Box::new(Obj { id: usize::MAX - id, ctor: Some("Object".to_string()), tag: None, kind: Kind::Plain, props: vec![ctor] }))
+                            }
+                        };
+                        props.push(Prop { key: Key::Hidden("prototype".into()), value: PropValue::Value(proto) });
+                    }
+                    if is_async || generator {
+                        props.push(Prop { key: tag_key(), value: PropValue::Value(Node::String(ctor.into())) });
+                    }
+                }
                 plain(Some(ctor.to_string()), None, Kind::Function { name, class: false, extends: None, is_async, generator }, props)
             }
             Value::BuiltinMethod { object_name, method_name } => plain(
@@ -236,7 +312,30 @@ impl Vm {
                     Value::Function(f) => self.program.functions.get(f.func_id().0).and_then(|f| f.name.clone()),
                     _ => None,
                 });
-                let props = self.props_of(o, level, shallow, b, &[]);
+                let mut props = self.props_of(o, level, shallow, b, &[]);
+                // (0026) `%o`: its `length`, `name` and `prototype` (its
+                // `constructor` the class, its methods) before its statics.
+                if b.hidden && !shallow {
+                    let length = match &c.constructor {
+                        Value::Function(f) => self.program.functions[f.func_id().0].params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count(),
+                        _ => 0,
+                    };
+                    let mut head = vec![
+                        Prop { key: Key::Hidden("length".into()), value: PropValue::Value(Node::Number(length as f64)) },
+                        Prop { key: Key::Hidden("name".into()), value: PropValue::Value(Node::String(c.name.to_string())) },
+                    ];
+                    if let Value::Object(p) = &c.prototype {
+                        let pid = b.id(p.addr());
+                        b.path.push(p.addr());
+                        let mut pprops = vec![Prop { key: Key::Hidden("constructor".into()), value: PropValue::Value(Node::Circular(id)) }];
+                        pprops.extend(self.props_of(p, level + 1, level + 1 > b.depth, b, &["constructor"]));
+                        b.path.pop();
+                        let ctor = extends.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| "Object".to_string());
+                        head.push(Prop { key: Key::Hidden("prototype".into()), value: PropValue::Value(Node::Object(Box::new(Obj { id: pid, ctor: Some(ctor), tag: None, kind: Kind::Plain, props: pprops }))) });
+                    }
+                    head.append(&mut props);
+                    props = head;
+                }
                 let native = c.span.1 <= c.span.0;
                 if native {
                     return mk(Some("Function".to_string()), None, Kind::Function { name: c.name.to_string(), class: false, extends: None, is_async: false, generator: false }, props);
@@ -262,7 +361,13 @@ impl Vm {
                     Some(PromiseState::Rejected(v, _)) => inspect::PromiseState::Rejected(self.child(&v, level, shallow, b)),
                     _ => inspect::PromiseState::Pending,
                 };
-                mk(Some("Promise".to_string()), None, Kind::Promise(state), Vec::new())
+                // (0026) A subclass's: `P [Promise] { 1 }`.
+                let ctor = super::subclass::species_proto(&Value::Object(o.clone())).and_then(|p| self.ctor_of_proto(&p)).filter(|n| n != "Promise" && !n.is_empty());
+                let props = self.props_of(o, level, shallow, b, &[]);
+                match ctor {
+                    Some(n) => mk(Some(n), Some("Promise".to_string()), Kind::Promise(state), props),
+                    None => mk(Some("Promise".to_string()), None, Kind::Promise(state), props),
+                }
             }
             ObjectKind::Ext(x) => self.ext_obj(o, &x, id, level, shallow, b),
             ObjectKind::Iterator(it) => {
@@ -324,6 +429,28 @@ impl Vm {
             Ext::View { kind, len, .. } => {
                 let items = if shallow { Vec::new() } else { super::binary::typed_items(&Value::Object(o.clone())).unwrap_or_default().iter().take(b.max + 1 + props.len()).map(|v| self.node(v, level + 1, b)).collect() };
                 mk(kind, Some(kind), Kind::TypedArray { name: kind.to_string(), items, len: *len }, props)
+            }
+            Ext::Arguments => mk("Object", None, Kind::Arguments, props),
+            // (0026) node's fields that don't change from run to run.
+            Ext::Timer { id: tid, kind } => {
+                let t = self.timers.find(*tid).cloned();
+                let f = t.as_ref().map_or(Node::Undefined, |t| self.node(&t.f, level + 1, b));
+                let args = match t.as_ref().filter(|t| !t.args.is_empty()) {
+                    Some(t) => self.node(&Value::array(t.args.clone()), level + 1, b),
+                    None => Node::Undefined,
+                };
+                let p = |k: &str, v: Node| Prop { key: Key::Str(k.into()), value: PropValue::Value(v) };
+                let destroyed = Node::Bool(t.is_none());
+                if *kind == super::timers::Kind::Immediate {
+                    mk("Immediate", None, Kind::Plain, vec![p("_onImmediate", f), p("_argv", args), p("_destroyed", destroyed)])
+                } else {
+                    let delay = t.as_ref().map_or(Node::Number(1.0), |t| Node::Number(t.delay));
+                    let repeat = match t.as_ref() {
+                        Some(t) if t.kind == super::timers::Kind::Interval => Node::Number(t.delay),
+                        _ => Node::Null,
+                    };
+                    mk("Timeout", None, Kind::Plain, vec![p("_idleTimeout", delay), p("_onTimeout", f), p("_timerArgs", args), p("_repeat", repeat), p("_destroyed", destroyed)])
+                }
             }
             Ext::Encoder => mk("TextEncoder", None, Kind::Plain, vec![Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) }]),
             Ext::Decoder { fatal, ignore_bom } => mk(

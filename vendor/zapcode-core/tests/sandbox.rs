@@ -41,12 +41,21 @@ fn test_process_blocked() {
     assert!(matches!(err, ZapcodeError::SandboxViolation(_)));
 }
 
+// (subnet patch 0026) `globalThis` is there: an object of the script's own
+// globals (the built-ins, its top-level `var`s and functions, what it assigns
+// through it), with nothing of the host's. What was blocked by blocking the
+// name stays blocked by not being there: no `process`, `require`, `eval`,
+// and `Function` still refuses to compile code.
 #[test]
-fn test_globalthis_blocked() {
-    let result = eval_ts("globalThis.x = 1");
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(matches!(err, ZapcodeError::SandboxViolation(_)));
+fn test_globalthis_holds_only_the_scripts_globals() {
+    let v = eval_ts("globalThis.x = 1; x + 1").unwrap();
+    assert_eq!(v, zapcode_core::Value::Int(2));
+    let v = eval_ts("[typeof globalThis.process, typeof globalThis.require, typeof globalThis.eval, typeof globalThis.Deno, typeof globalThis.fetch, typeof global.module].join()").unwrap();
+    assert_eq!(v, zapcode_core::Value::String("undefined,undefined,undefined,undefined,undefined,undefined".into()));
+    let err = eval_ts("globalThis.Function('return 1')()").unwrap_err();
+    assert!(matches!(err, ZapcodeError::SandboxViolation(_)), "{err:?}");
+    let err = eval_ts("globalThis['ev' + 'al']('1')").unwrap_err();
+    assert!(matches!(err, ZapcodeError::TypeError(_)), "{err:?}");
 }
 
 #[test]

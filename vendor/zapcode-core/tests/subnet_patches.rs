@@ -1890,8 +1890,8 @@ fn errors_carry_a_stack() {
     assert_eq!(
         v,
         // (0025: the first line as V8 writes it when read, the name the
-        // constructor gave it.)
-        r#"["Error: m\n    at inner\n    at outer\n    at <script>",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Mine: x",[],false,"{}","string"]"#
+        // constructor gave it. 0026: where the calls are, `script:line:column`.)
+        r#"["Error: m\n    at inner (script:1:27)\n    at outer (script:1:71)\n    at script:1:228",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Mine: x",[],false,"{}","string"]"#
     );
 }
 
@@ -4423,3 +4423,371 @@ JSON.stringify([String(big * 2n), 1 in holes, holes.length, re.lastIndex, re.tes
     assert_eq!((v.to_js_string(), calls), (r#"["2361183241434822606848",false,3,1,true,"1.234,50 €",[1,0,1,2],"https://h.io/?a=1&b=2","w","p:foo",true,true,false]"#.to_string(), 2));
 }
 
+
+// ── 0026: timers, globalThis, subclasses of the built-ins, arguments objects, proxies' other traps, %o, interruptible regexps, stack positions ──
+
+#[test]
+fn timers_as_node() {
+    // `setTimeout`/`setInterval`/`setImmediate` and their `clear…` as node runs them: after the microtasks, in deadline order (ties in the order set), each followed by its microtasks; arguments passed on; an interval repeating until cleared; `Timeout` objects (`ref`/`unref`/`hasRef`, a number as a primitive); node's errors for a callback that is no function. (No `__now`/`__wait`: the VM's own clock.)
+    as_node(
+        r#"
+const log = [];
+setTimeout(() => log.push('t10'), 10);
+setTimeout(() => log.push('t0'), 0);
+const gone = setTimeout(() => log.push('never'), 5);
+clearTimeout(gone);
+setTimeout((a, b) => log.push('args:' + a + b), 1, 'x', 'y');
+Promise.resolve().then(() => log.push('micro'));
+queueMicrotask(() => log.push('qm'));
+setTimeout(() => { log.push('a'); Promise.resolve().then(() => log.push('a.micro')); }, 20);
+setTimeout(() => log.push('b'), 20);
+log.push('sync');
+await new Promise((r) => setTimeout(r, 30));
+let n = 0;
+await new Promise((r) => { const iv = setInterval(() => { log.push('iv' + n); if (++n === 3) { clearInterval(iv); r(); } }, 5); });
+const t = setTimeout(() => {}, 1);
+const kinds = [typeof t, typeof t.ref, t.hasRef(), t.unref() === t, t.hasRef(), typeof +t, typeof setImmediate(() => {})];
+clearTimeout(t);
+let errs = [];
+for (const bad of [() => setTimeout('x'), () => setTimeout(), () => setInterval(null, 1)]) { try { bad(); } catch (e) { errs.push(e.name + ': ' + e.message); } }
+JSON.stringify([log, kinds, errs])
+"#,
+        r#"[["sync","micro","qm","t0","args:xy","t10","a","a.micro","b","iv0","iv1","iv2"],["object","function",true,true,false,"number","object"],["TypeError: The \"callback\" argument must be of type function. Received type string ('x')","TypeError: The \"callback\" argument must be of type function. Received undefined","TypeError: The \"callback\" argument must be of type function. Received null"]]"#,
+    );
+}
+
+#[test]
+fn global_this_as_node() {
+    // `globalThis` (and `global`): the script's own globals: the built-ins, its top-level `var`s and functions (not `let`), what is assigned through it (read as a plain name then), `in`, `delete`, `Object.keys`, `[object global]`; a `var` and its property are one.
+    as_node(
+        r#"
+var v = 1;
+function f() { return 2; }
+let l = 3;
+globalThis.counter = 10;
+counter += 1;
+global.cache = new Map([['k', 'v']]);
+const r = [globalThis.v, globalThis.f(), globalThis.l, counter, globalThis.counter, cache.get('k'), globalThis === global, globalThis.globalThis === globalThis];
+r.push(typeof globalThis.Array, globalThis.JSON === JSON, 'Math' in globalThis, 'nope' in globalThis, 'counter' in globalThis, delete globalThis.counter, typeof globalThis.counter);
+globalThis['dyn' + 1] = 'x';
+r.push(dyn1, Object.keys(globalThis).filter((k) => ['v', 'f', 'cache', 'dyn1'].includes(k)).sort().join(), Object.prototype.toString.call(globalThis));
+v = 5; r.push(globalThis.v);
+globalThis.v = 6; r.push(v);
+JSON.stringify(r)
+"#,
+        r#"[1,2,null,11,11,"v",true,true,"function",true,true,false,true,true,"undefined","x","cache,dyn1,f,v","[object global]",5,6]"#,
+    );
+}
+
+#[test]
+fn subclasses_of_built_ins_as_node() {
+    // Subclasses of `Array`, `Map`, `Set`, `Error`, `Promise` and `RegExp`: instances of the built-in's kind with the subclass's prototype, their members (getters, private fields, `super.m()`) first, `instanceof`, `Array.isArray`; species (`map`, `filter`, `slice`, `concat`, `then`, a constructor of its own run with the length, `Symbol.species` overridden) and the statics (`X.from`, `X.of`, `X.resolve`).
+    as_node(
+        r#"
+const r = [];
+class Stack extends Array { peek() { return this[this.length - 1]; } get top() { return this.peek(); } }
+const s = new Stack(); s.push(1, 2, 3);
+r.push(s.length, s.peek(), s.top, Array.isArray(s), s instanceof Stack, s instanceof Array, s.constructor === Stack, Object.getPrototypeOf(s) === Stack.prototype);
+const m = s.map((x) => x * 2);
+r.push(m instanceof Stack, m.peek(), s.filter((x) => x > 1) instanceof Stack, s.slice(1) instanceof Stack, s.concat([4]) instanceof Stack, JSON.stringify(s), [...s].join());
+r.push(Stack.from([5, 6]) instanceof Stack, Stack.of(7).peek(), Stack.from({ length: 2 }, (_, i) => i).top, new Stack(3).length, new Stack(1, 2).length);
+const ctors = []; class Logged extends Array { constructor(...a) { ctors.push(a.length); super(...a); } }
+new Logged(1, 2, 3).map((x) => x); r.push(ctors.join());
+class NoSpecies extends Array { static get [Symbol.species]() { return Array; } }
+r.push(new NoSpecies(1, 2).map((x) => x) instanceof NoSpecies);
+class Counter extends Map { inc(k) { this.set(k, (this.get(k) ?? 0) + 1); return this; } }
+const c = new Counter([['x', 5]]); c.inc('a').inc('a').inc('x');
+r.push(c.get('a'), c.get('x'), c.size, c instanceof Map, c instanceof Counter, [...c.keys()].join());
+class DefaultMap extends Map { constructor(def) { super(); this.def = def; } get(k) { if (!this.has(k)) super.set(k, this.def()); return super.get(k); } }
+const dm = new DefaultMap(() => []); dm.get('a').push(1); dm.get('a').push(2); r.push(dm.get('a').join(), dm.size, dm.def.name);
+class Tags extends Set { #n = 0; add(x) { this.#n++; return super.add(x); } get adds() { return this.#n; } }
+const t = new Tags(); t.add(1).add(1).add(2); r.push(t.size, t.adds);
+class HttpError extends Error { constructor(status, msg) { super(msg); this.name = 'HttpError'; this.status = status; } }
+const e = new HttpError(404, 'nope'); r.push(e instanceof Error, e.status, String(e));
+class Deferred extends Promise { static make() { let res; const p = new Deferred((ok) => { res = ok; }); p.resolve = res; return p; } }
+const d = Deferred.make(); d.resolve(42);
+r.push(await d, d instanceof Promise, d instanceof Deferred, d.then((x) => x) instanceof Deferred, Deferred.resolve(1) instanceof Deferred);
+class R extends RegExp { find(s) { return this.exec(s)?.[0]; } } r.push(new R('a+').find('caab'));
+JSON.stringify(r)
+"#,
+        r#"[3,3,3,true,true,true,true,true,true,6,true,true,true,"[1,2,3]","1,2,3",true,7,1,3,2,"3,1",false,2,6,2,true,true,"x,a","1,2",1,"",2,3,true,404,"HttpError: nope",42,true,true,true,true,"aa"]"#,
+    );
+}
+
+#[test]
+fn arguments_objects_as_node() {
+    // `arguments` is an arguments object: array-like, not an array, `[object Arguments]`, iterable, its `length` and strict mode's `callee` not enumerable, unmapped (assigning a parameter leaves it), no array methods.
+    as_node(
+        r#"
+function f() { return arguments; }
+const a = f(1, 'two', [3]);
+function sum() { let s = 0; for (const x of arguments) s += x; return s + arguments.length; }
+function g(x) { x = 5; return arguments[0]; }
+let err; try { (function () { return arguments.map((x) => x); })(1); } catch (e) { err = e.message; }
+let callee; try { f().callee; } catch (e) { callee = e.name; }
+JSON.stringify([Array.isArray(a), a.length, a[1], Object.prototype.toString.call(a), a instanceof Array, [...a].length, Array.from(a).length, Array.prototype.slice.call(a, 1), a, Object.keys(a), sum(1, 2, 3), g(1), err, callee, Object.getOwnPropertyNames(f(7))])
+"#,
+        r#"[false,3,"two","[object Arguments]",false,3,3,["two",[3]],{"0":1,"1":"two","2":[3]},["0","1","2"],9,1,"arguments.map is not a function","TypeError",["0","length","callee"]]"#,
+    );
+}
+
+#[test]
+fn proxy_traps_as_node() {
+    // A proxy's `ownKeys`, `getOwnPropertyDescriptor`, `defineProperty`, `getPrototypeOf` and `isExtensible` traps, called by `Object.keys`/`entries`, spread, `JSON.stringify` (its `toJSON` through `get` first), `for … in`, `Reflect.ownKeys`, `getOwnPropertyDescriptor`, `hasOwnProperty`, `instanceof`, an assignment without a `set` trap and `defineProperty`, in node's order and with V8's invariant errors.
+    as_node(
+        r#"
+const log = [];
+const p = new Proxy({ a: 1, b: 2 }, {
+  ownKeys() { log.push('ownKeys'); return ['a', 'b', 'v']; },
+  getOwnPropertyDescriptor(t, k) { log.push('gopd:' + k); return k === 'v' ? { value: 'V', enumerable: true, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k); },
+  get(t, k) { if (typeof k === 'string') log.push('get:' + k); return k === 'v' ? 'V' : t[k]; },
+});
+const r = [];
+r.push(Object.keys(p), log.splice(0));
+r.push(Object.entries(p), log.splice(0));
+r.push({ ...p }, log.splice(0));
+r.push(JSON.stringify(p), log.splice(0));
+const fk = []; for (const k in p) fk.push(k); r.push(fk, log.splice(0));
+r.push(Reflect.ownKeys(p), Object.getOwnPropertyDescriptor(p, 'v'), p.hasOwnProperty('v'), log.splice(0));
+class A {}
+const pp = new Proxy({}, { getPrototypeOf() { log.push('gpo'); return A.prototype; } });
+r.push(pp instanceof A, Object.getPrototypeOf(pp) === A.prototype, log.splice(0));
+const d = new Proxy({}, { defineProperty(t, k, desc) { log.push('def:' + k + ':' + JSON.stringify(desc)); return Reflect.defineProperty(t, k, desc); } });
+d.x = 1; Object.defineProperty(d, 'y', { value: 2 }); r.push(d.x, d.y, log.splice(0));
+const errs = [];
+const nc = {}; Object.defineProperty(nc, 'fixed', { value: 1 });
+for (const bad of [() => Object.keys(new Proxy({}, { ownKeys: () => ['a', 'a'] })), () => Object.keys(new Proxy(nc, { ownKeys: () => [] })), () => Object.keys(new Proxy({}, { ownKeys: () => [1] })), () => Object.defineProperty(new Proxy({}, { defineProperty: () => false }), 'z', { value: 1 }), () => Object.isExtensible(new Proxy({}, { isExtensible: () => false })), () => Object.getPrototypeOf(new Proxy({}, { getPrototypeOf: () => 5 }))]) {
+  try { bad(); } catch (e) { errs.push(e.message); }
+}
+r.push(errs, Reflect.defineProperty(new Proxy({}, { defineProperty: () => false }), 'z', {}));
+r.push(JSON.stringify({ j: new Proxy({ v: 1 }, { get: (t, k) => (k === 'toJSON' ? () => 'custom' : t[k]) }) }));
+JSON.stringify(r)
+"#,
+        r#"[["a","b","v"],["ownKeys","gopd:a","gopd:b","gopd:v"],[["a",1],["b",2],["v","V"]],["ownKeys","gopd:a","get:a","gopd:b","get:b","gopd:v","get:v"],{"a":1,"b":2,"v":"V"},["ownKeys","gopd:a","get:a","gopd:b","get:b","gopd:v","get:v"],"{\"a\":1,\"b\":2,\"v\":\"V\"}",["get:toJSON","ownKeys","gopd:a","gopd:b","gopd:v","get:a","get:b","get:v"],["a","b","v"],["ownKeys","gopd:a","gopd:b","gopd:v"],["a","b","v"],{"value":"V","writable":false,"enumerable":true,"configurable":true},true,["ownKeys","gopd:v","get:hasOwnProperty","gopd:v"],true,true,["gpo","gpo"],1,2,["def:x:{\"value\":1,\"writable\":true,\"enumerable\":true,\"configurable\":true}","def:y:{\"value\":2}"],["'ownKeys' on proxy: trap returned duplicate entries","'ownKeys' on proxy: trap result did not include 'fixed'","1 is not a valid property name","'defineProperty' on proxy: trap returned falsish for property 'z'","'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'true')","'getPrototypeOf' on proxy: trap returned neither object nor null"],false,"{\"j\":\"custom\"}"]"#,
+    );
+}
+#[test]
+fn percent_o_shows_hidden_properties() {
+    // `%o` as node's: `showHidden` (an array's `[length]`, keys that are not
+    // enumerable, a function's `[length]`/`[name]`/`[prototype]`, a class's
+    // members), depth 4; only for the arguments it takes.
+    let code = r#"
+const o = { a: 1 }; Object.defineProperty(o, 'h', { value: 2 }); o.c = 3;
+class B { static s = 1; get g() { return 1; } }
+console.log('%o', [1, 'x', { y: [2] }]);
+console.log('%o', o);
+console.log('%o', function foo(a, b) {});
+console.log('%o', (x) => x);
+console.log('%o', B);
+console.log('%o and %s', [1], [2]);
+0"#;
+    let (_, out) = zapcode_core::vm::eval_ts_with_output(code).unwrap();
+    assert_eq!(out.trim_end(), "[ 1, 'x', { y: [ 2, [length]: 1 ] }, [length]: 3 ]\n{ a: 1, [h]: 2, c: 3 }\n<ref *1> [Function: foo] {\n  [length]: 2,\n  [name]: 'foo',\n  [prototype]: { [constructor]: [Circular *1] }\n}\n[Function (anonymous)] { [length]: 1, [name]: '' }\n<ref *1> [class B] {\n  [length]: 0,\n  [name]: 'B',\n  [prototype]: { [constructor]: [Circular *1], [g]: [Getter] },\n  s: 1\n}\n[ 1, [length]: 1 ] and [ 2 ]");
+}
+
+/// Runs `code` with the script's clock hooks (`__now`, `__wait`) calling the
+/// external `clock`: the host's clock starts at 1000 and moves only when the
+/// run waits (to the time it asked for). Every suspension goes through bytes.
+/// Gives the result and the calls made.
+fn run_clock(code: &str) -> (Value, Vec<String>) {
+    let code = format!("function __now() {{ return clock('now'); }}\nfunction __wait(t) {{ return clock(t); }}\n{code}");
+    let runner = ZapcodeRun::new(code, vec![], vec!["clock".into()], ResourceLimits::default()).unwrap();
+    let mut state = runner.start(vec![]).unwrap();
+    let mut now = 1000.0;
+    let mut calls = vec![];
+    loop {
+        match state {
+            VmState::Complete(v) => return (v, calls),
+            VmState::Suspended { args, snapshot, .. } => {
+                let snapshot = ZapcodeSnapshot::load(&snapshot.dump().unwrap()).unwrap();
+                let answer = match &args[0] {
+                    Value::String(s) if s.as_ref() == "now" => {
+                        calls.push("now".to_string());
+                        now
+                    }
+                    t => {
+                        let t = match t { Value::Int(n) => *n as f64, Value::Float(f) => *f, _ => panic!("{t:?}") };
+                        calls.push(format!("wait {t}"));
+                        now = f64::max(now, t);
+                        now
+                    }
+                };
+                state = snapshot.resume(Value::Float(answer)).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn timers_wait_on_the_hosts_clock_through_bytes() {
+    // Deadlines come from `__now()` (read once per turn); with nothing else
+    // to run the VM waits once, for the earliest (`__wait(until)`), so two
+    // timers in parallel take one wait; one due within the millisecond needs
+    // none. Callbacks may make external calls; an interval survives
+    // suspensions; a timer pending when the program ends runs before it ends.
+    let (v, calls) = run_clock(
+        r#"
+const log = [];
+const t0 = __now();
+await Promise.all([new Promise((r) => setTimeout(r, 500)), new Promise((r) => setTimeout(() => r(log.push('b')), 500))]);
+setTimeout(() => log.push('zero:' + (__now() - t0)), 0);
+await new Promise((r) => setTimeout(r, 1));
+let n = 0;
+await new Promise((r) => { const iv = setInterval(() => { log.push('iv' + n); if (++n === 2) { clearInterval(iv); r(); } }, 100); });
+setTimeout(() => log.push('late'), 50);
+log
+"#,
+    );
+    assert_eq!(v.to_js_string(), "b,zero:500,iv0,iv1,late");
+    // (The script's own `__now()` in a callback is a call: after it the
+    // clock is read again, by the wait for the next deadline.)
+    assert_eq!(calls, ["now", "now", "wait 1500", "now", "wait 1501", "wait 1601", "wait 1701", "wait 1751"]);
+}
+
+#[test]
+fn intl_formats_now_on_the_hosts_clock() {
+    // `format()` and `formatToParts()` of no date are now: read through
+    // `__now()` (a call of the loop, the host's logged clock), never the
+    // machine's.
+    let (v, calls) = run_clock(
+        r#"
+const f = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', minute: 'numeric', second: 'numeric', fractionalSecondDigits: 3 });
+[f.format(), f.formatToParts().length, f.format(1000)].join('|')
+"#,
+    );
+    assert_eq!(v.to_js_string(), "12:00:01.000 AM|9|12:00:01.000 AM");
+    assert_eq!(calls, ["now"], "read once in a turn");
+}
+
+#[test]
+fn values_of_0026_survive_a_suspension_through_bytes() {
+    // A subclass's array, map and promise (their prototype, fields, private
+    // names), an arguments object, the globals assigned through `globalThis`
+    // and pending timers are kept by a snapshot (taken at each call, through
+    // bytes); proxies' traps and a species' constructor may make tool calls.
+    let (v, calls) = run_ext(
+        r#"
+class Stack extends Array { #id = 7; peek() { return this[this.length - 1]; } id() { return this.#id; } }
+class Bag extends Map { constructor() { super(); this.tag = 'bag'; } }
+class Later extends Promise {}
+const s = new Stack(); s.push(1, 2);
+const b = new Bag(); b.set('k', 3);
+const l = new Later((r) => r(ext(4)));
+function f() { return arguments; }
+const a = f(5, 6);
+globalThis.g = ext(1);
+const fired = [];
+setTimeout(() => fired.push(ext(2)), 10);
+const p = new Proxy({}, { ownKeys: () => [String(ext(3))], getOwnPropertyDescriptor: () => ({ value: 1, enumerable: true, configurable: true }), get: (t, k) => ext(9) });
+const keys = Object.keys(p), entries = JSON.stringify(Object.entries(p));
+class Big extends Array { constructor(...xs) { super(...xs); this.n = ext(8); } }
+const m = new Big(1, 2).map((x) => x);
+ext(0);
+await new Promise((r) => setTimeout(r, 20));
+JSON.stringify([s.peek(), s.id(), s instanceof Stack, b.get('k'), b.tag, b instanceof Bag, await l, l instanceof Later, Object.prototype.toString.call(a), a.length, g, fired, keys, entries, m instanceof Big, m.n])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[2,7,true,3,"bag",true,40,true,"[object Arguments]",2,10,[20],["30"],"[[\"30\",90]]",true,80]"#);
+    assert!(calls > 5);
+}
+
+#[test]
+fn a_regexp_match_is_cut_short_by_the_time_limit() {
+    // A catastrophic pattern ends with the time limit's error (it would run
+    // for ages), however the match is made.
+    for code in [r#"/^(a+)+$/.test("a".repeat(40) + "b")"#, r#""a".repeat(40).concat("b").replace(/(a|aa)+$/g, "x")"#, r#"new RegExp("(x+x+)+y").exec("x".repeat(60))"#] {
+        let limits = ResourceLimits { time_limit_ms: 200, ..ResourceLimits::default() };
+        let r = ZapcodeRun::new(code.to_string(), vec![], vec![], limits).unwrap().run_simple();
+        assert!(matches!(r, Err(zapcode_core::ZapcodeError::TimeLimitExceeded)), "{code}: {r:?}");
+    }
+    // A run after it matches as ever.
+    assert_eq!(eval_ts_text(r#"String(/^(a+)+$/.test("aaa"))"#), "true");
+}
+
+#[test]
+fn regexps_as_node_0026() {
+    // Back-references with `i` but not `u` compare by Canonicalize (`ſ`, `ı`
+    // are not `s`, `i`; `K` is not the Kelvin sign), groups nest 300 deep.
+    as_node(
+        r#"
+const deep = '('.repeat(300) + 'a' + ')'.repeat(300);
+JSON.stringify([/(ſ)\1/i.test('ſs'), /(ı)\1/i.test('ıi'), /(s)\1/i.test('sſ'), /(k)\1/i.test('kK'), /(K)\1/i.test('KK'), /(é)\1/i.test('éÉ'), new RegExp(deep).test('a')])
+"#,
+        r#"[false,false,false,true,false,true,true]"#,
+    );
+}
+
+#[test]
+fn errors_stacks_say_where() {
+    // Each frame as V8 names it (`new C`, `C.method`, `Object.method`, an
+    // anonymous one by its place only) with `script:line:column` of the call
+    // (or the `new`) it is at.
+    let v = eval_ts_text(
+        r#"function inner() { throw new Error('boom'); }
+function outer() { inner(); }
+class A { m() { return new Error('m'); } static s() { return new Error('s'); } constructor(x) { if (x) this.e = new Error('c'); } }
+const o = { f() { return new Error('o'); } };
+let e; try { outer(); } catch (x) { e = x; }
+[e.stack, new A().m().stack.split('\n')[1], A.s().stack.split('\n')[1], new A(1).e.stack.split('\n')[1], o.f().stack.split('\n')[1]].join('|')"#,
+    );
+    assert_eq!(v, "Error: boom\n    at inner (script:1:26)\n    at outer (script:2:20)\n    at script:5:14|    at A.m (script:3:24)|    at A.s (script:3:62)|    at new A (script:3:113)|    at Object.f (script:4:26)");
+}
+
+#[test]
+fn subclass_constructors_use_their_own_methods_as_node() {
+    // `super(entries)` of a Map (Set) subclass calls its own `set` (`add`)
+    // for each, as JavaScript does; `X.from` of a generator (mapped or not)
+    // makes an `X`; `X.all` a promise of the subclass, an `async` function's
+    // stays a plain promise.
+    as_node(
+        r#"
+const seen = []; class Watched extends Map { set(k, v) { seen.push(k); return super.set(k, v); } } const w = new Watched([['a', 1], ['b', 2]]); class WSet extends Set { add(x) { seen.push('add' + x); return super.add(x); } } new WSet([1, 2]); function* gen() { yield 1; yield 2; } class V extends Array {} class P2 extends Promise {} JSON.stringify([seen, w.size, V.from(gen(), (x) => x * 2) instanceof V, V.from(gen()) instanceof V, P2.all([1]) instanceof P2, (async () => 1)() instanceof P2])
+"#,
+        r#"[["a","b","add1","add2"],2,true,true,true,false]"#,
+    );
+}
+
+#[test]
+fn what_the_survey_found_as_node() {
+    // Proxies of arrays (`push` through the `set` trap, iterated, `Array.isArray`), `instanceof` through a proxy, falsish `set`/`deleteProperty` traps as strict mode has them (not `Reflect.set`), `join` calling elements' `toString`, `parseInt` rounding decimals, a non-writable property defined on `globalThis`, the built-ins its own properties, a timer as a number, a subclass's promise's `constructor`, a subclass's `toString` in a template.
+    as_node(
+        r#"
+const r = [];
+const sets = [];
+const arr = new Proxy([], { set(t, k, v) { sets.push(String(k)); t[k] = v; return true; } });
+arr.push('a', 'b'); r.push(sets.join(), arr.length, Array.isArray(arr), [...arr].join(), arr.map((x) => x + x).join());
+class Model { constructor() { return new Proxy(this, {}); } }
+r.push(new Model() instanceof Model);
+for (const bad of [() => { new Proxy({}, { set: () => false }).x = 1; }, () => { delete new Proxy({ x: 1 }, { deleteProperty: () => false }).x; }]) { try { bad(); } catch (e) { r.push(e.message); } }
+r.push(Reflect.set(new Proxy({}, { set: () => false }), 'x', 1));
+class M { constructor(v) { this.v = v; } toString() { return '$' + this.v; } }
+r.push([new M(1), null, new M(2)].join(' | '), parseInt('99999999999999999999'));
+Object.defineProperty(globalThis, 'constant', { value: 42, writable: false });
+let g; try { constant = 1; } catch (e) { g = e.message; }
+r.push(constant, g, Object.getOwnPropertyNames(globalThis).includes('Array'), globalThis.NaN !== globalThis.NaN);
+const t = setTimeout(() => {}, 1); r.push(Number.isInteger(+t)); clearTimeout(t);
+class TP extends Promise {} r.push(TP.resolve(1).then((x) => x).constructor.name);
+class TagSet extends Set { toString() { return [...this].join('|'); } } r.push(`${new TagSet(['x', 'y'])}`);
+JSON.stringify(r)
+"#,
+        r#"["0,1,length",2,true,"a,b","aa,bb",true,"'set' on proxy: trap returned falsish for property 'x'","'deleteProperty' on proxy: trap returned falsish for property 'x'",false,"$1 |  | $2",100000000000000000000,42,"Cannot assign to read only property 'constant' of object '#<Object>'",true,true,true,"TP","x|y"]"#,
+    );
+}
+
+#[test]
+fn arguments_spread_apply_and_regexp_subclass_members_as_node() {
+    // `[...arguments]` as the only use of it, `f.apply(this, arguments)` and
+    // other array-likes, a timer cleared by its number, a `RegExp`
+    // subclass's own `test` before the built-in's.
+    as_node(
+        r#"
+function f() { return [...arguments]; }
+function sum(a, b) { return a + b; } function g() { return sum.apply(null, arguments); }
+let fired = false; const t = setTimeout(() => { fired = true; }, 1); clearTimeout(+t);
+class T extends RegExp { test() { return 'over'; } }
+await new Promise((r) => setTimeout(r, 5));
+JSON.stringify([f(1, 2), g(1, 2), sum.apply(null, { length: 2, 0: 1, 1: 2 }), Reflect.apply(sum, null, { length: 2, 0: 3, 1: 4 }), fired, new T('a').test('a'), parseInt('123456789012345678901234567890')])
+"#,
+        r#"[[1,2],3,3,7,false,"over",1.2345678901234568e+29]"#,
+    );
+}

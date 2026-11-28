@@ -18,6 +18,19 @@ pub const ENGINE: &str = env!("SUBNET_ZAPCODE_ENGINE");
 /// The one external function the prelude calls.
 const CALL: &str = "__call";
 
+/// The line before a program's own code: errors' `stack` counts lines from
+/// the one after it (`script:1:…`), the prelude's are `prelude:…`.
+const CODE: &str = "//# script\n";
+/// The line after it.
+const END: &str = "//# end\n";
+
+/// The lines a program's own code is on, first and last.
+fn code_lines(source: &str) -> (u32, u32) {
+    let line_after = |mark: &str| source.find(mark).map(|i| source[..i + mark.len()].matches('\n').count() as u32 + 1);
+    let first = line_after(CODE).unwrap_or(1);
+    (first, line_after(END).map_or(u32::MAX, |l| l.saturating_sub(2)))
+}
+
 /// What a run does next.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -43,7 +56,7 @@ pub struct Waiting {
 /// body of an async function.
 pub fn program(prelude: &str, code: &str) -> String {
     format!(
-        "{prelude}\nasync function __main() {{\n{code}\n}}\nconst __out = await __main();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
+        "{prelude}\nasync function __main() {{\n{CODE}{code}\n{END}}}\nconst __out = await __main();\nawait __idle();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
     )
 }
 
@@ -52,7 +65,7 @@ pub fn program(prelude: &str, code: &str) -> String {
 pub fn agent_program(prelude: &str, file: &str, msg: &Value) -> String {
     let msg = serde_json::to_string(&msg.to_string()).unwrap();
     format!(
-        "{prelude}\n{file}\nconst __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\nconst __out = await main(JSON.parse({msg}), __ctx);\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
+        "{prelude}\n{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\nconst __out = await main(JSON.parse({msg}), __ctx);\nawait __idle();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
     )
 }
 
@@ -64,7 +77,10 @@ fn limits(l: &Limits) -> ResourceLimits {
 
 /// Starts a program.
 pub fn start(source: &str, l: &Limits) -> (Step, Option<Waiting>) {
-    let state = ZapcodeRun::new(source.to_string(), vec![], vec![CALL.into()], limits(l)).and_then(|r| r.start(vec![]));
+    let state = ZapcodeRun::new(source.to_string(), vec![], vec![CALL.into()], limits(l)).and_then(|r| {
+        let (first, last) = code_lines(source);
+        r.with_origin("script", first, last).start(vec![])
+    });
     drive(state)
 }
 
@@ -90,7 +106,8 @@ fn same(made: &ScriptCallItem, logged: &ScriptCallItem) -> bool {
     if made.name != logged.name {
         return false;
     }
-    if made.name == scripting::SLEEP {
+    // A timers' wait (`{until}`, from the logged clock) is compared whole.
+    if made.name == scripting::SLEEP && made.input.get("d").is_some() {
         return made.input["d"] == logged.input["d"];
     }
     made.input == logged.input

@@ -18,6 +18,21 @@ pub struct CompiledProgram {
     /// (0025) Its source (`String(f)` is a slice of it).
     #[serde(default)]
     pub source: std::sync::Arc<str>,
+    /// (0026) The top level's `var` and function names: `globalThis`'s
+    /// properties (its `let`/`const`/classes are not).
+    #[serde(default)]
+    pub var_names: Vec<String>,
+    /// (0026) Its top-level `let`, `const` and class names (globals, but
+    /// not `globalThis`'s properties).
+    #[serde(default)]
+    pub lexical_names: Vec<String>,
+    /// (0026) Where its top level's calls are (see `CompiledFunction`).
+    #[serde(default)]
+    pub positions: Vec<(u32, u32)>,
+    /// (0026) What an error's `stack` calls the source, and the lines the
+    /// script proper is on, first and last (the others are the host's).
+    #[serde(default)]
+    pub origin: Option<(String, u32, u32)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -51,6 +66,9 @@ pub struct CompiledFunction {
     /// (0025) Its `arguments` is a local after its parameters.
     #[serde(default)]
     pub uses_arguments: bool,
+    /// (0026) Where its calls are: (instruction, source offset), by instruction.
+    #[serde(default)]
+    pub positions: Vec<(u32, u32)>,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -113,6 +131,10 @@ struct Compiler {
     /// the compiler is already depth-bounded by the parser, but this is the
     /// backstop that holds if IR is ever built by another route.
     depth: usize,
+    /// (0026) The program's top-level `var` and function names.
+    var_names: Vec<String>,
+    /// (0026) Where its calls are: (instruction, source offset).
+    positions: Vec<(u32, u32)>,
 }
 
 /// (0023) What a pattern's `TypeError`s say of the value destructured.
@@ -216,6 +238,8 @@ impl Compiler {
             chain_skips: None,
             field_init: false,
             depth: 0,
+            var_names: Vec::new(),
+            positions: Vec::new(),
         }
     }
 
@@ -926,7 +950,16 @@ impl Compiler {
             is_method: false,
             span: (f.span.start, f.span.end),
             uses_arguments: f.uses_arguments && !f.is_arrow,
+            positions: Vec::new(),
         }));
+        for s in &program.body {
+            function_scope_names(s, &self.defs, true, &mut self.var_names);
+        }
+        let mut lexical = Vec::new();
+        for s in &program.body {
+            lexical_names(s, &mut lexical);
+        }
+        self.var_names.retain(|n| !lexical.contains(n));
         self.predeclare(&program.body);
         self.uninit_lexicals(&program.body);
         self.hoist_functions(&program.body)?;
@@ -998,6 +1031,7 @@ impl Compiler {
             is_method: func.is_method,
             span: (func.span.start, func.span.end),
             uses_arguments: func.uses_arguments && !func.is_arrow,
+            positions: sorted_positions(func_compiler.positions),
         })
     }
 
@@ -1685,6 +1719,12 @@ impl Compiler {
         self.enter_level()?;
         let out = self.compile_expr_inner(expr);
         self.exit_level();
+        // (0026) Where a call or `new` is, for an error's `stack`.
+        if let Expr::Call { pos, .. } | Expr::New { pos, .. } = expr {
+            if *pos > 0 && !self.instructions.is_empty() {
+                self.positions.push((self.instructions.len() as u32 - 1, *pos));
+            }
+        }
         out
     }
 
@@ -2090,7 +2130,7 @@ impl Compiler {
                     self.emit(Instruction::GetIndex);
                 }
             }
-            Expr::Call { callee, args, optional } => {
+            Expr::Call { callee, args, optional, .. } => {
                 // Check if this is a super() call
                 if let Expr::Ident(name) = callee.as_ref() {
                     if name == "super" {
@@ -2176,7 +2216,7 @@ impl Compiler {
                     self.patch_jump(end, after);
                 }
             }
-            Expr::New { callee, args } => {
+            Expr::New { callee, args, .. } => {
                 self.compile_expr(callee)?;
                 self.compile_args(args)?;
                 self.emit(Instruction::ConstructNamed(args.len(), std::sync::Arc::from(v8_text(callee).as_str())));
@@ -2994,7 +3034,20 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
         functions,
         local_names: compiler.locals,
         source: std::sync::Arc::from(program.source.as_str()),
+        var_names: compiler.var_names,
+        lexical_names: program.body.iter().fold(Vec::new(), |mut v, s| {
+            lexical_names(s, &mut v);
+            v
+        }),
+        positions: sorted_positions(compiler.positions),
+        origin: None,
     })
+}
+
+/// (0026) Positions by instruction.
+fn sorted_positions(mut p: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    p.sort_by_key(|(ip, _)| *ip);
+    p
 }
 
 /// (0023) The name `Array.fromAsync`'s body has among a program's

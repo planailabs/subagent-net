@@ -4164,15 +4164,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "regress"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6823,6 +6814,7 @@ dependencies = [
  "indexmap",
  "jiff",
  "jiff-tzdb",
+ "memchr",
  "num-bigint",
  "num-integer",
  "num-traits",
@@ -6833,7 +6825,6 @@ dependencies = [
  "oxc_syntax",
  "postcard",
  "potential_utf",
- "regress",
  "serde",
  "thiserror 2.0.21",
  "url",

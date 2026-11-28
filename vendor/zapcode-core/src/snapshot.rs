@@ -62,6 +62,9 @@ struct VmSnapshot {
     /// (0025) `console.group`'s indentation, `console.count`'s counts.
     #[serde(default)]
     console: (usize, Vec<(String, u64)>),
+    /// (0026) The timers.
+    #[serde(default)]
+    timers: crate::vm::timers::Timers,
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -115,6 +118,7 @@ impl ZapcodeSnapshot {
             async_gens: vm.async_gens.iter().map(|(k, q)| (*k, q.iter().cloned().collect())).collect(),
             templates: vm.templates.clone(),
             console: (vm.console_indent, vm.console_counts.clone()),
+            timers: vm.timers.clone(),
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -189,6 +193,7 @@ impl ZapcodeSnapshot {
         vm.async_gens = vm_snap.async_gens.into_iter().map(|(k, q)| (k, q.into_iter().collect())).collect();
         vm.templates = vm_snap.templates;
         (vm.console_indent, vm.console_counts) = vm_snap.console;
+        vm.timers = vm_snap.timers;
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.

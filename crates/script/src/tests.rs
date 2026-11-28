@@ -262,10 +262,11 @@ fn console_prints_what_json_has_no_text_for() {
     let (step, _) = run_all(&prog(code), |_, _| ("error: 404".into(), true));
     let Step::Done { console, .. } = step else { panic!("{step:?}") };
     // As node prints errors: their `stack` (the frames as the interpreter
-    // names them), and their own properties.
+    // names them, where their calls are: the code's own lines `script:…`,
+    // the prelude's `prelude:…`), and their own properties.
     assert_eq!(
         console,
-        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at __main\n    at <script>\nToolError: 404\n    at __u\n    at __c\n    at fetch\n    at __main\n    at <script> {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at __main\n    at <script>"
+        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at __main\n    at prelude:278:21\nToolError: 404\n    at new ToolError (prelude:1:78)\n    at __u (prelude:3:117)\n    at __c (prelude:4:35)\n    at fetch (prelude:22:70)\n    at __main (script:1:80)\n    at prelude:278:21 {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at __main (script:1:145)\n    at prelude:278:21"
     );
 }
 
@@ -280,4 +281,34 @@ fn for_await_works_at_a_scripts_top_level() {
     let code = "async function* g() { yield JSON.parse(await tools.web.search({ q: 'a' })).n; yield 2; } let s = 0; for await (const x of g()) s += x; return s;";
     let (step, journal) = run_all(&prog(code), |_, _| (json!({"n": 40}).to_string(), false));
     assert_eq!((done_value(&step), journal.len()), (&json!(42), 1));
+}
+
+#[test]
+fn timers_wait_once_on_the_logged_clock_and_replay() {
+    // Two timers in parallel: the clock read once (`__now`), one wait until
+    // the earliest deadline (`__sleep` with its `until`, from the logged
+    // clock), answered with the time it woke. The run replays from its
+    // journal; a wait for another time is a change.
+    let source = prog("const log = []; await Promise.all([new Promise((r) => setTimeout(r, 1000)), new Promise((r) => setTimeout(() => r(log.push('b')), 1000))]); setTimeout(() => console.log('after'), 5); return log;");
+    let (step, journal) = run_all(&source, |name, input| match name {
+        "__now" => ("5000".into(), false),
+        "__sleep" => (input["until"].to_string(), false),
+        n => panic!("{n}"),
+    });
+    let calls: Vec<String> = journal.iter().map(|s| format!("{} {}", s.calls[0].name, s.calls[0].input)).collect();
+    assert_eq!(calls, ["__now {}", "__sleep {\"until\":6000}", "__sleep {\"until\":6005}"]);
+    let Step::Done { value, console } = &step else { panic!("{step:?}") };
+    assert_eq!((value, console.as_str()), (&json!(["b"]), "after"));
+    let (again, _) = replay(&source, &lim(), &journal).unwrap();
+    assert_eq!(again, step);
+    let mut other = journal.clone();
+    other[1].calls[0].input["until"] = json!(7000);
+    assert!(replay(&source, &lim(), &other).unwrap_err().contains("changed at call 1"));
+}
+
+#[test]
+fn errors_say_where_in_the_code() {
+    // Lines count from the code's first: the prelude's frames are `prelude:…`.
+    let (step, _) = run_all(&prog("function f() {\n  return new Error('x');\n}\nreturn f().stack;"), |n, _| panic!("{n}"));
+    assert_eq!(done_value(&step).as_str().unwrap().lines().take(3).collect::<Vec<_>>(), ["Error: x", "    at f (script:2:10)", "    at __main (script:4:8)"]);
 }

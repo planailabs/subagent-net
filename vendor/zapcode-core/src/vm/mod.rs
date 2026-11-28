@@ -29,6 +29,10 @@ mod show;
 mod strings;
 mod jobs;
 mod tasks;
+pub mod timers;
+mod global;
+mod proxy;
+mod subclass;
 
 pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
 use tasks::{Pending, Task};
@@ -302,6 +306,9 @@ pub struct Vm {
     /// (0025) A typed array's callback method under way: the kind its
     /// result is made (`map`, `filter`), or the array sorted into.
     pub(crate) pending_typed: Option<(Arc<str>, Option<Value>)>,
+    /// (0026) `X.from(items, f)` of a subclass `X` under way: what its
+    /// mapping makes is an `X`.
+    pub(crate) from_species: Option<Value>,
     /// (0025) `console.group`'s indentation, `console.count`'s counts.
     pub(crate) console_indent: usize,
     pub(crate) console_counts: Vec<(String, u64)>,
@@ -316,6 +323,8 @@ pub struct Vm {
     /// at an `await` in one), by id, with the requests (`next`, `return`,
     /// `throw`) made of them meanwhile, in order.
     pub(crate) async_gens: HashMap<u64, std::collections::VecDeque<AsyncRequest>>,
+    /// (0026) The timers (see `timers`).
+    pub(crate) timers: timers::Timers,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -414,12 +423,14 @@ impl Vm {
             next_symbol_id: 0,
             templates: Vec::new(),
             pending_typed: None,
+            from_species: None,
             console_indent: 0,
             console_counts: Vec::new(),
             jobs: std::collections::VecDeque::new(),
             reactions: Vec::new(),
             idle: None,
             async_gens: HashMap::new(),
+            timers: timers::Timers::default(),
         }
     }
 
@@ -428,7 +439,8 @@ impl Vm {
         &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError",
           "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
           "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
-          "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics"];
+          "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics",
+          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global"];
 
     /// Restore a VM from snapshot state and continue execution.
     /// Builtins are re-registered after restoring user globals.
@@ -477,12 +489,14 @@ impl Vm {
             next_symbol_id: 0,
             templates: Vec::new(),
             pending_typed: None,
+            from_species: None,
             console_indent: 0,
             console_counts: Vec::new(),
             jobs: std::collections::VecDeque::new(),
             reactions: Vec::new(),
             idle: None,
             async_gens: HashMap::new(),
+            timers: timers::Timers::default(),
         }
     }
 
@@ -490,7 +504,10 @@ impl Vm {
     /// the external function should already be pushed onto the stack.
     pub(crate) fn resume_execution(&mut self) -> Result<VmState> {
         self.tracker.start();
+        // (0026) A regexp's match stops at the time limit too.
+        crate::regress::interrupt::arm(Some(self.limits.time_limit_ms + 1));
         let state = self.execute();
+        crate::regress::interrupt::arm(None);
         self.check_escaping(state)
     }
 
@@ -643,6 +660,7 @@ impl Vm {
             }
             held.extend(self.frames.iter().filter_map(|f| f.async_promise.clone()));
             held.extend(self.templates.iter().map(|(_, v)| v.clone()));
+            self.timers.collect(&mut held);
             let held = Value::array(held);
             roots.push(&held);
             for cont in &self.continuations {
@@ -921,18 +939,67 @@ impl Vm {
     fn set_stack(&mut self, o: &ObjectRef) -> Result<()> {
         let mut stack = o.error_text();
         for frame in self.frames.iter().rev().take(10) {
+            // (0026) As V8 names a frame (`new C`, `C.method`), and where it is.
             let name = match frame.func_index {
-                Some(i) => self.program.functions.get(i).and_then(|f| f.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "<anonymous>".to_string()),
-                None => "<script>".to_string(),
+                Some(i) => self.program.functions.get(i).and_then(|f| f.name.clone()).filter(|n| !n.is_empty()).map(|n| {
+                    let class = |h: &Value| match h {
+                        Value::Object(p) => match p.borrow().class() {
+                            Some(c) => Some(c.name.to_string()),
+                            None => match p.borrow().get("constructor") {
+                                Some(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()),
+                                _ => None,
+                            },
+                        },
+                        _ => None,
+                    };
+                    let method = self.program.functions.get(i).is_some_and(|f| f.is_method);
+                    match (frame.construct, frame.home.as_ref().and_then(class)) {
+                        (Construct::New, _) => format!("new {}", frame.home_class.as_deref().and_then(class).unwrap_or(n)),
+                        (_, Some(c)) if n != "constructor" => format!("{c}.{n}"),
+                        // An object literal's method: its receiver's kind.
+                        (_, None) if method && matches!(frame.this_value, Some(Value::Object(_))) => format!("Object.{n}"),
+                        _ => n,
+                    }
+                }),
+                None => None,
             };
+            let positions = match frame.func_index {
+                Some(i) => self.program.functions.get(i).map(|f| &f.positions[..]).unwrap_or(&[]),
+                None => &self.program.positions[..],
+            };
+            let ip = frame.ip.saturating_sub(1) as u32;
+            let at = positions.partition_point(|(p, _)| *p <= ip);
+            let loc = at.checked_sub(1).map(|k| self.location(positions[k].1));
             stack.push_str("\n    at ");
-            stack.push_str(&name);
+            match (name, loc) {
+                (Some(n), Some(l)) => stack.push_str(&format!("{n} ({l})")),
+                (Some(n), None) => stack.push_str(&n),
+                (None, Some(l)) => stack.push_str(&l),
+                (None, None) => stack.push_str("<anonymous>"),
+            }
         }
         self.tracker.track_allocation(&self.limits)?;
         let mut data = o.borrow_mut();
         data.insert(Arc::from("stack"), Value::String(Arc::from(stack.as_str())));
         data.hide(Arc::from("stack"));
         Ok(())
+    }
+
+    /// (0026) `file:line:column` of a source offset (the column in UTF-16
+    /// units, both 1-based), the lines counted from the script proper (see
+    /// `CompiledProgram::origin`): before it, the host's prelude's.
+    fn location(&self, offset: u32) -> String {
+        let src = &self.program.source;
+        let offset = (offset as usize).min(src.len());
+        let before = src.get(..offset).unwrap_or("");
+        let line = before.matches('\n').count() as u32 + 1;
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        let col = src.get(start..offset).map_or(0, |s| s.encode_utf16().count()) + 1;
+        match &self.program.origin {
+            Some((name, first, last)) if line >= *first && line <= *last => format!("{name}:{}:{col}", line - first + 1),
+            Some(_) => format!("prelude:{line}:{col}"),
+            None => format!("script:{line}:{col}"),
+        }
     }
 
     /// (subnet patch) Drop what is above the handler `try_info`.
@@ -1060,9 +1127,9 @@ impl Vm {
         let closure = closure.borrow();
         let func = &self.program.functions[closure.func_id.0];
         let mut locals = Self::bind_params(&func.params, args, func.local_count);
-        // (0025) `arguments` (an array here).
+        // (0025) `arguments`: (0026) an arguments object.
         if func.uses_arguments {
-            locals.push(Value::array(args.to_vec()));
+            locals.push(arguments_object(args));
         }
         let is_async = func.is_async && !func.is_generator;
 
@@ -1166,7 +1233,10 @@ impl Vm {
         // Set up top-level frame
         self.frames.push(CallFrame::new(None, 0, Vec::new(), 0, None));
 
+        // (0026) A regexp's match stops at the time limit too.
+        crate::regress::interrupt::arm(Some(self.limits.time_limit_ms + 1));
         let state = self.execute();
+        crate::regress::interrupt::arm(None);
         self.check_escaping(state)
     }
 
@@ -1681,7 +1751,30 @@ impl Vm {
             reversed,
             merge: None,
             typed: self.pending_typed.take(),
+            species: None,
+            made: None,
+            constructing: false,
         };
+        // (0026) A subclass's species, made first (a constructor of its own runs).
+        let mut each = each;
+        if let Some(c) = self.from_species.take().filter(|_| each.kind == tasks::EachKind::Map) {
+            match &c {
+                Value::Object(co) if subclass::has_own_constructor(co) => each.species = Some((c.clone(), each.items.len())),
+                _ => {
+                    if let Some(p) = subclass::class_proto(&c) {
+                        each.made = Some(self.subclass_instance("Array", &Value::Object(p))?);
+                    }
+                }
+            }
+        }
+        if matches!(each.kind, tasks::EachKind::Map | tasks::EachKind::Filter | tasks::EachKind::FlatMap) && each.typed.is_none() && each.made.is_none() && each.species.is_none() && subclass::custom_proto(&each.source).is_some() {
+            let len = if each.kind == tasks::EachKind::Map { each.items.len() } else { 0 };
+            match self.species_of(&each.source)? {
+                subclass::Species::Construct(c) => each.species = Some((c, len)),
+                subclass::Species::Plain => each.source_species_plain(),
+                subclass::Species::Proto(_) => {}
+            }
+        }
         self.drive_task(Task::each(each), None)?;
         Ok(None)
     }
@@ -1741,6 +1834,10 @@ impl Vm {
         let first = args.next().unwrap_or(Value::Undefined);
         let second = args.next().unwrap_or(Value::Undefined);
         let derived = self.new_pending()?;
+        // (0026) A subclass's promise makes one of its own.
+        if let Some(p) = subclass::species_proto(&promise) {
+            subclass::set_proto_of(&derived, &p);
+        }
         let reaction = match method {
             "then" => Reaction::Then { fulfilled: first, rejected: second, derived: derived.clone() },
             "catch" => Reaction::Then { fulfilled: Value::Undefined, rejected: first, derived: derived.clone() },
@@ -1797,6 +1894,8 @@ impl Vm {
     /// What `for … of` iterates `val` with, pushed. (0023) What is not
     /// iterable is a `TypeError`: `msg`, or V8's naming the value.
     fn op_get_iterator(&mut self, val: Value, msg: Option<String>) -> Result<()> {
+        // (0026) A proxy of an array: its target's items.
+        let val = proxied_array(val);
         match val {
             Value::Array(arr) => {
                 // Push an iterator object: [array, index]. It holds
@@ -1958,7 +2057,7 @@ impl Vm {
                 // (subnet patch) Its arguments bound as a call's are.
                 let mut locals = Self::bind_params(&func.params, &gen_obj.args, func.local_count);
                 if func.uses_arguments {
-                    locals.push(Value::array(gen_obj.args.clone()));
+                    locals.push(arguments_object(&gen_obj.args));
                 }
                 let mut frame = CallFrame::new(Some(func_idx), 0, locals, self.stack.len(), gen_obj.this.as_deref().cloned());
                 frame.upvalues = gen_obj.captured.clone();
@@ -2220,8 +2319,14 @@ impl Vm {
                 // (subnet patch) A name declared nowhere is a ReferenceError.
                 let val = match self.globals.get(&name) {
                     Some(v) => v.clone(),
-                    None => return Err(ZapcodeError::ReferenceError(name)),
+                    // (0026) One the script defined on `globalThis` itself.
+                    None => match self.global_own(&name) {
+                        Some(v) => v,
+                        None => return Err(ZapcodeError::ReferenceError(name)),
+                    },
                 };
+                // (0026) The global object, listing what the globals hold now.
+                let val = if global::is_global(&val) { self.global_object(val) } else { val };
                 // Only track receiver source for user-defined globals — builtins
                 // (console, Math, JSON, etc.) contain non-serializable BuiltinMethod
                 // values that would break snapshot serialization if written back.
@@ -2233,6 +2338,12 @@ impl Vm {
             }
             Instruction::StoreGlobal(name) => {
                 let val = self.pop()?;
+                // (0026) One the script defined on `globalThis` itself.
+                if !self.globals.contains_key(&name) {
+                    if let Some(r) = self.global_own_set(&name, &val) {
+                        return r.map(|_| None);
+                    }
+                }
                 self.globals.insert(name, val);
             }
             Instruction::DeclareLocal(_) => {
@@ -2366,7 +2477,8 @@ impl Vm {
             }
             // (subnet patch) Spreading a script's iterable or a generator iterates it.
             Instruction::SpreadIter(msg) => {
-                let v = self.pop()?;
+                // (0026) A proxy of an array: its target's items.
+                let v = proxied_array(self.pop()?);
                 if matches!(&v, Value::Generator(g) if !self.is_async_gen(g)) || tasks::script_iterator_fn(&v).is_some() {
                     // (0024) An array literal's names its source when the
                     // iterator's `next` is no function.
@@ -2430,6 +2542,17 @@ impl Vm {
                     Value::Object(c) => c.borrow().class().map(|c| c.prototype.clone()),
                     _ => None,
                 };
+                // (0026) A proxy's `getPrototypeOf` trap.
+                let wanted = class_proto.clone().or_else(|| match &right {
+                    Value::Function(f) => f.get("prototype"),
+                    _ => None,
+                });
+                if let (Some(p @ Value::Object(_)), Some(Ok((target, handler)))) = (wanted, proxy::with_traps(&left, &["getPrototypeOf"])) {
+                    self.drive_task(proxy::ProxyTask::new(left, target, handler, proxy::Op::GetProto { on_chain: Some(p) }), None)?;
+                    return Ok(None);
+                }
+                // (0026) A proxy without one: its target's chain.
+                let left = ext::unwrap_proxy(&left);
                 let result = match (&left, &right) {
                     (_, Value::Object(_)) if class_proto.is_some() => match class_proto {
                         Some(Value::Object(proto)) => inherits_from(&left, &proto),
@@ -3252,8 +3375,15 @@ impl Vm {
                     _ => (None, None),
                 };
 
-                // (subnet patch) `super(message)` of a built-in error class.
-                if let Some(Value::BuiltinMethod { .. }) = super_ctor {
+                // (0026) `super(…)` of a built-in.
+                let builtin_parent = match &parent {
+                    Some(p @ Value::Object(o)) if o.borrow().class().is_none() => builtins::builtin_name(p).filter(|n| subclass::subclassable(n)),
+                    _ => None,
+                };
+                if let Some(b) = builtin_parent {
+                    self.last_receiver = None;
+                    self.init_builtin(&b, this_val, args)?;
+                } else if let Some(Value::BuiltinMethod { .. }) = super_ctor {
                     if let Value::Object(o) = &this_val {
                         builtins::init_error(o, &args);
                         self.set_stack(o)?;
@@ -3310,7 +3440,74 @@ impl Vm {
                 // (returned to the host): charge the append so audits
                 // get scheduled, exactly as for value construction.
                 let stdout_before = self.stdout.len();
+                // (0026) What a subclass's instance's method, or a static
+                // called on a subclass, makes is of the subclass.
+                let species = match (object_name.as_ref(), method_name.as_ref(), &receiver) {
+                    ("__array__", "slice" | "splice" | "concat" | "flat", Some(r)) => Some(self.species_of(r)?),
+                    _ => None,
+                };
+                let species_static = match (&receiver, object_name.as_ref(), method_name.as_ref()) {
+                    (Some(c), "Array", "from" | "of") | (Some(c), "Promise", "resolve" | "reject" | "all" | "allSettled" | "race" | "any") if subclass::base_of_value(c).as_deref() == Some(object_name.as_ref()) => Some(c.clone()),
+                    _ => None,
+                };
+                self.from_species = species_static.clone().filter(|_| object_name.as_ref() == "Array" && method_name.as_ref() == "from");
+                // (0026) A proxy's other traps (`ownKeys` & co.).
+                if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") && self.proxy_method(&object_name, &method_name, receiver.as_ref(), &args)? {
+                    return Ok(None);
+                }
+                if object_name.as_ref() == "__proxy__" {
+                    let v = args.into_iter().next().unwrap_or_default();
+                    // A value read at once (`identity`), or a proxy's listing.
+                    let op = match method_name.as_ref() {
+                        "spread" => proxy::Op::View(proxy::View::Spread),
+                        "json" => proxy::Op::View(proxy::View::Json),
+                        _ => {
+                            self.push(v)?;
+                            return Ok(None);
+                        }
+                    };
+                    if !self.proxy_listing(&v, op)? {
+                        self.push(v)?;
+                    }
+                    return Ok(None);
+                }
                 let result = match object_name.as_ref() {
+                    // (0026) `join` of elements with a `toString` of their own: called.
+                    "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(Value::Array(a)) if a.borrow().iter().any(needs_prim)) => {
+                        let Some(Value::Array(a)) = &receiver else { unreachable!() };
+                        let sep = match (method_name.as_ref(), args.first()) {
+                            ("join", Some(s)) if !matches!(s, Value::Undefined) => Arc::from(s.to_js_string().as_str()),
+                            _ => Arc::from(","),
+                        };
+                        let items = a.to_vec();
+                        self.drive_task(Task::prim(items, tasks::Hint::String, tasks::PrimOp::Join(sep)), None)?;
+                        return Ok(None);
+                    }
+                    // (0026) `push` on a proxy of an array: through its `set` trap (each
+                    // element, then `length`), as JavaScript's `push` sets them.
+                    "__array__" if method_name.as_ref() == "push" && matches!(&receiver, Some(r) if matches!(ext::proxy_of(r), Some((Value::Array(_), Some(_))))) => {
+                        let proxy = receiver.clone().expect("a receiver");
+                        let Some((Value::Array(t), Some(h))) = ext::proxy_of(&proxy) else { unreachable!() };
+                        let len = t.len();
+                        match ext::trap(&h, "set") {
+                            Some(set) => {
+                                let mut calls: Vec<Pending> = args.iter().enumerate().map(|(i, x)| Pending::new(set.clone(), h.clone(), vec![Value::Array(t.clone()), Value::String(Arc::from((len + i).to_string().as_str())), x.clone(), proxy.clone()])).collect();
+                                let n = len + args.len();
+                                calls.push(Pending::new(set, h.clone(), vec![Value::Array(t.clone()), Value::String(Arc::from("length")), Value::Int(n as i64), proxy.clone()]));
+                                self.drive_task(Task::Seq { calls, next: 0, result: Value::Int(n as i64) }, None)?;
+                                return Ok(None);
+                            }
+                            None => {
+                                self.last_receiver = Some(Value::Array(t));
+                                return self.call_value(Value::BuiltinMethod { object_name, method_name }, args);
+                            }
+                        }
+                    }
+                    // (0026) Any other array method on a proxy of an array: on its target.
+                    "__array__" if matches!(&receiver, Some(r) if matches!(ext::proxy_of(r), Some((Value::Array(_), Some(_))))) => {
+                        self.last_receiver = receiver.map(proxied_array);
+                        return self.call_value(Value::BuiltinMethod { object_name, method_name }, args);
+                    }
                     "__array__" if builtins::is_mutating_array_method(&method_name) => {
                         // (subnet patch) In place: the array is a
                         // reference, so every alias sees the change.
@@ -3495,8 +3692,16 @@ impl Vm {
                             None => return Err(ZapcodeError::TypeError("undefined is not a symbol".to_string())),
                         },
                     }),
+                    // (0026) A `DateTimeFormat`'s `format()` of no date: now, on
+                    // the script's clock (`__now()`, a call of the loop).
+                    "__intl__" if intl_vm::needs_clock(receiver.as_ref(), &method_name, &args) => {
+                        self.with_clock(Pending::new(builtin_method("__intl__", &method_name), receiver.unwrap_or_default(), Vec::new()))?;
+                        return Ok(None);
+                    }
                     "__intl__" => self.intl_call(receiver, &method_name, &args)?,
                     // (0025) `Proxy.revocable`'s `revoke`.
+                    // (0026) Strict mode's `arguments.callee`.
+                    "__thrower__" => return Err(ZapcodeError::TypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".to_string())),
                     "__revoke__" => {
                         if let Some(Value::Object(p)) = &receiver {
                             if let Some(value::Ext::Proxy { handler, .. }) = p.borrow_mut().ext_mut() {
@@ -3532,7 +3737,12 @@ impl Vm {
                         let mut args = args.into_iter();
                         let source = args.next().unwrap_or(Value::Undefined);
                         let f = args.next().filter(is_callable);
-                        self.drive_task(Task::collecting(source, None, tasks::After::ArrayFrom(f)), None)?;
+                        // (0026) Of a subclass: an instance of it.
+                        let after = match species_static.clone() {
+                            Some(c) => tasks::After::ArrayFromOf(f, c),
+                            None => tasks::After::ArrayFrom(f),
+                        };
+                        self.drive_task(Task::collecting(source, None, after), None)?;
                         return Ok(None);
                     }
                     // (0025) A typed array's or URLSearchParams' items.
@@ -3696,6 +3906,11 @@ impl Vm {
                         return Ok(None);
                     }
                     "__global__" if method_name.as_ref() == "__dateLocale" => Some(self.date_locale(&args)?),
+                    // (0026) Timers.
+                    "__global__" if timers::FUNCTIONS.contains(&method_name.as_ref()) => match self.timer_call(&method_name, args)? {
+                        Some(v) => Some(v),
+                        None => return Ok(None),
+                    },
                     // (0025) A microtask: as a resolved promise's `then`.
                     "__global__" if method_name.as_ref() == "queueMicrotask" => {
                         let f = args.into_iter().next().unwrap_or_default();
@@ -3751,6 +3966,8 @@ impl Vm {
                             "apply" => match args.next() {
                                 Some(Value::Array(a)) => a.to_vec(),
                                 None | Some(Value::Undefined | Value::Null) => Vec::new(),
+                                // (0026) An array-like (`arguments`) by its `length`.
+                                Some(other @ (Value::Object(_) | Value::Function(_))) => array_like(&other),
                                 Some(other) => other.iterable_items().ok_or_else(|| ZapcodeError::TypeError("CreateListFromArrayLike called on non-object".to_string()))?,
                             },
                             _ => args.collect(),
@@ -3780,10 +3997,30 @@ impl Vm {
                 // console.* appended to `stdout`: charge it now that
                 // the call is done, and audit if the quarter-limit
                 // has accumulated.
+                self.from_species = None;
                 let appended = self.stdout.len().saturating_sub(stdout_before);
                 if appended > 0 && self.tracker.charge_bytes(appended, &self.limits) {
                     self.audit_memory()?;
                 }
+                let result = match (result, species, species_static) {
+                    (Some(v), Some(subclass::Species::Proto(p)), _) => {
+                        subclass::set_proto_of(&v, &p);
+                        Some(v)
+                    }
+                    // A species with a constructor of its own: `new`ed, given the items.
+                    (Some(Value::Array(a)), Some(subclass::Species::Construct(c)), _) => {
+                        let n = if method_name.as_ref() == "concat" || method_name.as_ref() == "flat" { 0 } else { a.len() };
+                        let items = a.take_items();
+                        self.drive_task(Task::Fill { call: Some(Box::new(tasks::Pending::construct(c, vec![Value::Int(n as i64)]))), items }, None)?;
+                        return Ok(None);
+                    }
+                    (Some(v), _, Some(c)) => match self.species_static(&c, &object_name, &method_name, v)? {
+                        Some(v) => Some(v),
+                        // A constructor runs: what it makes is pushed.
+                        None => return Ok(None),
+                    },
+                    (r, _, _) => r,
+                };
                 match result {
                     Some(val) => self.push_new(val)?,
                     None => {
@@ -4075,6 +4312,10 @@ impl Vm {
             }
             tasks::PrimOp::Unary(instr) => tasks::Step::New(self.unary_value(instr, next())?),
             tasks::PrimOp::Tag => tasks::Step::New(next()),
+            tasks::PrimOp::Join(sep) => {
+                let parts: Vec<String> = values.by_ref().map(|v| if matches!(v, Value::Undefined | Value::Null | Value::Hole) { String::new() } else { v.to_js_string() }).collect();
+                tasks::Step::New(Value::String(Arc::from(parts.join(sep).as_str())))
+            }
             tasks::PrimOp::Key => match next() {
                 sym @ Value::Symbol(_) => tasks::Step::Done(vec![sym]),
                 v => tasks::Step::New(Value::String(Arc::from(v.to_js_string().as_str()))),
@@ -4219,6 +4460,13 @@ impl Vm {
                 _ if value::is_private_name(sym) => return Err(ZapcodeError::TypeError(format!("'{}' was defined without a getter", value::private_name_text(sym)))),
                 _ => Got::Value(Value::Undefined),
             },
+            // (0026) A subclass's array, Set or Map: its own, its class's.
+            (Value::Array(_) | Value::Map(_), Value::Symbol(sym)) if !matches!(subclass::symbol_found(&obj, sym), Found::Missing) => match subclass::symbol_found(&obj, sym) {
+                Found::Data(v) => Got::Value(v),
+                Found::Accessor(Accessor { get: Some(g), .. }) => Got::Getter(g),
+                _ if value::is_private_name(sym) => return Err(ZapcodeError::TypeError(format!("'{}' was defined without a getter", value::private_name_text(sym)))),
+                _ => Got::Value(Value::Undefined),
+            },
             // (subnet patch) A symbol key (`o[Symbol.iterator]`).
             // (0022) An async generator has `[Symbol.asyncIterator]`, not `[Symbol.iterator]`.
             (Value::Generator(g), Value::Symbol(sym)) if self.is_async_gen(g) => Got::Value(match sym.as_ref() {
@@ -4277,11 +4525,10 @@ impl Vm {
         self.last_receiver = None;
         self.last_receiver_source = None;
         match getter {
-            Value::Function(f) => self.push_call_frame(&f, &[], Some(this)),
-            // (0025) A bound one (a proxy's trap), or a built-in.
-            g @ (Value::Object(_) | Value::BuiltinMethod { .. }) if is_callable(&g) || matches!(g, Value::BuiltinMethod { .. }) => {
-                self.last_receiver = Some(this);
-                self.call_value(g, Vec::new()).map(|_| ())
+            // (0026) What it gives, a function, is a method of `this`
+            // (`o.f()` with a getter `f`, a proxy's `get` trap).
+            g @ (Value::Function(_) | Value::Object(_) | Value::BuiltinMethod { .. }) if is_callable(&g) || matches!(g, Value::BuiltinMethod { .. }) => {
+                self.drive_task(Task::Getter { call: Some(Box::new(Pending::new(g, this.clone(), Vec::new()))), this }, None)
             }
             _ => self.push(Value::Undefined),
         }
@@ -4356,6 +4603,9 @@ impl Vm {
             let handler = handler.ok_or_else(|| ext::revoked("set"))?;
             return self.proxy_set(obj_val, target, handler, Value::String(Arc::from(name)), value);
         }
+        if self.subclass_set(&obj_val, name, &value)? {
+            return Ok(());
+        }
         match obj_val {
             // (subnet patch) A class's `prototype` is not writable
             // (and `C.prototype.m = …` stores it back: a no-op).
@@ -4369,8 +4619,8 @@ impl Vm {
                 binary::set_elem(&Value::Object(obj.clone()), name.parse().unwrap_or(usize::MAX), &value)?;
                 self.push(Value::Object(obj))
             }
-            Value::Object(obj) if builtins::builtin_name(&Value::Object(obj.clone())).as_deref() == Some("globalThis") => {
-                self.globals.insert(name.to_string(), value);
+            Value::Object(obj) if global::is_global(&Value::Object(obj.clone())) => {
+                self.global_set(&obj, name, value)?;
                 self.push(Value::Object(obj))
             }
             Value::Object(obj) => {
@@ -4408,6 +4658,9 @@ impl Vm {
             let key = if matches!(index, Value::Symbol(_)) { index.clone() } else { Value::String(Arc::from(index.to_js_string().as_str())) };
             return self.proxy_set(obj, target, handler, key, value);
         }
+        if !matches!(index, Value::Symbol(_)) && self.subclass_set(&obj, &index.to_js_string(), &value)? {
+            return Ok(());
+        }
         match &obj {
             // (0025) An index (growing it with holes), `length`, or another
             // property (its own object of them).
@@ -4441,9 +4694,25 @@ impl Vm {
             Value::Object(map) if matches!(map.borrow().ext(), Some(value::Ext::Url { .. })) && !matches!(index, Value::Symbol(_)) && web::url_set(map, &index.to_js_string(), &value.to_js_string())? => {
                 return self.push(obj);
             }
-            Value::Object(map) if builtins::builtin_name(&obj).as_deref() == Some("globalThis") => {
-                self.globals.insert(index.to_js_string(), value);
-                let _ = map;
+            Value::Object(map) if global::is_global(&obj) && !matches!(index, Value::Symbol(_)) => {
+                self.global_set(map, &index.to_js_string(), value)?;
+                return self.push(obj);
+            }
+            // (0026) A symbol key of an array or a Set or Map (a subclass's
+            // private name, say): in its own object of them.
+            Value::Map(_) if matches!(index, Value::Symbol(_)) => {
+                let Value::Symbol(sym) = &index else { unreachable!() };
+                if let Found::Accessor(a) = subclass::symbol_found(&obj, sym) {
+                    return match a.set {
+                        Some(f) => self.drive_task(Task::call(tasks::Pending::new(f, obj.clone(), vec![value]), vec![obj.clone()]), None),
+                        None => Err(ZapcodeError::TypeError(format!("'{}' was defined without a setter", value::private_name_text(sym)))),
+                    };
+                }
+                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+                if let Some(h) = subclass::holder(&obj, true) {
+                    let old = h.borrow_mut().set_symbol(sym.clone(), value);
+                    drop(old);
+                }
                 return self.push(obj);
             }
             // (subnet patch) A symbol key: kept apart from the string keys.
@@ -4639,6 +4908,10 @@ impl Vm {
             None => None,
             Some(Value::Object(sc)) if sc.borrow().class().is_some() => sc.borrow().class().map(|c| c.prototype.clone()),
             Some(Value::Function(f)) => Some(self.function_prototype(f)?),
+            // (0026) A built-in: its prototype (`Array.prototype`, …).
+            Some(b @ Value::Object(_)) if builtins::builtin_name(b).is_some_and(|n| subclass::subclassable(&n)) => {
+                Some(builtins::builtin_proto(&format!("{}.prototype", builtins::builtin_name(b).unwrap_or_default())))
+            }
             Some(other) => {
                 let shown = match other {
                     Value::Object(o) if o.builtin_identity().is_none() => self.object_tag(o),
@@ -4708,6 +4981,25 @@ impl Vm {
                 let old = f.insert(Arc::from(key.to_js_string().as_str()), value);
                 drop(old);
             }
+            // (0026) A subclass's array, Set or Map: an index is an
+            // element, any other key its own property.
+            (Value::Array(a), key) if !matches!(key, Value::Symbol(_)) && value::is_index_key(&key.to_js_string()) => {
+                let i: usize = key.to_js_string().parse().unwrap_or(0);
+                let mut d = a.borrow_mut();
+                while d.items.len() <= i {
+                    d.items.push(Value::Hole);
+                }
+                d.items[i] = value;
+            }
+            (v @ (Value::Array(_) | Value::Map(_)), key) => {
+                if let Some(h) = subclass::holder(v, true) {
+                    let old = match key {
+                        Value::Symbol(sym) => h.borrow_mut().set_symbol(sym, value),
+                        k => h.borrow_mut().insert(Arc::from(k.to_js_string().as_str()), value),
+                    };
+                    drop(old);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -4776,7 +5068,17 @@ impl Vm {
             Value::Object(class_obj) if class_proto.is_some() => {
                 // (subnet patch) A new instance: its own fields
                 // only, its methods found through its prototype.
-                let instance_val = Value::Object(ObjectRef::new(ObjectData::new(IndexMap::new(), class_proto)));
+                // (0026) A subclass of a built-in: one of its kind.
+                let base = subclass::builtin_base(class_obj);
+                let instance_val = match &base {
+                    Some(b) => self.subclass_instance(b, class_proto.as_ref().expect("a prototype"))?,
+                    None => Value::Object(ObjectRef::new(ObjectData::new(IndexMap::new(), class_proto))),
+                };
+                if let (Some(b), (None, _)) = (&base, own_or_inherited_constructor(class_obj)) {
+                    // No constructor of its own: the built-in's makes it.
+                    self.last_receiver = None;
+                    return self.init_builtin(b, instance_val, args);
+                }
 
                 // Call the constructor with `this` bound to the instance.
                 // (subnet patch) A class without one runs its nearest
@@ -4893,6 +5195,7 @@ impl Vm {
                 (Value::Array(_) | Value::Map(_), Value::Symbol(sym)) => sym.as_ref() == builtins::ITERATOR,
                 (Value::Generator(_), Value::Symbol(sym)) => sym.as_ref() == builtins::ITERATOR || sym.as_ref() == builtins::ASYNC_ITERATOR,
                 _ => match &right {
+                Value::Object(_) if global::is_global(&right) && self.global_has(&left.to_js_string()) => true,
                 Value::Object(map) => {
                     let key = left.to_js_string();
                     // (subnet patch) Own or inherited, data or accessor
@@ -4950,9 +5253,11 @@ impl Vm {
                 if let Some((target, handler)) = ext::proxy_of(&obj) {
                     let handler = handler.ok_or_else(|| ext::revoked("deleteProperty"))?;
                     return match ext::trap(&handler, "deleteProperty") {
+                        // (0026) What it gives must be truthy (strict mode).
                         Some(t) => {
                             let k = if matches!(key, Value::Symbol(_)) { key } else { Value::String(Arc::from(key.to_js_string().as_str())) };
-                            self.drive_task(Task::get(Pending::new(t, handler, vec![target, k])), None)
+                            let error = format!("'deleteProperty' on proxy: trap returned falsish for property '{}'", k.to_js_string());
+                            self.drive_task(Task::Trap { call: Some(Box::new(Pending::new(t, handler, vec![target, k]))), then: None, error }, None)
                         }
                         None => {
                             self.push(target)?;
@@ -4966,6 +5271,11 @@ impl Vm {
                         return Err(ZapcodeError::TypeError("Cannot convert undefined or null to object".to_string()));
                     }
                     (Value::Object(o), _) if frozen(o) => return Err(frozen_error(o, &key.to_js_string())),
+                    // (0026) `delete globalThis.x`.
+                    (Value::Object(o), _) if global::is_global(&obj) && !matches!(key, Value::Symbol(_)) => {
+                        let gone = self.global_delete(o, &key.to_js_string());
+                        return self.push(Value::Bool(gone));
+                    }
                     (Value::Object(o), Value::Symbol(sym)) => {
                         let old = o.borrow_mut().remove_symbol(sym);
                         drop(old);
@@ -4990,6 +5300,10 @@ impl Vm {
             }
             Instruction::ForInKeys => {
                 let v = self.pop()?;
+                // (0026) A proxy's `ownKeys` and descriptors.
+                if self.proxy_listing(&v, proxy::Op::Keys(proxy::Keys::ForIn))? {
+                    return Ok(());
+                }
                 let keys = for_in_keys(&v);
                 self.tracker.check_alloc_request(keys.len().saturating_mul(std::mem::size_of::<Value>()), &self.limits)?;
                 self.push_new(Value::array(keys))?;
@@ -5273,6 +5587,9 @@ impl Vm {
                     reversed: false,
                     merge: None,
                     typed: None,
+                    species: None,
+                    made: None,
+                    constructing: false,
                 };
                 self.drive_task(Task::each(each), None)?;
                 Collected::Started
@@ -5388,6 +5705,34 @@ impl Vm {
                 name
             )));
         }
+        // (0026) A subclass's instance (an array, a Set or Map): its class's
+        // members first.
+        if let Some(p) = subclass::custom_proto(obj) {
+            if !value::is_index_key(name) && !matches!(name, "length" | "size") {
+                match lookup(&p, name) {
+                    Found::Data(v) => return Ok(Got::Value(v)),
+                    Found::Accessor(a) => return Ok(a.get.map_or(Got::Value(Value::Undefined), Got::Getter)),
+                    Found::Missing => {}
+                }
+            }
+        }
+        // (0026) `globalThis.x`: the global (else what objects inherit).
+        if global::is_global(obj) && name != "__proto__" {
+            if let Some(v) = self.global_get(name) {
+                return Ok(Got::Value(v));
+            }
+            if let Value::Object(o) = obj {
+                match lookup(o, name) {
+                    Found::Data(v) => return Ok(Got::Value(v)),
+                    Found::Accessor(a) => return Ok(a.get.map_or(Got::Value(Value::Undefined), Got::Getter)),
+                    Found::Missing => {}
+                }
+            }
+            return Ok(match lookup_default(name) {
+                Found::Data(v) => Got::Value(v),
+                _ => Got::Value(Value::Undefined),
+            });
+        }
         let value = match obj {
             Value::Object(map) => {
                 // (subnet patch) `__proto__`: an own or inherited data
@@ -5440,12 +5785,14 @@ impl Vm {
                     }
                 }
                 // (subnet patch) A promise's `constructor` is `Promise`.
-                if name == "constructor" && builtins::is_promise(obj) && !map.borrow().has_own(name) {
+                if name == "constructor" && builtins::is_promise(obj) && !map.borrow().has_own(name) && subclass::species_proto(obj).is_none() {
                     return Ok(Got::Value(builtins::builtin_constructor("Promise")));
                 }
                 // (0025) The newer kinds' accessors and methods (their own
                 // properties first).
-                if map.borrow().ext().is_some() && !map.borrow().has_own(name) {
+                // (0026) A subclass's members (`class R extends RegExp { test() {…} }`) first.
+                let sub_member = matches!(map.borrow().proto_of(), value::Proto::Object(p) if p.builtin_identity().is_none()) && !matches!(lookup(map, name), Found::Missing);
+                if map.borrow().ext().is_some() && !map.borrow().has_own(name) && !sub_member {
                     if let Some(got) = self.ext_get(map, name)? {
                         return Ok(got);
                     }
@@ -5475,6 +5822,12 @@ impl Vm {
                             })))
                         }
                         _ => {}
+                    }
+                }
+                // (0026) A subclass of a built-in: the built-in's statics.
+                if let Some(base) = map.borrow().class().is_some().then(|| subclass::builtin_base(map)).flatten() {
+                    if let Some(b) = self.globals.get(base.as_ref()).cloned().filter(|b| builtins::builtin_name(b).as_deref() == Some(base.as_ref())) {
+                        return self.get_property(&b, name);
                     }
                 }
                 // (subnet patch) An iterator's `next`.
@@ -5517,13 +5870,6 @@ impl Vm {
                         "length" => return Ok(Got::Value(Value::Int(if matches!(n.as_ref(), "Symbol" | "Proxy" | "DataView" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Object" | "Array" | "Function") { if matches!(n.as_ref(), "Proxy" | "DataView") { 2 } else { 1 } } else { 0 }))),
                         _ => {}
                     }
-                }
-                // (0025) `globalThis.x`: the global.
-                if builtins::builtin_name(obj).as_deref() == Some("globalThis") {
-                    return Ok(Got::Value(match name {
-                        "globalThis" => obj.clone(),
-                        _ => self.globals.get(name).cloned().unwrap_or_default(),
-                    }));
                 }
                 // A built-in global object: a built-in method handle.
                 // (subnet patch) Known by the object's own mark, not by the
@@ -5584,6 +5930,8 @@ impl Vm {
                     _ => inherited(name),
                 }
             }
+            // (0026) Its own properties (a subclass's fields).
+            Value::Map(m) if m.borrow().props.as_ref().is_some_and(|p| p.borrow().has_own(name)) => m.borrow().props.as_ref().and_then(|p| p.get(name)).unwrap_or_default(),
             Value::Map(m) => match name {
                 "size" => Value::Int(m.borrow().len() as i64),
                 "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
@@ -5736,6 +6084,33 @@ fn refresh_stack(o: &ObjectRef) {
 }
 
 /// (0025) The program's source and functions, for `String(f)`.
+/// (0026) A proxy of an array as what iterating it (or an array method on
+/// it) reads: its target (its traps aren't called for the items).
+fn proxied_array(v: Value) -> Value {
+    match ext::proxy_of(&v) {
+        Some((t @ Value::Array(_), Some(_))) => t,
+        _ => v,
+    }
+}
+
+/// (0026) A function's `arguments`, as strict mode has it (unmapped): an
+/// object with the arguments by index, a `length` and `[Symbol.iterator]`
+/// (neither enumerable), `[object Arguments]`; not an array.
+pub(crate) fn arguments_object(args: &[Value]) -> Value {
+    let mut props: IndexMap<Arc<str>, Value> = args.iter().enumerate().map(|(i, v)| (Arc::from(i.to_string().as_str()), v.clone())).collect();
+    props.insert(Arc::from("length"), Value::Int(args.len() as i64));
+    let mut data = ObjectData::with_kind(props, ObjectKind::Ext(Box::new(value::Ext::Arguments)));
+    data.hide(Arc::from("length"));
+    // Strict mode's `callee`: an accessor that throws.
+    let thrower = builtin_method("__thrower__", "callee");
+    data.define_accessor(Arc::from("callee"), thrower.clone(), false);
+    data.define_accessor(Arc::from("callee"), thrower, true);
+    data.hide(Arc::from("callee"));
+    data.set_symbol(Arc::from(builtins::ITERATOR), builtin_method("__array__", "values"));
+    data.hide_symbol(Arc::from(builtins::ITERATOR));
+    Value::Object(ObjectRef::new(data))
+}
+
 fn publish_text(program: &CompiledProgram) {
     value::set_program_text(Arc::new(value::ProgramText {
         source: program.source.clone(),
@@ -6008,6 +6383,8 @@ fn tag_getter(o: &ObjectRef) -> Option<Value> {
 fn has_private(v: &Value, sym: &str) -> bool {
     match v {
         Value::Object(o) => !matches!(lookup_symbol_found(o, sym), Found::Missing),
+        // (0026) A subclass's array, Set or Map.
+        Value::Array(_) | Value::Map(_) => !matches!(subclass::symbol_found(v, sym), Found::Missing),
         _ => false,
     }
 }
@@ -6265,6 +6642,10 @@ enum Collected {
 /// code: it is an object with a `[Symbol.toPrimitive]`, `valueOf` or
 /// `toString` of a script's own (or inherited from a class).
 fn needs_prim(v: &Value) -> bool {
+    // (0026) A subclass's array, Set or Map with conversions of its class's.
+    if let Some(p) = subclass::custom_proto(v) {
+        return lookup_symbol(&p, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) || ["valueOf", "toString"].iter().any(|k| matches!(lookup(&p, k), Found::Data(Value::Function(_))));
+    }
     let Value::Object(o) = v else { return false };
     if lookup_symbol(o, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) {
         return true;
@@ -6334,6 +6715,10 @@ fn construct_collection(is_set: bool, source: Option<&Value>) -> Result<Value> {
 /// (subnet patch) Whether `proto` is on `v`'s prototype chain (the same
 /// object, or the same built-in prototype).
 fn inherits_from(v: &Value, proto: &ObjectRef) -> bool {
+    // (0026) A subclass's instance: from its class's prototype on.
+    if let Some(p) = subclass::custom_proto(v) {
+        return p.same(proto) || inherits_from(&Value::Object(p), proto);
+    }
     let Value::Object(o) = v else {
         return match v {
             Value::Array(_) => matches!(proto.borrow().builtin_proto(), Some("Array.prototype" | "Object.prototype")),
@@ -6402,6 +6787,8 @@ pub struct ZapcodeRun {
     inputs: Vec<String>,
     external_functions: Vec<String>,
     limits: ResourceLimits,
+    /// (0026) See `with_origin`.
+    origin: Option<(String, u32, u32)>,
 }
 
 impl ZapcodeRun {
@@ -6416,7 +6803,16 @@ impl ZapcodeRun {
             inputs,
             external_functions,
             limits,
+            origin: None,
         })
+    }
+
+    /// (0026) An error's `stack` calls the source `name`, its lines counted
+    /// from `first_line` to `last_line` (the others are a host's, shown as
+    /// `prelude:line:column`).
+    pub fn with_origin(mut self, name: &str, first_line: u32, last_line: u32) -> Self {
+        self.origin = Some((name.to_string(), first_line.max(1), last_line));
+        self
     }
 
     pub fn run(&self, input_values: Vec<(String, Value)>) -> Result<RunResult> {
@@ -6441,7 +6837,10 @@ impl ZapcodeRun {
         // Compile
         let compile_span = SpanBuilder::new("compile");
         let ext_set: HashSet<String> = self.external_functions.iter().cloned().collect();
-        let compiled = match crate::compiler::compile_with_externals(&program, ext_set.clone()) {
+        let compiled = match crate::compiler::compile_with_externals(&program, ext_set.clone()).map(|mut c| {
+            c.origin = self.origin.clone();
+            c
+        }) {
             Ok(c) => {
                 root_span.add_child(compile_span.finish_ok());
                 c

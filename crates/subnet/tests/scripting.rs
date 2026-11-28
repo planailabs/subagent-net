@@ -148,3 +148,29 @@ async fn new_scripting_limits_make_a_mixtures_agents_outdated() {
     n.apply(&cluster("").replace("  mcp = [\"scripting\"]\n", "  mcp = [\"scripting\"]\n  scripting {\n    max_calls = 7\n  }\n")).await;
     assert_eq!(n.t(id).await["outdated"], true);
 }
+
+#[tokio::test]
+async fn timers_overlap_and_wait_durably() {
+    // Two timers in parallel take one wait, not two; `setTimeout(fn, 0)`
+    // runs after the promise callbacks; an interval repeats until cleared;
+    // a timer still pending when the code returns runs before the run ends.
+    let n = Net::new(&cluster("")).await;
+    n.node("s").await;
+    script_then_echo(&n, r#"
+        const log = [];
+        setTimeout(() => log.push("zero"), 0);
+        Promise.resolve().then(() => log.push("micro"));
+        const t0 = Date.now();
+        await Promise.all([new Promise((r) => setTimeout(r, 300)), new Promise((r) => setTimeout(() => r(log.push("b")), 300))]);
+        const took = Date.now() - t0;
+        let i = 0;
+        await new Promise((r) => { const iv = setInterval(() => { if (++i === 3) { clearInterval(iv); r(); } }, 20); });
+        setTimeout(() => console.log("late"), 50);
+        return { log, i, overlapped: took >= 300 && took < 550 };
+    "#);
+    n.spawn("coder", "wait").await;
+    let m = n.mail().await;
+    let out: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
+    assert_eq!(out["value"], json!({"log": ["micro", "zero", "b"], "i": 3, "overlapped": true}), "{out}");
+    assert_eq!(out["console"], "late");
+}

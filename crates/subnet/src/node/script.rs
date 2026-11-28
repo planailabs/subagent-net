@@ -115,7 +115,8 @@ fn step_events(call_id: &str, n: usize, step: Step) -> Vec<Event> {
             let mut calls: Vec<ScriptCallItem> = calls;
             for c in &mut calls {
                 // A sleep ends at a time: the node's clock decides it once, and it's logged.
-                if c.name == scripting::SLEEP {
+                // (A timers' wait comes with its `until`, from the logged clock.)
+                if c.name == scripting::SLEEP && !(c.input.get("d").is_none() && c.input["until"].is_u64()) {
                     match duration_ms(&c.input["d"]) {
                         Some(ms) => c.input["until"] = json!(now_ms() + ms),
                         None => return vec![end(format!("error: sleep({}): not a duration (\"30s\", \"10m\", \"2h\", \"1d\" or milliseconds)", c.input["d"]), true)],
@@ -235,6 +236,10 @@ mod tests {
         let [Event::ScriptCall { n: 3, calls, .. }] = &ev[..] else { panic!("{ev:?}") };
         let until = calls[0].input["until"].as_u64().unwrap();
         assert!(until >= before + 1000 && until <= now_ms() + 1000);
+        // A timers' wait keeps the `until` it was given.
+        let wait = step_events("c1", 4, Step::Calls(vec![ScriptCallItem { name: scripting::SLEEP.into(), input: json!({"until": 1234}) }]));
+        let [Event::ScriptCall { calls, .. }] = &wait[..] else { panic!("{wait:?}") };
+        assert_eq!(calls[0].input, json!({"until": 1234}));
         let bad = step_events("c1", 0, Step::Calls(vec![ScriptCallItem { name: scripting::SLEEP.into(), input: json!({"d": "x"}) }]));
         assert!(matches!(&bad[..], [Event::ToolResult { is_error: true, .. }]));
     }

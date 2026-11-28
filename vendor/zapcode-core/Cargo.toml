@@ -22,7 +22,8 @@ thiserror = "2.0.18"
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
 num-integer = "0.1"
-regress = { version = "=0.12.0", features = ["utf16", "prohibit-unsafe"] }
+# (0026) regress 0.12.0 is vendored in src/regress (interruptible by the time limit); its one dependency:
+memchr = "2"
 url = "2"
 # (subnet patch 0025) Intl: ICU4X 2.2 (CLDR 48.2, as node 22's ICU 78), and
 # jiff's bundled tzdb (2026a, never the host's).

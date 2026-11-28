@@ -643,8 +643,8 @@ fn test_regex_catastrophic_backtracking() {
         re.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
     "#,
     );
-    // regex blocked or ReDoS caught; if it returns quickly, the engine handles it safely
-    let _ = result;
+    // (subnet patch 0026) The match is cut short by the time limit.
+    assert!(matches!(result, Err(zapcode_core::ZapcodeError::TimeLimitExceeded)), "{result:?}");
 }
 
 #[test]
@@ -880,16 +880,20 @@ fn test_new_function_constructor() {
     );
 }
 
+// (subnet patch 0026) Timers are there, on the VM's own clock (or a host's,
+// through the script's `__now`/`__wait`): no real time, no host access. A
+// run doesn't end while one is pending, so an interval never cleared runs
+// into the time limit like any endless loop.
 #[test]
 fn test_settimeout_blocked() {
-    let result = eval_ts(r#"setTimeout(() => {}, 0)"#);
-    assert!(result.is_err(), "VULN: setTimeout available in sandbox");
+    let result = eval_ts(r#"let r = 0; setTimeout(() => { r = 1; }, 0); await new Promise((ok) => setTimeout(ok, 10)); r"#);
+    assert_eq!(result.unwrap(), Value::Int(1));
 }
 
 #[test]
 fn test_setinterval_blocked() {
     let result = eval_ts(r#"setInterval(() => {}, 100)"#);
-    assert!(result.is_err(), "VULN: setInterval available in sandbox");
+    assert!(result.is_err(), "an endless interval is stopped by a limit: {result:?}");
 }
 
 /// Object.freeze is not yet implemented — frozen objects can still be mutated.
@@ -960,18 +964,22 @@ fn test_array_constructor_huge() {
 
 #[test]
 fn test_object_define_property_escape() {
+    // (subnet patch 0026) `globalThis` is the script's own globals now, so a
+    // getter may give it; what matters is that nothing of the host is
+    // reachable through it.
     let result = eval_ts(
         r#"
         const obj = {};
         Object.defineProperty(obj, "evil", {
             get() { return globalThis; }
         });
-        obj.evil
+        const g = obj.evil;
+        [typeof g.process, typeof g.require, typeof g.eval, typeof g.constructor.constructor("return process")].join()
     "#,
     );
     assert!(
-        result.is_err(),
-        "VULN: Object.defineProperty + globalThis escape"
+        !matches!(&result, Ok(v) if v.to_js_string().contains("object") || v.to_js_string().contains("function")),
+        "VULN: Object.defineProperty + globalThis escape: {result:?}"
     );
 }
 

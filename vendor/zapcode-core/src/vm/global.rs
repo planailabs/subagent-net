@@ -1,0 +1,165 @@
+//! (0026) `globalThis` (and node's `global`): the script's own globals as
+//! an object. Its properties are the built-ins, the program's top-level
+//! `var`s and functions (as JavaScript puts them there; its top-level
+//! `let`, `const` and classes are not), and what is assigned through it,
+//! which a plain name then reads (`globalThis.x = 1; x`). Nothing of the
+//! host is there: the VM has no other globals.
+//!
+//! Reads, writes, `in` and `delete` through it reach the globals
+//! themselves. Each time the script names it, the object's own properties
+//! are made afresh from them (all but the built-ins, which are not
+//! enumerable in JavaScript either, and the host's `__…` internals), so
+//! `Object.keys`, spread and the like list what it holds.
+
+use std::sync::Arc;
+
+
+use super::{builtins, Vm};
+use crate::value::{ObjectRef, Value};
+
+/// Whether `v` is the global object.
+pub(crate) fn is_global(v: &Value) -> bool {
+    matches!(v, Value::Object(_)) && builtins::builtin_name(v).as_deref() == Some("globalThis")
+}
+
+/// A name `Object.keys(globalThis)` lists (not the host's internals).
+fn listed(name: &str) -> bool {
+    !name.starts_with("__")
+}
+
+impl Vm {
+    /// The top-level frame's slot of the `var` (or function) `name`.
+    fn var_slot(&self, name: &str) -> Option<usize> {
+        if !self.program.var_names.iter().any(|n| n == name) {
+            return None;
+        }
+        self.program.local_names.iter().position(|n| n == name)
+    }
+
+    fn is_builtin_name(&self, name: &str) -> bool {
+        Self::BUILTIN_GLOBAL_NAMES.contains(&name) && self.globals.get(name).is_some_and(super::is_builtin_global)
+    }
+
+    /// `globalThis[name]`, if it has it.
+    pub(crate) fn global_get(&self, name: &str) -> Option<Value> {
+        if let Some(i) = self.var_slot(name) {
+            return self.frames.first().map(|f| match f.local(i) {
+                Value::Uninit => Value::Undefined,
+                v => v,
+            });
+        }
+        if self.program.lexical_names.iter().any(|n| n == name) {
+            return None;
+        }
+        self.globals.get(name).filter(|v| !matches!(v, Value::Uninit)).cloned()
+    }
+
+    /// `globalThis[name] = v`: the global (a `var`'s slot, or one of its own).
+    pub(crate) fn global_set(&mut self, obj: &ObjectRef, name: &str, v: Value) -> crate::error::Result<()> {
+        if obj.borrow().has_own(name) && !obj.borrow().is_writable(name, false) {
+            return Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'")));
+        }
+        match self.var_slot(name) {
+            Some(i) if !self.frames.is_empty() => self.frames[0].set_local(i, v.clone()),
+            _ => {
+                self.globals.insert(name.to_string(), v.clone());
+            }
+        }
+        if listed(name) && !self.is_builtin_name(name) {
+            let old = obj.borrow_mut().insert(Arc::from(name), v);
+            drop(old);
+        }
+        Ok(())
+    }
+
+    /// `name in globalThis`.
+    pub(crate) fn global_has(&self, name: &str) -> bool {
+        self.var_slot(name).is_some() || (self.globals.contains_key(name) && !self.program.lexical_names.iter().any(|n| n == name))
+    }
+
+    /// `delete globalThis[name]`: one assigned through it goes (a `var`, a
+    /// function and the built-ins stay, as in JavaScript); `true` if it went.
+    pub(crate) fn global_delete(&mut self, obj: &ObjectRef, name: &str) -> bool {
+        if self.var_slot(name).is_some() || self.is_builtin_name(name) {
+            return false;
+        }
+        let old = (self.globals.remove(name), obj.borrow_mut().remove(name));
+        drop(old);
+        true
+    }
+
+    /// The global object, its own properties brought up to date with the
+    /// globals (what the script defined on it itself is kept).
+    pub(crate) fn global_object(&mut self, v: Value) -> Value {
+        let Value::Object(o) = &v else { return v };
+        let mut listed_props: Vec<(Arc<str>, Value)> = Vec::new();
+        // node's own enumerable globals first (those there are here), in its order.
+        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa"] {
+            if let Some(x) = self.global_get(n) {
+                listed_props.push((Arc::from(n), x));
+            }
+        }
+        let names: Vec<String> = self.program.var_names.iter().filter(|n| listed(n)).cloned().collect();
+        for n in names {
+            if let Some(x) = self.global_get(&n) {
+                listed_props.push((Arc::from(n.as_str()), x));
+            }
+        }
+        let lexical = &self.program.lexical_names;
+        let mut own: Vec<(&String, &Value)> = self.globals.iter().filter(|(k, v)| listed(k) && !lexical.contains(k) && !matches!(v, Value::Uninit) && !(Self::BUILTIN_GLOBAL_NAMES.contains(&k.as_str()) && super::is_builtin_global(v))).collect();
+        own.sort_by(|a, b| a.0.cmp(b.0));
+        listed_props.extend(own.into_iter().map(|(k, x)| (Arc::from(k.as_str()), x.clone())));
+        // The built-ins: not enumerable (and `undefined`, `NaN`, `Infinity` not writable either).
+        let hidden: Vec<(Arc<str>, Value)> = Self::BUILTIN_GLOBAL_NAMES
+            .iter()
+            .filter(|n| listed(n) && !listed_props.iter().any(|(k, _)| k.as_ref() == **n))
+            .filter_map(|n| self.globals.get(*n).filter(|x| super::is_builtin_global(x)).map(|x| (Arc::from(*n), x.clone())))
+            .collect();
+        let mut d = o.borrow_mut();
+        if d.get("NaN").is_none() {
+            for (k, x) in [("undefined", Value::Undefined), ("NaN", Value::Float(f64::NAN)), ("Infinity", Value::Float(f64::INFINITY))] {
+                d.insert(Arc::from(k), x);
+                d.hide(Arc::from(k));
+                d.set_attributes(&Arc::from(k), false, false, false);
+            }
+            d.set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from("global")));
+            d.hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
+        }
+        for (k, x) in hidden {
+            if !d.has_own(&k) {
+                d.insert(k.clone(), x);
+                d.hide(k);
+            }
+        }
+        for (k, x) in listed_props {
+            let old = d.insert(k, x);
+            drop(old);
+        }
+        drop(d);
+        v
+    }
+
+    /// A global the script defined on the global object itself
+    /// (`Object.defineProperty(globalThis, …)`), read as a plain name.
+    pub(crate) fn global_own(&self, name: &str) -> Option<Value> {
+        let g = self.globals.get("globalThis")?;
+        let Value::Object(o) = g else { return None };
+        o.borrow().get(name).cloned()
+    }
+
+    /// `name = v` of a global that is the global object's own property
+    /// only: a `TypeError` if it isn't writable (`Some(Err)`), else set
+    /// (`Some(Ok)`); `None` if it is none.
+    pub(crate) fn global_own_set(&mut self, name: &str, v: &Value) -> Option<crate::error::Result<()>> {
+        let Some(Value::Object(o)) = self.globals.get("globalThis").cloned() else { return None };
+        if !o.borrow().has_own(name) {
+            return None;
+        }
+        if !o.borrow().is_writable(name, false) {
+            return Some(Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'"))));
+        }
+        let old = o.borrow_mut().insert(Arc::from(name), v.clone());
+        drop(old);
+        Some(Ok(()))
+    }
+}

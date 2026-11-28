@@ -176,6 +176,9 @@ pub struct Prop {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
     Str(String),
+    /// (0026) A key that is not enumerable, shown as `%o` (`showHidden`)
+    /// shows one: `[length]`.
+    Hidden(String),
     /// A symbol key; the description (`None` for `Symbol()`).
     Symbol(Option<String>),
 }
@@ -330,7 +333,7 @@ pub fn format_log_with(
                             temp = inspect(&args[a], o);
                         }
                         0x6f => {
-                            // 'o': node adds showHidden and showProxy, which are not supported.
+                            // 'o': node adds showHidden (the host built the node so) and depth 4.
                             a += 1;
                             temp = inspect(&args[a], &Options { depth: 4, ..o.clone() });
                         }
@@ -941,6 +944,8 @@ impl<'o> Ctx<'o> {
                 Key::Str(s) if s == "__proto__" => "['__proto__']".into(),
                 Key::Str(s) if is_identifier(s) => s.clone(),
                 Key::Str(s) => str_escape(&crate::utf16::units(s)),
+                Key::Hidden(s) if is_identifier(s) => format!("[{s}]"),
+                Key::Hidden(s) => format!("[{}]", str_escape(&crate::utf16::units(s))),
             },
             _ => unreachable!(),
         };

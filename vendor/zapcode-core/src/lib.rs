@@ -45,6 +45,7 @@ pub mod inspect;
 pub mod intl;
 pub mod intl_object;
 pub mod regexp;
+pub mod regress;
 pub mod parser;
 pub mod sandbox;
 pub mod snapshot;

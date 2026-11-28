@@ -22,8 +22,11 @@
 //!   [`RegExp::group_names`] order, `indices` from [`Match::groups`] with `d`). A replace
 //!   callback is the caller's loop over [`MatchIter`] (or [`exec`] when not global).
 //!
-//! Needs `regress` with the `utf16` feature; `prohibit-unsafe` is recommended (regress
-//! otherwise uses `unreachable_unchecked` on states it believes impossible).
+//! Needs `regress` with the `utf16` feature and `prohibit-unsafe` (regress otherwise uses
+//! `unreachable_unchecked` on states it believes impossible): (0026) it is vendored in
+//! `crate::regress`, its features resolved so, and changed in three places: a match stops
+//! at the sandbox's time limit (`regress::interrupt`), back-references without u/v compare
+//! by this module's Canonicalize, and groups nest 1,000 deep.
 //!
 //! # Known differences from node
 //!
@@ -31,12 +34,8 @@
 //! ~1,000 hand-picked cases, every BMP unit for the main classes, 4,000 case pairs, and
 //! 6,000 random patterns; 150,000 more random patterns were run during development).
 //!
-//! 1. **Back-references with `i` but without `u`/`v`** compare with regress's simple
-//!    uppercase instead of V8's Canonicalize, so `ſ` (U+017F) and `ı` (U+0131) equal
-//!    `s`/`S` and `i`/`I`, and the Greek letters with iota subscript (U+1F80–1FAF,
-//!    U+1FB3/1FBC, U+1FC3/1FCC, U+1FF3/1FFC) equal their title-case forms:
-//!    `/(ſ)\1/i.test("ſs")` is `false` in node, `true` here. (Literals and classes are
-//!    exact.)
+//! 1. (0026: back-references with `i` but without `u`/`v` compare by Canonicalize, as
+//!    V8's: `/(ſ)\1/i.test("ſs")` is `false`.)
 //! 2. **`v` + `i` complements and set operations**: the spec (and V8, mostly) case-folds
 //!    the operands before `[^…]`, `\P{…}`, `--` and `&&`; regress folds only the final
 //!    set. Handled: a top-level `[^…]`, the `\P{…}` atom, a class whose only operand is
@@ -44,13 +43,13 @@
 //!    `/[\P{Ll}x]/iv`. V8 12.4 is itself inconsistent there (`/[a--b]/iv.test("A")` and
 //!    `/[\q{a}]/iv.test("A")` are `false` in node, `/[[a]--b]/iv.test("A")` is `true`);
 //!    this module follows the spec (all `true`).
-//! 3. **Limits**: regress rejects more than 256 nested groups/classes ("Regular
-//!    expression is too deeply nested"; V8 only fails on stack exhaustion) and more than
-//!    65,535 groups (V8: 65,536). The error text of such a regress-only rejection is
-//!    regress's, prefixed like a V8 SyntaxError. V8's "Regular expression too large" is
-//!    not reproduced.
-//! 4. **No backtracking limit or interruption**: catastrophic patterns take exponential
-//!    time here as in V8, but the sandbox cannot interrupt a running match.
+//! 3. **Limits**: regress rejects more than 1,000 nested groups/classes ("Regular
+//!    expression is too deeply nested"; V8 fails on stack exhaustion, at about ten
+//!    thousand) and more than 65,535 groups (V8: 65,536). The error text of such a
+//!    regress-only rejection is regress's, prefixed like a V8 SyntaxError. V8's "Regular
+//!    expression too large" is not reproduced.
+//! 4. (0026: a catastrophic pattern takes exponential time here as in V8, but the
+//!    sandbox's time limit ends it.)
 //! 5. **Unicode data** comes from regress's tables (Unicode 17, like node 22.23's ICU 78)
 //!    for properties and `u` case folding, and from Rust's `char::to_uppercase` for the
 //!    non-`u` Canonicalize; a node built with a different ICU may differ on new characters.
@@ -183,12 +182,12 @@ impl Match {
 
 #[derive(Debug)]
 struct Compiled {
-    regex: regress::Regex,
+    regex: crate::regress::Regex,
     /// `(?:P)()|[\s\S]`: tried at one position only, see [`RegExp::match_at`]. `None` if
     /// regress rejects the wrapper (nesting limit): then the plain search is used.
-    sticky: OnceLock<Option<regress::Regex>>,
+    sticky: OnceLock<Option<crate::regress::Regex>>,
     regress_pattern: Vec<u32>,
-    regress_flags: regress::Flags,
+    regress_flags: crate::regress::Flags,
     capture_count: usize,
     names: Vec<(String, usize)>,
     unicode: bool,
@@ -237,7 +236,7 @@ fn compile(pattern: &str, bits: u8) -> Result<Compiled, String> {
     if let Err(msg) = p.parse() {
         return Err(syntax_error(pattern, bits, msg));
     }
-    let regress_flags = regress::Flags {
+    let regress_flags = crate::regress::Flags {
         icase: has('i'),
         multiline: has('m'),
         dot_all: has('s'),
@@ -247,7 +246,7 @@ fn compile(pattern: &str, bits: u8) -> Result<Compiled, String> {
     };
     let out = p.finish(false).map_err(|msg| syntax_error(pattern, bits, msg))?;
     let mid_pair_pattern = if regress_flags.unicode && p.min_width == 0 { p.finish(true).ok() } else { None };
-    let regex = regress::Regex::from_unicode(out.iter().copied(), regress_flags)
+    let regex = crate::regress::Regex::from_unicode(out.iter().copied(), regress_flags)
         .map_err(|e| syntax_error(pattern, bits, &e.text))?;
     let mut names = p.names.clone();
     names.sort_by_key(|n| n.1);
@@ -391,7 +390,7 @@ impl RegExp {
     fn zero_width_at(c: &Compiled, _text: &[u16], p: usize) -> Option<Match> {
         let groups = c.mid_pair.get_or_init(|| {
             let pat = c.mid_pair_pattern.as_ref()?;
-            let re = regress::Regex::from_unicode(pat.iter().copied(), c.regress_flags).ok()?;
+            let re = crate::regress::Regex::from_unicode(pat.iter().copied(), c.regress_flags).ok()?;
             let m = re.find_from_utf16(&[], 0).next()?;
             Some((1..=c.capture_count).map(|i| m.group(i).is_some()).collect())
         });
@@ -408,7 +407,7 @@ impl RegExp {
                 let mut pat: Vec<u32> = "(?:".chars().map(|c| c as u32).collect();
                 pat.extend_from_slice(&c.regress_pattern);
                 pat.extend(r")()|[\s\S]".chars().map(|c| c as u32));
-                regress::Regex::from_unicode(pat.into_iter(), c.regress_flags).ok()
+                crate::regress::Regex::from_unicode(pat.into_iter(), c.regress_flags).ok()
             });
             match re {
                 Some(re) => {
@@ -432,7 +431,7 @@ impl RegExp {
     }
 }
 
-fn find(re: &regress::Regex, text: &[u16], start: usize, unicode: bool) -> Option<regress::Match> {
+fn find(re: &crate::regress::Regex, text: &[u16], start: usize, unicode: bool) -> Option<crate::regress::Match> {
     if unicode {
         re.find_from_utf16(text, start).next()
     } else {
@@ -986,6 +985,14 @@ fn nonu_canon() -> &'static CanonTables {
     })
 }
 
+/// (0026) Canonicalize(ch) without u/v (for back-references).
+pub(crate) fn nonu_canonicalize(c: u32) -> u32 {
+    if c > 0xFFFF {
+        return c;
+    }
+    nonu_canon().0[c as usize] as u32
+}
+
 fn nonu_equivalents(c: u32) -> Vec<u16> {
     if c > 0xFFFF {
         return vec![];
@@ -1144,9 +1151,9 @@ const PROPERTIES_OF_STRINGS: &[&str] = &[
 
 thread_local! {
     static PROPERTY_OK: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
-    static ID_RES: (regress::Regex, regress::Regex) = (
-        regress::Regex::with_flags(r"^[\p{ID_Start}$_]$", "u").unwrap(),
-        regress::Regex::with_flags(r"^[\p{ID_Continue}$‌‍]$", "u").unwrap(),
+    static ID_RES: (crate::regress::Regex, crate::regress::Regex) = (
+        crate::regress::Regex::with_flags(r"^[\p{ID_Start}$_]$", "u").unwrap(),
+        crate::regress::Regex::with_flags(r"^[\p{ID_Continue}$‌‍]$", "u").unwrap(),
     );
 }
 
@@ -1155,7 +1162,7 @@ fn property_known(text: &str) -> bool {
     if let Some(v) = PROPERTY_OK.with(|m| m.borrow().get(text).copied()) {
         return v;
     }
-    let ok = regress::Regex::with_flags(&format!("\\p{{{}}}", text), "u").is_ok();
+    let ok = crate::regress::Regex::with_flags(&format!("\\p{{{}}}", text), "u").is_ok();
     PROPERTY_OK.with(|m| m.borrow_mut().insert(text.to_string(), ok));
     ok
 }

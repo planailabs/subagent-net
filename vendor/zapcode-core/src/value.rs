@@ -91,7 +91,8 @@ fn ext_text(x: &Ext) -> String {
         Ext::Encoder => "[object TextEncoder]".to_string(),
         Ext::Decoder { .. } => "[object TextDecoder]".to_string(),
         Ext::Proxy { target, .. } => target.to_js_string(),
-        Ext::Intl(_) => "[object Object]".to_string(),
+        Ext::Intl(_) | Ext::Timer { .. } => "[object Object]".to_string(),
+        Ext::Arguments => "[object Arguments]".to_string(),
     }
 }
 
@@ -430,11 +431,15 @@ pub struct ArrayData {
     /// 0: as made; 1: not extensible; 2: sealed; 3: frozen.
     #[serde(default)]
     pub level: u8,
+    /// (0026) A subclass's prototype (`class X extends Array`), else
+    /// `Array.prototype`.
+    #[serde(default)]
+    pub proto: Option<Value>,
 }
 
 impl From<Vec<Value>> for ArrayData {
     fn from(items: Vec<Value>) -> Self {
-        ArrayData { items, props: None, level: 0 }
+        ArrayData { items, props: None, level: 0, proto: None }
     }
 }
 
@@ -474,6 +479,7 @@ impl Contents for ArrayData {
         if let Some(p) = self.props.take() {
             out.push(Value::Object(p));
         }
+        out.extend(self.proto.take());
     }
     fn wrap(shared: Shared<Self>) -> Container {
         Container::Array(shared)
@@ -606,6 +612,11 @@ pub enum Ext {
     Intl(Box<crate::intl_object::IntlObject>),
     /// A boxed primitive (`new Number(1)`, `Object('s')`).
     Boxed(Value),
+    /// (0026) A `Timeout` or `Immediate` (`setTimeout` & co. give one): the
+    /// timer's number.
+    Timer { id: u64, kind: crate::vm::timers::Kind },
+    /// (0026) A function's `arguments` (its items are its own properties).
+    Arguments,
 }
 
 /// (subnet patch) What `f.bind(this, ...args)` makes: `f` called with that
@@ -1292,6 +1303,11 @@ pub struct MapData {
     /// The entries' stamps, in their order (so ascending).
     stamps: Vec<u64>,
     next_stamp: u64,
+    /// (0026) A subclass's prototype (`class X extends Map`).
+    pub proto: Option<Value>,
+    /// (0026) Its other properties (a subclass's fields), in an object of
+    /// their own.
+    pub props: Option<ObjectRef>,
 }
 
 /// (subnet patch) A key as SameValueZero compares it: numbers by value
@@ -1424,7 +1440,7 @@ impl MapData {
 impl Serialize for MapData {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let entries: Vec<&(Value, Value)> = self.entries.values().collect();
-        (self.is_set, entries, &self.stamps, self.next_stamp, self.weak).serialize(s)
+        (self.is_set, entries, &self.stamps, self.next_stamp, self.weak, &self.proto, &self.props).serialize(s)
     }
 }
 
@@ -1432,9 +1448,11 @@ impl<'de> Deserialize<'de> for MapData {
     /// The keys are made again from the entries: a container key is known by
     /// its identity, which is new in a new process.
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let (is_set, entries, stamps, next_stamp, weak): (bool, Vec<(Value, Value)>, Vec<u64>, u64, bool) = Deserialize::deserialize(d)?;
+        let (is_set, entries, stamps, next_stamp, weak, proto, props): (bool, Vec<(Value, Value)>, Vec<u64>, u64, bool, Option<Value>, Option<ObjectRef>) = Deserialize::deserialize(d)?;
         let mut m = MapData::new(is_set);
         m.weak = weak;
+        m.proto = proto;
+        m.props = props;
         for (k, v) in entries {
             m.insert(k, v);
         }
@@ -1455,6 +1473,8 @@ impl Contents for MapData {
             out.push(k);
             out.push(v);
         }
+        out.extend(self.proto.take());
+        out.extend(self.props.take().map(Value::Object));
     }
     fn wrap(shared: Shared<Self>) -> Container {
         Container::Map(shared)

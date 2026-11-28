@@ -110,7 +110,8 @@ you, as the client tool would.
 `Denied` (`e.message`, `e.by`). Uncaught, the run fails with that error.
 - Each call is judged as if you made it: hooks see it, `approve` asks a person. A call that waits (an \
 approval, a client's answer, a child) makes the run wait; nothing is lost meanwhile.
-- `now()` is the time (unix ms), `random()` a number in [0, 1), `sleep(\"10m\")` waits (durably).
+- `now()` is the time (unix ms), `random()` a number in [0, 1), `sleep(\"10m\")` waits (durably); `setTimeout` and \
+`setInterval` work too, waiting durably when nothing else is left to run.
 - Read scripting.get_skill(\"language\"): it's a subset of TypeScript, and regular expressions are `re.*`.";
 
 const DURABILITY: &str = "\
@@ -120,14 +121,15 @@ A run is part of your log: each call it makes, and each result, is logged like a
 goes on after anything that stops you:
 
 - **Waits:** a call waiting for an approval, a client's answer (`client.*`) or children (`agent.wait`) \
-makes the run wait; you need no node meanwhile. `sleep(\"2h\")` too: the hub wakes the run when it's time.
+makes the run wait; you need no node meanwhile. `sleep(\"2h\")` too: the hub wakes the run when it's time; and a run \
+waiting only for timers (`setTimeout`, `setInterval`) sleeps the same way, until the earliest is due.
 - **Pauses:** a quick or safe pause lets running calls finish and starts no new one; the run stops at its \
 next call and goes on when you're resumed. A hard pause aborts running calls: they throw `ToolError` \
 when the run goes on, unless they're safe to run again.
 - **Restarts:** after a crash or a move to another node, the run is rebuilt from its log (the code runs \
 again and gets each logged result back, without calling again) and goes on from where it was.
 - So keep a script deterministic: the time is `now()` and randomness `random()` (both logged); \
-`Date` and `Math.random` aren't there.
+`Date` and `Math.random` are on them, and so are timers.
 - Limits: a run may make a limited number of calls (`max_calls`), and compute only so long between two \
 calls; past a limit it fails.";
 
@@ -157,7 +159,16 @@ strings as JavaScript has them (UTF-16: an emoji is two units, `[...s]` iterates
 `Set` (with `union`, `intersection`, …), `Map`, `WeakMap`, `WeakSet`, `WeakRef`, `Object.groupBy`/`Map.groupBy`, `structuredClone`, \
 `Object.defineProperty`/`defineProperties`/`getOwnPropertyDescriptor(s)` (writable, enumerable, configurable, getters), \
 `Object.freeze`/`seal`/`preventExtensions` (assigning what they forbid is a `TypeError`), `Object.create`, \
-`Object.getPrototypeOf`/`setPrototypeOf`, `Proxy` (get, set, has, deleteProperty, apply, construct traps) and `Reflect`, \
+`Object.getPrototypeOf`/`setPrototypeOf`, `Proxy` (every trap: get, set, has, deleteProperty, apply, construct, ownKeys, \
+getOwnPropertyDescriptor, defineProperty, getPrototypeOf, setPrototypeOf, isExtensible, preventExtensions, called where \
+JavaScript calls them, with its invariant checks) and `Reflect`, \
+subclasses of the built-ins (`class X extends Array`, `Map`, `Set`, `Promise`, `Error`, `RegExp`, …: real arrays, maps and \
+promises of class `X`; `map`/`filter`/`then` give an `X` again, as `Symbol.species` says), `arguments` (an arguments object, \
+strict mode's), `globalThis` (the script's own globals: the built-ins, the host's API, top-level `var`s and functions; \
+`globalThis.x = 1` makes `x` a global), \
+**timers**: `setTimeout`, `setInterval`, `setImmediate` and their `clear…` (they fire after the promise callbacks, in deadline \
+order; timers in parallel overlap; a run with only timers left waits durably, one logged sleep until the earliest, and \
+survives restarts; the run doesn't end while one is pending), `await new Promise((r) => setTimeout(r, 1000))`, \
 typed arrays, `ArrayBuffer`, `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` and `URLSearchParams`, \
 `escape`/`unescape`, `encodeURIComponent` and the like, `Symbol()`/`Symbol.for`, `queueMicrotask`, \
 promises (`new Promise`, `Promise.all`/`allSettled`/`race`/`any`/`withResolvers`, `AggregateError`; callbacks and `await` \
@@ -170,13 +181,16 @@ what the interpreter throws is caught as one of them, worded as V8 words it), `f
 `toISOString`, `toLocaleString` through `Intl`), getters and setters; `Math.random()` is `random()`, logged.
 
 `console.log` (and `info`, `warn`, `error`, `debug`, `dir`, `table`, `assert`, `group`, `count`) writes values as node \
-does (`util.inspect`: `{ a: 1 }`, `[ 1, 'x' ]`, `Map(1) { 'k' => 1 }`, `Point { x: 1 }`, `%s`/`%d`/`%o` too).
+does (`util.inspect`: `{ a: 1 }`, `[ 1, 'x' ]`, `Map(1) { 'k' => 1 }`, `Point { x: 1 }`, `%s`/`%d`/`%o` (hidden \
+properties too) as well). Errors' `stack` says where each frame is: `at f (script:LINE:COL)`, lines of your code \
+(`prelude:…` for the host's own frames).
 
 The locale is always `en-US` and the time zone always `UTC` unless a script names others: the machine a run is on never \
 shows (a run replays alike anywhere).
 
-Not there: `import`/`require`, `eval`/`new Function`, timers (`setTimeout`: use `sleep`), `globalThis`, decorators, \
-subclassing built-ins other than `Error` (`class X extends Map`). \
+Not there: `import`/`require`, `eval`/`new Function`, decorators, node's modules and host objects (`process`, `Buffer`, \
+`fetch`: `globalThis` has none of them). `sleep(\"10m\")` pauses the whole run (timers fire after it); \
+`await new Promise((r) => setTimeout(r, ms))` lets other timers run meanwhile. \
 The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match`, `re.matchAll`, `re.replace` \
 (`$1` refers to a group), `re.split`. `Promise.all` works, but runs tool calls one after the other: use \
 `tools.parallel` for calls at once. A tool call may be made anywhere, also in a plain callback \
@@ -184,10 +198,17 @@ The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match
 a `replace` function, a `.then` callback, a getter, setter, `toString()` or `next()`, a proxy's trap, and a generator's body.\n\
 \
 Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
-`TypeError`); `arguments` is an array; a proxy's `ownKeys`, `getOwnPropertyDescriptor`, `defineProperty` and \
-`getPrototypeOf` traps aren't called (its target's are used); `%o` in `console.log` shows no hidden properties; \
-errors' `stack` names functions only (`at fetch`), no files; `Intl.Collator`'s `usage: \"search\"` sorts as \
-`\"sort\"`; a string from outside holding U+10F800–U+10FFFF reads those as lone surrogates.";
+`TypeError`); timers' `Timeout` objects print with fewer fields than node's; an interval never cleared keeps a run \
+going until its limits (`max_calls`, each wait being a call) end it; a timer due within a millisecond fires without a \
+wait; `Intl.Collator`'s `usage: \"search\"` sorts as `\"sort\"` (no search collation data); the Chinese and Korean \
+lunar calendars may be a day off before 1900; `v`-flag regexps with `i` fold set operations' operands only at the end; \
+a string from outside holding U+10F800–U+10FFFF reads those as lone surrogates; an error's `stack` lists only frames \
+that are running (not `async` callers waiting at `await`), and only calls have positions; `setImmediate` runs before a \
+`setTimeout(…, 0)` set in the same turn (node's order varies); no iterator helpers (`Iterator`, `it.map(…)`, \
+`.toArray()`), `AbortController`, `EventTarget`, `performance` or `crypto`, no `copyWithin`, no `new String`/`Number`/`Boolean` \
+or `extends String` (and typed arrays' subclasses' methods give plain typed arrays); a promise subclass's own `then` isn't \
+called by `await`; a proxy's `get` invariant isn't checked; `for … in` over a proxy asks for all descriptors \
+before the loop (node asks for each as it gets there), and iterating a proxy of an array reads its target directly.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -348,15 +369,15 @@ pub fn declarations(tools: &[ToolDef], client: &[String]) -> String {
 /// back as JSON. `console.*` is collected in `__logs`.
 pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     let mut js = String::from(
-        "class ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } }\n\
-         class Denied extends Error { constructor(message, by) { super(message); this.name = \"Denied\"; this.by = by; } }\n\
+        "var ToolError = class ToolError extends Error { constructor(message, tool) { super(message); this.name = \"ToolError\"; this.tool = tool; } };\n\
+         var Denied = class Denied extends Error { constructor(message, by) { super(message); this.name = \"Denied\"; this.by = by; } };\n\
          function __u(r) { if (r.ok) { return r.value; } if (r.kind === \"denied\") { throw new Denied(r.error, r.by); } throw new ToolError(r.error, r.tool); }\n\
          function __c(name, args) { return __u(JSON.parse(__call(name, JSON.stringify(args === undefined ? {} : args)))); }\n\
          const __logs = [];\n\
          let __indent = \"\";\n\
          const __counts = new Map();\n\
          function __log(text) { __logs.push(__indent === \"\" ? text : text.split(\"\\n\").map((l) => __indent + l).join(\"\\n\")); }\n\
-         const console = {\n\
+         var console = {\n\
          \x20 log: (...xs) => __log(__format(...xs)), info: (...xs) => __log(__format(...xs)), debug: (...xs) => __log(__format(...xs)),\n\
          \x20 warn: (...xs) => __log(__format(...xs)), error: (...xs) => __log(__format(...xs)), trace: (...xs) => __log(\"Trace: \" + __format(...xs)),\n\
          \x20 table: (x) => __log(__format(x)),\n\
@@ -369,7 +390,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          \x20 countReset: (label) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
          };\n",
     );
-    js += "const tools = {\n";
+    js += "var tools = {\n";
     for (server, ts) in by_server(tools, client) {
         let methods: Vec<String> = ts.iter().map(|(tool, t)| format!("{}: (args) => __c({}, args)", prop(tool), serde_json::to_string(&t.name).unwrap())).collect();
         js += &format!("  {}: {{ {} }},\n", prop(server), methods.join(", "));
@@ -389,23 +410,26 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
         }
     }
     for (obj, fs) in objects {
-        js += &format!("const {obj} = {{ {} }};\n", fs.join(", "));
+        js += &format!("var {obj} = {{ {} }};\n", fs.join(", "));
     }
     let clients: Vec<String> = tools.iter().filter(|t| client.contains(&t.name)).map(|t| format!("{}: (args) => __c({}, args)", prop(&t.name), serde_json::to_string(&t.name).unwrap())).collect();
-    js += &format!("const client = {{ {} }};\n", clients.join(", "));
+    js += &format!("var client = {{ {} }};\n", clients.join(", "));
     // `Math` is the script's own object (its `random` the logged one, the rest
     // the built-in's): the engine makes its built-ins afresh on each resume,
     // so `Math.random = …` on the built-in would not outlast the first call.
+    // `__now` and `__wait` are the engine's clock for timers too (`__wait`:
+    // a durable sleep until a time, answered with the time it woke).
     js += "function __now() { return Number(__c(\"__now\", {})); }\n\
+           function __wait(until) { return Number(__c(\"__sleep\", { until: until })); }\n\
            function now() { return __now(); }\n\
            function random() { return Number(__c(\"__random\", {})); }\n\
            const __Math = Math;\n\
            Math = { random: () => random() };\n\
            for (const k of [\"PI\", \"E\", \"LN2\", \"LN10\", \"LOG2E\", \"LOG10E\", \"SQRT2\", \"SQRT1_2\"]) { Object.defineProperty(Math, k, { value: __Math[k] }); }\n\
-           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Math[k] = (...a) => __Math[k](...a); }\n\
+           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Math[k] = __Math[k]; }\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\
-           const re = {\n\
+           var re = {\n\
            \x20 test: (pattern, text, flags) => __re(\"test\", pattern, text, null, flags),\n\
            \x20 match: (pattern, text, flags) => __re(\"match\", pattern, text, null, flags),\n\
            \x20 matchAll: (pattern, text, flags) => __re(\"matchAll\", pattern, text, null, flags),\n\
