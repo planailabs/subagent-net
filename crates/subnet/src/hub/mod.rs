@@ -953,17 +953,24 @@ impl Hub {
     /// included. With `at`, the state as it was after `at` events: the log
     /// folded again, nothing written (the flight recorder's scrub).
     pub async fn transcript_of(&self, id: AgentId, full: bool, at: Option<u64>) -> Result<Transcript, HubError> {
-        let (spec, head) = {
+        let (state, mut summary, head) = {
             let st = self.st.lock().await;
             let Some(r) = st.agents.get(&id) else { return no_agent(id) };
-            let full = self.full_state(id, r).await?;
-            (full.as_ref().unwrap_or(&r.a).spec.clone(), r.seq)
+            let c = self.cluster.read().unwrap();
+            // A cold agent's is read from its log below, outside the hub's lock.
+            ((!r.cold).then(|| r.a.clone()), summary(&st, &c.spec, id, r), r.seq)
         };
+        let (a, head) = match state {
+            Some(a) => (a, head),
+            None => self.read_state(id).await?,
+        };
+        summary.seq = head;
         if let Some(n) = at
             && n < head
         {
             // Replay rather than read the live state: the log is the truth,
             // and this is the one place that asks it about the past.
+            let spec = a.spec;
             let mut events = self.db.events(id, 0).await?;
             events.truncate(n as usize);
             let a = Agent::replay(id, spec.clone(), &events);
@@ -976,31 +983,24 @@ impl Hub {
             };
             let summary = {
                 let st = self.st.lock().await;
-                let c = self.cluster.read().unwrap().spec.clone();
+                let c = self.cluster.read().unwrap();
                 // A replay of the past: the log does not say which node ran it.
-                summary_of(&st, &c, id, &a, n, None)
+                summary_of(&st, &c.spec, id, &a, n, None)
             };
             return Ok(Transcript { summary, messages, compacted, partial: (!a.acc.is_empty()).then(|| a.acc.partial()), inbox: a.inbox.iter().cloned().collect() });
         }
-        let (mut t, spec, seq) = {
-            let st = self.st.lock().await;
-            let Some(r) = st.agents.get(&id) else { return no_agent(id) };
-            let full = self.full_state(id, r).await?;
-            let a = full.as_ref().unwrap_or(&r.a);
-            let t = Transcript {
-                summary: summary(&st, &self.cluster.read().unwrap().spec.clone(), id, r),
-                messages: a.messages.clone(),
-                compacted: vec![],
-                partial: (!a.acc.is_empty()).then(|| a.acc.partial()),
-                inbox: a.inbox.iter().cloned().collect(),
-            };
-            (t, a.spec.clone(), r.seq)
+        let mut t = Transcript {
+            summary,
+            partial: (!a.acc.is_empty()).then(|| a.acc.partial()),
+            inbox: a.inbox.iter().cloned().collect(),
+            messages: a.messages,
+            compacted: vec![],
         };
         if full && t.summary.compactions > 0 {
             let mut events = self.db.events(id, 0).await?;
             // As far as the state above (more may have come meanwhile).
-            events.truncate(seq as usize);
-            let h = Agent::full_history(id, spec, &events);
+            events.truncate(head as usize);
+            let h = Agent::full_history(id, a.spec, &events);
             (t.messages, t.compacted) = (h.messages, h.compactions);
         }
         Ok(t)
