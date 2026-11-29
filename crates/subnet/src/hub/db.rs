@@ -44,12 +44,6 @@ pub struct Db {
     pub term: std::sync::atomic::AtomicI64,
 }
 
-pub struct AgentRow {
-    pub id: AgentId,
-    pub spec: Spec,
-    pub epoch: u64,
-}
-
 impl Db {
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
         let pool = if url.starts_with("sqlite:") {
@@ -76,19 +70,18 @@ impl Db {
         matches!(self.pool, Pool::Lite(_))
     }
 
-    pub async fn agents(&self) -> Result<Vec<AgentRow>, sqlx::Error> {
-        on!(self, |p, q| "select id, spec, epoch from agents order by created_at", "select id, spec, epoch from agents order by rowid" => {
+    /// Every agent's id and epoch, in creation order (their specs are read
+    /// one at a time, when needed: together they can be large).
+    pub async fn agents(&self) -> Result<Vec<(AgentId, u64)>, sqlx::Error> {
+        on!(self, |p, q| "select id, epoch from agents order by created_at", "select id, epoch from agents order by rowid" => {
             let rows = sqlx::query(q).fetch_all(p).await?;
-            rows.into_iter()
-                .map(|r| {
-                    Ok(AgentRow {
-                        id: r.try_get("id")?,
-                        spec: r.try_get::<Json<Spec>, _>("spec")?.0,
-                        epoch: r.try_get::<i64, _>("epoch")? as u64,
-                    })
-                })
-                .collect()
+            rows.into_iter().map(|r| Ok((r.try_get("id")?, r.try_get::<i64, _>("epoch")? as u64))).collect()
         })
+    }
+
+    /// The spec an agent was created with.
+    pub async fn agent_spec(&self, id: AgentId) -> Result<Spec, sqlx::Error> {
+        on!(self, |p| Ok(sqlx::query("select spec from agents where id = $1").bind(id).fetch_one(p).await?.try_get::<Json<Spec>, _>("spec")?.0))
     }
 
     pub async fn create_agent(&self, id: AgentId, spec: &Spec) -> Result<(), sqlx::Error> {

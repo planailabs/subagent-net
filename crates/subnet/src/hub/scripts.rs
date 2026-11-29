@@ -61,7 +61,15 @@ impl Hub {
     /// A `run_script` agent's result, once its turn is over.
     async fn script_result(&self, id: subnet_core::addr::AgentId) -> Option<ScriptRunResult> {
         let st = self.st.lock().await;
-        let a = &st.agents.get(&id)?.a;
+        let r = st.agents.get(&id)?;
+        let full = match self.full_state(id, r).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(agent = %id, error = %e, "reading a script agent's state");
+                return None;
+            }
+        };
+        let a = full.as_ref().unwrap_or(&r.a);
         if let Phase::Failed { error } = &a.phase {
             return Some(ScriptRunResult { agent: id, done: true, value: None, console: None, error: Some(error.clone()) });
         }

@@ -49,6 +49,9 @@ pub enum HubError {
     NotLeader,
     #[error("database: {0}")]
     Db(#[from] sqlx::Error),
+    /// The hub's state and its database disagree.
+    #[error("{0}")]
+    Internal(String),
 }
 
 fn bad<T>(s: impl Into<String>) -> Result<T, HubError> {
@@ -119,10 +122,51 @@ impl NoticeFilter {
 }
 
 struct AgentRec {
+    /// Its state; for a cold agent only what its summary and the hub's
+    /// bookkeeping read (no messages, tools without their schemas).
     a: Agent,
     seq: u64,
     epoch: u64,
     node: Option<ConnId>,
+    /// Dormant and dropped from memory: read back from its snapshot and log
+    /// (`warm`) when an event comes for it.
+    cold: bool,
+    /// A cold agent's last answer, for its summary.
+    last: Option<String>,
+    /// Warmed after being cold: its servers' tools may have changed meanwhile.
+    retool: bool,
+}
+
+impl AgentRec {
+    fn new(a: Agent) -> Self {
+        Self { a, seq: 0, epoch: 0, node: None, cold: false, last: None, retool: false }
+    }
+
+    /// Drops a dormant agent's state from memory (idle, failed or cancelled
+    /// with nothing queued or waiting): most agents are, and their
+    /// conversations and specs are what the hub's memory would go to.
+    fn chill(&mut self) {
+        let a = &self.a;
+        let dormant = matches!(a.phase, Phase::Idle | Phase::Failed { .. } | Phase::Cancelled)
+            && !wants_runner(a)
+            && a.inbox.is_empty()
+            && a.screening.is_empty()
+            && a.waiting_hooks().is_empty()
+            && a.sleeps().is_empty()
+            && a.awaiting_client().is_empty();
+        if self.cold || !dormant {
+            return;
+        }
+        self.last = last_answer(a);
+        self.a.messages = Vec::new();
+        self.a.acc = Default::default();
+        // Names stay: `outdated` and the summary read them.
+        for t in &mut self.a.spec.tools {
+            t.description = String::new();
+            t.parameters = Value::Null;
+        }
+        self.cold = true;
+    }
 }
 
 struct NodeRec {
@@ -259,20 +303,49 @@ impl Hub {
     /// Loads everything from the database (on becoming leader).
     pub(crate) async fn load(&self) -> Result<(), HubError> {
         let mut st = State::default();
-        for row in self.db.agents().await? {
-            let (base, a) = match self.db.snapshot_before(row.id, u64::MAX).await? {
-                Some((seq, state)) => (seq, state),
-                None => (0, Agent::new(row.id, row.spec)),
-            };
-            let events = self.db.events(row.id, base).await?;
-            let seq = base + events.len() as u64;
-            st.agents.insert(row.id, AgentRec { a: a.fold(&events), seq, epoch: row.epoch, node: None });
+        for (id, epoch) in self.db.agents().await? {
+            let (a, seq) = self.read_state(id).await?;
+            let mut r = AgentRec { seq, epoch, ..AgentRec::new(a) };
+            r.chill();
+            st.agents.insert(id, r);
         }
-        tracing::info!(agents = st.agents.len(), "hub loaded");
+        let cold = st.agents.values().filter(|r| r.cold).count();
+        tracing::info!(agents = st.agents.len(), cold, "hub loaded");
         *self.st.lock().await = st;
         self.load_holds().await?;
         self.load_auth().await?;
         self.recover_hooks().await
+    }
+
+    /// An agent's state as its log has it (its snapshot and the events
+    /// after), and how far the log goes.
+    async fn read_state(&self, id: AgentId) -> Result<(Agent, u64), HubError> {
+        let (base, a) = match self.db.snapshot_before(id, u64::MAX).await? {
+            Some(s) => s,
+            None => (0, Agent::new(id, self.db.agent_spec(id).await?)),
+        };
+        let events = self.db.events(id, base).await?;
+        Ok((a.fold(&events), base + events.len() as u64))
+    }
+
+    /// Brings a cold agent's state back into memory.
+    async fn warm(&self, st: &mut State, id: AgentId) -> Result<(), HubError> {
+        if !st.agents.get(&id).is_some_and(|r| r.cold) {
+            return Ok(());
+        }
+        let (a, seq) = self.read_state(id).await?;
+        let r = st.agents.get_mut(&id).unwrap();
+        if seq != r.seq {
+            return Err(HubError::Internal(format!("{id}: its log has {seq} events, the hub counted {}", r.seq)));
+        }
+        (r.a, r.cold, r.last, r.retool) = (a, false, None, true);
+        Ok(())
+    }
+
+    /// An agent's whole state for reading: a cold one's is read from its log
+    /// (and not kept).
+    async fn full_state(&self, id: AgentId, r: &AgentRec) -> Result<Option<Agent>, HubError> {
+        Ok(if r.cold { Some(self.read_state(id).await?.0) } else { None })
     }
 
     fn arc(&self) -> Arc<Hub> {
@@ -567,13 +640,24 @@ impl Hub {
         &self,
         st: &mut State,
         id: AgentId,
-        events: Vec<Event>,
+        mut events: Vec<Event>,
         work: &mut VecDeque<Work>,
     ) -> Result<(), HubError> {
         if events.is_empty() {
             return Ok(());
         }
-        let Some(r) = st.agents.get_mut(&id) else { return bad(format!("no agent {id}")) };
+        if !st.agents.contains_key(&id) {
+            return bad(format!("no agent {id}"));
+        }
+        self.warm(st, id).await?;
+        if std::mem::take(&mut st.agents.get_mut(&id).unwrap().retool) {
+            let c = self.cluster.read().unwrap().spec.clone();
+            // Its servers' tools changed while it was cold: it learns before what comes now.
+            if let Some(ev) = tools_now(st, &c, id) {
+                events.insert(0, ev);
+            }
+        }
+        let r = st.agents.get_mut(&id).unwrap();
         if !self.db.append(id, r.seq + 1, &events).await? {
             return Err(self.fence());
         }
@@ -681,6 +765,9 @@ impl Hub {
                     }
                 }
             }
+        }
+        if let Some(r) = st.agents.get_mut(&id) {
+            r.chill();
         }
         Ok(())
     }
@@ -862,7 +949,8 @@ impl Hub {
         let (spec, head) = {
             let st = self.st.lock().await;
             let Some(r) = st.agents.get(&id) else { return no_agent(id) };
-            (r.a.spec.clone(), r.seq)
+            let full = self.full_state(id, r).await?;
+            (full.as_ref().unwrap_or(&r.a).spec.clone(), r.seq)
         };
         if let Some(n) = at
             && n < head
@@ -890,14 +978,16 @@ impl Hub {
         let (mut t, spec, seq) = {
             let st = self.st.lock().await;
             let Some(r) = st.agents.get(&id) else { return no_agent(id) };
+            let full = self.full_state(id, r).await?;
+            let a = full.as_ref().unwrap_or(&r.a);
             let t = Transcript {
                 summary: summary(&st, &self.cluster.read().unwrap().spec.clone(), id, r),
-                messages: r.a.messages.clone(),
+                messages: a.messages.clone(),
                 compacted: vec![],
-                partial: (!r.a.acc.is_empty()).then(|| r.a.acc.partial()),
-                inbox: r.a.inbox.iter().cloned().collect(),
+                partial: (!a.acc.is_empty()).then(|| a.acc.partial()),
+                inbox: a.inbox.iter().cloned().collect(),
             };
-            (t, r.a.spec.clone(), r.seq)
+            (t, a.spec.clone(), r.seq)
         };
         if full && t.summary.compactions > 0 {
             let mut events = self.db.events(id, 0).await?;
@@ -943,7 +1033,8 @@ impl Hub {
         let (spec_a, spec_b, head_a, head_b) = {
             let st = self.st.lock().await;
             let (Some(ra), Some(rb)) = (st.agents.get(&a), st.agents.get(&b)) else { return no_agent(if st.agents.contains_key(&a) { b } else { a }) };
-            (ra.a.spec.clone(), rb.a.spec.clone(), ra.seq, rb.seq)
+            let (fa, fb) = (self.full_state(a, ra).await?, self.full_state(b, rb).await?);
+            (fa.as_ref().unwrap_or(&ra.a).spec.clone(), fb.as_ref().unwrap_or(&rb.a).spec.clone(), ra.seq, rb.seq)
         };
         let (wa, wb) = (at_a.unwrap_or(head_a).min(head_a), at_b.unwrap_or(head_b).min(head_b));
         // Logs, not live state: a comparison must not be moved by a run going
@@ -1097,7 +1188,10 @@ impl Hub {
     }
 
     pub async fn send(&self, caller: &Addr, to: Addr, content: String) -> Result<Done, HubError> {
-        let to = self.resolve(to).await?;
+        let to = match self.resolve(to).await? {
+            Addr::Agent(id) => Addr::Agent(self.upgrade_if_resident(id).await?),
+            other => other,
+        };
         let mut st = self.st.lock().await;
         if let Some(tenant) = self.isolation(&st, caller) {
             let same = matches!(&to, Addr::Agent(id) if st.agents.get(id).is_some_and(|r| r.a.spec.tenant == tenant));
@@ -1113,6 +1207,8 @@ impl Hub {
                 while let Some(next) = st.agents[&id].a.superseded_by.filter(|n| st.agents.contains_key(n)) {
                     id = next;
                 }
+                // Its lazy tools as it has them now (a cold agent's are names only).
+                self.warm(&mut st, id).await?;
                 let mut events = self.route_tools(&st.agents[&id].a, &content).await;
                 events.push(Event::Inbox { from: caller.clone(), content, reply: false });
                 self.commit(&mut st, id, events).await?
@@ -1163,6 +1259,7 @@ impl Hub {
     }
 
     pub async fn resume(&self, caller: &Addr, id: AgentId, tree: bool) -> Result<Done, HubError> {
+        let id = self.upgrade_if_resident(id).await?;
         self.control(caller, id, tree, Event::Resumed).await
     }
 
@@ -1257,68 +1354,17 @@ impl Hub {
     /// of a server is an upgrade instead.
     async fn refresh_tools(&self, st: &mut State) -> Result<(), HubError> {
         let c = self.cluster.read().unwrap().spec.clone();
+        // Cold agents learn when they're warmed (`retool`).
         let live: Vec<AgentId> = st
             .agents
             .iter()
-            .filter(|(_, r)| !r.a.spec.mcp.is_empty() && !matches!(r.a.phase, Phase::Cancelled) && r.a.superseded_by.is_none())
+            .filter(|(_, r)| !r.cold && !r.a.spec.mcp.is_empty() && !matches!(r.a.phase, Phase::Cancelled) && r.a.superseded_by.is_none())
             .map(|(id, _)| *id)
             .collect();
-        let sorted = |v: &[ToolDef]| {
-            let mut v = v.to_vec();
-            v.sort_by(|a, b| a.name.cmp(&b.name));
-            v
-        };
         for id in live {
-            let spec = &st.agents[&id].a.spec;
-            let mut tools = subnet_core::tools::builtin_tools();
-            // Built-ins its type adds: as its version defines them (the
-            // cluster's, if it's the current one), else as it has them.
-            let name = spec.ty.split('@').next().unwrap_or_default();
-            let def = c.agents.get(name).filter(|_| c.agent_id(name).as_deref() == Some(spec.ty.as_str()));
-            let has = |t: &str| spec.tools.iter().any(|d| d.name == t);
-            if def.map_or(has("search_history"), |d| d.search_history) {
-                tools.push(subnet_core::tools::history_tool());
+            if let Some(ev) = tools_now(st, &c, id) {
+                self.commit(st, id, vec![ev]).await?;
             }
-            if def.map_or(has("grep_result"), |d| d.grep_results.is_some()) {
-                tools.push(subnet_core::tools::grep_tool());
-            }
-            // Its client tools stay what its type made them.
-            tools.extend(spec.tools.iter().filter(|t| spec.client_tools.contains(&t.name)).cloned());
-            let (mut idempotent, mut lazy) = (vec![], vec![]);
-            if spec.tools.iter().any(|t| t.name == subnet_core::scripting::RUN) {
-                tools.extend(subnet_core::scripting::tools());
-                idempotent.push(subnet_core::scripting::SEARCH.to_string());
-            }
-            let mut all_live = true;
-            for (m, mid) in &spec.mcp {
-                // Not running anywhere now: nothing to compare with.
-                let Some(listed) = st.nodes.values().find_map(|n| n.mcps.get(mid)) else {
-                    all_live = false;
-                    break;
-                };
-                let names: Vec<String> = listed.iter().map(|t| format!("{m}.{}", t.name)).collect();
-                tools.extend(listed.iter().map(|t| ToolDef { name: format!("{m}.{}", t.name), ..t.clone() }));
-                match c.mcps.get(m).filter(|_| c.mcp_id(m).as_deref() == Some(mid.as_str())) {
-                    Some(def) => {
-                        if def.lazy {
-                            lazy.extend(names);
-                        }
-                        idempotent.extend(def.idempotent.iter().map(|t| format!("{m}.{t}")));
-                    }
-                    // The cluster has moved on from this version: keep what it was.
-                    None => {
-                        let mine = |n: &&String| n.starts_with(&format!("{m}."));
-                        lazy.extend(spec.lazy.iter().filter(mine).cloned());
-                        idempotent.extend(spec.idempotent.iter().filter(mine).cloned());
-                    }
-                }
-            }
-            if !all_live || sorted(&tools) == sorted(&spec.tools) {
-                continue;
-            }
-            let added: Vec<String> = tools.iter().map(|t| t.name.clone()).filter(|n| !spec.tools.iter().any(|t| &t.name == n)).collect();
-            tracing::info!(agent = %id, ?added, "its servers offer other tools now");
-            self.commit(st, id, vec![Event::ToolsChanged { tools, idempotent, lazy, added }]).await?;
         }
         Ok(())
     }
@@ -1365,6 +1411,9 @@ impl Hub {
             }
             serde_json::from_str(&j).expect("remapped event parses")
         };
+        for (old, _) in &subtree {
+            self.warm(st, *old).await?;
+        }
         // Built before anything is created, so a missing type fails cleanly.
         let mut specs = HashMap::new();
         for (old, _) in &subtree {
@@ -1378,7 +1427,7 @@ impl Hub {
             let mut spec = specs.remove(old).unwrap();
             spec.parent = if old == &id { None } else { spec.parent.and_then(|p| map.get(&p).copied()) };
             self.db.create_agent(new, &spec).await?;
-            st.agents.insert(new, AgentRec { a: Agent::new(new, spec), seq: 0, epoch: 0, node: None });
+            st.agents.insert(new, AgentRec::new(Agent::new(new, spec)));
             // Onto a new version, the old one's tool changes don't apply: its
             // spec has the tools as they are now.
             let events: Vec<Event> = events.iter().filter(|e| !(fresh && matches!(e, Event::ToolsChanged { .. }))).map(remap).collect();
@@ -1578,7 +1627,7 @@ impl Hub {
         let ty = spec.ty.clone();
         let id = Uuid::new_v4();
         self.db.create_agent(id, &spec).await?;
-        st.agents.insert(id, AgentRec { a: Agent::new(id, spec), seq: 0, epoch: 0, node: None });
+        st.agents.insert(id, AgentRec::new(Agent::new(id, spec)));
         if let Some(p) = parent {
             self.commit(st, p, vec![Event::ChildSpawned { id, reserved }]).await?;
         }
@@ -1607,23 +1656,7 @@ impl Hub {
                 let _ = self.cancel(&Addr::root(), *id).await;
             }
         }
-        // A resident whose type (or MCP servers) the cluster changed moves
-        // onto the new version once a node offers it, keeping its history.
-        for (name, id) in &existing {
-            if !c.spec.residents.contains_key(name) {
-                continue;
-            }
-            let ready = {
-                let st = self.st.lock().await;
-                st.agents.get(id).is_some_and(|r| outdated(&c.spec, &r.a.spec) && !matches!(r.a.phase, subnet_core::agent::Phase::Cancelled) && self.current_spec(&st, &r.a.spec, None).is_ok())
-            };
-            if ready {
-                match self.upgrade(&Addr::root(), *id, true, None).await {
-                    Ok(s) => tracing::info!(resident = %name, agent = %s.id, ty = %s.ty, "resident moved to its type's new version"),
-                    Err(e) => tracing::warn!(resident = %name, error = %e, "upgrading resident failed"),
-                }
-            }
-        }
+        self.upgrade_residents(&existing, true).await;
         let by = c.version.as_ref().map_or_else(Addr::root, |v| v.applied_by.parse().unwrap_or_else(|_| Addr::root()));
         // A resident whose agent was cancelled (not moved by an upgrade) is
         // created afresh: cancelling a resident restarts it.
@@ -1650,6 +1683,48 @@ impl Hub {
                 Err(e) => tracing::debug!(resident = %name, error = %e, "resident not created yet"),
             }
         }
+    }
+
+    /// A resident whose type (or MCP servers) the cluster changed moves onto
+    /// the new version, keeping its history, once it's used and a node
+    /// offers the new version: `busy` ones that have work now, the others
+    /// as they're given some (`upgrade_if_resident`). One that waits for
+    /// nothing stays as it is: an upgrade copies its whole log.
+    async fn upgrade_residents(&self, residents: &[(String, AgentId)], busy: bool) -> Option<AgentId> {
+        let c = self.cluster();
+        let mut moved = None;
+        for (name, id) in residents {
+            if !c.spec.residents.contains_key(name) {
+                continue;
+            }
+            let due = {
+                let st = self.st.lock().await;
+                st.agents.get(id).is_some_and(|r| {
+                    (!busy || wants_runner(&r.a)) && outdated(&c.spec, &r.a.spec) && r.a.superseded_by.is_none() && self.current_spec(&st, &r.a.spec, None).is_ok()
+                })
+            };
+            if due {
+                match self.upgrade(&Addr::root(), *id, true, None).await {
+                    Ok(s) => {
+                        tracing::info!(resident = %name, agent = %s.id, ty = %s.ty, "resident moved to its type's new version");
+                        moved = Some(s.id);
+                    }
+                    Err(e) => tracing::warn!(resident = %name, error = %e, "upgrading resident failed"),
+                }
+            }
+        }
+        moved
+    }
+
+    /// Before an agent is given work: an outdated resident moves onto its
+    /// type's new version first (its node may still run the old one). The
+    /// agent the work goes to.
+    async fn upgrade_if_resident(&self, id: AgentId) -> Result<AgentId, HubError> {
+        let mine: Vec<_> = self.db.residents().await?.into_iter().filter(|(_, r)| *r == id).collect();
+        if mine.is_empty() {
+            return Ok(id);
+        }
+        Ok(Box::pin(self.upgrade_residents(&mine, false)).await.unwrap_or(id))
     }
 
     /// Mailbox ops: agents may only use the mailboxes their mixture lists.
@@ -1710,6 +1785,75 @@ enum Work {
 }
 
 /// Takes an agent off its node.
+/// `ToolsChanged` for an agent whose servers (the same versions) offer
+/// other tools than it has, if all of them run somewhere now.
+fn tools_now(st: &State, c: &subnet_cluster::Cluster, id: AgentId) -> Option<Event> {
+    let spec = &st.agents.get(&id)?.a.spec;
+    if spec.mcp.is_empty() {
+        return None;
+    }
+    let sorted = |v: &[ToolDef]| {
+        let mut v = v.to_vec();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    };
+    let mut tools = subnet_core::tools::builtin_tools();
+    // Built-ins its type adds: as its version defines them (the
+    // cluster's, if it's the current one), else as it has them.
+    let name = spec.ty.split('@').next().unwrap_or_default();
+    let def = c.agents.get(name).filter(|_| c.agent_id(name).as_deref() == Some(spec.ty.as_str()));
+    let has = |t: &str| spec.tools.iter().any(|d| d.name == t);
+    if def.map_or(has("search_history"), |d| d.search_history) {
+        tools.push(subnet_core::tools::history_tool());
+    }
+    if def.map_or(has("grep_result"), |d| d.grep_results.is_some()) {
+        tools.push(subnet_core::tools::grep_tool());
+    }
+    // Its client tools stay what its type made them.
+    tools.extend(spec.tools.iter().filter(|t| spec.client_tools.contains(&t.name)).cloned());
+    let (mut idempotent, mut lazy) = (vec![], vec![]);
+    if spec.tools.iter().any(|t| t.name == subnet_core::scripting::RUN) {
+        tools.extend(subnet_core::scripting::tools());
+        idempotent.push(subnet_core::scripting::SEARCH.to_string());
+    }
+    for (m, mid) in &spec.mcp {
+        // Not running anywhere now: nothing to compare with.
+        let listed = st.nodes.values().find_map(|n| n.mcps.get(mid))?;
+        let names: Vec<String> = listed.iter().map(|t| format!("{m}.{}", t.name)).collect();
+        tools.extend(listed.iter().map(|t| ToolDef { name: format!("{m}.{}", t.name), ..t.clone() }));
+        match c.mcps.get(m).filter(|_| c.mcp_id(m).as_deref() == Some(mid.as_str())) {
+            Some(def) => {
+                if def.lazy {
+                    lazy.extend(names);
+                }
+                idempotent.extend(def.idempotent.iter().map(|t| format!("{m}.{t}")));
+            }
+            // The cluster has moved on from this version: keep what it was.
+            None => {
+                let mine = |n: &&String| n.starts_with(&format!("{m}."));
+                lazy.extend(spec.lazy.iter().filter(mine).cloned());
+                idempotent.extend(spec.idempotent.iter().filter(mine).cloned());
+            }
+        }
+    }
+    if sorted(&tools) == sorted(&spec.tools) {
+        return None;
+    }
+    let added: Vec<String> = tools.iter().map(|t| t.name.clone()).filter(|n| !spec.tools.iter().any(|t| &t.name == n)).collect();
+    tracing::info!(agent = %id, ?added, "its servers offer other tools now");
+    Some(Event::ToolsChanged { tools, idempotent, lazy, added })
+}
+
+/// The start of an agent's last answer.
+fn last_answer(a: &Agent) -> Option<String> {
+    a.messages
+        .iter()
+        .rev()
+        .find(|m| m.role == subnet_core::chat::Role::Assistant && m.content.as_deref().is_some_and(|c| !c.is_empty()))
+        .and_then(|m| m.content.as_deref())
+        .map(|c| c.chars().take(200).collect())
+}
+
 fn unassign(st: &mut State, id: AgentId) {
     if let Some(c) = st.agents.get_mut(&id).and_then(|r| r.node.take())
         && let Some(s) = st.nodes.get_mut(&c)
@@ -1777,7 +1921,11 @@ fn outdated(c: &subnet_cluster::Cluster, spec: &Spec) -> bool {
 }
 
 fn summary(st: &State, c: &subnet_cluster::Cluster, id: AgentId, r: &AgentRec) -> AgentSummary {
-    summary_of(st, c, id, &r.a, r.seq, r.node)
+    let mut s = summary_of(st, c, id, &r.a, r.seq, r.node);
+    if r.cold {
+        s.last = r.last.clone();
+    }
+    s
 }
 
 /// A summary of an agent's state, live or replayed: `seq` is how far its log
@@ -1809,13 +1957,7 @@ fn summary_of(st: &State, c: &subnet_cluster::Cluster, id: AgentId, a: &Agent, s
         awaiting_client: a.awaiting_client().into_iter().map(|c| crate::api::ClientCall { input: c.input(), call_id: c.id, name: c.function.name }).collect(),
         hooks: a.waiting_hooks().into_iter().map(|(run, name)| crate::api::WaitingHook { run, name }).collect(),
         scripts: a.scripts(),
-        last: a
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == subnet_core::chat::Role::Assistant && m.content.as_deref().is_some_and(|c| !c.is_empty()))
-            .and_then(|m| m.content.as_deref())
-            .map(|c| c.chars().take(200).collect()),
+        last: last_answer(a),
     }
 }
 
@@ -1841,4 +1983,26 @@ fn list_types(st: &State, c: &subnet_cluster::Cluster) -> Vec<TypeSummary> {
         .collect();
     v.sort_by(|a, b| a.name.cmp(&b.name));
     v
+}
+
+#[cfg(test)]
+#[test]
+fn only_dormant_agents_are_dropped_from_memory() {
+    let id = Uuid::new_v4();
+    let mut spec = Spec::of_type("t@1");
+    spec.tools.push(ToolDef { name: "m.big".into(), description: "d".into(), parameters: serde_json::json!({"type": "object"}) });
+    let a = Agent::new(id, spec).fold(&[
+        Event::Inbox { from: Addr::root(), content: "hi".into(), reply: false },
+        Event::LlmDelta { delta: serde_json::from_value(serde_json::json!({"content": "hello"})).unwrap() },
+        Event::LlmDone,
+    ]);
+    assert_eq!(a.phase, Phase::Idle);
+    let mut busy = AgentRec::new(a.clone().fold(&[Event::Inbox { from: Addr::root(), content: "more".into(), reply: false }]));
+    busy.chill();
+    assert!(!busy.cold && !busy.a.messages.is_empty(), "it has work: kept");
+    let mut r = AgentRec::new(a);
+    r.chill();
+    assert!(r.cold && r.a.messages.is_empty());
+    assert_eq!(r.last.as_deref(), Some("hello"), "its summary keeps its last answer");
+    assert_eq!((r.a.spec.tools[0].name.as_str(), &r.a.spec.tools[0].parameters), ("m.big", &Value::Null), "tool names only");
 }

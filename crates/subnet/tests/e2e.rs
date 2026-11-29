@@ -360,10 +360,21 @@ async fn a_resident_follows_its_type_to_a_new_version() {
     let changed = resident_cluster().replace("  model = \"mock\"", "  model = \"mock\"\n  params = { temperature = 0.5 }");
     assert_ne!(changed, resident_cluster());
     n.apply(&changed).await;
-    n.until(old, "the old version cancelled", |t| t["phase"] == "cancelled").await;
+    let new_ty = n.hub.cluster().spec.agent_id("clerk").unwrap();
+    for _ in 0..200 {
+        if n.hub.list_nodes().await.iter().any(|x| x.agents.contains(&new_ty)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Unused, it stays as it is (an upgrade copies its whole log)…
+    let t = n.t(old).await;
+    assert_eq!((&t["phase"], &t["outdated"]), (&json!("idle"), &json!(true)), "{t}");
+    // …until it's given work: then it moves on before it runs.
     n.llm.say(CONCIERGE, &["still here"]);
     n.hub.op(&Addr::root(), Op::Send { to: Addr::Resident("concierge".into()), content: "remember me?".into() }).await.unwrap();
     assert_eq!(n.mail().await["content"], "still here");
+    n.until(old, "the old version cancelled", |t| t["phase"] == "cancelled").await;
     let msgs = n.llm.requests().pop().unwrap()["messages"].as_array().unwrap().len();
     assert_eq!(msgs, 4, "system, start your shift, on duty, remember me?: the history moved along");
     // A message to the old agent itself (an address resolved before the move) goes on to the copy.
