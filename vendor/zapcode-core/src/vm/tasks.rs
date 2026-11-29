@@ -253,6 +253,17 @@ impl Task {
         Task::Raise { call: Some(Box::new(call)), raise }
     }
 
+    /// (0028) What a throw out of its call does before it goes on: close
+    /// an iterator (a helper's), or (closing one for a throw) give way to the
+    /// throw it closes for.
+    pub(crate) fn closer(&self) -> Option<TaskCloser> {
+        match self {
+            Task::IterOp(op) => op.closer().map(|(s, h)| TaskCloser::Helper(s, h)),
+            Task::Raise { call: None, raise } => Some(TaskCloser::Raise(raise.clone())),
+            _ => None,
+        }
+    }
+
     /// (subnet patch) Whether what its call throws rejects a promise (a
     /// promise callback's).
     fn rejects(&self) -> bool {
@@ -285,7 +296,7 @@ impl Task {
     }
 
     pub(crate) fn assign(target: ObjectRef, sources: Vec<Value>) -> Task {
-        Task::Assign(Box::new(Assign { target, sources, next: 0, own: None, pending: None }))
+        Task::Assign(Box::new(Assign { target, sources, next: 0, own: None, pending: None, view: false }))
     }
 
     pub(crate) fn literal(entries: Vec<LitEntry>) -> Task {
@@ -315,7 +326,7 @@ impl Task {
             },
             Task::List(t) => t.step(input),
             Task::Assign(t) => t.step(vm, input),
-            Task::Literal(t) => t.step(input),
+            Task::Literal(t) => t.step(vm, input),
             Task::Json(t) => t.step(vm, input),
             Task::Iter(t) => t.step(vm, input),
             Task::Collect(t) => t.step(vm, input),
@@ -561,8 +572,33 @@ impl Vm {
     /// setter, which is pushed as a frame of the loop with the task waiting
     /// for it.
     #[inline(never)]
-    pub(super) fn drive_task(&mut self, mut task: Task, mut input: Option<Value>) -> Result<()> {
+    pub(super) fn drive_task(&mut self, task: Task, input: Option<Value>) -> Result<()> {
+        // (0028) A call of an iterator helper's (or of an iterator close's)
+        // that throws at once (a built-in callback): as one whose frame threw.
+        let before = self.continuations.len();
+        let r = self.drive_task_inner(task, input);
+        let closer = self.task_closer.take();
+        match (r, closer) {
+            (Err(e), Some(c)) if !e.is_limit() && self.continuations.len() == before => {
+                let thrown = self.thrown_value(&e)?;
+                match c {
+                    TaskCloser::Helper(src, helper) => {
+                        if self.close_helper_on_throw(src, helper, thrown.clone())? {
+                            return Ok(());
+                        }
+                        Err(e)
+                    }
+                    // `return()` threw while closing for a throw: that throw wins.
+                    TaskCloser::Raise(raise) => Err(ZapcodeError::Thrown(raise)),
+                }
+            }
+            (r, _) => r,
+        }
+    }
+
+    fn drive_task_inner(&mut self, mut task: Task, mut input: Option<Value>) -> Result<()> {
         loop {
+            self.task_closer = None;
             let call = match task.step(self, input.take())? {
                 Step::Done(values) => {
                     for v in values {
@@ -580,6 +616,7 @@ impl Vm {
                 Step::Group(items, f, map) => return self.start_group(items, f, map),
                 Step::Call(call) => call,
             };
+            self.task_closer = task.closer();
             // (subnet patch) A bound function: its target, with its `this`
             // and arguments (bound once: a binding of a binding is flat).
             // (0026) `new f(...args)`: its frame waited for (what it makes the input).
@@ -945,10 +982,20 @@ pub(crate) struct Assign {
     own: Option<Own>,
     /// The key whose getter runs (to be assigned what it returns).
     pending: Option<Arc<str>>,
+    /// (0028) A proxy source is being read (into a plain object).
+    #[serde(default)]
+    view: bool,
 }
 
 impl Assign {
     fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
+        let mut input = input;
+        if std::mem::take(&mut self.view) {
+            if let Some(Value::Object(o)) = input.take() {
+                self.own = Some(Own::new(o, &[]).with_symbols(&[]));
+            }
+            self.next += 1;
+        }
         if let Some(k) = self.pending.take() {
             if let Some(sym) = sym_key(&k) {
                 let v = input.unwrap_or(Value::Undefined);
@@ -981,6 +1028,13 @@ impl Assign {
                 }
             }
             match self.sources.get(self.next) {
+                // (0028) A proxy with traps: read through them first (into a plain object).
+                Some(src @ Value::Object(_)) if super::proxy::listed_by_traps(src) => {
+                    let src = src.clone();
+                    self.sources[self.next] = Value::Undefined;
+                    self.view = true;
+                    return Ok(Step::Call(Pending::new(super::builtin_method("__proxy__", "spread"), Value::Undefined, vec![src])));
+                }
                 Some(Value::Object(src)) => self.own = Some(Own::new(src.clone(), &[]).with_symbols(&[])),
                 Some(_) => {}
                 None => return Ok(Step::Done(vec![Value::Object(self.target.clone())])),
@@ -1015,10 +1069,10 @@ pub(crate) struct Literal {
 }
 
 impl Literal {
-    fn step(&mut self, input: Option<Value>) -> Result<Step> {
+    fn step(&mut self, vm: &Vm, input: Option<Value>) -> Result<Step> {
         if std::mem::take(&mut self.view) {
             self.own = Own::of_value(&input.unwrap_or_default());
-            return self.step(None);
+            return self.step(vm, None);
         }
         if let Some(k) = self.pending.take() {
             match sym_key(&k) {
@@ -1048,7 +1102,16 @@ impl Literal {
                 return Ok(Step::New(Value::Object(self.obj.clone())));
             };
             self.next += 1;
-            match std::mem::replace(entry, LitEntry::Spread(Value::Undefined)) {
+            let entry = std::mem::replace(entry, LitEntry::Spread(Value::Undefined));
+            // (0028) A function at a computed key is named by it.
+            if let LitEntry::Kv(k, Value::Function(c), _) = &entry {
+                let prefix = vm.program.functions.get(c.func_id().0).and_then(|f| f.computed_prefix.clone());
+                let unnamed = c.borrow().name.is_none();
+                if let (Some(p), true) = (prefix, unnamed) {
+                    c.borrow_mut().name = Some(Arc::from(format!("{p}{}", crate::value::key_function_name(k)).as_str()));
+                }
+            }
+            match entry {
                 // (subnet patch) A symbol key (`[Symbol.iterator]() {}`).
                 // (0024) Getters and setters too.
                 LitEntry::Kv(Value::Symbol(sym), val, tag) => match tag {
@@ -2350,6 +2413,16 @@ pub(crate) enum PrimOp {
     /// (0026) `xs.join(sep)` (`xs.toString()`) of elements converted to
     /// strings by their own `toString`.
     Join(Arc<str>),
+    /// (0028) `new String(x)`, `new Number(x)`: a wrapper of what `String(x)`
+    /// gives (made into `this`, a subclass's instance, if any).
+    Boxed(Arc<str>, Option<Value>),
+}
+
+/// (0028) See `Task::closer`.
+#[derive(Debug, Clone)]
+pub(crate) enum TaskCloser {
+    Helper(Value, Option<crate::value::ObjectRef>),
+    Raise(Value),
 }
 
 /// (subnet patch) Values converted to primitives one after the other, as

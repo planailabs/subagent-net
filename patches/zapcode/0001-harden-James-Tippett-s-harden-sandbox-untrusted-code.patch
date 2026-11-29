@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <claude@plan.ai>
 Date: Fri, 27 Nov 2026 07:19:38 +0100
-Subject: [PATCH 01/27] harden: James Tippett's harden/sandbox-untrusted-code,
+Subject: [PATCH 01/28] harden: James Tippett's harden/sandbox-untrusted-code,
  merged onto upstream develop
 
 From github.com/jtippett/zapcode branch harden/sandbox-untrusted-code

@@ -325,17 +325,17 @@ impl Vm {
             ("Object" | "Iterator", _) => self.push(this),
             // (0027) A wrapper of what the built-in makes of its argument.
             ("String" | "Number" | "Boolean", Value::Object(o)) => {
+                // (0028) An object's own conversions run first (calls of the loop).
+                if base != "Boolean" && args.first().is_some_and(super::needs_prim) {
+                    let hint = if base == "String" { super::tasks::Hint::String } else { super::tasks::Hint::Number };
+                    return self.drive_task(super::Task::prim(args[..1].to_vec(), hint, super::tasks::PrimOp::Boxed(Arc::from(base), Some(this.clone()))), None);
+                }
                 let v = if args.is_empty() && base != "Boolean" {
                     if base == "String" { Value::String(Arc::from("")) } else { Value::Int(0) }
                 } else {
                     builtins::call_global_function(base, &args).unwrap_or_default()
                 };
-                let proto = o.borrow().proto.clone();
-                if let Value::Object(m) = builtins::boxed(v, proto) {
-                    let data = std::mem::take(&mut *m.borrow_mut());
-                    let old = std::mem::replace(&mut *o.borrow_mut(), data);
-                    drop(old);
-                }
+                box_into(o, v);
                 self.push(this)
             }
             (_, Value::Object(o)) => {
@@ -388,5 +388,15 @@ impl Vm {
             }
             _ => Ok(Some(made)),
         }
+    }
+}
+
+/// (0027) The instance `o` (a subclass's) made a wrapper of `v`.
+pub(super) fn box_into(o: &crate::value::ObjectRef, v: Value) {
+    let proto = o.borrow().proto.clone();
+    if let Value::Object(m) = builtins::boxed(v, proto) {
+        let data = std::mem::take(&mut *m.borrow_mut());
+        let old = std::mem::replace(&mut *o.borrow_mut(), data);
+        drop(old);
     }
 }

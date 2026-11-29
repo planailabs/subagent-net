@@ -312,6 +312,9 @@ pub enum Instruction {
     /// (0023) Pop what a `for await` loop's `return()` gave (awaited): it
     /// must be an object.
     CheckIterResult,
+    /// (0028) `new.target`: the constructor `new` was called on (the
+    /// class of the instance a constructor makes), else `undefined`.
+    NewTarget,
 }
 
 /// (0024) What a class definition pushed for one of its members.

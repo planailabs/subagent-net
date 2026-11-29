@@ -19,7 +19,7 @@ pub const ENGINE: &str = env!("SUBNET_ZAPCODE_ENGINE");
 const CALL: &str = "__call";
 
 /// The line before a program's own code: errors' `stack` counts lines from
-/// the one after it (`script:1:…`), the prelude's are `prelude:…`.
+/// the one after it (`script:1:…`); the prelude's frames are left out.
 const CODE: &str = "//# script\n";
 /// The line after it.
 const END: &str = "//# end\n";

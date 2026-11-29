@@ -63,6 +63,10 @@ pub(crate) struct Timer {
     /// (0027) Its primitive was asked for (`kHasPrimitive`).
     #[serde(default)]
     pub(crate) primitive: bool,
+    /// (0028) Its object (`setTimeout`'s result, its callback's `this`),
+    /// whose own fields say how it is, as node's.
+    #[serde(default)]
+    pub(crate) obj: Value,
 }
 
 /// The timers a run holds.
@@ -104,6 +108,15 @@ pub(crate) struct Timers {
     /// (0027) The timers whose primitive was asked for.
     #[serde(default)]
     primitives: Vec<u64>,
+    /// (0028) The `TimersList`s (by duration), and how many were made.
+    #[serde(default)]
+    lists: Vec<TimerList>,
+    #[serde(default)]
+    lists_made: i64,
+    /// (0028) The object of the timer whose callback ran last, its fields
+    /// still to say it is done.
+    #[serde(default)]
+    ran: Value,
 }
 
 /// (0027) A timer no longer pending, as its object shows it.
@@ -121,6 +134,17 @@ pub(crate) struct GoneTimer {
     pub(crate) refed: bool,
     /// Cleared (`_onTimeout: null`, `_idleTimeout: -1`), not fired.
     pub(crate) cleared: bool,
+    /// (0028) Its object.
+    #[serde(default)]
+    pub(crate) obj: Value,
+}
+
+/// (0028) A `TimersList`: node's list of the timers of one duration, what
+/// their `_idlePrev`/`_idleNext` link to.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TimerList {
+    delay: f64,
+    obj: Value,
 }
 
 impl Timers {
@@ -129,7 +153,15 @@ impl Timers {
         for t in self.list.iter().chain(&self.immediates).chain(&self.running) {
             out.push(t.f.clone());
             out.extend(t.args.iter().cloned());
+            out.push(t.obj.clone());
         }
+        for g in &self.gone {
+            out.push(g.obj.clone());
+        }
+        for l in &self.lists {
+            out.push(l.obj.clone());
+        }
+        out.push(self.ran.clone());
         out.extend(self.waiters.iter().cloned());
     }
 
@@ -169,6 +201,7 @@ impl Timers {
             trigger: t.trigger,
             refed: t.refed,
             cleared,
+            obj: t.obj.clone(),
         });
         // Only the newest are kept (an object shows a fallback after).
         if self.gone.len() > 256 {
@@ -199,10 +232,6 @@ impl Timers {
         self.primitives.contains(&id)
     }
 
-    /// (0027) The `asyncId` of the timer whose callback runs (0: none).
-    pub(crate) fn running_async_id(&self) -> u64 {
-        self.running_async
-    }
 }
 
 /// The timer functions (globals).
@@ -229,6 +258,7 @@ impl Clock {
             Clock::Arm { timer, .. } => {
                 out.push(timer.f.clone());
                 out.extend(timer.args.iter().cloned());
+                out.push(timer.obj.clone());
             }
             Clock::Wait { .. } => {}
             Clock::Read { then, .. } | Clock::Random { then, .. } => then.collect(out),
@@ -257,8 +287,10 @@ impl Clock {
                 if *refresh {
                     vm.timers.list.retain(|x| x.id != id);
                 }
+                let obj = if matches!(t.obj, Value::Object(_)) { t.obj.clone() } else { timer_object(id, kind) };
                 vm.timers.list.push(t);
-                Ok(Step::Done(vec![timer_object(id, kind)]))
+                vm.timers.sync();
+                Ok(Step::Done(vec![obj]))
             }
             Clock::Wait { until, waiting } => {
                 if !*waiting {
@@ -340,6 +372,15 @@ fn number(n: f64) -> Value {
 /// What `setTimeout` & co. give: a `Timeout` (or `Immediate`) object.
 pub(crate) fn timer_object(id: u64, kind: Kind) -> Value {
     let o = ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Timer { id, kind }))));
+    // (0028) Its fields, in node's order (`sync` gives them their values).
+    let fields: &[&str] = if kind == Kind::Immediate {
+        &["_idleNext", "_idlePrev", "_onImmediate", "_argv", "_destroyed"]
+    } else {
+        &["_idleTimeout", "_idlePrev", "_idleNext", "_idleStart", "_onTimeout", "_timerArgs", "_repeat", "_destroyed"]
+    };
+    for k in fields {
+        put(&o, k, Value::Null);
+    }
     // (0027) An `Immediate` has no number.
     if kind == Kind::Immediate {
         return Value::Object(o);
@@ -440,10 +481,12 @@ impl Vm {
                 let id = self.timers.next_id;
                 let async_id = id;
                 let trigger = self.timers.running_async;
-                let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true, start: 0.0, async_id, trigger, primitive: false };
+                let obj = timer_object(id, kind);
+                let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true, start: 0.0, async_id, trigger, primitive: false, obj: obj.clone() };
                 if kind == Kind::Immediate {
                     self.timers.immediates.push_back(timer);
-                    return Ok(Some(timer_object(id, kind)));
+                    self.timers.sync();
+                    return Ok(Some(obj));
                 }
                 self.drive_task(Task::Clock(Box::new(Clock::Arm { timer: Box::new(timer), waiting: false, refresh: false })), None)?;
                 Ok(None)
@@ -522,6 +565,20 @@ impl Vm {
     /// (`Some(Some(…))`), or nothing to do with timers (`None`).
     pub(crate) fn timer_turn(&mut self) -> Option<Option<Result<super::VmState>>> {
         self.timers.running_async = 0;
+        // (0028) The callback that ran is done: its timer's fields say so.
+        let ran = std::mem::take(&mut self.timers.ran);
+        if let Value::Object(o) = &ran {
+            let id = match o.borrow().ext() {
+                Some(Ext::Timer { id, .. }) => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = id {
+                if self.timers.find(id).is_none() {
+                    put(o, "_destroyed", Value::Bool(true));
+                }
+            }
+            self.timers.sync();
+        }
         if !self.timers.keeps_alive() {
             if self.timers.waiters.is_empty() {
                 return None;
@@ -588,6 +645,20 @@ impl Vm {
         self.timers.list.retain(|t| t.id != id);
         self.timers.immediates.retain(|t| t.id != id);
         self.timers.running.retain(|t| t.id != id);
+        for t in &gone {
+            if let Value::Object(o) = &t.obj {
+                if t.kind == Kind::Immediate {
+                    put(o, "_onImmediate", Value::Null);
+                } else {
+                    put(o, "_idleTimeout", Value::Int(-1));
+                    put(o, "_onTimeout", Value::Null);
+                }
+                put(o, "_idlePrev", Value::Null);
+                put(o, "_idleNext", Value::Null);
+                put(o, "_destroyed", Value::Bool(true));
+            }
+        }
+        self.timers.sync();
     }
 
     /// Run a timer's callback (`this` its timer object, as in node).
@@ -597,14 +668,126 @@ impl Vm {
             self.timers.retire(&t, false);
         }
         self.timers.running_async = t.async_id;
-        let this = timer_object(t.id, t.kind);
-        match self.drive_task(Task::call(Pending::new(t.f, this, t.args), Vec::new()), None) {
+        let this = if matches!(t.obj, Value::Object(_)) { t.obj.clone() } else { timer_object(t.id, t.kind) };
+        // (0028) Out of its list while its callback runs (an interval is
+        // linked again after it), an immediate destroyed before it, as node.
+        if let Value::Object(o) = &this {
+            if t.kind == Kind::Immediate {
+                put(o, "_destroyed", Value::Bool(true));
+            } else {
+                put(o, "_idlePrev", Value::Null);
+                put(o, "_idleNext", Value::Null);
+            }
+        }
+        self.timers.sync_except(t.id);
+        self.timers.ran = this.clone();
+        let depth = self.frames.len();
+        let r = self.drive_task(Task::call(Pending::new(t.f, this, t.args), Vec::new()), None);
+        // (0028) Its frame is the timer's `_onTimeout` (`_onImmediate`), as node calls it.
+        if let Some(f) = self.frames.get_mut(depth) {
+            f.timer = if t.kind == Kind::Immediate { 2 } else { 1 };
+        }
+        match r {
             Ok(()) => Some(None),
             Err(e) => match self.try_handle_error(&e, 0) {
                 Ok(true) => Some(None),
                 Ok(false) => Some(Some(Err(e))),
                 Err(e) => Some(Some(Err(e))),
             },
+        }
+    }
+}
+
+/// (0028) Set an own field of a timer's (or list's) object.
+fn put(o: &ObjectRef, key: &str, v: Value) {
+    o.borrow_mut().insert(Arc::from(key), v);
+}
+
+/// (0028) `TimersList`, as what a list's `constructor` names.
+fn timers_list(delay: f64, id: i64) -> Value {
+    let ctor = super::builtins::builtin_object("TimersList");
+    let mut proto = ObjectData::new(IndexMap::new(), None);
+    proto.insert(Arc::from("constructor"), ctor);
+    proto.hide(Arc::from("constructor"));
+    let mut d = ObjectData::new(IndexMap::new(), None);
+    d.proto = Some(Value::Object(ObjectRef::new(proto)));
+    let o = ObjectRef::new(d);
+    for (k, v) in [("_idleNext", Value::Null), ("_idlePrev", Value::Null), ("expiry", Value::Int(0)), ("id", Value::Int(id)), ("msecs", number(delay)), ("priorityQueuePosition", Value::Int(0))] {
+        put(&o, k, v);
+    }
+    Value::Object(o)
+}
+
+impl Timers {
+    /// (0028) The pending timers' objects' fields, as node's: each linked
+    /// in the list of its duration (`_idleNext` toward the ones armed
+    /// before it, as node's `append` links them), the lists ordered by when
+    /// they expire.
+    pub(crate) fn sync(&mut self) {
+        self.sync_except(0);
+    }
+
+    pub(crate) fn sync_except(&mut self, firing: u64) {
+        // Immediates.
+        let imm: Vec<Timer> = self.running.iter().chain(&self.immediates).cloned().collect();
+        for (i, t) in imm.iter().enumerate() {
+            let Value::Object(o) = &t.obj else { continue };
+            if t.id == firing {
+                continue;
+            }
+            put(o, "_idleNext", imm.get(i + 1).map_or(Value::Null, |n| n.obj.clone()));
+            put(o, "_idlePrev", if i == 0 { Value::Null } else { imm[i - 1].obj.clone() });
+            put(o, "_onImmediate", t.f.clone());
+            put(o, "_argv", if t.args.is_empty() { Value::Undefined } else { Value::array(t.args.clone()) });
+            put(o, "_destroyed", Value::Bool(false));
+        }
+        // Timeouts and intervals, by duration.
+        let mut live: Vec<Timer> = self.list.iter().filter(|t| t.id != firing).cloned().collect();
+        live.sort_by_key(|t| t.seq);
+        let mut delays: Vec<f64> = Vec::new();
+        for t in &live {
+            if !delays.contains(&t.delay) {
+                delays.push(t.delay);
+            }
+        }
+        self.lists.retain(|l| delays.contains(&l.delay));
+        for d in &delays {
+            if !self.lists.iter().any(|l| l.delay == *d) {
+                let id = -9007199254740991 + self.lists_made;
+                self.lists_made += 1;
+                self.lists.push(TimerList { delay: *d, obj: timers_list(*d, id) });
+            }
+        }
+        let origin = self.origin.unwrap_or(0.0);
+        let mut expiries: Vec<(f64, usize)> = Vec::new();
+        for (k, l) in self.lists.iter().enumerate() {
+            let members: Vec<&Timer> = live.iter().filter(|t| t.delay == l.delay).collect();
+            let Value::Object(lo) = &l.obj else { continue };
+            // As node's `append`: the newest first after the list.
+            let oldest = members.first().map_or(Value::Null, |t| t.obj.clone());
+            let newest = members.last().map_or(Value::Null, |t| t.obj.clone());
+            put(lo, "_idleNext", newest);
+            put(lo, "_idlePrev", oldest);
+            let expiry = members.iter().map(|t| t.at - origin).fold(f64::INFINITY, f64::min);
+            put(lo, "expiry", number(expiry.floor()));
+            expiries.push((expiry, k));
+            for (i, t) in members.iter().enumerate() {
+                let Value::Object(o) = &t.obj else { continue };
+                put(o, "_idleTimeout", number(t.delay));
+                put(o, "_idleNext", if i == 0 { l.obj.clone() } else { members[i - 1].obj.clone() });
+                put(o, "_idlePrev", members.get(i + 1).map_or(l.obj.clone(), |n| n.obj.clone()));
+                put(o, "_idleStart", number(t.start.floor()));
+                put(o, "_onTimeout", t.f.clone());
+                put(o, "_timerArgs", if t.args.is_empty() { Value::Undefined } else { Value::array(t.args.clone()) });
+                put(o, "_repeat", if t.kind == Kind::Interval { number(t.delay) } else { Value::Null });
+                put(o, "_destroyed", Value::Bool(false));
+            }
+        }
+        expiries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (pos, (_, k)) in expiries.iter().enumerate() {
+            if let Value::Object(lo) = &self.lists[*k].obj {
+                put(lo, "priorityQueuePosition", Value::Int(pos as i64 + 1));
+            }
         }
     }
 }

@@ -167,7 +167,7 @@ callbacks may call tools); \
 `Object.freeze`/`seal`/`preventExtensions` (assigning what they forbid is a `TypeError`), `Object.create`, \
 `Object.getPrototypeOf`/`setPrototypeOf`, `Proxy` (every trap: get, set, has, deleteProperty, apply, construct, ownKeys, \
 getOwnPropertyDescriptor, defineProperty, getPrototypeOf, setPrototypeOf, isExtensible, preventExtensions, called where \
-JavaScript calls them, with its invariant checks) and `Reflect`, \
+JavaScript calls them, with its invariant checks, also by the array methods on a proxy of an array and by listings) and `Reflect`, \
 subclasses of the built-ins (`class X extends Array`, `Map`, `Set`, `Promise`, `Error`, `RegExp`, …: real arrays, maps and \
 promises of class `X`; `map`/`filter`/`then` give an `X` again, as `Symbol.species` says, typed arrays' too; `await` calls \
 a promise subclass's own `then`), `arguments` (an arguments object, \
@@ -180,8 +180,9 @@ only timers left waits durably, one logged sleep until the earliest, and survive
 pending: an interval never cleared keeps it going, as it keeps node's process, until a limit ends it, and the error says so; \
 `Timeout` objects show node's fields), `await new Promise((r) => setTimeout(r, 1000))`, \
 `AbortController`/`AbortSignal` (`abort(reason)`, `reason`, `throwIfAborted()`, `onabort`, `AbortSignal.timeout(ms)` on the \
-timers, `AbortSignal.any`), `EventTarget`/`Event`/`CustomEvent` (`once`, `signal`, `preventDefault`), `DOMException`, \
-`performance.now()` and `performance.timeOrigin` (on the logged clock), `crypto.randomUUID()` and `crypto.getRandomValues()` \
+timers, `AbortSignal.any`), `EventTarget`/`Event`/`CustomEvent` (`once`, `signal`, `preventDefault`), `DOMException` (as node has \
+them, down to their prototypes' members), `performance` (`now()`, `timeOrigin`, `mark`/`measure`/`getEntries…`/`clearMarks`, \
+`timerify`, `eventLoopUtilization`, on the logged clock), `crypto.randomUUID()` and `crypto.getRandomValues()` \
 (on the logged randomness), `crypto.subtle.digest` (SHA-1, SHA-256, SHA-384, SHA-512), \
 typed arrays, `ArrayBuffer`, `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` and `URLSearchParams`, \
 `escape`/`unescape`, `encodeURIComponent` and the like, `Symbol()`/`Symbol.for`, `queueMicrotask`, \
@@ -194,11 +195,13 @@ what the interpreter throws is caught as one of them, worded as V8 words it), `f
 `Date` is there, in UTC, on the logged clock (`now()`, unix ms), with node's parsing, formatting (`toString`, \
 `toISOString`, `toLocaleString` through `Intl`), getters and setters; `Math.random()` is `random()`, logged.
 
-`console.log` (and `info`, `warn`, `error`, `debug`, `dir`, `table`, `assert`, `group`, `count`) writes values as node \
-does (`util.inspect`: `{ a: 1 }`, `[ 1, 'x' ]`, `Map(1) { 'k' => 1 }`, `Point { x: 1 }`, `%s`/`%d`/`%o` (hidden \
-properties too) as well). Errors' `stack` says where each frame is: `at f (script:LINE:COL)`, lines of your code \
-(`prelude:…` for the host's own frames), with the `async` functions waiting at `await` for it (`at async g (script:…)`, \
-`at async Promise.all (index 0)`) and the built-in a callback runs in (`at Array.map (<anonymous>)`), as V8's are.
+`console.log` (and `info`, `warn`, `error`, `debug`, `dir`, `table`, `assert`, `group`, `count`, `time`/`timeEnd`/`timeLog`) \
+writes values as node does (`util.inspect`: `{ a: 1 }`, `[ 1, 'x' ]`, `Map(1) { 'k' => 1 }`, `Point { x: 1 }`, `%s`/`%d`/`%o` \
+(hidden properties too) as well; `console.table`'s box drawing). Errors' `stack` says where each frame is: \
+`at f (script:LINE:COL)`, lines of your code only (your top level unnamed, `at script:4:7`, as a module's in node; the \
+host's own frames are left out, as node's own would be), with the `async` functions waiting at `await` for it \
+(`at async g (script:…)`, `at async Promise.all (index 0)`) and the built-in a callback runs in (`at Array.map (<anonymous>)`, \
+`at Timeout._onTimeout (…)`), as V8's are.
 
 The locale is always `en-US` and the time zone always `UTC` unless a script names others: the machine a run is on never \
 shows (a run replays alike anywhere).
@@ -213,12 +216,14 @@ The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match
 a `replace` function, a `.then` callback, a getter, setter, `toString()` or `next()`, a proxy's trap, and a generator's body.\n\
 \
 Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
-`TypeError`); a `Timeout`'s fields are shown by `console.log` but not readable (`t._idleTimeout`), its `_idleStart` and \
-`asyncId` counted from the run's own start (node's from its process's); a string wrapper's characters are not own keys \
-(`Object.keys(new String('ab'))` is `[]`); \
-a timer due within a millisecond fires without waiting that millisecond (its order is node's); `/[\\q{a}]/iv`'s \
-one-character strings are case-folded (V8 leaves them as they are); array methods that change a proxy of an array \
-(`push`, `sort`, …) change its target without its traps.";
+`TypeError`); times are the logged clock's whole milliseconds counted from the run's first reading of it, not the \
+machine's: a `Timeout`'s `_idleStart`, `performance.now()`, an event's `timeStamp`, `console.time` (node's count from its \
+process's start, in fractions of a millisecond), `performance.nodeTiming`'s start-up figures are 0, `eventLoopUtilization()` \
+counts all of the time as active, and a timer due within a millisecond fires without waiting that millisecond (its order \
+is node's); the `Timeout` objects' `asyncId`s count the run's timers only (node's all of its process's resources); `fetch` \
+and `navigator` aren't there; node's internal symbols on its host objects (`Symbol(kEvents)`, `nodejs.util.inspect.custom`) \
+aren't there, `Symbol.for('zapcode.inspect')` holds what their inspection shows; an error's `stack` is a data property \
+(V8's an accessor).";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -390,7 +395,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          var console = {\n\
          \x20 log: (...xs) => __log(__format(...xs)), info: (...xs) => __log(__format(...xs)), debug: (...xs) => __log(__format(...xs)),\n\
          \x20 warn: (...xs) => __log(__format(...xs)), error: (...xs) => __log(__format(...xs)), trace: (...xs) => __log(\"Trace: \" + __format(...xs)),\n\
-         \x20 table: (x) => __log(__format(x)),\n\
+         \x20 table: (x, props) => __log(__table(x, props)),\n\
          \x20 dir: (x, o) => __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2)),\n\
          \x20 assert: (ok, ...xs) => { if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __format(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __format(\"Assertion failed:\", ...xs)); } },\n\
          \x20 group: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
@@ -398,7 +403,15 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          \x20 groupEnd: () => { __indent = __indent.slice(2); },\n\
          \x20 count: (label) => { const l = label === undefined ? \"default\" : String(label); const n = (__counts.get(l) || 0) + 1; __counts.set(l, n); __log(l + \": \" + n); },\n\
          \x20 countReset: (label) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
-         };\n",
+         \x20 dirxml: (...xs) => __log(__format(...xs)),\n\
+         \x20 time: (label) => { const l = label === undefined ? \"default\" : String(label); if (!__timers.has(l)) { __timers.set(l, performance.now()); } },\n\
+         \x20 timeEnd: (label) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(l + \": \" + __elapsed(performance.now() - __timers.get(l))); __timers.delete(l); } },\n\
+         \x20 timeLog: (label, ...xs) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(__format(l + \": \" + __elapsed(performance.now() - __timers.get(l)), ...xs)); } },\n\
+         \x20 clear: () => {}, profile: () => {}, profileEnd: () => {}, timeStamp: () => {},\n\
+         };\n\
+         Object.defineProperty(console, Symbol.toStringTag, { value: \"console\", writable: false, enumerable: false, configurable: true });\n\
+         const __timers = new Map();\n\
+         function __elapsed(ms) { const pad = (n) => String(n).padStart(2, \"0\"); let h = 0, m = 0, sec = 0; if (ms >= 1000) { if (ms >= 60000) { if (ms >= 3600000) { h = Math.floor(ms / 3600000); ms = ms % 3600000; } m = Math.floor(ms / 60000); ms = ms % 60000; } sec = ms / 1000; } if (h !== 0 || m !== 0) { const [s0, ms0] = sec.toFixed(3).split(\".\"); return (h !== 0 ? h + \":\" + pad(m) : m) + \":\" + pad(s0) + \".\" + ms0 + \" (\" + (h !== 0 ? \"h:m\" : \"\") + \"m:ss.mmm)\"; } if (sec !== 0) { return sec.toFixed(3) + \"s\"; } return Number(ms.toFixed(3)) + \"ms\"; }\n",
     );
     js += "var tools = {\n";
     for (server, ts) in by_server(tools, client) {
@@ -449,6 +462,10 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
            };\n";
     js += DATE;
     js += EVENTS;
+    js += CONSOLE;
+    // The host's globals aren't listed (node's own aren't), but for those
+    // node lists.
+    js += "for (const k of Object.keys(globalThis)) { if (![\"global\", \"clearImmediate\", \"setImmediate\", \"clearInterval\", \"clearTimeout\", \"setInterval\", \"setTimeout\", \"queueMicrotask\", \"structuredClone\", \"atob\", \"btoa\", \"performance\", \"crypto\"].includes(k)) { Object.defineProperty(globalThis, k, { enumerable: false }); } }\n";
     js
 }
 
@@ -456,8 +473,11 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
 const DATE: &str = include_str!("scripting_date.js");
 
 /// `EventTarget`, `Event`, `CustomEvent`, `DOMException`, `AbortController`
-/// and `AbortSignal`, as node has them.
+/// and `AbortSignal`, and `performance`, as node has them.
 const EVENTS: &str = include_str!("scripting_events.js");
+
+/// `console.table`, as node writes it.
+const CONSOLE: &str = include_str!("scripting_console.js");
 
 /// Tools a script can call that match a query, best first (at most
 /// `max`): each word of it found in a tool's name counts 3, in its

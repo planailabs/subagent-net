@@ -58,6 +58,11 @@ pub struct FunctionDef {
     /// (0025) A function (no arrow) whose body names `arguments`.
     #[serde(default)]
     pub uses_arguments: bool,
+    /// (0028) An anonymous function at a computed key (`[k]: () => 1`,
+    /// `get [k]() {}`): named when it is defined, this (`"get "`, …) then
+    /// the key's name.
+    #[serde(default)]
+    pub computed_prefix: Option<String>,
 }
 
 /// Parameter pattern (simple name or destructuring).
@@ -387,11 +392,17 @@ pub enum Expr {
         object: Box<Expr>,
         property: String,
         optional: bool,
+        /// (0028) Where its property is (a `TypeError`'s position).
+        #[serde(default)]
+        pos: u32,
     },
     ComputedMember {
         object: Box<Expr>,
         property: Box<Expr>,
         optional: bool,
+        /// (0028) Where its key is.
+        #[serde(default)]
+        pos: u32,
     },
 
     // Calls
@@ -449,6 +460,8 @@ pub enum Expr {
     /// (0024) A class's private name (`#x` in `this.#x`, `#x in o`), by its
     /// key: a symbol no listing of keys shows.
     PrivateName(String),
+    /// (0028) `new.target`.
+    NewTarget,
 
     // Classes
     ClassExpr {

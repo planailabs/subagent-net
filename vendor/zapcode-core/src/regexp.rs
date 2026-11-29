@@ -41,8 +41,8 @@
 //!    deviations are kept: a first operand that is a single character is not folded
 //!    (`/[a--b]/iv.test("A")` and `/[a&&a]/iv.test("A")` are `false`), nor is the result
 //!    of an operation folded again where it is an operand (`/[[a--b]x]/iv.test("A")` is
-//!    `false`). Not reproduced: V8 doesn't fold the one-character strings of `\q{…}`
-//!    (`/[\q{a}]/iv.test("A")` is `false` in node, here `true`).
+//!    `false`), and (0028) the one-character strings of `\q{…}` are folded but not
+//!    closed under case (`/[\q{a}]/iv.test("A")` is `false`, `/[\q{A}]/iv.test("a")` `true`).
 //! 3. **Limits**: regress rejects more than 1,000 nested groups/classes ("Regular
 //!    expression is too deeply nested"; V8 fails on stack exhaustion, at about ten
 //!    thousand) and more than 65,535 groups (V8: 65,536). The error text of such a
@@ -2502,13 +2502,22 @@ impl Parser {
         let mut info = SetInfo { may_strings: false, empty: false };
         out.push(ch('['));
         let mut multi = Vec::new();
+        // (0028) The one-character strings in a `\q{}` of their own: the
+        // vendored regress takes them as characters, folded but not closed
+        // under case with `i`, as V8 has them (`/[\q{a}]/iv` takes no `A`).
+        let mut single = Vec::new();
         for s in &strings {
             match s.len() {
                 0 => {
                     info.may_strings = true;
                     info.empty = true;
                 }
-                1 => self.render_char(s[0], out),
+                1 => {
+                    if !single.is_empty() {
+                        single.push(ch('|'));
+                    }
+                    self.render_char(s[0], &mut single);
+                }
                 _ => {
                     info.may_strings = true;
                     if !multi.is_empty() {
@@ -2520,10 +2529,12 @@ impl Parser {
                 }
             }
         }
-        if !multi.is_empty() {
-            out.extend("\\q{".chars().map(|c| c as u32));
-            out.extend(multi);
-            out.push(ch('}'));
+        for part in [single, multi] {
+            if !part.is_empty() {
+                out.extend("\\q{".chars().map(|c| c as u32));
+                out.extend(part);
+                out.push(ch('}'));
+            }
         }
         out.push(ch(']'));
         Ok(info)

@@ -94,7 +94,8 @@ impl Vm {
         let Value::Object(o) = &v else { return v };
         let mut listed_props: Vec<(Arc<str>, Value)> = Vec::new();
         // node's own enumerable globals first (those there are here), in its order.
-        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa"] {
+        // (0028) `performance` and `crypto` too (node's `fetch` and `navigator` aren't here).
+        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "performance", "crypto"] {
             if let Some(x) = self.global_get(n) {
                 listed_props.push((Arc::from(n), x));
             }

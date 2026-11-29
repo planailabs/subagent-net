@@ -150,7 +150,7 @@ pub(crate) fn is_iterator_instance(v: &Value) -> bool {
 pub(crate) fn builtin_iterator(v: &Value) -> Option<Value> {
     Some(match v {
         Value::Array(a) => Value::iterator(Value::Array(a.clone()), IterKind::Values),
-        Value::String(s) => Value::iterator(Value::array(crate::utf16::point_strs(s).into_iter().map(|c| Value::String(Arc::from(c))).collect()), IterKind::Values),
+        Value::String(s) => Value::string_iterator(s),
         Value::Map(m) if !m.borrow().weak => {
             let kind = if m.borrow().is_set { IterKind::Values } else { IterKind::Entries };
             Value::iterator(Value::Map(m.clone()), kind)
@@ -233,6 +233,14 @@ impl IterOp {
             with_helper(h, |h| h.counter = self.counter);
         }
         Value::Int(c as i64)
+    }
+
+    /// (0028) While its callback (or `flatMap`'s inner iterable) runs: the
+    /// iterator it reads, which a throw there closes (its `return()`), and
+    /// the helper that is then done.
+    pub(crate) fn closer(&self) -> Option<(Value, Option<ObjectRef>)> {
+        let closes = matches!(self.stage, Stage::Called) || (self.eager.is_none() && matches!(self.stage, Stage::GotInner | Stage::PullInner));
+        (closes && !self.closing).then(|| (self.src.clone(), self.helper.clone()))
     }
 
     pub(crate) fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
@@ -534,4 +542,22 @@ pub(crate) fn wrap(it: Value) -> Value {
         _ => Value::Undefined,
     };
     helper_object(Helper { op: HelperOp::Wrap, src: it, next, f: Value::Undefined, counter: 0, remaining: 0.0, inner: None, done: false })
+}
+
+impl Vm {
+    /// (0028) What a callback of an iterator helper (or of `reduce` & co.)
+    /// threw leaves it: the helper done, and the iterator it reads closed
+    /// (its `return()`, a call of the loop), then the throw goes on. `Ok(true)`:
+    /// the `return()` runs; `false`: it has none.
+    pub(crate) fn close_helper_on_throw(&mut self, src: Value, helper: Option<ObjectRef>, thrown: Value) -> Result<bool> {
+        if let Some(h) = &helper {
+            with_helper(h, |x| {
+                x.done = true;
+                x.inner = None;
+            });
+        }
+        let Some(r) = return_of(&src) else { return Ok(false) };
+        self.drive_task(Task::raise(Pending::new(r, src, Vec::new()), thrown), None)?;
+        Ok(true)
+    }
 }

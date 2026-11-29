@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 22:17:24 +0100
-Subject: [PATCH 27/27] text that round-trips, async stack traces, iterator
+Subject: [PATCH 27/28] text that round-trips, async stack traces, iterator
  helpers, wrappers, proxies through their traps, Timeout fields, performance
  and crypto, search collation, ICU4C's lunar calendars
 MIME-Version: 1.0

@@ -251,7 +251,7 @@ impl Vm {
             }
             Value::Function(f) => {
                 let func = self.program.functions.get(f.func_id().0);
-                let name = func.and_then(|f| f.name.clone()).unwrap_or_default();
+                let name = f.borrow().name.as_deref().map(str::to_string).or_else(|| func.and_then(|f| f.name.clone())).unwrap_or_default();
                 let (is_async, generator) = func.map_or((false, false), |f| (f.is_async, f.is_generator));
                 let ctor = match (is_async, generator) {
                     (true, true) => "AsyncGeneratorFunction",
@@ -372,10 +372,34 @@ impl Vm {
             ObjectKind::Ext(x) => self.ext_obj(o, &x, id, level, shallow, b),
             ObjectKind::Iterator(it) => {
                 let tag = it_tag(&it);
+                // (0028) A Set's or Map's: what it has left, as node previews it.
+                if let Value::Map(m) = &it.source {
+                    let is_set = m.borrow().is_set;
+                    let entries = it.kind == value::IterKind::Entries;
+                    let total = it.remaining();
+                    let mut copy = (*it).clone();
+                    let mut items = Vec::new();
+                    while items.len() < b.max * if entries { 2 } else { 1 } {
+                        let Some(v) = copy.next_item() else { break };
+                        match (entries, &v) {
+                            (true, Value::Array(pair)) => {
+                                items.push(self.node(&pair.get(0).unwrap_or_default(), level + 1, b));
+                                items.push(self.node(&pair.get(1).unwrap_or_default(), level + 1, b));
+                            }
+                            _ => items.push(self.node(&v, level + 1, b)),
+                        }
+                    }
+                    return mk(None, Some(tag.to_string()), Kind::Iterator { map: !is_set, entries, items, total }, Vec::new());
+                }
                 mk(Some("Object".to_string()), Some(tag.to_string()), Kind::Plain, Vec::new())
             }
             _ if o.is_error() => {
-                let text = |k: &str| match o.lookup_data(k) {
+                // (0028) A host's error's name and message may be its view's.
+                let view = match o.borrow().symbol(INSPECT_VIEW) {
+                    Some(Value::Object(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                let text = |k: &str| match view.as_ref().and_then(|v| v.borrow().get(k).cloned()).or_else(|| o.lookup_data(k)) {
                     Some(Value::String(s)) => Some(s.to_string()),
                     _ => None,
                 };
@@ -393,6 +417,11 @@ impl Vm {
             }
             _ => {
                 let ctor = self.ctor_of(o);
+                // (0028) A timers' list, as node's own inspection has it.
+                if ctor.as_deref() == Some("TimersList") && matches!(lookup(o, "constructor"), Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Builtin(_))) {
+                    let props = self.depth_zero(o, level, b);
+                    return mk(ctor, None, Kind::Plain, props);
+                }
                 let tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG));
                 // The prelude's `Date` (a class named `Date` holding its time
                 // value in `t`).
@@ -408,13 +437,42 @@ impl Vm {
                     Some(Value::Object(v)) => Some(v.clone()),
                     _ => None,
                 };
-                let props = match view {
-                    Some(v) => self.props_of(&v, level, shallow, b, &[]),
-                    None => self.props_of(o, level, shallow, b, &[]),
+                // (0028) Shown by its view, as a host's custom inspection
+                // shows it: by its constructor's name alone (no tag).
+                let (props, tag) = match view {
+                    Some(v) => (self.props_of(&v, level, shallow, b, &[]), None),
+                    None => (self.props_of(o, level, shallow, b, &[]), tag),
                 };
-                mk(ctor, tag.filter(|t| Some(t.as_str()) != None::<&str>), Kind::Plain, props)
+                mk(ctor, tag, Kind::Plain, props)
             }
         }
+    }
+}
+
+impl Vm {
+    /// (0028) An object's own enumerable fields as node's `inspect` with
+    /// `depth: 0` has them (what `Timeout`s and `TimersList`s show).
+    fn depth_zero(&self, o: &ObjectRef, level: usize, b: &mut Build) -> Vec<Prop> {
+        let fields: Vec<(Arc<str>, Value)> = o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
+        fields
+            .into_iter()
+            .map(|(k, x)| {
+                let node = match &x {
+                    Value::Function(_) | Value::BuiltinMethod { .. } => self.node(&x, level + 1, b),
+                    Value::Array(_) => Node::Raw("[Array]".to_string()),
+                    Value::Object(c) if !matches!(c.borrow().kind(), ObjectKind::Class(_) | ObjectKind::Bound(_)) => {
+                        let name = match c.borrow().ext() {
+                            Some(value::Ext::Timer { kind, .. }) => Some(if *kind == super::timers::Kind::Immediate { "Immediate" } else { "Timeout" }.to_string()),
+                            _ => None,
+                        };
+                        Node::Raw(format!("[{}]", name.or_else(|| self.ctor_of(c)).unwrap_or_else(|| "Object".to_string())))
+                    }
+                    Value::Map(m) => Node::Raw(if m.borrow().is_set { "[Set]".to_string() } else { "[Map]".to_string() }),
+                    _ => self.node(&x, level + 1, b),
+                };
+                Prop { key: Key::Str(k.to_string()), value: PropValue::Value(node) }
+            })
+            .collect()
     }
 }
 
@@ -454,41 +512,29 @@ impl Vm {
             // (0027) Every field node shows (at depth 0, as a `Timeout`'s own
             // inspection has it), their values from the run's timers.
             Ext::Timer { id: tid, kind } => {
-                let p = |k: &str, v: Node| Prop { key: Key::Str(k.into()), value: PropValue::Value(v) };
+                // (0028) Its own fields (what the timers keep up to date, and
+                // any a script added), at depth 0 as a `Timeout`'s own
+                // inspection has them; then node's symbols.
                 let sym = |k: &str, v: Node| Prop { key: Key::Symbol(Some(k.into())), value: PropValue::Value(v) };
-                let raw = |s: &str| Node::Raw(s.to_string());
                 let pending = self.timers.find(*tid).cloned();
                 let gone = self.timers.find_gone(*tid).cloned();
-                // (f, args, delay, interval, start, async id, trigger, refed, primitive, pending, cleared)
-                let (f, args, delay, interval, start, aid, trig, refed, prim, live, cleared) = match (&pending, &gone) {
-                    (Some(t), _) => (t.f.clone(), t.args.clone(), t.delay, t.kind == super::timers::Kind::Interval, t.start, t.async_id, t.trigger, t.refed, t.primitive, true, false),
-                    (None, Some(g)) => (g.f.clone(), g.args.clone(), g.delay, g.interval, g.start, g.async_id, g.trigger, g.refed, false, false, g.cleared),
-                    _ => (Value::Undefined, Vec::new(), 1.0, false, 0.0, 0, 0, true, false, false, true),
+                let (aid, trig, refed, prim) = match (&pending, &gone) {
+                    (Some(t), _) => (t.async_id, t.trigger, t.refed, t.primitive),
+                    (None, Some(g)) => (g.async_id, g.trigger, g.refed, false),
+                    _ => (0, 0, true, false),
                 };
-                let running = !live && aid != 0 && self.timers.running_async_id() == aid;
-                let destroyed = Node::Bool(!live && !running);
-                let fnode = if cleared { Node::Null } else { self.node(&f, level + 1, b) };
-                let tail = [sym("refed", Node::Bool(refed))];
+                // (An `Immediate` has no inspection of its own.)
+                let mut v = if *kind == super::timers::Kind::Immediate {
+                    props.into_iter().filter(|p| matches!(p.key, Key::Str(_))).collect()
+                } else {
+                    self.depth_zero(o, level, b)
+                };
                 let ids = [sym("asyncId", Node::Number(aid as f64)), sym("triggerId", Node::Number(trig as f64)), sym("kAsyncContextFrame", Node::Undefined)];
+                v.push(sym("refed", Node::Bool(refed)));
                 if *kind == super::timers::Kind::Immediate {
-                    let argv = if args.is_empty() { Node::Undefined } else { self.node(&Value::array(args), level + 1, b) };
-                    let mut v = vec![p("_idleNext", Node::Null), p("_idlePrev", Node::Null), p("_onImmediate", fnode), p("_argv", argv), p("_destroyed", destroyed)];
-                    v.extend(tail);
                     v.extend(ids);
                     mk("Immediate", None, Kind::Plain, v)
                 } else {
-                    let list = if live { raw("[TimersList]") } else { Node::Null };
-                    let mut v = vec![
-                        p("_idleTimeout", Node::Number(if cleared { -1.0 } else { delay })),
-                        p("_idlePrev", list.clone()),
-                        p("_idleNext", list),
-                        p("_idleStart", Node::Number(start.floor())),
-                        p("_onTimeout", if matches!(fnode, Node::Object(_) | Node::Truncated(_) | Node::Null) { fnode } else { fnode }),
-                        p("_timerArgs", if args.is_empty() { Node::Undefined } else { raw("[Array]") }),
-                        p("_repeat", if interval { Node::Number(delay) } else { Node::Null }),
-                        p("_destroyed", destroyed),
-                    ];
-                    v.extend(tail);
                     v.push(sym("kHasPrimitive", Node::Bool(prim || self.timers.had_primitive(*tid))));
                     v.extend(ids);
                     mk("Timeout", None, Kind::Plain, v)
@@ -541,6 +587,15 @@ impl Vm {
                 let ctor = match o.proto_of() {
                     Proto::Object(p) if p.builtin_identity().is_none() => self.ctor_of_proto(&p).unwrap_or_else(|| kind.to_string()),
                     _ => kind.to_string(),
+                };
+                // (0028) A string's own characters aren't shown (its `length`
+                // is, as `[length]`, with the hidden properties).
+                let props = match v {
+                    Value::String(t) => {
+                        let n = crate::utf16::len(t);
+                        props.into_iter().filter(|p| !matches!(&p.key, Key::Str(k) if crate::value::is_index_key(k) && k.parse::<usize>().is_ok_and(|i| i < n))).collect()
+                    }
+                    _ => props,
                 };
                 mk(&ctor, None, Kind::Boxed(Box::new(self.node(v, level, b))), props)
             }

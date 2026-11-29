@@ -69,6 +69,9 @@ pub struct CompiledFunction {
     /// (0026) Where its calls are: (instruction, source offset), by instruction.
     #[serde(default)]
     pub positions: Vec<(u32, u32)>,
+    /// (0028) See `FunctionDef::computed_prefix`.
+    #[serde(default)]
+    pub computed_prefix: Option<String>,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -951,6 +954,7 @@ impl Compiler {
             span: (f.span.start, f.span.end),
             uses_arguments: f.uses_arguments && !f.is_arrow,
             positions: Vec::new(),
+            computed_prefix: f.computed_prefix.clone(),
         }));
         for s in &program.body {
             function_scope_names(s, &self.defs, true, &mut self.var_names);
@@ -1032,6 +1036,7 @@ impl Compiler {
             span: (func.span.start, func.span.end),
             uses_arguments: func.uses_arguments && !func.is_arrow,
             positions: sorted_positions(func_compiler.positions),
+            computed_prefix: func.computed_prefix.clone(),
         })
     }
 
@@ -1720,7 +1725,8 @@ impl Compiler {
         let out = self.compile_expr_inner(expr);
         self.exit_level();
         // (0026) Where a call or `new` is, for an error's `stack`.
-        if let Expr::Call { pos, .. } | Expr::New { pos, .. } = expr {
+        // (0028) And a property read (where a `TypeError` of one is).
+        if let Expr::Call { pos, .. } | Expr::New { pos, .. } | Expr::Member { pos, .. } | Expr::ComputedMember { pos, .. } = expr {
             if *pos > 0 && !self.instructions.is_empty() {
                 self.positions.push((self.instructions.len() as u32 - 1, *pos));
             }
@@ -2078,6 +2084,7 @@ impl Compiler {
                 object,
                 property,
                 optional,
+                ..
             } => {
                 self.compile_expr(object)?;
                 // (0024) In a chain, to its end.
@@ -2105,6 +2112,7 @@ impl Compiler {
                 object,
                 property,
                 optional,
+                ..
             } => {
                 self.compile_expr(object)?;
                 if *optional && self.chain_skips.is_some() {
@@ -2171,13 +2179,13 @@ impl Compiler {
                 // likewise when `f` is.
                 let mut skips = Vec::new();
                 match callee.as_ref() {
-                    Expr::Member { object, property, optional: true } if !is_super(object) => {
+                    Expr::Member { object, property, optional: true, .. } if !is_super(object) => {
                         self.compile_expr(object)?;
                         let j = self.emit(Instruction::JumpIfNullish(0));
                         self.optional_skip(j, &mut skips);
                         self.emit(Instruction::GetProperty(property.clone()));
                     }
-                    Expr::ComputedMember { object, property, optional: true } if !is_super(object) => {
+                    Expr::ComputedMember { object, property, optional: true, .. } if !is_super(object) => {
                         self.compile_expr(object)?;
                         let j = self.emit(Instruction::JumpIfNullish(0));
                         self.optional_skip(j, &mut skips);
@@ -2369,6 +2377,9 @@ impl Compiler {
             }
             // (0024) A private name: its symbol.
             Expr::PrivateName(key) => self.emit_private(key),
+            Expr::NewTarget => {
+                self.emit(Instruction::NewTarget);
+            }
         }
         Ok(())
     }
@@ -2483,6 +2494,7 @@ impl Compiler {
             is_method: true,
             inferred_name: None,
             uses_arguments: false,
+            computed_prefix: None,
         };
         let compiled = self.compile_function_def_with(
             &def,
@@ -2839,7 +2851,7 @@ fn v8_text(e: &Expr) -> String {
 /// (0023) A call's callee as V8 writes it (`o?.m` too).
 fn v8_callee(e: &Expr) -> String {
     match e {
-        Expr::Member { object, property, optional: true } => format!("{}?.{property}", v8_text(object)),
+        Expr::Member { object, property, optional: true, .. } => format!("{}?.{property}", v8_text(object)),
         other => v8_text(other),
     }
 }
@@ -3025,7 +3037,72 @@ pub fn compile_with_externals(
     // (0023) `Array.fromAsync`'s body, (0024) in every program: it may be
     // reached by a computed name (`Array['from' + 'Async']`) too.
     out.functions.push(from_async_function()?);
+    // (0028) The generic array methods (for proxies of arrays).
+    out.functions.extend(array_generic_functions()?);
     Ok(out)
+}
+
+/// (0028) What the generic array methods' functions are named among a
+/// program's (no script's function can have such a name): `push` is
+/// `"\u{1}push"`, typed arrays' `map` `"\u{1}typedMap"`.
+pub const ARRAY_GENERIC_PREFIX: &str = "\u{1}";
+
+/// (0028) The functions `src/vm/js/array_generic.js` has, in its order.
+pub const ARRAY_GENERIC: &[&str] = &[
+    "push", "pop", "shift", "unshift", "splice", "reverse", "fill", "copyWithin", "sort", "forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight", "indexOf", "lastIndexOf", "includes", "at", "join", "typedMap", "typedFilter", "typedSlice",
+    "typedSubarray", "typedFrom", "typedOf",
+];
+/// (0028) The array methods among them that only read: used for proxies
+/// alone (the VM reads other objects on a copy, which no trap tells apart).
+pub const ARRAY_GENERIC_READERS: &[&str] = &["forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight", "indexOf", "lastIndexOf", "includes", "at", "join"];
+
+/// (0028) Whether `method` is an array method of `ARRAY_GENERIC`.
+pub fn is_array_generic(method: &str) -> bool {
+    ARRAY_GENERIC.contains(&method) && !method.starts_with("typed")
+}
+
+/// (0028) A program as a snapshot keeps it: without the generic array
+/// methods' functions (the last in its table, the same in every program).
+pub(crate) fn without_builtin_functions(p: &CompiledProgram) -> CompiledProgram {
+    let n = p.functions.len();
+    let k = ARRAY_GENERIC.len();
+    let tail = n >= k && p.functions[n - k..].iter().all(|f| f.name.as_deref().is_some_and(|m| m.starts_with(ARRAY_GENERIC_PREFIX)));
+    if !tail {
+        return p.clone();
+    }
+    let mut q = p.clone();
+    q.functions.truncate(n - k);
+    q
+}
+
+/// (0028) A program from a snapshot, its generic array methods again.
+pub(crate) fn with_builtin_functions(mut p: CompiledProgram) -> Result<CompiledProgram> {
+    let has = p.functions.last().and_then(|f| f.name.as_deref()).is_some_and(|m| m.starts_with(ARRAY_GENERIC_PREFIX));
+    if !has {
+        p.functions.extend(array_generic_functions()?);
+    }
+    Ok(p)
+}
+
+fn array_generic_functions() -> Result<Vec<CompiledFunction>> {
+    static COMPILED: std::sync::OnceLock<Vec<CompiledFunction>> = std::sync::OnceLock::new();
+    if let Some(f) = COMPILED.get() {
+        return Ok(f.clone());
+    }
+    let program = crate::parser::parse(include_str!("../vm/js/array_generic.js"))?;
+    let mut fs = compile_alone(&program, HashSet::new())?.functions;
+    for f in &mut fs {
+        if !f.captures.is_empty() {
+            return Err(ZapcodeError::CompileError("a generic array method makes a closure".to_string()));
+        }
+        f.name = f.name.as_ref().map(|n| format!("{ARRAY_GENERIC_PREFIX}{n}"));
+        f.span = (0, 0);
+        f.positions = Vec::new();
+    }
+    if fs.len() != ARRAY_GENERIC.len() {
+        return Err(ZapcodeError::CompileError("the generic array methods did not compile alone".to_string()));
+    }
+    Ok(COMPILED.get_or_init(|| fs).clone())
 }
 
 /// The program's own functions only.

@@ -659,6 +659,12 @@ impl Vm {
         // (0027) What `map`, `filter`, `slice` and `subarray` make is of the
         // subclass `this` is an instance of (`TypedArraySpeciesCreate`).
         let species = if matches!(method, "map" | "filter" | "slice" | "subarray") { super::subclass::typed_species(this) } else { None };
+        // (0028) Of a script's subclass: as the specification has it, its
+        // own constructor (or species) making the result.
+        if species.is_some() {
+            self.typed_generic(method, kind, this.clone(), args)?;
+            return Ok(Called::Started);
+        }
         if species.is_some() && matches!(method, "map" | "filter") {
             self.pending_typed_proto = species.clone();
         }
@@ -925,6 +931,29 @@ impl Vm {
         Ok(Some(match (object, method) {
             ("Reflect", "get") => {
                 need_object(&arg(0), method)?;
+                // (0028) A receiver: a getter's `this`, a `get` trap's receiver.
+                if let Some(r) = args.get(2).filter(|r| !r.strict_eq(&arg(0))) {
+                    let key = if matches!(arg(1), Value::Symbol(_)) { arg(1) } else { Value::String(Arc::from(arg(1).to_js_string().as_str())) };
+                    if let Some((target, handler)) = proxy_of(&arg(0)) {
+                        let handler = handler.ok_or_else(|| revoked("get"))?;
+                        if let Some(t) = trap(&handler, "get") {
+                            self.call_getter(bound_call(super::builtin_method("__proxy__", "get"), handler, vec![t, target, key, r.clone()]), r.clone())?;
+                            return Ok(None);
+                        }
+                    } else if let Value::Object(o) = arg(0) {
+                        let found = match &key {
+                            Value::Symbol(sym) => super::lookup_symbol_found(&o, sym),
+                            k => super::lookup(&o, &k.to_js_string()),
+                        };
+                        if let super::Found::Accessor(a) = found {
+                            match a.get {
+                                Some(g) => self.call_getter(g, r.clone())?,
+                                None => self.push(Value::Undefined)?,
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
                 self.push(arg(0))?;
                 self.push(arg(1))?;
                 self.op_get_index()?;
@@ -942,6 +971,13 @@ impl Vm {
             }
             ("Reflect", "set") => {
                 need_object(&arg(0), method)?;
+                // (0028) A proxy receiver: its own property through its traps.
+                if let Some(r) = args.get(3) {
+                    let key = if matches!(arg(1), Value::Symbol(_)) { arg(1) } else { Value::String(Arc::from(arg(1).to_js_string().as_str())) };
+                    if self.reflect_set_on_receiver(&arg(0), key, arg(2), r)? {
+                        return Ok(None);
+                    }
+                }
                 match arg(0) {
                     Value::Object(o) => {
                         let k = match arg(1) {

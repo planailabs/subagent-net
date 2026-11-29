@@ -856,11 +856,18 @@ impl Vm {
                 break;
             }
             match self.reactions.iter().find(|(q, r)| same(q, &pr) && matches!(r, Reaction::Await(_) | Reaction::Top | Reaction::All { .. } | Reaction::Any { .. })) {
+                // (0028) The host's frames aren't shown.
                 Some((_, Reaction::Await(af))) => {
-                    out.push(format!("async {}", self.frame_line(&af.frame)));
+                    if let Some(l) = self.shown_frame(&af.frame) {
+                        out.push(format!("async {l}"));
+                    }
                     p = af.frame.async_promise.clone();
                 }
-                Some((_, Reaction::Top)) => out.push(format!("async {}", self.frame_line(&self.frames[0]))),
+                Some((_, Reaction::Top)) => {
+                    if let Some(l) = self.shown_frame(&self.frames[0]) {
+                        out.push(format!("async {l}"));
+                    }
+                }
                 Some((_, Reaction::All { state, index, settled })) => {
                     out.push(format!("async Promise.{} (index {index})", if *settled { "allSettled" } else { "all" }));
                     p = match state {

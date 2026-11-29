@@ -22,9 +22,6 @@ use super::{builtins, ext, objects, Got, Vm};
 use crate::error::{Result, ZapcodeError};
 use crate::value::{ObjectRef, Value};
 
-/// The traps that change what a proxy lists, describes or inherits.
-const STRUCTURAL: [&str; 7] = ["ownKeys", "getOwnPropertyDescriptor", "defineProperty", "getPrototypeOf", "setPrototypeOf", "isExtensible", "preventExtensions"];
-
 /// `v`'s target and handler, if it is a proxy whose handler has one of
 /// `traps` (`Err`: a revoked proxy).
 pub(crate) fn with_traps(v: &Value, traps: &[&str]) -> Option<std::result::Result<(Value, Value), ()>> {
@@ -35,7 +32,8 @@ pub(crate) fn with_traps(v: &Value, traps: &[&str]) -> Option<std::result::Resul
 
 /// Whether `v` is a proxy that needs this module (a listing trap).
 pub(crate) fn listed_by_traps(v: &Value) -> bool {
-    matches!(with_traps(v, &["ownKeys", "getOwnPropertyDescriptor"]), Some(Ok(_)))
+    // (0028) And a `get` trap: the values are read through it (checked).
+    matches!(with_traps(v, &["ownKeys", "getOwnPropertyDescriptor", "get"]), Some(Ok(_)))
 }
 
 fn key_text(k: &Value) -> String {
@@ -148,7 +146,14 @@ pub(crate) enum Op {
     Describe { key: Value, ask: Ask },
     Define { key: Value, desc: Value, reflect: bool },
     /// An assignment without a `set` trap: `[[DefineOwnProperty]]`.
-    Assign { key: Value, value: Value },
+    Assign {
+        key: Value,
+        value: Value,
+        /// (0028) `Reflect.set(t, k, v, proxy)`: what it gives is whether it
+        /// held (not a `TypeError`).
+        #[serde(default)]
+        reflect: bool,
+    },
     /// `[[GetPrototypeOf]]`, then: `None` the prototype, `Some(p)` whether
     /// `p` is on the chain from there (`instanceof`).
     GetProto { on_chain: Option<Value> },
@@ -169,15 +174,22 @@ pub(crate) struct ProxyTask {
     /// The keys found enumerable (or, for descriptors, all with theirs).
     found: Vec<(Value, Value)>,
     out: Vec<(Value, Value)>,
+    /// (0028) The descriptor an assignment's `defineProperty` trap was given.
+    #[serde(default)]
+    assign_desc: Option<Value>,
+    /// (0028) The keys object rest leaves out (`{ a, ...rest } = proxy`).
+    #[serde(default)]
+    except: Vec<Value>,
 }
 
 impl ProxyTask {
     pub(crate) fn new(proxy: Value, target: Value, handler: Value, op: Op) -> Task {
-        Task::Proxy(Box::new(ProxyTask { proxy, target, handler, op, stage: 0, keys: Vec::new(), i: 0, found: Vec::new(), out: Vec::new() }))
+        Task::Proxy(Box::new(ProxyTask { proxy, target, handler, op, stage: 0, keys: Vec::new(), i: 0, found: Vec::new(), out: Vec::new(), assign_desc: None, except: Vec::new() }))
     }
 
     pub(crate) fn collect(&self, out: &mut Vec<Value>) {
         out.extend([self.proxy.clone(), self.target.clone(), self.handler.clone()]);
+        out.extend(self.assign_desc.iter().cloned());
         out.extend(self.keys.iter().cloned());
         for (k, v) in self.found.iter().chain(&self.out) {
             out.extend([k.clone(), v.clone()]);
@@ -185,7 +197,7 @@ impl ProxyTask {
         match &self.op {
             Op::Describe { key, .. } => out.push(key.clone()),
             Op::Define { key, desc, .. } => out.extend([key.clone(), desc.clone()]),
-            Op::Assign { key, value } => out.extend([key.clone(), value.clone()]),
+            Op::Assign { key, value, .. } => out.extend([key.clone(), value.clone()]),
             Op::GetProto { on_chain } => out.extend(on_chain.iter().cloned()),
             Op::SetProto { proto, .. } => out.push(proto.clone()),
             _ => {}
@@ -255,7 +267,7 @@ impl ProxyTask {
                     Ok(Step::Done(vec![if reflect { Value::Bool(true) } else { self.proxy.clone() }]))
                 }
             },
-            Op::Assign { key, value } => match self.stage {
+            Op::Assign { key, value, reflect } => match self.stage {
                 0 => {
                     self.stage = 1;
                     // OrdinarySet on the proxy as receiver: its own property
@@ -264,17 +276,23 @@ impl ProxyTask {
                         return Ok(call);
                     }
                     let d = objects::descriptor(&self.target, &key);
-                    self.assign_with(&key, value, d)
+                    self.assign_with(&key, value, d, reflect)
                 }
                 1 => {
                     let d = self.checked_descriptor(&key, input.unwrap_or_default())?;
-                    self.assign_with(&key, value, d)
+                    self.assign_with(&key, value, d, reflect)
                 }
                 _ => {
                     if !input.unwrap_or_default().is_truthy() {
+                        if reflect {
+                            return Ok(Step::Done(vec![Value::Bool(false)]));
+                        }
                         return Err(type_error(format!("'defineProperty' on proxy: trap returned falsish for property '{}'", key_text(&key))));
                     }
-                    Ok(Step::Done(vec![self.proxy.clone()]))
+                    // (0028) What it said yes to, checked as JavaScript checks it.
+                    let desc = self.assign_desc.take().unwrap_or_default();
+                    self.check_define(&key, &desc)?;
+                    Ok(Step::Done(vec![if reflect { Value::Bool(true) } else { self.proxy.clone() }]))
                 }
             },
             Op::GetProto { on_chain } => {
@@ -370,7 +388,7 @@ impl ProxyTask {
     }
 
     /// An assignment's define, knowing the property's descriptor `d`.
-    fn assign_with(&mut self, key: &Value, value: Value, d: Value) -> Result<Step> {
+    fn assign_with(&mut self, key: &Value, value: Value, d: Value, reflect: bool) -> Result<Step> {
         let desc = if matches!(d, Value::Undefined) {
             let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
             m.insert(Arc::from("value"), value.clone());
@@ -380,6 +398,9 @@ impl ProxyTask {
             Value::object(m)
         } else {
             if field(&d, "get").is_some() || field(&d, "set").is_some() || !truthy(field(&d, "writable")) {
+                if reflect {
+                    return Ok(Step::Done(vec![Value::Bool(false)]));
+                }
                 return Err(type_error(format!("Cannot assign to read only property '{}' of object '#<Object>'", key_text(key))));
             }
             let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
@@ -388,10 +409,13 @@ impl ProxyTask {
         };
         self.stage = 2;
         match self.call("defineProperty", vec![self.target.clone(), key.clone(), desc.clone()]) {
-            Some(call) => Ok(call),
+            Some(call) => {
+                self.assign_desc = Some(desc);
+                Ok(call)
+            }
             None => {
                 objects::define_property(&self.target, key, &desc)?;
-                Ok(Step::Done(vec![self.proxy.clone()]))
+                Ok(Step::Done(vec![if reflect { Value::Bool(true) } else { self.proxy.clone() }]))
             }
         }
     }
@@ -530,7 +554,7 @@ impl ProxyTask {
                         continue;
                     }
                     let k = self.keys[self.i].clone();
-                    if matches!(k, Value::Symbol(_)) && !self.takes_symbols() {
+                    if (matches!(k, Value::Symbol(_)) && !self.takes_symbols()) || self.except.iter().any(|x| same_key(x, &k)) {
                         self.i += 1;
                         continue;
                     }
@@ -606,8 +630,9 @@ impl ProxyTask {
     /// called on the proxy); a value there at once comes back through a
     /// call that gives it.
     fn read(&mut self, vm: &mut Vm, k: &Value) -> Result<Step> {
-        if let Some(call) = self.call("get", vec![self.target.clone(), k.clone(), self.proxy.clone()]) {
-            return Ok(call);
+        // (0028) Its `get` trap's result checked against the target.
+        if let Some(t) = ext::trap(&self.handler, "get") {
+            return Ok(Step::Call(Pending::new(super::builtin_method("__proxy__", "get"), self.handler.clone(), vec![t, self.target.clone(), k.clone(), self.proxy.clone()])));
         }
         let got = match k {
             Value::Symbol(s) => match &self.target {
@@ -689,7 +714,8 @@ impl Vm {
         };
         let traps: &[&str] = match &op {
             Op::Keys(Keys::Names | Keys::Symbols | Keys::All) => &["ownKeys"],
-            Op::Keys(_) | Op::View(_) => &["ownKeys", "getOwnPropertyDescriptor"],
+            Op::View(View::Descriptors) | Op::Keys(_) => &["ownKeys", "getOwnPropertyDescriptor"],
+            Op::View(_) => &["ownKeys", "getOwnPropertyDescriptor", "get"],
             Op::Describe { .. } => &["getOwnPropertyDescriptor"],
             Op::Define { .. } | Op::Assign { .. } => &["defineProperty"],
             Op::GetProto { .. } => &["getPrototypeOf"],
@@ -713,7 +739,31 @@ impl Vm {
         if ext::trap(&handler, "set").is_some() {
             return Ok(false);
         }
-        self.drive_task(ProxyTask::new(proxy.clone(), target, handler, Op::Assign { key, value }), None)?;
+        self.drive_task(ProxyTask::new(proxy.clone(), target, handler, Op::Assign { key, value, reflect: false }), None)?;
+        Ok(true)
+    }
+
+    /// (0028) `Reflect.set(target, key, value, receiver)` with a proxy
+    /// `receiver` that isn't `target`, the property on `target` a writable
+    /// data one or none: OrdinarySet, the receiver's own property asked and
+    /// defined through its traps. Started, or `false`.
+    pub(crate) fn reflect_set_on_receiver(&mut self, target: &Value, key: Value, value: Value, receiver: &Value) -> Result<bool> {
+        if receiver.strict_eq(target) || ext::proxy_of(target).is_some() {
+            return Ok(false);
+        }
+        let Some((rt, Some(rh))) = ext::proxy_of(receiver) else { return Ok(false) };
+        if ext::trap(&rh, "getOwnPropertyDescriptor").is_none() && ext::trap(&rh, "defineProperty").is_none() {
+            return Ok(false);
+        }
+        let d = objects::descriptor(target, &key);
+        let plain = match &d {
+            Value::Undefined => matches!(target, Value::Object(o) if !matches!(super::lookup(o, &key.to_js_string()), super::Found::Accessor(_))) || matches!(target, Value::Array(_)),
+            d => field(d, "get").is_none() && field(d, "set").is_none() && truthy(field(d, "writable")),
+        };
+        if !plain || matches!(key, Value::Symbol(_)) {
+            return Ok(false);
+        }
+        self.drive_task(ProxyTask::new(receiver.clone(), rt, rh, Op::Assign { key, value, reflect: true }), None)?;
         Ok(true)
     }
 
@@ -723,8 +773,22 @@ impl Vm {
         if !listed_by_traps(v) {
             return Ok(false);
         }
-        let Some(Ok((target, handler))) = with_traps(v, &STRUCTURAL) else { return Ok(false) };
+        let Some(Ok((target, handler))) = with_traps(v, &["ownKeys", "getOwnPropertyDescriptor", "get"]) else { return Ok(false) };
         self.drive_task(ProxyTask::new(v.clone(), target, handler, op), None)?;
+        Ok(true)
+    }
+
+    /// (0028) `{ a, ...rest } = proxy`: its own enumerable properties but
+    /// `except`, read through its traps (into a plain object): started, or
+    /// `false`.
+    pub(crate) fn proxy_rest(&mut self, v: &Value, except: Vec<Value>) -> Result<bool> {
+        if !listed_by_traps(v) {
+            return Ok(false);
+        }
+        let Some(Ok((target, handler))) = with_traps(v, &["ownKeys", "getOwnPropertyDescriptor", "get"]) else { return Ok(false) };
+        let mut t = ProxyTask { proxy: v.clone(), target, handler, op: Op::View(View::Spread), stage: 0, keys: Vec::new(), i: 0, found: Vec::new(), out: Vec::new(), assign_desc: None, except };
+        t.except.shrink_to_fit();
+        self.drive_task(Task::Proxy(Box::new(t)), None)?;
         Ok(true)
     }
 }

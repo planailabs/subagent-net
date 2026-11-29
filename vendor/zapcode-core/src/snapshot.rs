@@ -96,7 +96,7 @@ impl ZapcodeSnapshot {
             .collect();
 
         let snapshot = VmSnapshot {
-            program: vm.program.clone(),
+            program: crate::compiler::without_builtin_functions(&vm.program),
             stack: vm.stack.clone(),
             frames: vm.frames.clone(),
             globals: user_globals,
@@ -170,7 +170,7 @@ impl ZapcodeSnapshot {
         let ext_set: HashSet<String> = vm_snap.external_functions.into_iter().collect();
 
         let mut vm = Vm::from_snapshot(
-            vm_snap.program,
+            crate::compiler::with_builtin_functions(vm_snap.program)?,
             vm_snap.stack,
             vm_snap.frames,
             user_globals,

@@ -297,6 +297,10 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
             Value::String(_) => "[object String]",
             Value::Int(_) | Value::Float(_) => "[object Number]",
             Value::Bool(_) => "[object Boolean]",
+            // (0028) `Symbol.toStringTag` over the built-in tag (an error's too).
+            Value::Object(o) if o.is_error() && crate::value::to_string_tag(o).is_some() => {
+                return Some(Value::String(Arc::from(format!("[object {}]", crate::value::to_string_tag(o).unwrap_or_default()).as_str())));
+            }
             Value::Object(o) if o.is_error() => "[object Error]",
             Value::Object(o) if is_function_object(o) => "[object Function]",
             // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
@@ -595,7 +599,22 @@ pub(crate) fn boxed_kind(v: &Value) -> &'static str {
 /// (0027) A wrapper object of the primitive `v` (`new String(s)`,
 /// `Object(1)`), with this prototype (a subclass's) if any.
 pub(crate) fn boxed(v: Value, proto: Option<Value>) -> Value {
-    let mut d = ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(crate::value::Ext::Boxed(v))));
+    // (0028) A string's wrapper owns its characters (enumerable, read-only,
+    // fixed) and `length` (hidden too), as JavaScript's String exotic object.
+    let mut props = IndexMap::new();
+    if let Value::String(t) = &v {
+        let n = crate::utf16::len(t);
+        for i in 0..n {
+            props.insert(Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(t, i, i + 1))));
+        }
+        props.insert(Arc::from("length"), Value::Int(n as i64));
+    }
+    let keys: Vec<Arc<str>> = props.keys().cloned().collect();
+    let mut d = ObjectData::with_kind(props, ObjectKind::Ext(Box::new(crate::value::Ext::Boxed(v))));
+    if !keys.is_empty() {
+        d.fix_all(&keys);
+        d.hide(Arc::from("length"));
+    }
     if proto.is_some() {
         d.proto = proto;
     }
@@ -1808,6 +1827,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
                 // (subnet patch) An array's indices.
                 Value::Array(a) => Ok(Some(Value::array(a.own_keys().into_iter().map(Value::String).collect()))),
                 Value::String(st) => Ok(Some(Value::array((0..crate::utf16::len(st)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).collect()))),
+                // (0028) A function's own properties (not its `prototype`).
+                Value::Function(f) => Ok(Some(Value::array(f.borrow().properties.keys().filter(|k| k.as_ref() != "prototype").map(|k| Value::String(k.clone())).collect()))),
                 Value::Object(map) => {
                     let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
                     Ok(Some(Value::array(keys)))
@@ -2913,7 +2934,8 @@ pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
             .collect(),
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
         Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
-        Value::Function(f) => f.borrow().properties.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
+        // (0028) Not its `prototype` (not enumerable).
+        Value::Function(f) => f.borrow().properties.iter().filter(|(k, _)| k.as_ref() != "prototype").map(|(k, x)| (k.clone(), x.clone())).collect(),
         // (0026) A Set's or Map's own properties (a subclass's fields).
         Value::Map(m) => m.borrow().props.as_ref().map(|p| p.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect()).unwrap_or_default(),
         _ => Vec::new(),

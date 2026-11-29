@@ -458,7 +458,9 @@ fn nested_closures_share_through_every_level() {
 
 #[test]
 fn globals_are_read_live_not_copied() {
-    assert_eq!(int("function setG() { g = 3; } const read = () => g; setG(); read()"), 3);
+    // (0028: assigning a name declared nowhere is strict mode's
+    // `ReferenceError`; `g` is made a global first.)
+    assert_eq!(int("globalThis.g = 0; function setG() { g = 3; } const read = () => g; setG(); read()"), 3);
     let runner = ZapcodeRun::new("const f = () => limit * 2; f()".into(), vec!["limit".into()], vec![], ResourceLimits::default()).unwrap();
     match runner.run(vec![("limit".into(), Value::Int(21))]).unwrap().state {
         VmState::Complete(v) => assert_eq!(v, Value::Int(42)),
@@ -1890,8 +1892,9 @@ fn errors_carry_a_stack() {
     assert_eq!(
         v,
         // (0025: the first line as V8 writes it when read, the name the
-        // constructor gave it. 0026: where the calls are, `script:line:column`.)
-        r#"["Error: m\n    at inner (script:1:27)\n    at outer (script:1:71)\n    at script:1:228",["TypeError: Cannot read properties of null (reading 'x')","    at vm"],"Mine: x",[],false,"{}","string"]"#
+        // constructor gave it. 0026: where the calls are, `script:line:column`.
+        // 0028: and where a property read is, as node has it.)
+        r#"["Error: m\n    at inner (script:1:27)\n    at outer (script:1:71)\n    at script:1:228",["TypeError: Cannot read properties of null (reading 'x')","    at vm (script:1:109)"],"Mine: x",[],false,"{}","string"]"#
     );
 }
 
@@ -5251,5 +5254,444 @@ ko 11100100000000000001100100000000000001001000000000000000100000000000002200000
 tr 1110010000000000000110010000000000000100100000000000000010000000000000220000000000000200000000000000000000000000220000000000200000000000000000000100000000000000000002200002200022002200200002
 default
 resume,Résumé"###,
+    );
+}
+
+// ── 0028: v-flag strings, array methods and listings through proxies' traps, string wrappers' characters, timer fields, helpers closing on a throw, typed array species, functions' own properties, host frames left out of stacks ──
+
+#[test]
+fn v_flag_one_character_strings_as_node() {
+    // `\q{…}`'s one-character strings with `i` in `v` mode: folded but not closed under case (`/[\q{a}]/iv` takes no `A`, `/[\q{A}]/iv` takes `a`), longer ones matched ignoring case, as V8 has them.
+    as_node(
+        r###"
+const cases = [[/[\q{a}]/iv, 'A'], [/[\q{a}]/iv, 'a'], [/[\q{A}]/iv, 'a'], [/[\q{a|bc}]/iv, 'A'], [/[\q{a|bc}]/iv, 'BC'], [/[\q{a}--b]/iv, 'A'], [/[\q{a}&&a]/iv, 'a'], [/[^\q{a}]/iv, 'A'], [/[^\q{a}]/iv, 'a'], [/[x\q{a}]/iv, 'A'], [/[\q{ſ}]/iv, 's'], [/[\q{k}]/iv, 'K'], [/[\q{ab}]/iv, 'Ab'], [/[\q{a}]/v, 'A']];
+cases.map(([r, s]) => `${r} ${s} ${r.test(s)}`).join('\n')
+"###,
+        r###"/[\q{a}]/iv A false
+/[\q{a}]/iv a true
+/[\q{A}]/iv a true
+/[\q{a|bc}]/iv A false
+/[\q{a|bc}]/iv BC true
+/[\q{a}--b]/iv A false
+/[\q{a}&&a]/iv a true
+/[^\q{a}]/iv A true
+/[^\q{a}]/iv a false
+/[x\q{a}]/iv A false
+/[\q{ſ}]/iv s true
+/[\q{k}]/iv K false
+/[\q{ab}]/iv Ab true
+/[\q{a}]/v A false"###,
+    );
+}
+
+#[test]
+fn array_methods_change_proxies_through_their_traps_as_node() {
+    // Array methods that change their object, on a proxy of an array (or an array-like, or a string's wrapper): each read, write, `in` and `delete` an operation on it, in node's order (a `set` that `Reflect.set`s through the receiver defining it through its `getOwnPropertyDescriptor` and `defineProperty` traps); the readers with callbacks interleave their reads and calls; `Proxy.push` in the stack.
+    as_node(
+        r###"
+const log = [];
+const h = {};
+for (const t of ['get', 'set', 'has', 'deleteProperty', 'defineProperty', 'getOwnPropertyDescriptor']) h[t] = (...a) => { log.push(t + ' ' + String(a[1]) + (t === 'set' ? '=' + JSON.stringify(a[2]) : t === 'defineProperty' ? '=' + JSON.stringify(a[2].value) : '')); return Reflect[t](...a); };
+const out = [];
+const run = (name, init, f) => { log.length = 0; const p = new Proxy(init, h); const r = f(p); out.push(name + ' ' + JSON.stringify(r === p ? 'p' : r) + ' ' + JSON.stringify(init) + ': ' + log.join(', ')); };
+run('push', [1, 2], (p) => p.push(3, 4));
+run('pop', [1, 2], (p) => p.pop());
+run('shift', [1, , 3], (p) => p.shift());
+run('unshift', [1, 2], (p) => p.unshift(0));
+run('splice', [1, 2, 3, 4], (p) => p.splice(1, 2, 'a'));
+run('reverse', [1, , 3], (p) => p.reverse());
+run('fill', [1, 2, 3], (p) => p.fill(0, 1));
+run('copyWithin', [1, 2, 3, 4], (p) => p.copyWithin(0, 2));
+run('sort', [3, 1, , 2], (p) => p.sort());
+run('forEach', [1, 2], (p) => p.forEach((x) => log.push('cb ' + x)));
+run('find', [1, 2, 3], (p) => p.find((x) => x === 2));
+run('includes', [1, 2], (p) => p.includes(1));
+try { new Proxy([1], { set() { return false; } }).push(2); } catch (e) { out.push(e.message); }
+try { new Proxy([1], { set() { throw new Error('nope'); } }).push(2); } catch (e) { out.push(e.stack.split('\n').slice(0, 2).join(' | ')); }
+const like = { 0: 'a', 1: 'b', length: 2 };
+out.push(Array.prototype.push.call(like, 'c'), JSON.stringify(like), Array.prototype.pop.call(like), Array.prototype.reverse.call(like)[0], JSON.stringify(Array.prototype.splice.call(like, 0, 1)), JSON.stringify(like));
+try { Array.prototype.push.call('ab', 'c'); } catch (e) { out.push(e.message); }
+out.join('\n')
+"###,
+        r###"push 4 [1,2,3,4]: get push, get length, set 2=3, getOwnPropertyDescriptor 2, defineProperty 2=3, set 3=4, getOwnPropertyDescriptor 3, defineProperty 3=4, set length=4, getOwnPropertyDescriptor length, defineProperty length=4
+pop 2 [1]: get pop, get length, get 1, deleteProperty 1, set length=1, getOwnPropertyDescriptor length, defineProperty length=1
+shift 1 [null,3]: get shift, get length, get 0, has 1, deleteProperty 0, has 2, get 2, set 1=3, getOwnPropertyDescriptor 1, defineProperty 1=3, deleteProperty 2, set length=2, getOwnPropertyDescriptor length, defineProperty length=2
+unshift 3 [0,1,2]: get unshift, get length, has 1, get 1, set 2=2, getOwnPropertyDescriptor 2, defineProperty 2=2, has 0, get 0, set 1=1, getOwnPropertyDescriptor 1, defineProperty 1=1, set 0=0, getOwnPropertyDescriptor 0, defineProperty 0=0, set length=3, getOwnPropertyDescriptor length, defineProperty length=3
+splice [2,3] [1,"a",4]: get splice, get length, get constructor, has 1, get 1, has 2, get 2, has 3, get 3, set 2=4, getOwnPropertyDescriptor 2, defineProperty 2=4, deleteProperty 3, set 1="a", getOwnPropertyDescriptor 1, defineProperty 1="a", set length=3, getOwnPropertyDescriptor length, defineProperty length=3
+reverse "p" [3,null,1]: get reverse, get length, has 0, get 0, has 2, get 2, set 0=3, getOwnPropertyDescriptor 0, defineProperty 0=3, set 2=1, getOwnPropertyDescriptor 2, defineProperty 2=1
+fill "p" [1,0,0]: get fill, get length, set 1=0, getOwnPropertyDescriptor 1, defineProperty 1=0, set 2=0, getOwnPropertyDescriptor 2, defineProperty 2=0
+copyWithin "p" [3,4,3,4]: get copyWithin, get length, has 2, get 2, set 0=3, getOwnPropertyDescriptor 0, defineProperty 0=3, has 3, get 3, set 1=4, getOwnPropertyDescriptor 1, defineProperty 1=4
+sort "p" [1,2,3,null]: get sort, get length, has 0, get 0, has 1, get 1, has 2, has 3, get 3, set 0=1, getOwnPropertyDescriptor 0, defineProperty 0=1, set 1=2, getOwnPropertyDescriptor 1, defineProperty 1=2, set 2=3, getOwnPropertyDescriptor 2, defineProperty 2=3, deleteProperty 3
+forEach undefined [1,2]: get forEach, get length, has 0, get 0, cb 1, has 1, get 1, cb 2
+find 2 [1,2,3]: get find, get length, get 0, get 1
+includes true [1,2]: get includes, get length, get 0
+'set' on proxy: trap returned falsish for property '1'
+Error: nope |     at Object.set (script:20:38)
+3
+{"0":"a","1":"b","2":"c","length":3}
+c
+b
+["b"]
+{"0":"a","length":1}
+Cannot assign to read only property 'length' of object '[object String]'"###,
+    );
+}
+
+#[test]
+fn string_wrappers_own_their_characters_as_node() {
+    // A string's wrapper owns its characters (enumerable, read-only, fixed) and `length` (hidden): listed by `Object.keys` & co., `for … in`, spread, `Object.assign` (strings as sources too), shown only as node shows them; writing one is strict mode's `TypeError` (`[object String]`); `new String(o)`, `new Number(o)` and a subclass's `super(o)` convert by the object's own methods.
+    as_node(
+        r###"
+const s = new String('ab');
+s.x = 1;
+const keys = []; for (const k in s) keys.push(k);
+const out = [JSON.stringify([Object.keys(s), Object.entries(s), Object.values(s), Object.getOwnPropertyNames(s), keys, 0 in s, 2 in s, s.hasOwnProperty('length'), Object.hasOwn(s, 1)])];
+out.push(JSON.stringify(Object.getOwnPropertyDescriptors(new String('a'))), JSON.stringify({ ...s }), JSON.stringify(Object.assign({}, 'hi', s)));
+out.push(__inspect(s, 2), __inspect(Object('😀'), 2));
+for (const f of [() => { s[0] = 'z'; }, () => { s.length = 1; }, () => { delete s[1]; }]) { try { f(); } catch (e) { out.push(e.message); } }
+s[5] = 'q'; out.push(JSON.stringify(Object.keys(s)), s[5]);
+class X extends String { constructor(v) { super(v); this.y = 2; } }
+out.push(JSON.stringify(Object.keys(new X('hi'))), __inspect(new X('hi'), 2));
+const o = { toString() { return 'T'; }, valueOf() { return 7; } };
+out.push(__inspect([new String(o), new Number(o), new Number({ [Symbol.toPrimitive](h) { return h === 'number' ? 42 : 'x'; } }), new String({ [Symbol.toPrimitive](h) { return h; } })], 2));
+class Y extends String {} out.push(String(new Y(o)), Object.keys(new Y(o)).join());
+out.join('\n')
+"###,
+        r###"[["0","1","x"],[["0","a"],["1","b"],["x",1]],["a","b",1],["0","1","length","x"],["0","1","x"],true,false,true,true]
+{"0":{"value":"a","writable":false,"enumerable":true,"configurable":false},"length":{"value":1,"writable":false,"enumerable":false,"configurable":false}}
+{"0":"a","1":"b","x":1}
+{"0":"a","1":"b","x":1}
+[String: 'ab'] { x: 1 }
+[String: '😀']
+Cannot assign to read only property '0' of object '[object String]'
+Cannot assign to read only property 'length' of object '[object String]'
+Cannot delete property '1' of [object String]
+["0","1","5","x"]
+q
+["0","1","y"]
+[String (X): 'hi'] { y: 2 }
+[ [String: 'T'], [Number: 7], [Number: 42], [String: 'string'] ]
+T
+0"###,
+    );
+}
+
+#[test]
+fn timer_fields_are_own_properties_as_node() {
+    // A `Timeout`'s and an `Immediate`'s fields are its own properties, kept as node keeps them (linked in node's `TimersList`s while armed, as its `append` links them; `_destroyed` once its callback ran; cleared: `-1`, `null`); the callback's `this` is the timer object itself; what node prints is what they hold.
+    as_node(
+        r###"
+const out = [];
+const t = setTimeout(function () { out.push('in ' + (this === t) + ' ' + t._destroyed + ' ' + t._idlePrev); }, 100);
+out.push(JSON.stringify(Object.keys(t)), t._idleTimeout, t._idlePrev === t._idleNext, t._idlePrev._idleNext === t, t._idlePrev.msecs, typeof t._idleStart, t._repeat, t._destroyed, t.hasOwnProperty('_onTimeout'));
+const u = setTimeout(() => {}, 100); out.push(t._idleNext === u, u._idlePrev === t, u._idleNext === t._idlePrev);
+clearTimeout(u);
+await new Promise((r) => setTimeout(r, 150));
+out.push('after ' + t._destroyed + ' ' + t._idleTimeout + ' ' + (t._onTimeout !== null) + ' ' + t._idlePrev);
+const iv = setInterval(() => {}, 50); out.push(iv._repeat, iv._timerArgs); clearInterval(iv); out.push(iv._idleTimeout, iv._onTimeout, iv._destroyed);
+const im = setImmediate((a) => {}, 1); out.push(JSON.stringify(Object.keys(im)), JSON.stringify(im._argv), im._destroyed);
+t.foo = 1; out.push(__inspect(t, 2).split('\n').filter((l) => !l.includes('_idleStart')).join('\n'));
+out.join('\n')
+"###,
+        r###"["_idleTimeout","_idlePrev","_idleNext","_idleStart","_onTimeout","_timerArgs","_repeat","_destroyed"]
+100
+true
+true
+100
+number
+
+false
+true
+false
+false
+false
+in true false null
+after true 100 true null
+50
+
+-1
+
+true
+["_idleNext","_idlePrev","_onImmediate","_argv","_destroyed"]
+[1]
+false
+Timeout {
+  _idleTimeout: 100,
+  _idlePrev: null,
+  _idleNext: null,
+  _onTimeout: [Function (anonymous)],
+  _timerArgs: undefined,
+  _repeat: null,
+  _destroyed: true,
+  foo: 1,
+  [Symbol(refed)]: true,
+  [Symbol(kHasPrimitive)]: false,
+  [Symbol(asyncId)]: 2,
+  [Symbol(triggerId)]: 0,
+  [Symbol(kAsyncContextFrame)]: undefined
+}"###,
+    );
+}
+
+#[test]
+fn iterator_helpers_close_what_they_read_on_a_throw_as_node() {
+    // A throw out of an iterator helper's callback (or of `reduce` & co.'s, a built-in one's too) closes the iterator it reads (its `return()`; one that throws gives way to the callback's throw) and leaves the helper done.
+    as_node(
+        r###"
+const out = [];
+function* g(tag) { try { yield 1; yield 2; yield 3; } finally { out.push('closed ' + tag); } }
+for (const m of ['map', 'filter', 'flatMap', 'forEach', 'some', 'every', 'find', 'reduce']) {
+  try { const r = g(m)[m]((x) => { if (x === 2) throw new Error('boom ' + m); return m === 'flatMap' ? [x] : x; }, 0); if (r && typeof r.next === 'function') r.toArray(); } catch (e) { out.push(e.message); }
+}
+const it = { i: 0, next() { return { value: this.i++, done: false }; }, return() { out.push('return called'); return {}; }, [Symbol.iterator]() { return this; } };
+try { Iterator.from(it).map((x) => { if (x === 1) throw new Error('x'); return x; }).toArray(); } catch (e) { out.push(e.message); }
+function* g2() { try { yield '{"a":1}'; yield 'bad'; } finally { out.push('g2 closed'); } }
+try { g2().map(JSON.parse).toArray(); } catch (e) { out.push(e.name); }
+const it4 = { next() { return { value: 1, done: false }; }, return() { throw new Error('from return'); } };
+try { Iterator.from(it4).map(() => { throw new Error('from cb'); }).next(); } catch (e) { out.push(e.message); }
+const h = g('h').map(() => { throw 1; }); try { h.next(); } catch (e) { out.push('caught ' + e); } out.push(JSON.stringify(h.next()));
+out.join('\n')
+"###,
+        r###"closed map
+boom map
+closed filter
+boom filter
+closed flatMap
+boom flatMap
+closed forEach
+boom forEach
+closed some
+closed every
+boom every
+closed find
+closed reduce
+return called
+x
+g2 closed
+SyntaxError
+from cb
+closed h
+caught 1
+{"done":true}"###,
+    );
+}
+
+#[test]
+fn typed_array_subclass_constructors_run_for_species_as_node() {
+    // A typed array subclass's own constructor (or its `Symbol.species`) makes what `map`, `filter`, `slice`, `subarray`, `from` and `of` give, in the specification's order, checked as V8 checks it; `Symbol.species` of the built-ins that have one is the constructor.
+    as_node(
+        r###"
+const out = [];
+class Bytes extends Uint8Array { constructor(...a) { out.push('ctor ' + a.length + ' ' + typeof a[0]); super(...a); this.tag = 'b'; } sum() { return this.reduce((x, y) => x + y, 0); } }
+const b = new Bytes([1, 2, 3]);
+const m = b.map((x) => x * 2);
+out.push(__inspect(m, 2), m instanceof Bytes, m.tag, m.sum());
+out.push(__inspect(b.filter((x) => x > 1), 2), __inspect(b.slice(1), 2), __inspect(b.subarray(1), 2));
+out.push(__inspect(Bytes.from([5, 6]), 2), __inspect(Bytes.of(7), 2));
+class Small extends Uint8Array { static get [Symbol.species]() { return Uint8Array; } }
+out.push(__inspect(new Small(2).map((x) => x), 2), new Small([1, 2]).slice(0) instanceof Small, Bytes[Symbol.species] === Bytes, Array[Symbol.species] === Array);
+let small = false;
+class T extends Uint8Array { constructor(...a) { if (small && typeof a[0] === 'number') super(1); else super(...a); } }
+const t = T.from([1, 2, 3, 4]); small = true;
+for (const f of [() => t.slice(0), () => t.map((x) => x), () => T.of(1, 2), () => t.filter(() => true)]) { try { out.push(__inspect(f(), 2)); } catch (e) { out.push(e.message); } }
+out.push(__inspect(t.subarray(1), 2));
+out.join('\n')
+"###,
+        r###"ctor 1 object
+ctor 1 number
+Bytes(3) [Uint8Array] [ 2, 4, 6, tag: 'b' ]
+true
+b
+12
+ctor 1 number
+ctor 1 number
+ctor 3 object
+Bytes(2) [Uint8Array] [ 2, 3, tag: 'b' ]
+Bytes(2) [Uint8Array] [ 2, 3, tag: 'b' ]
+Bytes(2) [Uint8Array] [ 2, 3, tag: 'b' ]
+ctor 1 number
+ctor 1 number
+Bytes(2) [Uint8Array] [ 5, 6, tag: 'b' ]
+Bytes(1) [Uint8Array] [ 7, tag: 'b' ]
+Uint8Array(2) [ 0, 0 ]
+false
+true
+true
+Derived TypedArray constructor created an array which was too small
+Derived TypedArray constructor created an array which was too small
+Derived TypedArray constructor created an array which was too small
+Derived TypedArray constructor created an array which was too small
+T(3) [Uint8Array] [ 2, 3, 4 ]"###,
+    );
+}
+
+#[test]
+fn proxy_listings_check_the_get_trap_as_node() {
+    // Listing a proxy (`Object.entries`/`values`, spread, `Object.assign`, `JSON.stringify`, object rest) reads its values through its `get` trap, checked against a non-configurable, non-writable property of its target, in node's order of traps; `Reflect.set` with a proxy receiver defines through the receiver's traps.
+    as_node(
+        r###"
+const t = {}; Object.defineProperty(t, 'x', { value: 1, enumerable: true, writable: false, configurable: false });
+const p = new Proxy(t, { get() { return 2; } });
+const out = [];
+for (const [name, f] of [['entries', () => Object.entries(p)], ['values', () => Object.values(p)], ['spread', () => ({ ...p })], ['assign', () => Object.assign({}, p)], ['json', () => JSON.stringify(p)], ['rest', () => { const { ...r } = p; return r; }]]) {
+  try { out.push(name + ' ' + JSON.stringify(f())); } catch (e) { out.push(name + ' ' + e.constructor.name + ': ' + e.message); }
+}
+const log = [];
+const q = new Proxy({ a: 1, b: 2 }, { get(t, k, r) { log.push('get ' + String(k)); return Reflect.get(t, k, r); }, ownKeys(t) { log.push('ownKeys'); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { log.push('gopd ' + k); return Reflect.getOwnPropertyDescriptor(t, k); } });
+for (const f of [() => Object.entries(q), () => JSON.stringify(q), () => ({ ...q }), () => Object.assign({}, q), () => { const { a, ...r } = q; return r; }]) { log.length = 0; out.push(JSON.stringify(f()) + ': ' + log.join(', ')); }
+const r = new Proxy({}, { getOwnPropertyDescriptor(t, k) { log.push('gopd ' + k); return Reflect.getOwnPropertyDescriptor(t, k); }, defineProperty(t, k, d) { log.push('def ' + k + '=' + d.value); return Reflect.defineProperty(t, k, d); } });
+log.length = 0; Reflect.set({}, 'k', 5, r); out.push(log.join(', ') + ' ' + JSON.stringify(r));
+out.join('\n')
+"###,
+        r###"entries TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')
+values TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')
+spread TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')
+assign TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')
+json TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')
+rest TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')
+[["a",1],["b",2]]: ownKeys, gopd a, get a, gopd b, get b
+"{\"a\":1,\"b\":2}": get toJSON, ownKeys, gopd a, gopd b, get a, get b
+{"a":1,"b":2}: ownKeys, gopd a, get a, gopd b, get b
+{"a":1,"b":2}: ownKeys, gopd a, get a, gopd b, get b
+{"b":2}: get a, ownKeys, gopd b, get b
+gopd k, def k=5 {"k":5}"###,
+    );
+}
+
+#[test]
+fn functions_own_length_name_and_prototype_as_node() {
+    // Functions and classes own `length`, `name` and `prototype` (as V8 lists and describes them); getters and setters are named `get x`/`set x`, functions at computed keys by the key (`[Symbol.iterator]`); `Function.prototype` has an empty name; a generator function's `prototype` is a `Generator`'s; `new.target`; built-in functions' `length`s; an error's `stack` its first own property.
+    as_node(
+        r###"
+const show = (o) => Reflect.ownKeys(o).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k); const kind = 'value' in d ? (typeof d.value === 'function' ? 'fn(' + d.value.name + '/' + d.value.length + ')' : 'v') : 'acc(' + (d.get ? d.get.name : '-') + ',' + (d.set ? d.set.name : '-') + ')'; return String(k) + ':' + kind + ':' + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '') + (d.writable ? 'w' : ''); }).join(' ');
+function f(a, b) {} const ar = (x) => x; async function af() {} function* gf() {}
+class C { static s = 1; static m() {} get g() { return 1; } set g(v) {} [Symbol.iterator]() {} ['comp' + 'uted']() {} static get [Symbol.species]() { return C; } }
+class D extends C { constructor(x, y) { super(); } }
+const o = { get a() { return 1; }, set a(v) {}, ['k' + 1]: () => 1, [Symbol('s')]() {}, method() {} };
+const out = [];
+for (const [n, v] of [['f', f], ['ar', ar], ['af', af], ['gf', gf], ['C', C], ['D', D], ['bound', f.bind(null, 1)], ['Cproto', C.prototype], ['o', o]]) out.push(n + ' ' + show(v));
+out.push([Function.prototype.name === '', Function.prototype.length, Object.getPrototypeOf(class {}).name === '', Object.prototype.toString.call(gf.prototype), Object.getOwnPropertyNames(gf.prototype).length].join());
+function F() { if (!new.target) return new F(); this.x = new.target === F; }
+class B { constructor() { this.t = new.target.name; } } class E extends B {}
+out.push([F().x, new F().x, new B().t, new E().t].join());
+function g() {} g.extra = 1; g.prototype.m = 1;
+out.push(JSON.stringify([Object.keys(g), Object.entries(g), Object.getOwnPropertyNames(g), Object.getOwnPropertyNames(new TypeError('t', { cause: 1 }))]));
+out.push([Math.max, parseInt, JSON.parse, Array.isArray, Object.keys, String.prototype.trim, Promise.all, [].push, setTimeout].map((f) => `${f.name}/${f.length}`).join(' '));
+out.join('\n')
+"###,
+        r###"f length:v:c name:v:c prototype:v:w
+ar length:v:c name:v:c
+af length:v:c name:v:c
+gf length:v:c name:v:c prototype:v:w
+C length:v:c name:v:c prototype:v: m:fn(m/0):cw s:v:ecw Symbol(Symbol.species):acc(get [Symbol.species],-):c
+D length:v:c name:v:c prototype:v:
+bound length:v:c name:v:c
+Cproto constructor:fn(C/0):cw g:acc(get g,set g):c computed:fn(computed/0):cw Symbol(Symbol.iterator):fn([Symbol.iterator]/0):cw
+o a:acc(get a,set a):ec k1:fn(k1/0):ecw method:fn(method/0):ecw Symbol(s):fn([s]/0):ecw
+true,0,true,[object Generator],0
+true,true,B,E
+[["extra"],[["extra",1]],["length","name","prototype","extra"],["stack","message","cause"]]
+max/2 parseInt/2 parse/2 isArray/1 keys/1 trim/0 all/1 push/1 setTimeout/2"###,
+    );
+}
+
+#[test]
+fn what_the_0028_survey_found_as_node() {
+    // `Object.assign` of strings and arrays; Set and Map iterators previewed, a string's iterator a `String Iterator`; V8's words for built-in methods on receivers they can't take; assigning a name declared nowhere is a `ReferenceError`; `Reflect.get`'s receiver; a stack leaves out the constructors making the error and says where a property read failed; `Symbol.toStringTag` over an error's tag; a timer's callback is the timer's `_onTimeout`/`_onImmediate` in a stack.
+    as_node(
+        r###"
+const out = [];
+out.push(JSON.stringify([Object.assign({}, null, { a: 1 }, 'hi'), Object.assign({}, [7, 8])]));
+const m = new Map([['a', 1], ['b', { x: 1 }]]); const it = m.entries(); it.next();
+out.push(__inspect([it, m.keys(), m.values(), new Set([1, 2]).entries(), [1][Symbol.iterator](), 'ab'[Symbol.iterator]()], 2), String('x'[Symbol.iterator]()));
+for (const f of [() => Array.prototype.map.call(null, (x) => x), () => Array.prototype.push.call(undefined), () => String.prototype.trim.call(null), () => Map.prototype.get.call({}), () => Promise.prototype.then.call(1), () => Promise.prototype.finally.call(1), () => { undeclared = 1; }]) { try { f(); } catch (e) { out.push(e.name + ': ' + e.message); } }
+out.push(Reflect.get({ get g() { return this; } }, 'g', 42), Reflect.get(new Proxy({}, { get(t, k, r) { return r; } }), 'x', 7));
+class ValidationError extends Error { constructor(m) { super(m); this.name = 'ValidationError'; } }
+function make() { return new ValidationError('bad'); }
+const ve = make();
+out.push(ve.stack.split('\n').slice(0, 3).join(' | '), JSON.stringify(Object.getOwnPropertyNames(ve)));
+function vm() { try { null.x; } catch (e) { return e; } }
+out.push(vm().stack.split('\n')[1]);
+class Tagged extends Error { get [Symbol.toStringTag]() { return 'T'; } }
+out.push(Object.prototype.toString.call(new Tagged()), Object.prototype.toString.call(Object.defineProperty(new Error(), Symbol.toStringTag, { value: 'E2' })));
+await new Promise((r) => setTimeout(() => { out.push(new Error('t').stack.split('\n')[1]); r(); }, 1));
+await new Promise((r) => setTimeout(function tick() { out.push(new Error('t').stack.split('\n')[1]); r(); }, 1));
+await new Promise((r) => setImmediate(() => { out.push(new Error('t').stack.split('\n')[1]); r(); }));
+out.push(__inspect([1, 2, 3, 4, 5], 0), __inspect({ a: [1, 2] }, 0));
+out.join('\n')
+"###,
+        r###"[{"0":"h","1":"i","a":1},{"0":7,"1":8}]
+[
+  [Map Entries] { [ 'b', { x: 1 } ] },
+  [Map Iterator] { 'a', 'b' },
+  [Map Iterator] { 1, { x: 1 } },
+  [Set Entries] { [ 1, 1 ], [ 2, 2 ] },
+  Object [Array Iterator] {},
+  Object [String Iterator] {}
+]
+[object String Iterator]
+TypeError: Array.prototype.map called on null or undefined
+TypeError: Cannot convert undefined or null to object
+TypeError: String.prototype.trim called on null or undefined
+TypeError: Method Map.prototype.get called on incompatible receiver #<Object>
+TypeError: Method Promise.prototype.then called on incompatible receiver 1
+TypeError: Promise.prototype.finally called on non-object
+ReferenceError: undeclared is not defined
+42
+7
+ValidationError: bad |     at make (script:9:26) |     at script:10:12
+["stack","message","name"]
+    at vm (script:12:28)
+[object T]
+[object E2]
+    at Timeout._onTimeout (script:16:54)
+    at Timeout.tick [as _onTimeout] (script:17:64)
+    at Immediate._onImmediate (script:18:56)
+[ 1, 2, 3, 4, 5 ]
+{ a: [Array] }"###,
+    );
+}
+
+#[test]
+fn proxy_traps_helpers_species_and_conversions_of_0028_suspend_through_bytes() {
+    // Each new call of the loop may make a tool call and resume from bytes:
+    // a proxy's trap in a generic array method and in `Reflect.set`'s
+    // receiver, a typed array subclass's constructor run for species, a
+    // generator's `finally` run by a helper closing it, `new String(o)`'s
+    // `toString`, a listing's `get` trap.
+    let (v, calls) = run_ext(
+        r###"
+const log = [];
+const p = new Proxy([1, 2], { set(t, k, v) { log.push(ext(1)); t[k] = v; return true; } });
+p.push(3); p.unshift(0);
+class B extends Uint8Array { constructor(...a) { super(...a); this.z = ext(2); } }
+const m = new B([1, 2]).map((x) => x + ext(3));
+function* g() { try { yield 1; yield 2; } finally { log.push(ext(4)); } }
+try { g().map(() => { throw 0; }).toArray(); } catch {}
+const s = new String({ toString() { return 'v' + ext(5); } });
+const q = new Proxy({ a: 1 }, { get(t, k) { return ext(6); } });
+const e = Object.entries(q);
+const r = new Proxy({}, { defineProperty(t, k, d) { log.push(ext(7)); return Reflect.defineProperty(t, k, d); } });
+Reflect.set({}, 'k', 1, r);
+JSON.stringify([log, [...m], m.z, String(s), e, Object.keys(r), [...p]])
+"###,
+    );
+    assert_eq!(v.to_js_string(), r#"[[10,10,10,10,10,10,10,40,70],[31,32],20,"v50",[["a",60]],["k"],[0,1,2,3]]"#);
+    assert_eq!(calls, 15);
+}
+
+#[test]
+fn host_frames_are_left_out_of_stacks() {
+    // With an origin, a stack shows the script's own code only: the host's
+    // frames (its prelude, its wrapper's caller) are left out, and a host's
+    // function running the script's lines (the wrapper it is the body of)
+    // shows unnamed, as a module's top level does in node (`wrap` is the
+    // host's: not shown); so do the `async` frames waiting for it.
+    let src = "function wrap(f) { return f(); }\nasync function main() {\nfunction inner() { return new Error('x'); }\nconst a = wrap(inner).stack;\nawait null;\nreturn [a, new Error('y').stack, await (async () => { await null; return new Error('z').stack; })()].join('\\n');\n}\nconst r = await main();\nr";
+    let runner = ZapcodeRun::new(src.to_string(), vec![], vec![], ResourceLimits::default()).unwrap().with_origin("script", 3, 6);
+    let VmState::Complete(v) = runner.run(vec![]).unwrap().state else { panic!() };
+    assert_eq!(
+        v.to_js_string(),
+        "Error: x\n    at inner (script:1:27)\n    at script:2:11\nError: y\n    at script:4:12\nError: z\n    at script:4:74\n    at async script:4:34"
     );
 }

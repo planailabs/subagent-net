@@ -278,6 +278,12 @@ pub(crate) fn to_string_tag(o: &ObjectRef) -> Option<Arc<str>> {
                     _ => None,
                 };
             }
+            // (0028) The generators' prototypes' tags.
+            if let ObjectKind::Builtin(n) = data.kind() {
+                if let Some(t) = n.strip_suffix(".prototype").filter(|t| matches!(*t, "Generator" | "AsyncGenerator")) {
+                    return Some(Arc::from(t));
+                }
+            }
             match data.proto_of() {
                 Proto::Object(p) => p,
                 _ => return None,
@@ -353,12 +359,28 @@ pub struct Closure {
     /// looking one step up. An arrow has the one of where it was made.
     #[serde(default)]
     pub home: Option<Value>,
+    /// (0028) The name it got where it was defined (a computed key's, a
+    /// class's getter's `get x`), over its function's.
+    #[serde(default)]
+    pub name: Option<Arc<str>>,
 }
 
 impl Closure {
     /// A closure of `func_id` over `captured`, with no properties.
     pub fn new(func_id: FunctionId, captured: Vec<CellRef>) -> Self {
-        Closure { func_id, captured, properties: IndexMap::new(), home: None }
+        Closure { func_id, captured, properties: IndexMap::new(), home: None, name: None }
+    }
+}
+
+/// (0028) What a function defined at the key `k` is named (a symbol's
+/// description in brackets).
+pub fn key_function_name(k: &Value) -> String {
+    match k {
+        Value::Symbol(s) => match symbol_description(s) {
+            Some(d) => format!("[{d}]"),
+            None => String::new(),
+        },
+        other => other.to_js_string(),
     }
 }
 
@@ -713,6 +735,8 @@ enum IterOf {
     /// stepped by `for await` and `yield*` in an async generator: its
     /// `next()` gives a promise of the result.
     AsyncCustom,
+    /// (0028) A string's (over its characters).
+    String,
 }
 
 /// (subnet patch) What an iterator gives.
@@ -818,6 +842,7 @@ impl IterState {
             IterOf::Map => "[object Map Iterator]",
             IterOf::Array => "[object Array Iterator]",
             IterOf::RegExp => "[object RegExp String Iterator]",
+            IterOf::String => "[object String Iterator]",
             IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
         }
     }
@@ -957,6 +982,20 @@ impl ObjectData {
             e.accessors.shift_remove(&key);
         }
         self.put(key, v)
+    }
+
+    /// (0028) Set the string key `key` first among the string keys (after
+    /// the index keys), if it is new (an error's `stack`, as V8 has it).
+    pub fn insert_first(&mut self, key: Arc<str>, v: Value) -> Option<Value> {
+        if self.props.contains_key(&key) || is_index_key(&key) {
+            return self.insert(key, v);
+        }
+        if let Some(e) = self.extra.as_mut() {
+            e.accessors.shift_remove(&key);
+        }
+        let at = self.props.keys().take_while(|k| is_index_key(k)).count();
+        self.props.shift_insert(at, key, v);
+        None
     }
 
     /// (0024) Set `key` in `props`; a new array-index key goes where
@@ -1155,6 +1194,13 @@ impl ObjectData {
         if !configurable {
             fx.push(key.clone());
         }
+    }
+
+    /// (0028) Make these own string keys read-only and fixed at once.
+    pub fn fix_all(&mut self, keys: &[Arc<str>]) {
+        let e = self.extra_mut();
+        e.readonly.extend(keys.iter().cloned());
+        e.fixed.extend(keys.iter().cloned());
     }
 
     /// (0025) Make the symbol key `sym` enumerable again (or not).
@@ -1853,7 +1899,13 @@ impl ObjectRef {
     /// (subnet patch) What `Error.prototype.toString` gives: `name: message`
     /// (either alone if the other is empty).
     pub fn error_text(&self) -> String {
-        let text = |k: &str, default: &str| match self.lookup_data(k) {
+        // (0028) A host's error whose name and message are its view's
+        // (`Symbol.for('zapcode.inspect')`, as the prelude's `DOMException`).
+        let view = match self.borrow().symbol("\u{1}for\u{1}zapcode.inspect") {
+            Some(Value::Object(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let text = |k: &str, default: &str| match view.as_ref().and_then(|v| v.borrow().get(k).cloned()).or_else(|| self.lookup_data(k)) {
             None | Some(Value::Undefined) => default.to_string(),
             Some(v) => v.to_js_string(),
         };
@@ -2838,6 +2890,13 @@ impl Value {
     /// (subnet patch) A new iterator over `source`.
     pub fn iterator(source: Value, kind: IterKind) -> Value {
         Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(IterState::new(source, kind))))))
+    }
+
+    /// (0028) A string's iterator, over its characters.
+    pub fn string_iterator(s: &str) -> Value {
+        let mut st = IterState::new(Value::array(crate::utf16::point_strs(s).into_iter().map(|c| Value::String(Arc::from(c))).collect()), IterKind::Values);
+        st.of = IterOf::String;
+        Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(st)))))
     }
 
     /// (subnet patch) A new object holding `map`.

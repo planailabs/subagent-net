@@ -987,7 +987,7 @@ impl<'a> AstLowerer<'a> {
         let name = e.id.name.to_string();
         let obj = "%enum".to_string();
         let ident = |n: &str| Expr::Ident(n.to_string());
-        let member = |key: &str| Expr::ComputedMember { object: Box::new(Expr::Ident("%enum".to_string())), property: Box::new(Expr::StringLit(key.to_string())), optional: false };
+        let member = |key: &str| Expr::ComputedMember { object: Box::new(Expr::Ident("%enum".to_string())), property: Box::new(Expr::StringLit(key.to_string())), optional: false, pos: 0 };
         let assign = |target: Expr, value: Expr| Statement::Expression { expr: Expr::Assignment { op: AssignOp::Assign, target: Box::new(target), value: Box::new(value) }, span };
         let mut body = vec![Statement::VariableDecl { kind: VarKind::Const, declarations: vec![VarDeclarator { pattern: AssignTarget::Ident(obj.clone()), init: Some(Expr::Object(Vec::new())) }], span }];
         let mut prev: Option<String> = None;
@@ -1008,7 +1008,7 @@ impl<'a> AstLowerer<'a> {
             // Numbers map back to their names.
             body.push(Statement::If {
                 test: Expr::Binary { op: BinOp::StrictEq, left: Box::new(Expr::TypeOf(Box::new(member(&key)))), right: Box::new(Expr::StringLit("number".to_string())) },
-                consequent: vec![assign(Expr::ComputedMember { object: Box::new(ident(&obj)), property: Box::new(member(&key)), optional: false }, Expr::StringLit(key.clone()))],
+                consequent: vec![assign(Expr::ComputedMember { object: Box::new(ident(&obj)), property: Box::new(member(&key)), optional: false, pos: 0 }, Expr::StringLit(key.clone()))],
                 alternate: None,
                 span,
             });
@@ -1021,7 +1021,7 @@ impl<'a> AstLowerer<'a> {
         }
         body.push(Statement::Return { value: Some(ident(&obj)), span });
         let func_index = self.functions.len();
-        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false });
+        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false, computed_prefix: None });
         Ok(Statement::VariableDecl {
             kind: VarKind::Const,
             declarations: vec![VarDeclarator {
@@ -1165,6 +1165,18 @@ impl<'a> AstLowerer<'a> {
         value
     }
 
+    /// (0028) An anonymous function at a computed key: named when it is
+    /// defined (`prefix` then the key's name).
+    fn named_computed(&mut self, value: &Expr, prefix: &str) {
+        if let Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } = value {
+            if let Some(f) = self.functions.get_mut(*func_index) {
+                if f.name.is_none() && f.inferred_name.is_none() {
+                    f.computed_prefix = Some(prefix.to_string());
+                }
+            }
+        }
+    }
+
     /// (0025) Whether the source at `span` names `arguments`.
     fn names_arguments(&self, span: oxc_span::Span) -> bool {
         let text = self.source.get(span.start as usize..span.end as usize).unwrap_or("");
@@ -1212,6 +1224,7 @@ impl<'a> AstLowerer<'a> {
             span: self.span(func.span),
             is_method: false,
             inferred_name: None,
+            computed_prefix: None,
             uses_arguments,
         })
     }
@@ -1420,6 +1433,7 @@ impl<'a> AstLowerer<'a> {
                         span: self.method_span(method.span),
                         is_method: !matches!(method.kind, ast::MethodDefinitionKind::Constructor),
                         inferred_name: None,
+                        computed_prefix: None,
                         uses_arguments: self.names_arguments(method.span),
                     };
 
@@ -1493,7 +1507,7 @@ impl<'a> AstLowerer<'a> {
                     .map(|n| Statement::Expression {
                         expr: Expr::Assignment {
                             op: AssignOp::Assign,
-                            target: Box::new(Expr::Member { object: Box::new(Expr::Ident("this".to_string())), property: n.clone(), optional: false }),
+                            target: Box::new(Expr::Member { object: Box::new(Expr::Ident("this".to_string())), property: n.clone(), optional: false, pos: 0 }),
                             value: Box::new(Expr::Ident(n.clone())),
                         },
                         span,
@@ -1541,6 +1555,7 @@ impl<'a> AstLowerer<'a> {
                 span,
                 is_method: false,
             inferred_name: None,
+            computed_prefix: None,
             uses_arguments: false,
             }));
         }
@@ -1674,6 +1689,8 @@ impl<'a> AstLowerer<'a> {
                                 self.set_span(&value, p.span);
                                 if !computed {
                                     value = self.named(value, &key);
+                                } else {
+                                    self.named_computed(&value, "");
                                 }
                                 props.push(ObjProperty {
                                     kind: PropKind::Method,
@@ -1693,12 +1710,16 @@ impl<'a> AstLowerer<'a> {
                                 if !matches!(kind, PropKind::Init) {
                                     self.mark_method(&value);
                                     self.set_span(&value, p.span);
+                                    let prefix = if matches!(kind, PropKind::Get) { "get " } else { "set " };
                                     if !computed {
-                                        let prefix = if matches!(kind, PropKind::Get) { "get " } else { "set " };
                                         value = self.named(value, &format!("{prefix}{key}"));
+                                    } else {
+                                        self.named_computed(&value, prefix);
                                     }
                                 } else if !computed {
                                     value = self.named(value, &key);
+                                } else {
+                                    self.named_computed(&value, "");
                                 }
                                 props.push(ObjProperty {
                                     kind,
@@ -1851,6 +1872,7 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property,
                     optional: member.optional,
+                    pos: member.property.span.start,
                 })
             }
             ast::Expression::ComputedMemberExpression(member) => {
@@ -1860,13 +1882,14 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: Box::new(property),
                     optional: member.optional,
+                    pos: oxc_span::GetSpan::span(&member.expression).start,
                 })
             }
             // (0024) `o.#x`: a member keyed by the private name.
             ast::Expression::PrivateFieldExpression(s) => {
                 let object = self.lower_expr(&s.object)?;
                 let key = self.private_key(s.field.span, &s.field.name)?;
-                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: s.optional })
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: s.optional, pos: s.field.span.start })
             }
             // (0024) `#x in o`.
             ast::Expression::PrivateInExpression(p) => {
@@ -1901,6 +1924,7 @@ impl<'a> AstLowerer<'a> {
                     span: self.span(arrow.span),
                     is_method: false,
             inferred_name: None,
+            computed_prefix: None,
             uses_arguments: false,
                 });
                 Ok(Expr::ArrowFunction { func_index })
@@ -1948,6 +1972,8 @@ impl<'a> AstLowerer<'a> {
                 })
             }
             ast::Expression::ClassExpression(class) => self.lower_class_expr(class),
+            // (0028) `new.target` (not `import.meta`).
+            ast::Expression::MetaProperty(s) if s.meta.name == "new" && s.property.name == "target" => Ok(Expr::NewTarget),
             ast::Expression::MetaProperty(s) => {
                 Err(self.unsupported(s.span, "meta properties are not supported"))
             }
@@ -1985,6 +2011,7 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: member.property.name.to_string(),
                     optional: member.optional,
+                    pos: member.property.span.start,
                 })
             }
             ast::ChainElement::ComputedMemberExpression(member) => {
@@ -1994,12 +2021,13 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: Box::new(property),
                     optional: member.optional,
+                    pos: oxc_span::GetSpan::span(&member.expression).start,
                 })
             }
             ast::ChainElement::PrivateFieldExpression(s) => {
                 let object = self.lower_expr(&s.object)?;
                 let key = self.private_key(s.field.span, &s.field.name)?;
-                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: s.optional })
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: s.optional, pos: s.field.span.start })
             }
             ast::ChainElement::TSNonNullExpression(ts) => self.lower_expr(&ts.expression),
         }
@@ -2038,6 +2066,7 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: member.property.name.to_string(),
                     optional: false,
+                    pos: member.property.span.start,
                 })
             }
             ast::AssignmentTarget::ComputedMemberExpression(member) => {
@@ -2047,13 +2076,14 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: Box::new(property),
                     optional: false,
+                    pos: oxc_span::GetSpan::span(&member.expression).start,
                 })
             }
             // (0024) `this.#x = v`.
             ast::AssignmentTarget::PrivateFieldExpression(s) => {
                 let object = self.lower_expr(&s.object)?;
                 let key = self.private_key(s.field.span, &s.field.name)?;
-                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: false })
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: false, pos: s.field.span.start })
             }
             // (0024) TypeScript's `(o as T).x = v`, `x! = v`: the target inside.
             ast::AssignmentTarget::TSAsExpression(e) => self.lower_ts_target(&e.expression),
@@ -2155,6 +2185,7 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: member.property.name.to_string(),
                     optional: false,
+                    pos: member.property.span.start,
                 })
             }
             ast::SimpleAssignmentTarget::ComputedMemberExpression(member) => {
@@ -2164,13 +2195,14 @@ impl<'a> AstLowerer<'a> {
                     object: Box::new(object),
                     property: Box::new(property),
                     optional: false,
+                    pos: oxc_span::GetSpan::span(&member.expression).start,
                 })
             }
             // (0024) `this.#x = v`.
             ast::SimpleAssignmentTarget::PrivateFieldExpression(s) => {
                 let object = self.lower_expr(&s.object)?;
                 let key = self.private_key(s.field.span, &s.field.name)?;
-                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: false })
+                Ok(Expr::ComputedMember { object: Box::new(object), property: Box::new(Expr::PrivateName(key)), optional: false, pos: s.field.span.start })
             }
             // (0024) TypeScript's `(o as T).x = v`, `x! = v`: the target inside.
             ast::SimpleAssignmentTarget::TSAsExpression(e) => self.lower_ts_target(&e.expression),

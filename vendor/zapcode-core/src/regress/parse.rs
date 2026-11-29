@@ -1213,7 +1213,21 @@ where
             }
             ClassSetOperand::CharacterClassEscape(cps) => ClassSetOperand::CharacterClassEscape(unicode::add_icase_code_points(cps)),
             ClassSetOperand::Class(c) => ClassSetOperand::Class(self.closed_set(c)),
-            ClassSetOperand::ClassStringDisjunction(s) => ClassSetOperand::ClassStringDisjunction(ClassSetAlternativeStrings(s.0.into_iter().map(|a| a.iter().map(|c| unicode::fold(*c)).collect()).collect())),
+            // (0028) As V8 has it: a one-character string is its folded
+            // character alone (not closed under case: `/[\q{a}]/iv` takes no
+            // `A`), a longer one is matched ignoring case.
+            ClassSetOperand::ClassStringDisjunction(s) => {
+                let mut singles = CodePointSet::new();
+                let mut longer = Vec::new();
+                for a in s.0 {
+                    if a.len() == 1 {
+                        singles.add_one(unicode::fold(a[0]));
+                    } else {
+                        longer.push(a.iter().map(|c| unicode::fold(*c)).collect());
+                    }
+                }
+                ClassSetOperand::Class(ClassSet { codepoints: singles, alternatives: ClassSetAlternativeStrings(longer), folded: true })
+            }
         }
     }
 

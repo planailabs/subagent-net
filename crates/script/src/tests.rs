@@ -262,11 +262,12 @@ fn console_prints_what_json_has_no_text_for() {
     let (step, _) = run_all(&prog(code), |_, _| ("error: 404".into(), true));
     let Step::Done { console, .. } = step else { panic!("{step:?}") };
     // As node prints errors: their `stack` (the frames as the interpreter
-    // names them, where their calls are: the code's own lines `script:…`,
-    // the prelude's `prelude:…`), and their own properties.
+    // names them, where they are: the code's own lines `script:…`, its top
+    // level unnamed as a module's; the prelude's frames left out, as node's
+    // own aren't the script's), and their own properties.
     assert_eq!(
         console,
-        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at __main\n    at prelude:448:21\nToolError: 404\n    at new ToolError (prelude:1:78)\n    at __u (prelude:3:117)\n    at __c (prelude:4:35)\n    at fetch (prelude:22:70)\n    at __main (script:1:80)\n    at prelude:448:21 {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at __main (script:1:145)\n    at prelude:448:21"
+        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at script:1:12\nToolError: 404\n    at script:1:80 {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at script:1:145"
     );
 }
 
@@ -308,9 +309,10 @@ fn timers_wait_once_on_the_logged_clock_and_replay() {
 
 #[test]
 fn errors_say_where_in_the_code() {
-    // Lines count from the code's first: the prelude's frames are `prelude:…`.
+    // Lines count from the code's first; the prelude's frames are left
+    // out, and the code's top level is unnamed (as a module's in node).
     let (step, _) = run_all(&prog("function f() {\n  return new Error('x');\n}\nreturn f().stack;"), |n, _| panic!("{n}"));
-    assert_eq!(done_value(&step).as_str().unwrap().lines().take(3).collect::<Vec<_>>(), ["Error: x", "    at f (script:2:10)", "    at __main (script:4:8)"]);
+    assert_eq!(done_value(&step).as_str().unwrap().lines().collect::<Vec<_>>(), ["Error: x", "    at f (script:2:10)", "    at script:4:8"]);
 }
 
 #[test]
@@ -395,4 +397,109 @@ fn an_interval_never_cleared_says_so_when_max_calls_ends_it() {
     });
     let Step::Failed(e) = step else { panic!("{step:?}") };
     assert!(e.contains("max_calls") && e.contains("interval still pending"), "{e}");
+}
+
+#[test]
+fn prelude_classes_reflect_as_node() {
+    // The prelude's `EventTarget`, `Event`, `CustomEvent`, `AbortController`,
+    // `AbortSignal`, `DOMException` and `performance`'s classes as node has
+    // them: their members in node's order, WebIDL's enumerable accessors and
+    // methods, `Symbol.toStringTag` data, the constants, the names and
+    // lengths of node's functions, node's error codes (`TypeError
+    // [ERR_MISSING_ARGS]`), a `DOMException`'s name and message on its
+    // prototype; only node's own globals listed on `globalThis` (node's
+    // internal symbols aren't there).
+    let code = r###"
+const show = (o) => Reflect.ownKeys(o).filter((k) => typeof k === 'string' || k === Symbol.toStringTag).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k); const kind = 'value' in d ? (typeof d.value === 'function' ? 'fn(' + d.value.name + '/' + d.value.length + ')' : 'v') : 'acc(' + (d.get ? d.get.name : '-') + ',' + (d.set ? d.set.name : '-') + ')'; return String(k) + ':' + kind + ':' + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '') + (d.writable ? 'w' : ''); }).join(' ');
+const out = [];
+for (const C of [EventTarget, Event, CustomEvent, AbortController, AbortSignal, DOMException, PerformanceEntry, PerformanceMark, PerformanceMeasure, Performance]) {
+  out.push(`${C.name} ${C.length} ${Object.getPrototypeOf(C).name} ${Object.prototype.toString.call(C.prototype)}`, '  ' + show(C), '  ' + show(C.prototype));
+}
+const e = new DOMException('m', 'AbortError');
+out.push(JSON.stringify([Object.getOwnPropertyNames(e), e.name, e.message, e.code, String(e), e instanceof Error, Object.prototype.toString.call(e), DOMException.ABORT_ERR]));
+const errs = [];
+for (const f of [() => new Event(), () => new EventTarget().addEventListener('x', 5), () => new AbortSignal(), () => performance.mark(), () => new PerformanceEntry()]) { try { f(); } catch (x) { errs.push(`${x.name} ${x.code}: ${x.message} | ${x.stack.split('\n')[0]}`); } }
+out.push(...errs);
+out.push(JSON.stringify(Object.keys(globalThis).filter((k) => !['fetch', 'navigator'].includes(k))), Object.prototype.toString.call(console));
+class Emitter extends EventTarget {} out.push(__inspect(new Emitter(), 2), __inspect(new AbortController(), 2));
+return out.join('\n');
+"###;
+    let (step, _) = run_all(&prog(code), |n, _| panic!("{n}"));
+    assert_eq!(done_value(&step).as_str().unwrap(), r###"EventTarget 0  [object EventTarget]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(EventTarget/0):cw addEventListener:fn(addEventListener/2):ecw removeEventListener:fn(removeEventListener/2):ecw dispatchEvent:fn(dispatchEvent/1):ecw Symbol(Symbol.toStringTag):v:c
+Event 1  [object Event]
+  length:v:c name:v:c prototype:v: NONE:v:e CAPTURING_PHASE:v:e AT_TARGET:v:e BUBBLING_PHASE:v:e
+  constructor:fn(Event/1):cw initEvent:fn(initEvent/1):ecw stopImmediatePropagation:fn(stopImmediatePropagation/0):ecw preventDefault:fn(preventDefault/0):ecw target:acc(get target,-):ec currentTarget:acc(get currentTarget,-):ec srcElement:acc(get srcElement,-):ec type:acc(get type,-):ec cancelable:acc(get cancelable,-):ec defaultPrevented:acc(get defaultPrevented,-):ec timeStamp:acc(get timeStamp,-):ec composedPath:fn(composedPath/0):ecw returnValue:acc(get returnValue,set returnValue):ec bubbles:acc(get bubbles,-):ec composed:acc(get composed,-):ec eventPhase:acc(get eventPhase,-):ec cancelBubble:acc(get cancelBubble,set cancelBubble):ec stopPropagation:fn(stopPropagation/0):ecw isTrusted:acc(get isTrusted,-):e Symbol(Symbol.toStringTag):v:c
+CustomEvent 1 Event [object CustomEvent]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(CustomEvent/1):cw detail:acc(get detail,-):ec Symbol(Symbol.toStringTag):v:c
+AbortController 0  [object AbortController]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(AbortController/0):cw signal:acc(get signal,-):ec abort:fn(abort/0):ecw Symbol(Symbol.toStringTag):v:c
+AbortSignal 0 EventTarget [object AbortSignal]
+  length:v:c name:v:c prototype:v: abort:fn(abort/0):cw timeout:fn(timeout/1):cw any:fn(any/1):cw
+  constructor:fn(AbortSignal/0):cw aborted:acc(get aborted,-):ec reason:acc(get reason,-):c throwIfAborted:fn(throwIfAborted/0):cw onabort:acc(get onabort,set onabort):ec Symbol(Symbol.toStringTag):v:c
+DOMException 0  [object DOMException]
+  length:v:c name:v:c prototype:v: INDEX_SIZE_ERR:v:e DOMSTRING_SIZE_ERR:v:e HIERARCHY_REQUEST_ERR:v:e WRONG_DOCUMENT_ERR:v:e INVALID_CHARACTER_ERR:v:e NO_DATA_ALLOWED_ERR:v:e NO_MODIFICATION_ALLOWED_ERR:v:e NOT_FOUND_ERR:v:e NOT_SUPPORTED_ERR:v:e INUSE_ATTRIBUTE_ERR:v:e INVALID_STATE_ERR:v:e SYNTAX_ERR:v:e INVALID_MODIFICATION_ERR:v:e NAMESPACE_ERR:v:e INVALID_ACCESS_ERR:v:e VALIDATION_ERR:v:e TYPE_MISMATCH_ERR:v:e SECURITY_ERR:v:e NETWORK_ERR:v:e ABORT_ERR:v:e URL_MISMATCH_ERR:v:e QUOTA_EXCEEDED_ERR:v:e TIMEOUT_ERR:v:e INVALID_NODE_TYPE_ERR:v:e DATA_CLONE_ERR:v:e
+  constructor:fn(DOMException/0):cw name:acc(get name,-):ec message:acc(get message,-):ec code:acc(get code,-):ec INDEX_SIZE_ERR:v:e DOMSTRING_SIZE_ERR:v:e HIERARCHY_REQUEST_ERR:v:e WRONG_DOCUMENT_ERR:v:e INVALID_CHARACTER_ERR:v:e NO_DATA_ALLOWED_ERR:v:e NO_MODIFICATION_ALLOWED_ERR:v:e NOT_FOUND_ERR:v:e NOT_SUPPORTED_ERR:v:e INUSE_ATTRIBUTE_ERR:v:e INVALID_STATE_ERR:v:e SYNTAX_ERR:v:e INVALID_MODIFICATION_ERR:v:e NAMESPACE_ERR:v:e INVALID_ACCESS_ERR:v:e VALIDATION_ERR:v:e TYPE_MISMATCH_ERR:v:e SECURITY_ERR:v:e NETWORK_ERR:v:e ABORT_ERR:v:e URL_MISMATCH_ERR:v:e QUOTA_EXCEEDED_ERR:v:e TIMEOUT_ERR:v:e INVALID_NODE_TYPE_ERR:v:e DATA_CLONE_ERR:v:e Symbol(Symbol.toStringTag):v:c
+PerformanceEntry 0  [object Object]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(PerformanceEntry/0):cw name:acc(get name,-):ec entryType:acc(get entryType,-):ec startTime:acc(get startTime,-):ec duration:acc(get duration,-):ec toJSON:fn(toJSON/0):ecw
+PerformanceMark 1 PerformanceEntry [object PerformanceMark]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(PerformanceMark/1):cw detail:acc(get detail,-):ec toJSON:fn(toJSON/0):cw Symbol(Symbol.toStringTag):v:c
+PerformanceMeasure 0 PerformanceEntry [object PerformanceMeasure]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(PerformanceMeasure/0):cw detail:acc(get detail,-):ec toJSON:fn(toJSON/0):cw Symbol(Symbol.toStringTag):v:c
+Performance 0 EventTarget [object Performance]
+  length:v:c name:v:c prototype:v:
+  constructor:fn(Performance/0):cw clearMarks:fn(clearMarks/0):ecw clearMeasures:fn(clearMeasures/0):ecw clearResourceTimings:fn(clearResourceTimings/0):ecw getEntries:fn(getEntries/0):ecw getEntriesByName:fn(getEntriesByName/1):ecw getEntriesByType:fn(getEntriesByType/1):ecw mark:fn(mark/1):ecw measure:fn(measure/1):ecw now:fn(now/0):ecw setResourceTimingBufferSize:fn(setResourceTimingBufferSize/1):ecw timeOrigin:acc(get timeOrigin,-):ec toJSON:fn(toJSON/0):ecw eventLoopUtilization:fn(eventLoopUtilization/2):cw nodeTiming:v:cw markResourceTiming:fn(markResourceTiming/7):cw timerify:fn(timerify/1):cw onresourcetimingbufferfull:acc(get onresourcetimingbufferfull,set onresourcetimingbufferfull):ec Symbol(Symbol.toStringTag):v:c
+[["stack"],"AbortError","m",20,"AbortError: m",true,"[object DOMException]",20]
+TypeError ERR_MISSING_ARGS: The "type" argument must be specified | TypeError [ERR_MISSING_ARGS]: The "type" argument must be specified
+TypeError ERR_INVALID_ARG_TYPE: The "listener" argument must be an instance of EventListener. Received type number (5) | TypeError [ERR_INVALID_ARG_TYPE]: The "listener" argument must be an instance of EventListener. Received type number (5)
+TypeError ERR_ILLEGAL_CONSTRUCTOR: Illegal constructor | TypeError [ERR_ILLEGAL_CONSTRUCTOR]: Illegal constructor
+TypeError ERR_MISSING_ARGS: The "name" argument must be specified | TypeError [ERR_MISSING_ARGS]: The "name" argument must be specified
+TypeError ERR_ILLEGAL_CONSTRUCTOR: Illegal constructor | TypeError [ERR_ILLEGAL_CONSTRUCTOR]: Illegal constructor
+["global","clearImmediate","setImmediate","clearInterval","clearTimeout","setInterval","setTimeout","queueMicrotask","structuredClone","atob","btoa","performance","crypto"]
+[object console]
+Emitter {}
+AbortController { signal: AbortSignal { aborted: false } }"###);
+}
+
+#[test]
+fn performance_marks_and_console_tables_as_node() {
+    // `performance.mark`/`measure`/`getEntries…` on the logged clock (read
+    // when asked for: a mark, `now()`), `console.time` on it, and
+    // `console.table` as node writes it.
+    let code = r#"
+        performance.mark('a');
+        console.time('t');
+        await new Promise((r) => setTimeout(r, 50));
+        performance.mark('b', { detail: { x: 1 } });
+        console.timeEnd('t');
+        const m = performance.measure('a-b', 'a', 'b');
+        const m2 = performance.measure('since', { start: 'a', duration: 7 });
+        console.table([{ a: 1, b: 'x' }, { a: 2, c: [1, 2, 3, 4] }]);
+        let err; try { performance.measure('x', 'nope'); } catch (e) { err = `${e.name} ${e.code} ${e.message}`; }
+        return [m.duration, m2.duration, performance.getEntries().map((e) => e.name + ':' + e.entryType), JSON.stringify(performance.getEntriesByName('b')[0]), err, performance.getEntriesByType('mark').length, String(m), Object.keys(m).length];
+    "#;
+    let mut t = 5000;
+    let (step, _) = run_all(&prog(code), |n, input| match n {
+        "__now" => (t.to_string(), false),
+        "__sleep" => {
+            t = input["until"].as_i64().unwrap();
+            (t.to_string(), false)
+        }
+        n => panic!("{n}"),
+    });
+    let Step::Done { value, console } = &step else { panic!("{step:?}") };
+    assert_eq!(
+        value,
+        &json!([50, 7, ["a:mark", "a-b:measure", "since:measure", "b:mark"], "{\"name\":\"b\",\"entryType\":\"mark\",\"startTime\":50,\"duration\":0,\"detail\":{\"x\":1}}", "SyntaxError 12 The \"nope\" performance mark has not been set", 2, "[object PerformanceMeasure]", 0])
+    );
+    assert_eq!(
+        console,
+        "t: 50ms\n┌─────────┬───┬─────┬──────────────────────────────┐\n│ (index) │ a │ b   │ c                            │\n├─────────┼───┼─────┼──────────────────────────────┤\n│ 0       │ 1 │ 'x' │                              │\n│ 1       │ 2 │     │ [ 1, 2, 3, ... 1 more item ] │\n└─────────┴───┴─────┴──────────────────────────────┘"
+    );
 }
