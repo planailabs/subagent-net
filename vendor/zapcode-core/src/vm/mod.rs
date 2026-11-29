@@ -451,7 +451,7 @@ impl Vm {
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
         &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError",
-          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
+          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
           "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
           "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics", "Iterator", "performance", "crypto",
           "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global"];
@@ -1098,14 +1098,50 @@ impl Vm {
     }
 
     fn set_stack(&mut self, o: &ObjectRef) -> Result<()> {
-        let mut stack = o.error_text();
+        self.dom_exception(o);
+        self.capture_stack(o, None)
+    }
+
+    /// (0029) An error the VM made that node throws as a `DOMException`
+    /// (`DataCloneError`): one of the host's class (its prototype, its view:
+    /// name and message), if the host has it.
+    fn dom_exception(&self, o: &ObjectRef) {
+        if o.borrow().symbol(value::DOM_MARK).is_none() {
+            return;
+        }
+        let proto = match self.global_get("DOMException") {
+            Some(Value::Object(c)) => c.borrow().class().map(|cd| cd.prototype.clone()),
+            _ => None,
+        };
+        let Some(proto @ Value::Object(_)) = proto else { return };
+        let text = |k: &str| o.lookup_data(k).map_or(String::new(), |v| v.to_js_string());
+        let mut view = indexmap::IndexMap::new();
+        view.insert(Arc::from("name"), Value::String(Arc::from(text("name").as_str())));
+        view.insert(Arc::from("message"), Value::String(Arc::from(text("message").as_str())));
+        let mut d = o.borrow_mut();
+        for k in ["name", "message", "code"] {
+            d.remove(k);
+        }
+        d.remove_symbol(value::DOM_MARK);
+        d.set_symbol(Arc::from(show::HOST_VIEW), Value::object(view));
+        d.proto = Some(proto);
+    }
+
+    /// (0029) `Error.captureStackTrace(o, above)`: the frames of the calls
+    /// below the innermost call of `above` (all, without it).
+    fn capture_stack(&mut self, o: &ObjectRef, above: Option<usize>) -> Result<()> {
         // (0027) The top level waiting at `await` is not running: it shows
         // as an `async` caller, as V8 shows it.
         let top_waiting = matches!(self.idle, Some(jobs::Idle::Waiting { .. })) && self.frames.len() > 1;
         // (0028) As V8's: not the frames of the constructors making it
         // (`new ValidationError` calling `super(m)`).
         let making = |f: &CallFrame| f.construct != Construct::No && matches!(&f.this_value, Some(Value::Object(t)) if t.same(o));
-        let running: Vec<(usize, &CallFrame)> = self.frames.iter().enumerate().rev().filter(|(_, f)| !(top_waiting && f.func_index.is_none()) && !making(f)).collect();
+        let mut running: Vec<(usize, &CallFrame)> = self.frames.iter().enumerate().rev().filter(|(_, f)| !(top_waiting && f.func_index.is_none()) && !making(f)).collect();
+        if let Some(fi) = above {
+            if let Some(at) = running.iter().position(|(_, f)| f.func_index == Some(fi)) {
+                running.drain(..=at);
+            }
+        }
         let mut lines: Vec<String> = Vec::new();
         for (k, f) in &running {
             if lines.len() >= 10 {
@@ -1140,15 +1176,15 @@ impl Vm {
                 }
             }
         }
+        // (0029) The frames, under `name: message` as they are when the
+        // `stack` accessor is first read.
+        let mut frames = String::new();
         for l in lines {
-            stack.push_str("\n    at ");
-            stack.push_str(&l);
+            frames.push_str("\n    at ");
+            frames.push_str(&l);
         }
         self.tracker.track_allocation(&self.limits)?;
-        let mut data = o.borrow_mut();
-        // (0028) Its first own property, as V8's.
-        data.insert_first(Arc::from("stack"), Value::String(Arc::from(stack.as_str())));
-        data.hide(Arc::from("stack"));
+        o.define_stack(Some(Value::String(Arc::from(frames.as_str()))), None);
         Ok(())
     }
 
@@ -1973,7 +2009,7 @@ impl Vm {
         };
 
         if !is_callable(&callback) {
-            return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
+            return Err(ZapcodeError::TypeError(not_callable(&callback)));
         }
         let mut acc = None;
         let mut start = 0;
@@ -3887,14 +3923,29 @@ impl Vm {
                 }
                 let result = match object_name.as_ref() {
                     // (0026) `join` of elements with a `toString` of their own: called.
-                    "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(Value::Array(a)) if a.borrow().iter().any(needs_prim)) => {
+                    "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(r @ Value::Array(_)) if array_needs_prim(r, &mut std::collections::HashSet::new())) => {
                         let Some(Value::Array(a)) = &receiver else { unreachable!() };
                         let sep = match (method_name.as_ref(), args.first()) {
                             ("join", Some(s)) if !matches!(s, Value::Undefined) => Arc::from(s.to_js_string().as_str()),
                             _ => Arc::from(","),
                         };
+                        // (0029) Inside the `join`s of arrays (a nested one's):
+                        // one of them again gives `""` (V8's cycle check).
+                        let mut outer: Vec<Value> = match args.get(1) {
+                            Some(Value::Array(m)) if matches!(m.get(0), Some(Value::String(k)) if k.as_ref() == tasks::JOIN_MARK) => m.to_vec().into_iter().skip(1).collect(),
+                            _ => Vec::new(),
+                        };
+                        if outer.iter().any(|x| matches!(x, Value::Array(o) if o.addr() == a.addr())) {
+                            self.push_new(Value::String(Arc::from("")))?;
+                            return Ok(None);
+                        }
+                        if outer.len() > 200 {
+                            self.push_new(Value::String(Arc::from(Value::Array(a.clone()).to_js_string().as_str())))?;
+                            return Ok(None);
+                        }
                         let items = a.to_vec();
-                        self.drive_task(Task::prim(items, tasks::Hint::String, tasks::PrimOp::Join(sep)), None)?;
+                        outer.push(Value::Array(a.clone()));
+                        self.drive_task(Task::prim(items, tasks::Hint::String, tasks::PrimOp::JoinIn(sep, outer)), None)?;
                         return Ok(None);
                     }
                     // (0028) A method that changes its object, on what is no array of
@@ -4100,8 +4151,10 @@ impl Vm {
                         }
                     }
                     // (subnet patch) Set and Map methods.
-                    "__collection__" => match receiver {
-                        Some(Value::Map(m)) => match self.call_collection_method(m, &method_name, args)? {
+                    // (0029) Each kind's own (`Set.prototype.has` isn't
+                    // `Map.prototype.has`), on its kind only.
+                    "__collection__" | "__setcoll__" | "__weakmap__" | "__weakset__" => match receiver {
+                        Some(Value::Map(m)) if coll_object(m.borrow().is_set, m.borrow().weak) == object_name.as_ref() => match self.call_collection_method(m, &method_name, args)? {
                             Collected::Existing(v) => {
                                 self.push(v)?;
                                 return Ok(None);
@@ -4344,6 +4397,20 @@ impl Vm {
                         self.drive_task(Task::prim(values, tasks::Hint::String, tasks::PrimOp::ConsoleSome(method_name.clone(), args, at)), None)?;
                         return Ok(None);
                     }
+                    // (0029) Their own inspections are calls of the loop.
+                    "console" if matches!(method_name.as_ref(), "log" | "info" | "debug" | "warn" | "error" | "trace") => {
+                        let req = show::Req::Format(args);
+                        match self.render(&req, &[]) {
+                            Ok(t) => {
+                                self.console_text(&method_name, &t);
+                                Some(Value::Undefined)
+                            }
+                            Err(_) => {
+                                self.drive_task(Task::Inspect { req, results: Vec::new(), waiting: false, console: Some(method_name.clone()) }, None)?;
+                                return Ok(None);
+                            }
+                        }
+                    }
                     "console" => {
                         self.console(&method_name, &args)?;
                         Some(Value::Undefined)
@@ -4378,26 +4445,93 @@ impl Vm {
                         }
                         Some(Value::Undefined)
                     }
-                    "__global__" if method_name.as_ref() == "__format" => Some(Value::String(Arc::from(crate::utf16::display(&self.format_args(&args)).as_ref()))),
-                    "__global__" if method_name.as_ref() == "__inspect" => {
-                        let depth = match args.get(1) {
-                            Some(Value::Null) => usize::MAX,
-                            Some(v @ (Value::Int(_) | Value::Float(_))) => if v.to_number().is_infinite() { usize::MAX } else { v.to_number().max(0.0) as usize },
-                            _ => 2,
+                    // (0029) `__format(...args)` (what `console.log` writes),
+                    // `__inspect(v, depth, options)` and `util.inspect(v,
+                    // options)` (what a custom inspection is given):
+                    // their own inspections made as calls of the loop.
+                    "__global__" | "__inspect__" if matches!(method_name.as_ref(), "__format" | "__inspect" | "inspect") => {
+                        let mut a = args.into_iter();
+                        let req = match method_name.as_ref() {
+                            // (0029) A `%s` of an object with a `toString` of its own: run first.
+                            "__format" if !console_converts(&a.as_slice().to_vec()).is_empty() => {
+                                let args: Vec<Value> = a.collect();
+                                let at = console_converts(&args);
+                                let values = at.iter().map(|&i| args[i].clone()).collect();
+                                self.drive_task(Task::prim(values, tasks::Hint::String, tasks::PrimOp::ConsoleSome(Arc::from(FORMAT_MARK), args, at)), None)?;
+                                return Ok(None);
+                            }
+                            "__format" => show::Req::Format(a.collect()),
+                            "__inspect" => {
+                                let value = a.next().unwrap_or_default();
+                                let depth = Some(a.next().unwrap_or(Value::Int(2)));
+                                show::Req::Inspect { value, depth, opts: a.next().unwrap_or_default() }
+                            }
+                            _ => {
+                                let value = a.next().unwrap_or_default();
+                                show::Req::Inspect { value, depth: None, opts: a.next().unwrap_or_default() }
+                            }
                         };
-                        let n = self.to_node(args.first().unwrap_or(&Value::Undefined), depth);
-                        // (0028) And `maxArrayLength`/`breakLength` (`console.table`'s).
-                        let opt = |k: &str, d: usize| match args.get(2) {
-                            Some(Value::Object(o)) => match o.borrow().get(k) {
-                                Some(v @ (Value::Int(_) | Value::Float(_))) => if v.to_number().is_infinite() { usize::MAX } else { v.to_number().max(0.0) as usize },
-                                _ => d,
-                            },
-                            _ => d,
-                        };
-                        let d = crate::inspect::Options::default();
-                        let o = crate::inspect::Options { depth, max_array_length: opt("maxArrayLength", d.max_array_length), break_length: opt("breakLength", d.break_length), ..d };
-                        Some(Value::String(Arc::from(crate::inspect::inspect(&n, &o).as_str())))
+                        match self.render(&req, &[]) {
+                            Ok(t) => Some(Value::String(Arc::from(crate::utf16::display(&t).as_ref()))),
+                            Err(_) => {
+                                self.drive_task(Task::Inspect { req, results: Vec::new(), waiting: false, console: None }, None)?;
+                                return Ok(None);
+                            }
+                        }
                     }
+                    // (0029) A host's object's view (what its inspection and
+                    // `String(e)` show of it), kept where no listing sees it.
+                    "__global__" if method_name.as_ref() == "__hostView" => match (args.first(), args.len()) {
+                        // Its view (`undefined` if it has none).
+                        (Some(Value::Object(o)), 1) => Some(o.borrow().symbol(show::HOST_VIEW).cloned().unwrap_or_default()),
+                        (Some(Value::Object(o)), _) => {
+                            o.borrow_mut().set_symbol(Arc::from(show::HOST_VIEW), args.get(1).cloned().unwrap_or_default());
+                            Some(Value::Undefined)
+                        }
+                        _ => Some(Value::Undefined),
+                    },
+                    // (0029) `Error.captureStackTrace(o, f)`.
+                    "__errorstatic__" if method_name.as_ref() == "captureStackTrace" => {
+                        let Some(Value::Object(o)) = args.first().cloned() else {
+                            return Err(ZapcodeError::TypeError("invalid_argument".to_string()));
+                        };
+                        let above = match args.get(1) {
+                            Some(Value::Function(f)) => Some(f.func_id().0),
+                            Some(Value::Object(c)) => match c.borrow().class().map(|cd| cd.constructor.clone()) {
+                                Some(Value::Function(f)) => Some(f.func_id().0),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        self.capture_stack(&o, above)?;
+                        Some(Value::Undefined)
+                    }
+                    "__errorstatic__" => Some(match args.first() {
+                        Some(Value::Object(o)) => o.stack_value(),
+                        _ => Value::Undefined,
+                    }),
+                    // (0029) Errors' `stack` accessor.
+                    "__stackget__" => Some(match receiver.as_ref() {
+                        Some(Value::Object(o)) => o.stack_value(),
+                        _ => Value::Undefined,
+                    }),
+                    "__stackset__" => {
+                        if let Some(Value::Object(o)) = receiver.as_ref() {
+                            o.borrow_mut().set_symbol(Arc::from(crate::value::ERR_STACK), args.into_iter().next().unwrap_or_default());
+                        }
+                        Some(Value::Undefined)
+                    }
+                    // (0029) The global object's accessors (`get performance`).
+                    "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
+                    "__globalset__" => {
+                        self.globals.insert(method_name.trim_start_matches("set ").to_string(), args.into_iter().next().unwrap_or_default());
+                        Some(Value::Undefined)
+                    }
+                    "__inspect__" => Some(match args.into_iter().next() {
+                        Some(v @ Value::String(_)) => v,
+                        Some(v) => Value::String(Arc::from(v.to_js_string().as_str())),
+                        None => Value::String(Arc::from("undefined")),
+                    }),
                     "__global__" => {
                         symbol_to_number(&method_name, &args)?;
                         check_uri(&method_name, &args)?;
@@ -4783,7 +4917,7 @@ impl Vm {
             }
             tasks::PrimOp::Unary(instr) => tasks::Step::New(self.unary_value(instr, next())?),
             tasks::PrimOp::Tag => tasks::Step::New(next()),
-            tasks::PrimOp::Join(sep) => {
+            tasks::PrimOp::Join(sep) | tasks::PrimOp::JoinIn(sep, _) => {
                 let parts: Vec<String> = values.by_ref().map(|v| if matches!(v, Value::Undefined | Value::Null | Value::Hole) { String::new() } else { v.to_js_string() }).collect();
                 tasks::Step::New(Value::String(Arc::from(parts.join(sep).as_str())))
             }
@@ -4815,6 +4949,23 @@ impl Vm {
                 let mut args = all.clone();
                 for (i, v) in at.iter().zip(values) {
                     args[*i] = v;
+                }
+                // (0029) `__format`'s (`method` its mark) and `console.log`
+                // & co.'s with their own inspections (calls of the loop).
+                let format = method.as_ref() == FORMAT_MARK;
+                if format || matches!(method.as_ref(), "log" | "info" | "debug" | "warn" | "error" | "trace") {
+                    let req = show::Req::Format(args);
+                    return Ok(match self.render(&req, &[]) {
+                        Ok(t) if format => tasks::Step::New(Value::String(Arc::from(crate::utf16::display(&t).as_ref()))),
+                        Ok(t) => {
+                            self.console_text(method, &t);
+                            tasks::Step::Done(vec![Value::Undefined])
+                        }
+                        Err(_) => {
+                            self.drive_task(Task::Inspect { req, results: Vec::new(), waiting: false, console: (!format).then(|| method.clone()) }, None)?;
+                            tasks::Step::Done(Vec::new())
+                        }
+                    });
                 }
                 self.console(method, &args)?;
                 tasks::Step::Done(vec![Value::Undefined])
@@ -6257,7 +6408,7 @@ impl Vm {
                     ));
                 }
                 if !is_callable(&callback) {
-                    return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
+                    return Err(ZapcodeError::TypeError(not_callable(&callback)));
                 }
                 // (subnet patch) As a task: the callback may suspend.
                 let (keys, items): (Vec<Value>, Vec<Value>) = m.borrow().entries().map(|(k, v)| (k.clone(), if is_set { k.clone() } else { v.clone() })).unzip();
@@ -6292,7 +6443,7 @@ impl Vm {
                     v => {
                         return Err(ZapcodeError::TypeError(match v {
                             Value::Object(_) | Value::Array(_) => "The .size property is NaN".to_string(),
-                            other => format!("{} is not an object", other.to_js_string()),
+                            _ => format!("Set.prototype.{method} argument must be an object"),
                         }))
                     }
                 };
@@ -6680,9 +6831,9 @@ impl Vm {
                 let is_set = m.borrow().is_set;
                 match name {
                     "constructor" => builtins::builtin_constructor(if is_set { "WeakSet" } else { "WeakMap" }),
-                    "has" | "delete" => builtin_method("__collection__", name),
-                    "add" if is_set => builtin_method("__collection__", name),
-                    "get" | "set" if !is_set => builtin_method("__collection__", name),
+                    "has" | "delete" => builtin_method(coll_object(is_set, true), name),
+                    "add" if is_set => builtin_method(coll_object(is_set, true), name),
+                    "get" | "set" if !is_set => builtin_method(coll_object(is_set, true), name),
                     _ => inherited(name),
                 }
             }
@@ -6692,7 +6843,7 @@ impl Vm {
                 "size" => Value::Int(m.borrow().len() as i64),
                 "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
                 _ if is_collection_method(name, m.borrow().is_set) => Value::BuiltinMethod {
-                    object_name: Arc::from("__collection__"),
+                    object_name: Arc::from(coll_object(m.borrow().is_set, false)),
                     method_name: Arc::from(name),
                 },
                 _ => inherited(name),
@@ -6826,23 +6977,24 @@ fn array_like(v: &Value) -> Vec<Value> {
     }
 }
 
-/// (0025) An error's `stack` once its constructor is done: its first line
-/// what `String(e)` gives now, without the frames of the constructors.
+/// (0025) An error's `stack` once its constructor is done: without the
+/// frames of the constructors. (0029) Its first line is made when it is
+/// first read.
 fn refresh_stack(o: &ObjectRef) {
-    let Some(Value::String(st)) = o.borrow().get("stack").cloned() else { return };
+    let Some(Value::String(st)) = o.borrow().symbol(crate::value::ERR_FRAMES).cloned() else { return };
+    if o.borrow().symbol(crate::value::ERR_STACK).is_some() {
+        return;
+    }
     let mut frames: Vec<&str> = st.split("\n    at ").skip(1).collect();
     while frames.first() == Some(&"constructor") {
         frames.remove(0);
     }
-    let mut out = o.error_text();
+    let mut out = String::new();
     for f in frames {
         out.push_str("\n    at ");
         out.push_str(f);
     }
-    let mut d = o.borrow_mut();
-    if d.get("stack").is_some() {
-        d.insert(Arc::from("stack"), Value::String(Arc::from(out.as_str())));
-    }
+    o.borrow_mut().set_symbol(Arc::from(crate::value::ERR_FRAMES), Value::String(Arc::from(out.as_str())));
 }
 
 /// (0025) The program's source and functions, for `String(f)`.
@@ -7067,6 +7219,11 @@ fn lookup_symbol_data(obj: &ObjectRef, sym: &str) -> Option<std::result::Result<
             if data.is_iterator() && sym == builtins::ITERATOR {
                 return Some(Ok(builtin_method("__iterator__", "@@iterator")));
             }
+            // (0029) A `Timeout`'s number as its primitive: its prototype's
+            // in node, not its own.
+            if sym == builtins::TO_PRIMITIVE && matches!(data.ext(), Some(value::Ext::Timer { kind, .. }) if *kind != timers::Kind::Immediate) {
+                return Some(Ok(builtin_method("__ext__", "@@toPrimitive")));
+            }
             match data.proto_of() {
                 value::Proto::Object(p) => p,
                 _ => return None,
@@ -7218,7 +7375,9 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         "Function.prototype" if key == "length" => Some(Value::Int(0)),
         // (0025) The other built-in prototypes' methods (for `.call`).
         "Map.prototype" if is_collection_method(key, false) || matches!(key, "has" | "get" | "set") => Some(builtin_method("__collection__", key)),
-        "Set.prototype" if is_collection_method(key, true) => Some(builtin_method("__collection__", key)),
+        "Set.prototype" if is_collection_method(key, true) => Some(builtin_method("__setcoll__", key)),
+        "WeakMap.prototype" if matches!(key, "get" | "set" | "has" | "delete") => Some(builtin_method("__weakmap__", key)),
+        "WeakSet.prototype" if matches!(key, "add" | "has" | "delete") => Some(builtin_method("__weakset__", key)),
         "String.prototype" if is_string_method(key) => Some(builtin_method("__string__", key)),
         "Number.prototype" if matches!(key, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__numproto__", key)),
         "Promise.prototype" if is_promise_method(key) => Some(builtin_method("__promise__", key)),
@@ -7237,6 +7396,9 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
         // (0027) An iterator is its own iterable.
         "Iterator.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__iterator__", "@@iterator")),
         "Iterator.prototype" if sym == value::TO_STRING_TAG => Some(Value::String(Arc::from("Iterator"))),
+        // (0029) A Map's and a Set's (for `.call`).
+        "Map.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__collection__", "@@iterator")),
+        "Set.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__setcoll__", "@@iterator")),
         _ => None,
     }
 }
@@ -7260,7 +7422,7 @@ fn symbol_property(v: &Value, sym: &str) -> Value {
         // (0025) An array's own symbol-keyed properties.
         Value::Array(a) if a.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) => a.props().and_then(|p| p.borrow().symbol(sym).cloned()).unwrap_or_default(),
         Value::Array(_) if iterator => builtin_method("__array__", "@@iterator"),
-        Value::Map(_) if iterator => builtin_method("__collection__", "@@iterator"),
+        Value::Map(m) if iterator => builtin_method(coll_object(m.borrow().is_set, false), "@@iterator"),
         Value::String(_) if iterator => builtin_method("__string__", "@@iterator"),
         Value::Generator(_) if iterator => builtin_method("__generator__", "@@iterator"),
         _ => Value::Undefined,
@@ -7484,6 +7646,11 @@ fn needs_prim(v: &Value) -> bool {
     if let Some(p) = subclass::custom_proto(v) {
         return lookup_symbol(&p, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) || ["valueOf", "toString"].iter().any(|k| matches!(lookup(&p, k), Found::Data(Value::Function(_))));
     }
+    // (0029) An array whose items (or theirs) convert by methods of their
+    // own: its `join` makes them.
+    if let Value::Array(_) = v {
+        return array_needs_prim(v, &mut std::collections::HashSet::new());
+    }
     let Value::Object(o) = v else { return false };
     if lookup_symbol(o, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) {
         return true;
@@ -7495,13 +7662,44 @@ fn needs_prim(v: &Value) -> bool {
     ["valueOf", "toString"].iter().any(|k| matches!(lookup(o, k), Found::Data(f) if is_callable(&f)))
 }
 
+/// (0029) Whether an array's items (or their items) convert by methods of
+/// their own: each array looked at once (a cycle or a shared one too), at
+/// most `ARRAY_PRIM_BUDGET` items in all (past it, as if none did: the
+/// VM's own writing, which its limits stop).
+fn array_needs_prim(v: &Value, seen: &mut std::collections::HashSet<usize>) -> bool {
+    let mut stack = vec![v.clone()];
+    let mut budget = ARRAY_PRIM_BUDGET;
+    while let Some(x) = stack.pop() {
+        let Value::Array(a) = &x else { continue };
+        if !seen.insert(a.addr()) {
+            continue;
+        }
+        let items: Vec<Value> = a.borrow().iter().take(budget + 1).cloned().collect();
+        for it in items {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            match &it {
+                Value::Array(_) if subclass::custom_proto(&it).is_none() => stack.push(it),
+                _ if needs_prim(&it) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// (0029) See `array_needs_prim`.
+const ARRAY_PRIM_BUDGET: usize = 10_000;
+
 /// (subnet patch) What an array method takes as its callback.
 fn is_callable(v: &Value) -> bool {
     match v {
         Value::Function(_) => true,
         // (0024) And the built-in globals' functions (`xs.flatMap(Object.keys)`,
         // `xs.map(Math.abs)`), which need no `this`.
-        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__"),
+        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
         Value::Object(o) => o.borrow().bound().is_some(),
         _ => false,
     }
@@ -7902,6 +8100,8 @@ fn builtin_length(object: &str, method: &str) -> i64 {
         "__numproto__" => match method { "toExponential" => 1, "toFixed" => 1, "toPrecision" => 1, "toString" => 1, _ => 0 },
         "__fn__" => match method { "apply" => 2, "bind" => 1, "call" => 1, _ => 0 },
         "__regexp__" => match method { "exec" => 1, "compile" => 2, "test" => 1, _ => 0 },
+        "__stackset__" => 1,
+        "__errorstatic__" => 2,
         "__iterproto__" => match method { "reduce" => 1, "forEach" => 1, "some" => 1, "every" => 1, "find" => 1, "map" => 1, "filter" => 1, "take" => 1, "drop" => 1, "flatMap" => 1, _ => 0 },
         "__string_static__" => match method { "fromCharCode" => 1, "fromCodePoint" => 1, "raw" => 1, _ => 0 },
         "Object.prototype" => match method { "__defineGetter__" => 2, "__defineSetter__" => 2, "hasOwnProperty" => 1, "__lookupGetter__" => 1, "__lookupSetter__" => 1, "isPrototypeOf" => 1, "propertyIsEnumerable" => 1, _ => 0 },
@@ -7909,8 +8109,37 @@ fn builtin_length(object: &str, method: &str) -> i64 {
         "Symbol" => match method { "for" => 1, "keyFor" => 1, _ => 0 },
         "BigInt" => match method { "asUintN" => 2, "asIntN" => 2, _ => 0 },
         "Intl" => match method { "getCanonicalLocales" => 1, "supportedValuesOf" => 1, "Locale" => 1, "DisplayNames" => 2, _ => 0 },
-        "__collection__" => match method { "get" => 1, "set" => 2, "has" => 1, "delete" => 1, "forEach" => 1, "add" => 1, "union" => 1, "intersection" => 1, "difference" => 1, "symmetricDifference" => 1, "isSubsetOf" => 1, "isSupersetOf" => 1, "isDisjointFrom" => 1, _ => 0 },
+        "__collection__" | "__setcoll__" | "__weakmap__" | "__weakset__" => match method { "get" => 1, "set" => 2, "has" => 1, "delete" => 1, "forEach" => 1, "add" => 1, "union" => 1, "intersection" => 1, "difference" => 1, "symmetricDifference" => 1, "isSubsetOf" => 1, "isSupersetOf" => 1, "isDisjointFrom" => 1, _ => 0 },
         _ => 0,
+    }
+}
+
+/// (0029) `__format`'s conversions' mark (as a console's method).
+const FORMAT_MARK: &str = "\u{1}format";
+
+/// (0029) V8's words for a callback that is no function (`number 1 is
+/// not a function`).
+pub(crate) fn not_callable(v: &Value) -> String {
+    let what = match v {
+        Value::Undefined => "undefined".to_string(),
+        Value::Null => "object null".to_string(),
+        Value::Bool(b) => format!("boolean {b}"),
+        Value::Int(_) | Value::Float(_) => format!("number {}", v.to_js_string()),
+        Value::String(s) => format!("string \"{}\"", crate::utf16::display(s)),
+        Value::Symbol(_) => "symbol".to_string(),
+        Value::BigInt(_) => "bigint".to_string(),
+        _ => "object".to_string(),
+    };
+    format!("{what} is not a function")
+}
+
+/// (0029) The built-in methods' object a collection's kind has.
+fn coll_object(is_set: bool, weak: bool) -> &'static str {
+    match (is_set, weak) {
+        (false, false) => "__collection__",
+        (true, false) => "__setcoll__",
+        (false, true) => "__weakmap__",
+        (true, true) => "__weakset__",
     }
 }
 
@@ -7920,6 +8149,20 @@ fn receiver_error(object: &str, method: &str, receiver: Option<&Value>) -> Optio
     let nullish = matches!(receiver, None | Some(Value::Null | Value::Undefined));
     let shown = |v: Option<&Value>| match v {
         Some(Value::Array(_)) => "[object Array]".to_string(),
+        // (0029) A collection by its class (a subclass's name).
+        Some(m @ Value::Map(md)) => {
+            let kind = match (md.borrow().is_set, md.borrow().weak) {
+                (false, false) => "Map",
+                (true, false) => "Set",
+                (false, true) => "WeakMap",
+                (true, true) => "WeakSet",
+            };
+            let sub = subclass::custom_proto(m).and_then(|p| match lookup(&p, "constructor") {
+                Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()),
+                _ => None,
+            });
+            format!("#<{}>", sub.unwrap_or_else(|| kind.to_string()))
+        }
         Some(Value::Object(o)) => {
             let name = match lookup(o, "constructor") {
                 Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()).or_else(|| builtins::builtin_name(&Value::Object(c.clone())).map(|n| n.to_string())),
@@ -7939,8 +8182,21 @@ fn receiver_error(object: &str, method: &str, receiver: Option<&Value>) -> Optio
             }
         }
         "__string__" if nullish => format!("String.prototype.{method} called on null or undefined"),
-        "__collection__" if !matches!(receiver, Some(Value::Map(_))) => {
-            let kind = if method == "add" { "Set" } else { "Map" };
+        "__collection__" | "__setcoll__" | "__weakmap__" | "__weakset__" if !matches!(receiver, Some(Value::Map(m)) if coll_object(m.borrow().is_set, m.borrow().weak) == object) => {
+            // (0029) By the kind the method is of (a Set's `keys` and
+            // iterator are its `values`, a Map's iterator its `entries`).
+            let kind = match object {
+                "__setcoll__" => "Set",
+                "__weakmap__" => "WeakMap",
+                "__weakset__" => "WeakSet",
+                _ => "Map",
+            };
+            let method = match (kind, method) {
+                ("Set", "keys" | "@@iterator") => "values",
+                ("Map", "@@iterator") => "entries",
+                (_, "size") => return Some(format!("Method get {kind}.prototype.size called on incompatible receiver {}", shown(receiver))),
+                (_, m) => m,
+            };
             format!("Method {kind}.prototype.{method} called on incompatible receiver {}", shown(receiver))
         }
         _ => return None,

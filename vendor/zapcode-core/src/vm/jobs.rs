@@ -622,10 +622,10 @@ impl Vm {
         let e = builtins::make_error("AggregateError", "All promises were rejected");
         if let Value::Object(o) = &e {
             let mut b = o.borrow_mut();
-            b.insert(Arc::from("errors"), errors);
-            b.hide(Arc::from("errors"));
             b.insert(Arc::from("message"), Value::String(Arc::from("All promises were rejected")));
             b.hide(Arc::from("message"));
+            b.insert(Arc::from("errors"), errors);
+            b.hide(Arc::from("errors"));
             drop(b);
             self.set_stack(o)?;
         }
@@ -855,7 +855,12 @@ impl Vm {
             if out.len() >= 10 {
                 break;
             }
-            match self.reactions.iter().find(|(q, r)| same(q, &pr) && matches!(r, Reaction::Await(_) | Reaction::Top | Reaction::All { .. } | Reaction::Any { .. })) {
+            // (0029) Through `.then`/`.catch`/`.finally` and adoption
+            // (an `async` function's `return p`) to what waits further, as
+            // V8 follows them.
+            match self.reactions.iter().find(|(q, r)| same(q, &pr) && matches!(r, Reaction::Await(_) | Reaction::Top | Reaction::All { .. } | Reaction::Any { .. } | Reaction::Then { .. } | Reaction::Finally { .. } | Reaction::Adopt(_))) {
+                Some((_, Reaction::Then { derived, .. } | Reaction::Finally { derived, .. })) => p = Some(derived.clone()),
+                Some((_, Reaction::Adopt(next))) => p = Some(next.clone()),
                 // (0028) The host's frames aren't shown.
                 Some((_, Reaction::Await(af))) => {
                     if let Some(l) = self.shown_frame(&af.frame) {

@@ -29,7 +29,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // (subnet patch) The built-in global functions, as values
     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
     // compiled to `CallBuiltin`.
-    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
+    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
         globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(*name) });
     }
     // (subnet patch) The built-in error classes.
@@ -54,7 +54,9 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
         globals.insert(name.to_string(), v);
     }
     // (0026) node's other name for it.
-    globals.insert("global".to_string(), builtin("globalThis", IndexMap::new()));
+    // (0029) The same object (its inspection's `global: [Circular *1]`).
+    let g = globals.get("globalThis").cloned().unwrap_or_else(|| builtin("globalThis", IndexMap::new()));
+    globals.insert("global".to_string(), g);
     let intl: IndexMap<Arc<str>, Value> = ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeFormat", "ListFormat", "Collator", "DisplayNames", "Segmenter", "Locale"]
         .iter()
         .map(|n| (Arc::from(*n), builtin(&format!("Intl.{n}"), IndexMap::new())))
@@ -178,7 +180,17 @@ pub(crate) fn error_class(name: &str) -> Value {
             span: (0, 0),
         })),
     );
-    // Its statics are the parent's (as a class's are).
+    // Its statics are the parent's (as a class's are). (0029) `Error`'s
+    // own: V8's `captureStackTrace` and `stackTraceLimit`, node's
+    // `prepareStackTrace`.
+    if name == "Error" {
+        for k in ["captureStackTrace", "prepareStackTrace"] {
+            let shown = if k == "prepareStackTrace" { "ErrorPrepareStackTrace" } else { k };
+            data.insert(Arc::from(k), Value::BuiltinMethod { object_name: Arc::from("__errorstatic__"), method_name: Arc::from(shown) });
+            data.hide(Arc::from(k));
+        }
+        data.insert(Arc::from("stackTraceLimit"), Value::Int(10));
+    }
     data.proto = parent;
     Value::Object(ObjectRef::new(data))
 }
@@ -196,14 +208,11 @@ pub(crate) fn make_error(name: &str, message: &str) -> Value {
 pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
     // (0025) `new AggregateError(errors, message, options)`: its `errors`.
     let aggregate = matches!(this.lookup_data("name"), Some(Value::String(n)) if n.as_ref() == "AggregateError") && this.borrow().get("name").is_none();
-    let args = if aggregate {
-        let errors = args.first().and_then(Value::iterable_items).unwrap_or_default();
-        let mut o = this.borrow_mut();
-        o.insert(Arc::from("errors"), Value::array(errors));
-        o.hide(Arc::from("errors"));
-        &args[args.len().min(1)..]
+    // (0029) Its `errors` after its `message` and `cause`, as V8 has them.
+    let (args, errors) = if aggregate {
+        (&args[args.len().min(1)..], Some(args.first().and_then(Value::iterable_items).unwrap_or_default()))
     } else {
-        args
+        (args, None)
     };
     let mut o = this.borrow_mut();
     match args.first() {
@@ -218,6 +227,10 @@ pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
             o.insert(Arc::from("cause"), opts.get("cause").unwrap_or(Value::Undefined));
             o.hide(Arc::from("cause"));
         }
+    }
+    if let Some(errors) = errors {
+        o.insert(Arc::from("errors"), Value::array(errors));
+        o.hide(Arc::from("errors"));
     }
 }
 
@@ -1259,7 +1272,8 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
             } else {
                 len as usize
             };
-            if start >= end {
+            // (0029) A start past the end is an empty slice.
+            if start >= end || start >= arr.len() {
                 Value::array(Vec::new())
             } else {
                 Value::array(arr[start..end.min(arr.len())].to_vec())

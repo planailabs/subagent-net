@@ -124,6 +124,22 @@ pub fn new_symbol_key(id: u64, description: Option<&str>) -> Arc<str> {
     }
 }
 
+/// (0029) Where a host's object keeps what its inspection shows (a
+/// `DOMException`'s name and message): a private name no class has, so no
+/// listing of keys shows it.
+pub const HOST_VIEW: &str = "\u{2}0\u{2}host\u{2}#view";
+
+/// (0029) An error's frames (`\n    at …`, captured when it was made) and
+/// the `stack` its accessor gives once asked for (or was assigned): kept
+/// where no listing sees them.
+pub const ERR_FRAMES: &str = "\u{2}0\u{2}host\u{2}#frames";
+pub const ERR_STACK: &str = "\u{2}0\u{2}host\u{2}#stack";
+
+/// (0029) An error the VM made that is a `DOMException` in node
+/// (`DataCloneError`, …): made one when it is thrown, if the host has the
+/// class.
+pub const DOM_MARK: &str = "\u{2}0\u{2}host\u{2}#dom";
+
 /// (0024) What marks a class's private name (`#x`): a symbol key of its
 /// own, which no listing of keys shows.
 pub const PRIVATE_MARK: char = '\u{2}';
@@ -1896,12 +1912,61 @@ impl ObjectRef {
         false
     }
 
+    /// (0029) Its `stack` as V8's accessor gives it: what was assigned, or
+    /// the frames captured when it was made under `name: message` as they
+    /// are when first asked for (then kept), on it or its chain.
+    pub fn stack_value(&self) -> Value {
+        let mut cur = self.clone();
+        for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
+            let next = {
+                let d = cur.borrow();
+                if let Some(v) = d.symbol(ERR_STACK) {
+                    return v.clone();
+                }
+                if let Some(Value::String(frames)) = d.symbol(ERR_FRAMES).cloned() {
+                    drop(d);
+                    let v = Value::String(Arc::from(format!("{}{frames}", cur.error_text()).as_str()));
+                    cur.borrow_mut().set_symbol(Arc::from(ERR_STACK), v.clone());
+                    return v;
+                }
+                match d.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => return Value::Undefined,
+                }
+            };
+            cur = next;
+        }
+        Value::Undefined
+    }
+
+    /// (0029) Its own `stack`: V8's accessor (the one getter and setter all
+    /// errors share), its first own property; what it gives is kept apart.
+    pub fn define_stack(&self, frames: Option<Value>, stack: Option<Value>) {
+        let mut d = self.borrow_mut();
+        let k: Arc<str> = Arc::from("stack");
+        if d.accessor("stack").is_none() || !d.has_own("stack") {
+            d.remove("stack");
+            d.insert_first(k.clone(), Value::Undefined);
+            d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__stackget__"), method_name: Arc::from("") }, false);
+            d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__stackset__"), method_name: Arc::from("") }, true);
+            d.hide(k);
+        }
+        d.remove_symbol(ERR_STACK);
+        d.remove_symbol(ERR_FRAMES);
+        if let Some(f) = frames {
+            d.set_symbol(Arc::from(ERR_FRAMES), f);
+        }
+        if let Some(v) = stack {
+            d.set_symbol(Arc::from(ERR_STACK), v);
+        }
+    }
+
     /// (subnet patch) What `Error.prototype.toString` gives: `name: message`
     /// (either alone if the other is empty).
     pub fn error_text(&self) -> String {
         // (0028) A host's error whose name and message are its view's
-        // (`Symbol.for('zapcode.inspect')`, as the prelude's `DOMException`).
-        let view = match self.borrow().symbol("\u{1}for\u{1}zapcode.inspect") {
+        // (`HOST_VIEW`, as the prelude's `DOMException`'s).
+        let view = match self.borrow().symbol(HOST_VIEW) {
             Some(Value::Object(v)) => Some(v.clone()),
             _ => None,
         };

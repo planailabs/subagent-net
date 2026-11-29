@@ -315,6 +315,15 @@ impl Vm {
         Ok(())
     }
 
+    /// (0029) A line of `console.log` & co. (the text its arguments made).
+    pub(crate) fn console_text(&mut self, method: &str, text: &str) {
+        if method == "trace" {
+            self.console_line(&format!("Trace: {text}"));
+        } else {
+            self.console_line(text);
+        }
+    }
+
     fn console_line(&mut self, line: &str) {
         let line = crate::utf16::display(line);
         if self.console_indent == 0 {

@@ -65,6 +65,10 @@ struct VmSnapshot {
     /// (0026) The timers.
     #[serde(default)]
     timers: crate::vm::timers::Timers,
+    /// (0029) The global object (what was defined on it: its properties'
+    /// attributes, a host's hidden globals).
+    #[serde(default)]
+    global_this: Option<Value>,
 }
 
 /// A snapshot of VM state at a suspension point.
@@ -119,6 +123,7 @@ impl ZapcodeSnapshot {
             templates: vm.templates.clone(),
             console: (vm.console_indent, vm.console_counts.clone()),
             timers: vm.timers.clone(),
+            global_this: vm.globals.get("globalThis").cloned(),
         };
 
         // (subnet patch) Arrays and objects are written once each, by id, so
@@ -194,6 +199,10 @@ impl ZapcodeSnapshot {
         vm.templates = vm_snap.templates;
         (vm.console_indent, vm.console_counts) = vm_snap.console;
         vm.timers = vm_snap.timers;
+        if let Some(g) = vm_snap.global_this {
+            vm.globals.insert("globalThis".to_string(), g.clone());
+            vm.globals.insert("global".to_string(), g);
+        }
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.

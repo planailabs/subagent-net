@@ -1315,8 +1315,8 @@ fn getters_may_call_tools_while_properties_are_listed() {
     // A cycle is still one after a resume from bytes (the listing knows
     // what it is writing by identity, not by address).
     let (v, calls) = run_ext("const o = { n: 1, get self() { ext(1); return o; } }; let r; try { JSON.stringify(o); } catch (e) { r = String(e); } r");
-    // (0017: caught as a TypeError.)
-    assert_eq!((v, calls), (Value::String("TypeError: Converting circular structure to JSON".into()), 1));
+    // (0017: caught as a TypeError; 0029: with V8's account of the cycle.)
+    assert_eq!((v, calls), (Value::String("TypeError: Converting circular structure to JSON\n    --> starting at object with constructor 'Object'\n    --- property 'self' closes the circle".into()), 1));
     // A getter that throws is caught where the listing was.
     assert_eq!(text("const o = { get a() { throw 'no'; } }; let r; try { JSON.stringify(o); } catch (e) { r = e; } r"), "no");
     // In a callback the listing still works (it can't suspend there).
@@ -5693,5 +5693,402 @@ fn host_frames_are_left_out_of_stacks() {
     assert_eq!(
         v.to_js_string(),
         "Error: x\n    at inner (script:1:27)\n    at script:2:11\nError: y\n    at script:4:12\nError: z\n    at script:4:74\n    at async script:4:34"
+    );
+}
+
+// ── 0029: own inspections, node's symbols on timers, errors' stack accessor, captureStackTrace, collections' own methods, the global object's accessors kept by snapshots ──
+
+#[test]
+fn own_inspections_are_called_as_node_calls_them() {
+    // An object's `[Symbol.for('nodejs.util.inspect.custom')]` (its own, its class's, a getter's) called
+    // as node's `util.inspect` calls it: with the depth left, node's options and `inspect`, before the
+    // depth cut (so past it too) and the cycle check, not for a prototype's own (`A.prototype` is `{}`), a
+    // string shown as it is (re-indented), anything else inspected in its place, the object itself as if
+    // it had none; `%s` and `%o` call it, `customInspect: false` doesn't; what it throws is thrown.
+    as_node(
+        r###"
+const c = Symbol.for('nodejs.util.inspect.custom');
+const out = [];
+let seen;
+class A { [c](d, o, i) { seen = [d, o, i]; return 'A!'; } }
+out.push(__format([new A()]));
+out.push(__format(seen[0], Object.keys(seen[1]).join(), seen[1].depth, seen[1].stylize('x', 'number'), seen[2].name, typeof seen[2]));
+out.push(__format('%o', new A()), __format(seen[0], seen[1].showHidden, seen[1].depth));
+class B { constructor() { this.x = 1; } [c]() { return { y: 2, self: this }; } }
+out.push(__format(new B(), [new B()]));
+class C { [c]() { return 5; } }
+out.push(__format(new C(), '%s|%d|%j', new A(), new A(), new A()));
+class D { [c](d, o, inspect) { return 'D(' + inspect({ a: [1, 2, { b: 3 }] }, o) + ')'; } }
+out.push(__format({ d: new D() }));
+class E { [c]() { throw new Error('nope'); } }
+try { __format(new E()); } catch (e) { out.push('caught ' + e.message); }
+const o = { [c]: () => 'arrow' };
+out.push(__format(o, { o }), __format(A.prototype, Object.create(A.prototype)));
+class F { [c](d) { return `F${d}`; } }
+out.push(__format({ a: { b: { c: { d: new F() } } } }, { a: { b: { c: new F() } } }, [[[new F()]]]));
+class G { get [c]() { return () => 'getter'; } }
+out.push(__format(new G()));
+class M { [c](d, o, inspect) { return 'M ' + inspect({ x: 'a'.repeat(30), y: 'b'.repeat(30), z: 1 }, { ...o, depth: o.depth - 1 }); } }
+out.push(__format({ level1: { m: new M() } }));
+out.push(__inspect(new A(), 2, { customInspect: false }), __inspect({ f: new F() }, 0), __inspect({ f: new F() }, null));
+class P extends A {} class Q extends B {}
+out.push(__format(new P(), P.prototype, Q.prototype, new Map([[new F(), new F()]])));
+out.join('\n')
+"###,
+        r###"[ A! ]
+1 stylize,showHidden,depth,colors,customInspect,showProxy,maxArrayLength,maxStringLength,breakLength,compact,sorted,getters,numericSeparator 2 x inspect function
+A!
+4 true 4
+{ y: 2, self: { y: 2, self: { y: 2, self: [Object] } } } [ { y: 2, self: { y: 2, self: [Object] } } ]
+5 %s|%d|%j A! A! A!
+{ d: D({ a: [ 1, 2, { b: 3 } ] }) }
+caught nope
+arrow { o: arrow }
+{} A!
+{ a: { b: { c: [Object] } } } { a: { b: { c: F-1 } } } [ [ [ F-1 ] ] ]
+getter
+{
+  level1: {
+    m: M {
+      x: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      y: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      z: 1
+    }
+  }
+}
+A {}
+{ f: F-1 }
+{ f: Fnull }
+A! A {} B {} Map(1) { F1 => F1 }"###,
+    );
+}
+
+#[test]
+fn timers_have_nodes_symbols_and_own_inspection() {
+    // A `Timeout`'s and an `Immediate`'s node's symbols (`Symbol(refed)`, `Symbol(kHasPrimitive)`,
+    // `Symbol(asyncId)`, `Symbol(triggerId)`, `Symbol(kAsyncContextFrame)`) are their own properties, kept
+    // up to date by `ref`/`unref` and `+t`; a `Timeout`'s `[Symbol.toPrimitive]` is no own property; a
+    // `Timeout` is inspected at depth 0 wherever it is (its own inspection), not with `customInspect:
+    // false`; a prototype's own `constructor` doesn't name it (`A.prototype` is `{}`, a subclass's
+    // prototype its parent's).
+    as_node(
+        r###"
+const out = [];
+const t = setTimeout(() => {}, 5); const i = setImmediate(() => {});
+out.push(Reflect.ownKeys(t).map(String).join(), Reflect.ownKeys(i).map(String).join());
+const sym = (o, d) => o[Object.getOwnPropertySymbols(o).find((s) => s.description === d)];
+out.push(__format(sym(t, 'refed'), sym(t, 'kHasPrimitive'), typeof sym(t, 'asyncId')));
+t.unref(); +t; out.push(__format(sym(t, 'refed'), sym(t, 'kHasPrimitive'), t[Symbol.toPrimitive] === t[Symbol.toPrimitive], Object.getOwnPropertySymbols(t).length));
+out.push(__format({ a: { b: { t } } }).replace(/_idleStart: \d+/, '_idleStart: N').replace(/asyncId\)\]: \d+/, 'asyncId)]: N').replace(/expiry: \d+/g, 'expiry: N'));
+out.push(__inspect(t, 0, { customInspect: false }).split('\n').length > 3 ? 'raw' : 'custom');
+clearTimeout(t); clearImmediate(i);
+class A { m() {} } class B extends A {} function F() {}
+out.push(__format(A.prototype, B.prototype, Object.create(B.prototype), F.prototype, [A.prototype]));
+out.join('\n')
+"###,
+        r###"_idleTimeout,_idlePrev,_idleNext,_idleStart,_onTimeout,_timerArgs,_repeat,_destroyed,Symbol(refed),Symbol(kHasPrimitive),Symbol(asyncId),Symbol(triggerId),Symbol(kAsyncContextFrame)
+_idleNext,_idlePrev,_onImmediate,_argv,_destroyed,Symbol(refed),Symbol(asyncId),Symbol(triggerId),Symbol(kAsyncContextFrame)
+true false number
+false true true 5
+{
+  a: {
+    b: {
+      t: Timeout {
+        _idleTimeout: 5,
+        _idlePrev: [TimersList],
+        _idleNext: [TimersList],
+        _idleStart: N,
+        _onTimeout: [Function (anonymous)],
+        _timerArgs: undefined,
+        _repeat: null,
+        _destroyed: false,
+        [Symbol(refed)]: false,
+        [Symbol(kHasPrimitive)]: true,
+        [Symbol(asyncId)]: N,
+        [Symbol(triggerId)]: 0,
+        [Symbol(kAsyncContextFrame)]: undefined
+      }
+    }
+  }
+}
+raw
+{} A {} B {} {} [ {} ]"###,
+    );
+}
+
+#[test]
+fn an_errors_stack_is_v8s_accessor() {
+    // An error's `stack` is V8's own accessor (one anonymous getter and setter all errors share, not
+    // enumerable, its first own property), its first line made when it is first read (a `name` set in the
+    // constructor, a `message` changed before), then kept; assigning it keeps the accessor; `delete`
+    // removes it; `structuredClone` keeps it; `Error.captureStackTrace(o, f)` (leaving out `f` and the
+    // calls above it), `Error.stackTraceLimit`, `Error.prepareStackTrace`; an `AggregateError`'s `errors`
+    // after its `message`.
+    as_node(
+        r###"
+const out = [];
+const e = new Error('x'), e2 = new TypeError('y');
+const d = Object.getOwnPropertyDescriptor(e, 'stack'), d2 = Object.getOwnPropertyDescriptor(e2, 'stack');
+out.push(__format(d.get === d2.get, d.set === d2.set, JSON.stringify(d.get.name), d.get.length, d.set.length, String(d.get), d.enumerable, d.configurable, 'value' in d));
+out.push(__format(Object.getOwnPropertyNames(e), Object.getOwnPropertyNames(new Error('c', { cause: 1 })), Object.getOwnPropertyNames(new AggregateError([1], 'm'))));
+e.stack = 'custom'; out.push(__format(Object.getOwnPropertyDescriptor(e, 'stack').get === d.get, e.stack, d.get.call({}), d.get.call(Object.create(e))));
+class E extends Error { constructor(m) { super(m); this.name = 'E'; } }
+out.push(__format(Object.getOwnPropertyNames(new E('z')), new E('z').stack.split('\n')[0]));
+out.push(__format(delete e2.stack, e2.stack, Object.getOwnPropertyNames(e2)));
+const m = new Error('a'); m.message = 'b'; out.push(m.stack.split('\n')[0]); m.message = 'c'; out.push(m.stack.split('\n')[0]);
+out.push(__format(Object.getOwnPropertyDescriptor(Object.freeze(new Error('fz')), 'stack').configurable, { ...new Error('sp') }, JSON.stringify(new Error('j')), Object.keys(new Error('k'))));
+try { null.x; } catch (err) { out.push(__format(Object.getOwnPropertyDescriptor(err, 'stack').set === d.set)); }
+const c = structuredClone(new RangeError('cl')); out.push(c.stack.split('\n')[0]);
+const p = new Error('p'); Object.defineProperty(p, 'stack', { value: 'mine' }); out.push(__format(p));
+out.push(__format(typeof Error.captureStackTrace, Error.stackTraceLimit, Object.getOwnPropertyNames(Error), Object.getOwnPropertyNames(TypeError), String(Error.captureStackTrace), Error.captureStackTrace.length));
+class AppError extends Error { constructor(msg, code) { super(msg); this.name = 'AppError'; this.code = code; Error.captureStackTrace(this, AppError); } }
+function thrower() { throw new AppError('bad', 42); }
+try { thrower(); } catch (x) { out.push(__format(x.stack.split('\n')[0], x.stack.split('\n')[1].trim().split(' ')[1], x.code, Object.getOwnPropertyNames(x))); }
+const o = { message: 'hi' }; Error.captureStackTrace(o); out.push(__format(o.stack.split('\n')[0], Object.getOwnPropertyDescriptor(o, 'stack').enumerable, Object.keys(o)));
+function outer() { const x = {}; Error.captureStackTrace(x, outer); return x.stack.split('\n')[1].includes('outer'); } out.push(String(outer()));
+try { Error.captureStackTrace(5); } catch (x) { out.push(x.message); }
+out.join('\n')
+"###,
+        r###"true true "" 0 1 function () { [native code] } false true false
+[ 'stack', 'message' ] [ 'stack', 'message', 'cause' ] [ 'stack', 'message', 'errors' ]
+true custom undefined custom
+[ 'stack', 'message', 'name' ] E: z
+true undefined [ 'message' ]
+Error: b
+Error: b
+false {} {} []
+true
+RangeError: cl
+[mine]
+function 10 [
+  'length',
+  'name',
+  'prototype',
+  'captureStackTrace',
+  'prepareStackTrace',
+  'stackTraceLimit'
+] [ 'length', 'name', 'prototype' ] function captureStackTrace() { [native code] } 2
+AppError: bad thrower 42 [ 'stack', 'message', 'name', 'code' ]
+Error: hi false [ 'message' ]
+false
+invalid_argument"###,
+    );
+}
+
+#[test]
+fn collections_methods_are_their_kinds_own() {
+    // `Set.prototype.has` is no `Map.prototype.has`: each kind's methods (and `[Symbol.iterator]`) are its
+    // own, and called on any other receiver say whose they are (`Method Set.prototype.has called on
+    // incompatible receiver #<Map>`, a Set's `keys` and iterator its `values`); a callback that is no
+    // function in V8's words (`number 1 is not a function`); a Set method's argument that is no object.
+    as_node(
+        r###"
+const out = [];
+const recv = [{}, [], new Map(), new Set(), 1, null, new WeakMap(), new WeakSet()];
+const cases = [[Map, 'get'], [Map, 'forEach'], [Set, 'has'], [Set, 'add'], [Set, 'keys'], [Set, 'union'], [WeakMap, 'set'], [WeakSet, 'add'], [WeakSet, 'has']];
+for (const [C, k] of cases) for (const r of recv) { try { C.prototype[k].call(r, 1, 2); } catch (e) { out.push(`${C.name}.${k} ${e.message}`); } }
+for (const r of [{}, new Set()]) { try { Map.prototype[Symbol.iterator].call(r); } catch (e) { out.push(e.message); } try { Set.prototype[Symbol.iterator].call(r); } catch (e) { out.push(e.message); } }
+class Bag extends Set {} try { Map.prototype.get.call(new Bag()); } catch (e) { out.push(e.message); }
+out.push(__format(Set.prototype.has === Map.prototype.has, new Set().has === Set.prototype.has, new WeakMap().get === WeakMap.prototype.get, new Map()[Symbol.iterator] === Map.prototype[Symbol.iterator]));
+for (const v of [1, 'abc', {}, [], null, undefined, true, 10n]) { try { [1].forEach(v); } catch (e) { out.push(e.message); } try { new Map([[1, 1]]).forEach(v); } catch (e) { out.push(e.message); } try { new Set([1]).union(v); } catch (e) { out.push(e.message); } }
+out.join('\n')
+"###,
+        r###"Map.get Method Map.prototype.get called on incompatible receiver #<Object>
+Map.get Method Map.prototype.get called on incompatible receiver [object Array]
+Map.get Method Map.prototype.get called on incompatible receiver #<Set>
+Map.get Method Map.prototype.get called on incompatible receiver 1
+Map.get Method Map.prototype.get called on incompatible receiver null
+Map.get Method Map.prototype.get called on incompatible receiver #<WeakMap>
+Map.get Method Map.prototype.get called on incompatible receiver #<WeakSet>
+Map.forEach Method Map.prototype.forEach called on incompatible receiver #<Object>
+Map.forEach Method Map.prototype.forEach called on incompatible receiver [object Array]
+Map.forEach number 1 is not a function
+Map.forEach Method Map.prototype.forEach called on incompatible receiver #<Set>
+Map.forEach Method Map.prototype.forEach called on incompatible receiver 1
+Map.forEach Method Map.prototype.forEach called on incompatible receiver null
+Map.forEach Method Map.prototype.forEach called on incompatible receiver #<WeakMap>
+Map.forEach Method Map.prototype.forEach called on incompatible receiver #<WeakSet>
+Set.has Method Set.prototype.has called on incompatible receiver #<Object>
+Set.has Method Set.prototype.has called on incompatible receiver [object Array]
+Set.has Method Set.prototype.has called on incompatible receiver #<Map>
+Set.has Method Set.prototype.has called on incompatible receiver 1
+Set.has Method Set.prototype.has called on incompatible receiver null
+Set.has Method Set.prototype.has called on incompatible receiver #<WeakMap>
+Set.has Method Set.prototype.has called on incompatible receiver #<WeakSet>
+Set.add Method Set.prototype.add called on incompatible receiver #<Object>
+Set.add Method Set.prototype.add called on incompatible receiver [object Array]
+Set.add Method Set.prototype.add called on incompatible receiver #<Map>
+Set.add Method Set.prototype.add called on incompatible receiver 1
+Set.add Method Set.prototype.add called on incompatible receiver null
+Set.add Method Set.prototype.add called on incompatible receiver #<WeakMap>
+Set.add Method Set.prototype.add called on incompatible receiver #<WeakSet>
+Set.keys Method Set.prototype.values called on incompatible receiver #<Object>
+Set.keys Method Set.prototype.values called on incompatible receiver [object Array]
+Set.keys Method Set.prototype.values called on incompatible receiver #<Map>
+Set.keys Method Set.prototype.values called on incompatible receiver 1
+Set.keys Method Set.prototype.values called on incompatible receiver null
+Set.keys Method Set.prototype.values called on incompatible receiver #<WeakMap>
+Set.keys Method Set.prototype.values called on incompatible receiver #<WeakSet>
+Set.union Method Set.prototype.union called on incompatible receiver #<Object>
+Set.union Method Set.prototype.union called on incompatible receiver [object Array]
+Set.union Method Set.prototype.union called on incompatible receiver #<Map>
+Set.union Set.prototype.union argument must be an object
+Set.union Method Set.prototype.union called on incompatible receiver 1
+Set.union Method Set.prototype.union called on incompatible receiver null
+Set.union Method Set.prototype.union called on incompatible receiver #<WeakMap>
+Set.union Method Set.prototype.union called on incompatible receiver #<WeakSet>
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<Object>
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver [object Array]
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<Map>
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<Set>
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver 1
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver null
+WeakMap.set Invalid value used as weak map key
+WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<WeakSet>
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<Object>
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver [object Array]
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<Map>
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<Set>
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver 1
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver null
+WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<WeakMap>
+WeakSet.add Invalid value used in weak set
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<Object>
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver [object Array]
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<Map>
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<Set>
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver 1
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver null
+WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<WeakMap>
+Method Map.prototype.entries called on incompatible receiver #<Object>
+Method Set.prototype.values called on incompatible receiver #<Object>
+Method Map.prototype.entries called on incompatible receiver #<Set>
+Method Map.prototype.get called on incompatible receiver #<Bag>
+false true true true
+number 1 is not a function
+number 1 is not a function
+Set.prototype.union argument must be an object
+string "abc" is not a function
+string "abc" is not a function
+Set.prototype.union argument must be an object
+object is not a function
+object is not a function
+The .size property is NaN
+object is not a function
+object is not a function
+The .size property is NaN
+object null is not a function
+object null is not a function
+Set.prototype.union argument must be an object
+undefined is not a function
+undefined is not a function
+Set.prototype.union argument must be an object
+boolean true is not a function
+boolean true is not a function
+Set.prototype.union argument must be an object
+bigint is not a function
+bigint is not a function
+Set.prototype.union argument must be an object"###,
+    );
+}
+
+#[test]
+fn globals_node_has_as_accessors() {
+    // `performance` and `crypto` are the global object's accessors, as node's (`get performance`/`set
+    // performance`, `get crypto`), giving the globals.
+    as_node(
+        r###"
+const out = [];
+const show = (d) => __format(d.get && d.get.name, d.set && d.set.name, d.enumerable, d.configurable, 'value' in d);
+out.push(show(Object.getOwnPropertyDescriptor(globalThis, 'performance')), show(Object.getOwnPropertyDescriptor(globalThis, 'crypto')));
+out.push(__format(Object.getOwnPropertyDescriptor(globalThis, 'performance').get() === performance, globalThis.crypto === crypto));
+out.join('\n')
+"###,
+        r###"get performance set performance true true false
+get crypto undefined true true false
+true true"###,
+    );
+}
+
+#[test]
+fn own_inspections_and_hidden_globals_go_through_bytes() {
+    // An own inspection is a call of the loop: it may make a tool call (the
+    // run suspends and resumes from bytes in it); the global object's
+    // properties' attributes (a host's hidden globals) are kept by a
+    // snapshot.
+    let (v, calls) = run_ext(
+        r###"
+const c = Symbol.for('nodejs.util.inspect.custom');
+class T { constructor(n) { this.n = n; } [c](d, o, inspect) { return 'T' + ext(this.n) + inspect({ d }); } }
+var hidden = 1;
+Object.defineProperty(globalThis, 'hidden', { enumerable: false });
+const a = __format([new T(1), { t: new T(2) }]);
+const b = ext(3);
+JSON.stringify([a, b, Object.keys(globalThis).includes('hidden'), Object.getOwnPropertyDescriptor(globalThis, 'hidden').enumerable, hidden])
+"###,
+    );
+    assert_eq!(v.to_js_string(), r#"["[ T10{ d: 1 }, { t: T20{ d: 0 } } ]",30,false,false,1]"#);
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn what_the_0029_survey_found_as_node() {
+    // An array converted to a string (`String(xs)`, a template, `+`, a
+    // nested `join`) converts its items by their own `toString` (calls of
+    // the loop; an array inside its own `join` is `""`); `slice` from past
+    // the end; `%s` of an object with its own `toString` in `__format`;
+    // V8's account of a cycle in `JSON.stringify`; a `[Symbol.toStringTag]`
+    // getter and an error's `name` getter read by inspection; `Intl`'s
+    // constructors by their own names; `global` the global object itself
+    // (`<ref *1> Object [global]`); a WeakMap or WeakSet not cloned; the
+    // async callers through `.catch` and an `async` function's `return p`.
+    as_node(
+        r###"const out = [];
+class M { toString() { return 'M!'; } }
+const o = { toString() { return 'O!'; } };
+const cyc = [1]; cyc.push(cyc, new M());
+out.push(String([new M(), o]), `${[o, [new M()]]}`, [[new M()], o].join('|'), String(cyc), [new M()] + '', 'x' + [o]);
+out.push(__format([1, 2].slice(5), [1, 2].slice(5, 9), [1, 2, 3].slice(-10, 99)));
+out.push(__format('%s|%s|%s', new M(), o, [1]));
+const a = { name: 'a' }; a.self = a; const b = { list: [1, { back: null }] }; b.list[1].back = b;
+for (const v of [a, b]) { try { JSON.stringify(v); } catch (e) { out.push(e.message); } }
+class Temp { get [Symbol.toStringTag]() { return 'Temperature'; } }
+class Named extends Error { get name() { return 'NamedError'; } }
+out.push(__format(new Temp(), [new Temp()]), __format(new Named('m')).split('\n')[0]);
+out.push(__format(Intl.DateTimeFormat, [Intl.Locale], Intl.Collator.name));
+out.push(__format(global === globalThis, Object.prototype.toString.call(globalThis)), __inspect(globalThis, 0).split('\n')[0]);
+try { structuredClone(new WeakMap()); } catch (e) { out.push(`${e.name} ${e.message}`); }
+try { structuredClone(new WeakSet()); } catch (e) { out.push(`${e.name} ${e.message}`); }
+async function f(i) { await null; throw new Error('e' + i); }
+const caught = await Promise.allSettled([f(0), f(1).catch((e) => { throw e; }), (async () => f(2))()]);
+out.push(...caught.map((r) => r.reason.stack.split('\n').slice(1).join(' | ')));
+out.join('\n')
+"###,
+        r###"M!,O!
+O!,M!
+M!|O!
+1,,M!
+M!
+xO!
+[] [] [ 1, 2, 3 ]
+M!|O!|[ 1 ]
+Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    --- property 'self' closes the circle
+Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'list' -> object with constructor 'Array'
+    |     index 1 -> object with constructor 'Object'
+    --- property 'back' closes the circle
+Temp [Temperature] {} [ Temp [Temperature] {} ]
+Named [NamedError]: m
+[Function: DateTimeFormat] [ [Function: Locale] ] Collator
+true [object global]
+<ref *1> Object [global] {
+DataCloneError #<WeakMap> could not be cloned.
+DataCloneError #<WeakSet> could not be cloned.
+    at f (script:17:41) |     at async Promise.allSettled (index 0) |     at async script:18:16
+    at f (script:17:41) |     at async Promise.allSettled (index 1) |     at async script:18:16
+    at f (script:17:41)"###,
     );
 }

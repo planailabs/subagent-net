@@ -42,6 +42,7 @@ pub(crate) fn data_clone_error(what: &str) -> ZapcodeError {
         b.hide(Arc::from("name"));
         b.insert(Arc::from("code"), Value::Int(25));
         b.hide(Arc::from("code"));
+        b.set_symbol(Arc::from(crate::value::DOM_MARK), Value::Bool(true));
     }
     ZapcodeError::Thrown(e)
 }
@@ -87,6 +88,8 @@ impl CloneTask {
                 self.stack.push(Frame::Arr { src: a.clone(), dst: dst.clone(), next: 0 });
                 Value::Array(dst)
             }
+            // (0029) A WeakMap or WeakSet can't be.
+            Value::Map(m) if m.borrow().weak => return Err(data_clone_error(if m.borrow().is_set { "#<WeakSet>" } else { "#<WeakMap>" })),
             Value::Map(m) => {
                 let is_set = m.borrow().is_set;
                 let Value::Map(dst) = Value::new_map(is_set) else { unreachable!() };
@@ -127,10 +130,10 @@ impl CloneTask {
                     if o.borrow().get("message").is_none() {
                         dst.borrow_mut().remove("message");
                     }
-                    if let Some(st) = o.borrow().get("stack").cloned() {
-                        let mut d = dst.borrow_mut();
-                        d.insert(Arc::from("stack"), st);
-                        d.hide(Arc::from("stack"));
+                    if o.borrow().has_own("stack") {
+                        let accessor = o.borrow().accessor("stack").is_some();
+                        let st = if accessor { o.stack_value() } else { o.borrow().get("stack").cloned().unwrap_or_default() };
+                        dst.define_stack(None, Some(st));
                     }
                     self.stack.push(Frame::Cause { dst: dst.clone(), cause: o.borrow().get("cause").cloned() });
                     e

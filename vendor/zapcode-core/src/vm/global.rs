@@ -22,6 +22,9 @@ pub(crate) fn is_global(v: &Value) -> bool {
     matches!(v, Value::Object(_)) && builtins::builtin_name(v).as_deref() == Some("globalThis")
 }
 
+/// (0029) The globals node has as accessors of the global object.
+const ACCESSORS: [&str; 3] = ["performance", "navigator", "crypto"];
+
 /// A name `Object.keys(globalThis)` lists (not the host's internals).
 fn listed(name: &str) -> bool {
     !name.starts_with("__")
@@ -94,8 +97,9 @@ impl Vm {
         let Value::Object(o) = &v else { return v };
         let mut listed_props: Vec<(Arc<str>, Value)> = Vec::new();
         // node's own enumerable globals first (those there are here), in its order.
-        // (0028) `performance` and `crypto` too (node's `fetch` and `navigator` aren't here).
-        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "performance", "crypto"] {
+        // (0028) `performance` and `crypto` too (node's `fetch` isn't
+        // here), (0029) and a host's `navigator`.
+        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "performance", "navigator", "crypto"] {
             if let Some(x) = self.global_get(n) {
                 listed_props.push((Arc::from(n), x));
             }
@@ -133,6 +137,19 @@ impl Vm {
             }
         }
         for (k, x) in listed_props {
+            // (0029) node's accessors (`get performance`, …): what they
+            // give is the global's (reads through it are the global's).
+            if ACCESSORS.contains(&k.as_ref()) && d.accessor(&k).is_none_or(|a| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__globalget__")) {
+                if d.accessor(&k).is_none() {
+                    let old = d.insert(k.clone(), Value::Undefined);
+                    drop(old);
+                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalget__"), method_name: Arc::from(format!("get {k}").as_str()) }, false);
+                    if k.as_ref() == "performance" {
+                        d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalset__"), method_name: Arc::from(format!("set {k}").as_str()) }, true);
+                    }
+                }
+                continue;
+            }
             let old = d.insert(k, x);
             drop(old);
         }

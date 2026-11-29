@@ -407,8 +407,8 @@ fn prelude_classes_reflect_as_node() {
     // methods, `Symbol.toStringTag` data, the constants, the names and
     // lengths of node's functions, node's error codes (`TypeError
     // [ERR_MISSING_ARGS]`), a `DOMException`'s name and message on its
-    // prototype; only node's own globals listed on `globalThis` (node's
-    // internal symbols aren't there).
+    // prototype; only node's own globals listed on `globalThis` (string
+    // keys here: node's symbols are `host_objects_carry_nodes_symbols_…`'s).
     let code = r###"
 const show = (o) => Reflect.ownKeys(o).filter((k) => typeof k === 'string' || k === Symbol.toStringTag).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k); const kind = 'value' in d ? (typeof d.value === 'function' ? 'fn(' + d.value.name + '/' + d.value.length + ')' : 'v') : 'acc(' + (d.get ? d.get.name : '-') + ',' + (d.set ? d.set.name : '-') + ')'; return String(k) + ':' + kind + ':' + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '') + (d.writable ? 'w' : ''); }).join(' ');
 const out = [];
@@ -465,6 +465,139 @@ TypeError ERR_ILLEGAL_CONSTRUCTOR: Illegal constructor | TypeError [ERR_ILLEGAL_
 [object console]
 Emitter {}
 AbortController { signal: AbortSignal { aborted: false } }"###);
+}
+
+#[test]
+fn host_objects_carry_nodes_symbols_and_inspections() {
+    // The prelude's host objects as node's: node's internal symbols their
+    // own properties (`Symbol(kEvents)`, `Symbol(kAborted)`, …, holding
+    // what node's hold: `SafeMap`s of `Listener` lists, `eventHandler`s),
+    // node's symbol-keyed members on their prototypes and classes, their
+    // own inspections (`[nodejs.util.inspect.custom]`, `EventTarget` and
+    // `Event` by name past the depth, the others as themselves), a
+    // `DOMException`'s name and message where no listing sees them;
+    // `navigator` (fixed: `Node.js/22`, `en-US`, `Linux x86_64`, one core)
+    // listed on `globalThis` as node lists it, an accessor; listeners kept
+    // and dispatched as node's (a capture listener not removed by `true`,
+    // a recursive dispatch refused), node's errors for bad arguments.
+    let code = r###"
+const show = (o) => Reflect.ownKeys(o).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k); const kind = 'value' in d ? (typeof d.value === 'function' ? 'fn(' + d.value.name + '/' + d.value.length + ')' : 'v') : 'acc(' + (d.get ? d.get.name : '-') + ',' + (d.set ? d.set.name : '-') + ')'; return String(k) + ':' + kind + ':' + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '') + (d.writable ? 'w' : ''); }).join(' ');
+const out = [];
+for (const C of [EventTarget, Event, AbortController, AbortSignal, DOMException, PerformanceEntry, Performance, Navigator]) out.push(C.name + ' ' + show(C).split(' ').filter((k) => k.startsWith('Symbol')).join(' ') + ' | ' + show(C.prototype).split(' ').filter((k) => k.startsWith('Symbol')).join(' '));
+const ac = new AbortController();
+for (const o of [new EventTarget(), ac, ac.signal, new Event('x'), new CustomEvent('y', { detail: 1 }), performance.mark('m'), performance, navigator, new DOMException('q'), AbortSignal.timeout(5), AbortSignal.any([ac.signal]), AbortSignal.abort()]) out.push(show(o));
+out.push(JSON.stringify(Object.keys(globalThis).filter((k) => k !== 'fetch')), String(navigator), navigator.userAgent, navigator.language, JSON.stringify(navigator.languages), Object.isFrozen(navigator.languages), navigator.languages === navigator.languages, navigator.platform, Object.getOwnPropertyDescriptor(globalThis, 'navigator').get.name);
+let e1; try { new Navigator(); } catch (e) { e1 = e.code + ' ' + e.message; } out.push(e1);
+const et = new EventTarget(); et.addEventListener('x', () => {}); et.addEventListener('x', { handleEvent() {} }, { once: true });
+const s2 = new AbortController().signal; s2.onabort = () => {};
+const ev = new Event('q', { cancelable: true }); ev.stopImmediatePropagation(); ev.preventDefault();
+out.push(__format({ ...et }), __format({ ...s2 }), __format(Reflect.ownKeys(ev)), __format(navigator, [navigator], ac, { a: { b: { c: new EventTarget(), d: new AbortController(), e: ac.signal } } }));
+const log = []; const t2 = new EventTarget(); t2.addEventListener('z', (e) => log.push(e.eventPhase, e.currentTarget === t2, e.composedPath().length)); t2.dispatchEvent(new Event('z'));
+const f = () => log.push('cap'); t2.addEventListener('c', f, true); t2.removeEventListener('c', f, true); t2.dispatchEvent(new Event('c'));
+const r = new Event('r'); t2.addEventListener('r', () => { try { t2.dispatchEvent(r); } catch (e) { log.push(e.code); } }); t2.dispatchEvent(r);
+for (const g of [() => AbortSignal.timeout('5'), () => AbortSignal.timeout(1.5), () => AbortSignal.any([1]), () => EventTarget.prototype.addEventListener.call({}, 'x', f)]) { try { g(); } catch (e) { log.push(e.code + ': ' + e.message); } }
+out.push(log.join('\n'));
+return out.join('\n');
+"###;
+    let (step, _) = run_all(&prog(code), |n, _| match n {
+        "__now" => ("1000".into(), false),
+        n => panic!("{n}"),
+    });
+    assert_eq!(done_value(&step).as_str().unwrap(), r###"EventTarget Symbol(nodejs.event_target):v:ecw | Symbol(kNewListener):fn([kNewListener]/7):cw Symbol(kRemoveListener):fn([kRemoveListener]/4):cw Symbol(kRemoveWeakListenerHelper):fn([kRemoveWeakListenerHelper]/2):cw Symbol(nodejs.internal.kHybridDispatch):fn([nodejs.internal.kHybridDispatch]/3):cw Symbol(kCreateEvent):fn([kCreateEvent]/2):cw Symbol(nodejs.util.inspect.custom):fn([nodejs.util.inspect.custom]/2):cw Symbol(Symbol.toStringTag):v:c
+Event  | Symbol(nodejs.util.inspect.custom):fn([nodejs.util.inspect.custom]/2):cw Symbol(Symbol.toStringTag):v:c
+AbortController Symbol(kMakeTransferable):fn([kMakeTransferable]/0):cw | Symbol(nodejs.util.inspect.custom):fn([nodejs.util.inspect.custom]/2):cw Symbol(Symbol.toStringTag):v:c
+AbortSignal  | Symbol(nodejs.util.inspect.custom):fn([nodejs.util.inspect.custom]/2):cw Symbol(kNewListener):fn([kNewListener]/7):cw Symbol(kRemoveListener):fn([kRemoveListener]/4):cw Symbol(messaging_transfer_symbol):fn([messaging_transfer_symbol]/0):cw Symbol(messaging_transfer_list_symbol):fn([messaging_transfer_list_symbol]/0):cw Symbol(messaging_deserialize_symbol):fn([messaging_deserialize_symbol]/1):cw Symbol(Symbol.toStringTag):v:c
+DOMException  | Symbol(messaging_clone_symbol):fn([messaging_clone_symbol]/0):cw Symbol(messaging_deserialize_symbol):fn([messaging_deserialize_symbol]/1):cw Symbol(Symbol.toStringTag):v:c
+PerformanceEntry  | Symbol(nodejs.util.inspect.custom):fn([nodejs.util.inspect.custom]/2):cw
+Performance  | Symbol(nodejs.util.inspect.custom):fn([nodejs.util.inspect.custom]/2):cw Symbol(Symbol.toStringTag):v:c
+Navigator  | 
+Symbol(kEvents):v:ecw Symbol(events.maxEventTargetListeners):v:ecw Symbol(events.maxEventTargetListenersWarned):v:ecw Symbol(kHandlers):v:ecw
+
+Symbol(kEvents):v:ecw Symbol(events.maxEventTargetListeners):v:ecw Symbol(events.maxEventTargetListenersWarned):v:ecw Symbol(kHandlers):v:ecw Symbol(kAborted):v:ecw Symbol(kReason):v:ecw Symbol(kComposite):v:ecw Symbol(kDependantSignals):v:ecw
+Symbol(type):v:ecw Symbol(kTarget):v:ecw Symbol(kIsBeingDispatched):v:ecw Symbol(kInPassiveListener):v:ecw
+Symbol(type):v:ecw Symbol(kTarget):v:ecw Symbol(kIsBeingDispatched):v:ecw Symbol(kInPassiveListener):v:ecw Symbol(detail):v:ecw
+Symbol(PerformanceEntry.Name):v:ecw Symbol(PerformanceEntry.EntryType):v:ecw Symbol(PerformanceEntry.StartTime):v:ecw Symbol(PerformanceEntry.Duration):v:ecw Symbol(kDetail):v:ecw
+Symbol(kEvents):v:ecw Symbol(events.maxEventTargetListeners):v:ecw Symbol(events.maxEventTargetListenersWarned):v:ecw Symbol(kHandlers):v:ecw Symbol(performance):v:ecw
+
+stack:acc(,):c
+Symbol(kEvents):v:ecw Symbol(events.maxEventTargetListeners):v:ecw Symbol(events.maxEventTargetListenersWarned):v:ecw Symbol(kHandlers):v:ecw Symbol(kAborted):v:ecw Symbol(kReason):v:ecw Symbol(kComposite):v:ecw Symbol(kTimeout):v:ecw
+Symbol(kEvents):v:ecw Symbol(events.maxEventTargetListeners):v:ecw Symbol(events.maxEventTargetListenersWarned):v:ecw Symbol(kHandlers):v:ecw Symbol(kAborted):v:ecw Symbol(kReason):v:ecw Symbol(kComposite):v:ecw Symbol(kSourceSignals):v:ecw
+Symbol(kEvents):v:ecw Symbol(events.maxEventTargetListeners):v:ecw Symbol(events.maxEventTargetListenersWarned):v:ecw Symbol(kHandlers):v:ecw Symbol(kAborted):v:ecw Symbol(kReason):v:ecw Symbol(kComposite):v:ecw
+["global","clearImmediate","setImmediate","clearInterval","clearTimeout","setInterval","setTimeout","queueMicrotask","structuredClone","atob","btoa","performance","navigator","crypto"]
+[object Object]
+Node.js/22
+en-US
+["en-US"]
+true
+true
+Linux x86_64
+get navigator
+ERR_ILLEGAL_CONSTRUCTOR Illegal constructor
+{
+  [Symbol(kEvents)]: SafeMap(1) {
+    'x' => { size: 2, next: [Listener], resistStopPropagation: false }
+  },
+  [Symbol(events.maxEventTargetListeners)]: 10,
+  [Symbol(events.maxEventTargetListenersWarned)]: false,
+  [Symbol(kHandlers)]: SafeMap(0) {}
+}
+{
+  [Symbol(kEvents)]: SafeMap(1) {
+    'abort' => { size: 1, next: [Listener], resistStopPropagation: false }
+  },
+  [Symbol(events.maxEventTargetListeners)]: 0,
+  [Symbol(events.maxEventTargetListenersWarned)]: false,
+  [Symbol(kHandlers)]: SafeMap(1) {
+    'abort' => [Function: eventHandler] { handler: [Function (anonymous)] }
+  },
+  [Symbol(kAborted)]: false,
+  [Symbol(kReason)]: undefined,
+  [Symbol(kComposite)]: false
+}
+[
+  Symbol(type),
+  Symbol(kTarget),
+  Symbol(kIsBeingDispatched),
+  Symbol(kInPassiveListener),
+  Symbol(kStop)
+]
+Navigator {} [ Navigator {} ] AbortController { signal: AbortSignal { aborted: false } } {
+  a: { b: { c: EventTarget, d: AbortController {}, e: [AbortSignal] } }
+}
+2
+true
+1
+cap
+ERR_EVENT_RECURSION
+ERR_INVALID_ARG_TYPE: The "delay" argument must be of type number. Received type string ('5')
+ERR_OUT_OF_RANGE: The value of "delay" is out of range. It must be an integer. Received 1.5
+ERR_INVALID_ARG_TYPE: The "signals[0]" argument must be an instance of AbortSignal. Received type number (1)
+ERR_INVALID_THIS: Value of "this" must be of type EventTarget"###);
+}
+
+#[test]
+fn inspecting_performance_reads_the_clock_once() {
+    // `console.log(performance)` before the clock was read shows its
+    // `timeOrigin` (and `nodeTiming`'s `duration`): its own inspection
+    // reads the logged clock, one `__now` call; a run that doesn't inspect
+    // it makes none.
+    let code = "console.log(performance); return performance.timeOrigin;";
+    let (step, journal) = run_all(&prog(code), |n, _| match n {
+        "__now" => ("1000".into(), false),
+        n => panic!("{n}"),
+    });
+    assert_eq!(journal.iter().map(|s| s.calls[0].name.as_str()).collect::<Vec<_>>(), ["__now"]);
+    let Step::Done { value, console } = &step else { panic!("{step:?}") };
+    assert_eq!(value, &json!(1000));
+    assert_eq!(
+        console,
+        "Performance {\n  nodeTiming: PerformanceNodeTiming {\n    name: 'node',\n    entryType: 'node',\n    startTime: 0,\n    duration: 0,\n    nodeStart: 0,\n    v8Start: 0,\n    bootstrapComplete: 0,\n    environment: 0,\n    loopStart: 0,\n    loopExit: -1,\n    idleTime: 0\n  },\n  timeOrigin: 1000\n}"
+    );
+    let (step, journal) = run_all(&prog("console.log(new AbortController(), [new Event('x')].length); return 1;"), |n, _| match n {
+        "__now" => ("1000".into(), false),
+        n => panic!("{n}"),
+    });
+    assert_eq!((journal.len(), done_value(&step)), (1, &json!(1)));
 }
 
 #[test]

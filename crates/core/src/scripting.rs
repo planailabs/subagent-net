@@ -182,7 +182,7 @@ pending: an interval never cleared keeps it going, as it keeps node's process, u
 `AbortController`/`AbortSignal` (`abort(reason)`, `reason`, `throwIfAborted()`, `onabort`, `AbortSignal.timeout(ms)` on the \
 timers, `AbortSignal.any`), `EventTarget`/`Event`/`CustomEvent` (`once`, `signal`, `preventDefault`), `DOMException` (as node has \
 them, down to their prototypes' members), `performance` (`now()`, `timeOrigin`, `mark`/`measure`/`getEntries…`/`clearMarks`, \
-`timerify`, `eventLoopUtilization`, on the logged clock), `crypto.randomUUID()` and `crypto.getRandomValues()` \
+`timerify`, `eventLoopUtilization`, on the logged clock), `navigator`, `crypto.randomUUID()` and `crypto.getRandomValues()` \
 (on the logged randomness), `crypto.subtle.digest` (SHA-1, SHA-256, SHA-384, SHA-512), \
 typed arrays, `ArrayBuffer`, `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` and `URLSearchParams`, \
 `escape`/`unescape`, `encodeURIComponent` and the like, `Symbol()`/`Symbol.for`, `queueMicrotask`, \
@@ -197,17 +197,22 @@ what the interpreter throws is caught as one of them, worded as V8 words it), `f
 
 `console.log` (and `info`, `warn`, `error`, `debug`, `dir`, `table`, `assert`, `group`, `count`, `time`/`timeEnd`/`timeLog`) \
 writes values as node does (`util.inspect`: `{ a: 1 }`, `[ 1, 'x' ]`, `Map(1) { 'k' => 1 }`, `Point { x: 1 }`, `%s`/`%d`/`%o` \
-(hidden properties too) as well; `console.table`'s box drawing). Errors' `stack` says where each frame is: \
+(hidden properties too) as well; `console.table`'s box drawing), calling an object's own inspection \
+(`[Symbol.for('nodejs.util.inspect.custom')](depth, options, inspect)`, as node calls it; `console.dir` doesn't); node's host \
+objects (`EventTarget`, `AbortSignal`, `Event`, `performance`, `Timeout`, …) carry node's internal symbols \
+(`Symbol(kEvents)`, `Symbol(refed)`, …) and inspect themselves as node's do. Errors' `stack` (V8's accessor; \
+`Error.captureStackTrace(obj, fn)` too) says where each frame is: \
 `at f (script:LINE:COL)`, lines of your code only (your top level unnamed, `at script:4:7`, as a module's in node; the \
 host's own frames are left out, as node's own would be), with the `async` functions waiting at `await` for it \
 (`at async g (script:…)`, `at async Promise.all (index 0)`) and the built-in a callback runs in (`at Array.map (<anonymous>)`, \
 `at Timeout._onTimeout (…)`), as V8's are.
 
-The locale is always `en-US` and the time zone always `UTC` unless a script names others: the machine a run is on never \
-shows (a run replays alike anywhere).
+The locale is always `en-US` and the time zone always `UTC` unless a script names others, and `navigator` is fixed \
+(`userAgent` `Node.js/22`, `language` `en-US`, `platform` `Linux x86_64`, `hardwareConcurrency` 1): the machine a run is on \
+never shows (a run replays alike anywhere).
 
-Not there: `import`/`require`, `eval`/`new Function`, decorators, node's modules and host objects (`process`, `Buffer`, \
-`fetch`: `globalThis` has none of them). `sleep(\"10m\")` pauses the whole run (timers fire after it); \
+Not there: `import`/`require`, `eval`/`new Function`, decorators, node's modules and its process's objects (`process`, \
+`Buffer`: `globalThis` has none of them). `sleep(\"10m\")` pauses the whole run (timers fire after it); \
 `await new Promise((r) => setTimeout(r, ms))` lets other timers run meanwhile. \
 The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match`, `re.matchAll`, `re.replace` \
 (`$1` refers to a group), `re.split`. `Promise.all` works, but runs tool calls one after the other: use \
@@ -215,15 +220,14 @@ The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match
 (`xs.map((x) => tools.a.b(x))`: there it gives its result, not a promise), a sort's comparator, a replacer, a reviver, \
 a `replace` function, a `.then` callback, a getter, setter, `toString()` or `next()`, a proxy's trap, and a generator's body.\n\
 \
-Known limits: the built-in prototypes and error classes can't be changed (`Array.prototype.x = …` is a \
-`TypeError`); times are the logged clock's whole milliseconds counted from the run's first reading of it, not the \
-machine's: a `Timeout`'s `_idleStart`, `performance.now()`, an event's `timeStamp`, `console.time` (node's count from its \
-process's start, in fractions of a millisecond), `performance.nodeTiming`'s start-up figures are 0, `eventLoopUtilization()` \
-counts all of the time as active, and a timer due within a millisecond fires without waiting that millisecond (its order \
-is node's); the `Timeout` objects' `asyncId`s count the run's timers only (node's all of its process's resources); `fetch` \
-and `navigator` aren't there; node's internal symbols on its host objects (`Symbol(kEvents)`, `nodejs.util.inspect.custom`) \
-aren't there, `Symbol.for('zapcode.inspect')` holds what their inspection shows; an error's `stack` is a data property \
-(V8's an accessor).";
+Intended differences from node (by design): the built-in prototypes and error classes are frozen \
+(`Array.prototype.x = …` is a `TypeError`); the code runs in strict mode; there is no `fetch` (the network is reached \
+only through the mixture's governed tools); times are the logged clock's whole milliseconds counted from the run's first \
+reading of it, not the machine's (a `Timeout`'s `_idleStart`, `performance.now()`, an event's `timeStamp` and \
+`console.time` are whole milliseconds, `performance.nodeTiming`'s start-up figures are 0, `eventLoopUtilization()` counts \
+all of the time as active, and a timer due within a millisecond fires without waiting that millisecond); the `Timeout` \
+objects' `asyncId`s count the run's own resources only (node's all of its process's); a `setImmediate` and a 1 ms \
+`setTimeout` set together at the top level always run in one fixed order (the immediate first), where node's varies.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -396,7 +400,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          \x20 log: (...xs) => __log(__format(...xs)), info: (...xs) => __log(__format(...xs)), debug: (...xs) => __log(__format(...xs)),\n\
          \x20 warn: (...xs) => __log(__format(...xs)), error: (...xs) => __log(__format(...xs)), trace: (...xs) => __log(\"Trace: \" + __format(...xs)),\n\
          \x20 table: (x, props) => __log(__table(x, props)),\n\
-         \x20 dir: (x, o) => __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2)),\n\
+         \x20 dir: (x, o) => __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2, { customInspect: false, ...o })),\n\
          \x20 assert: (ok, ...xs) => { if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __format(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __format(\"Assertion failed:\", ...xs)); } },\n\
          \x20 group: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
          \x20 groupCollapsed: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
@@ -448,9 +452,11 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
            function __random() { return Number(__c(\"__random\", {})); }\n\
            function random() { return __random(); }\n\
            const __Math = Math;\n\
-           Math = { random: () => random() };\n\
+           Math = {};\n\
            for (const k of [\"PI\", \"E\", \"LN2\", \"LN10\", \"LOG2E\", \"LOG10E\", \"SQRT2\", \"SQRT1_2\"]) { Object.defineProperty(Math, k, { value: __Math[k] }); }\n\
-           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Math[k] = __Math[k]; }\n\
+           Object.defineProperty(Math, \"random\", { value: { random() { return random(); } }.random, writable: true, configurable: true });\n\
+           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Object.defineProperty(Math, k, { value: __Math[k], writable: true, configurable: true }); }\n\
+           Object.defineProperty(Math, Symbol.toStringTag, { value: \"Math\", configurable: true });\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\
            var re = {\n\
@@ -465,7 +471,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js += CONSOLE;
     // The host's globals aren't listed (node's own aren't), but for those
     // node lists.
-    js += "for (const k of Object.keys(globalThis)) { if (![\"global\", \"clearImmediate\", \"setImmediate\", \"clearInterval\", \"clearTimeout\", \"setInterval\", \"setTimeout\", \"queueMicrotask\", \"structuredClone\", \"atob\", \"btoa\", \"performance\", \"crypto\"].includes(k)) { Object.defineProperty(globalThis, k, { enumerable: false }); } }\n";
+    js += "for (const k of Object.keys(globalThis)) { if (![\"global\", \"clearImmediate\", \"setImmediate\", \"clearInterval\", \"clearTimeout\", \"setInterval\", \"setTimeout\", \"queueMicrotask\", \"structuredClone\", \"atob\", \"btoa\", \"performance\", \"navigator\", \"crypto\"].includes(k)) { Object.defineProperty(globalThis, k, { enumerable: false }); } }\n";
     js
 }
 

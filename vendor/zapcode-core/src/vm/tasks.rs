@@ -141,6 +141,10 @@ pub(crate) enum Task {
     /// (0026) `super(entries)` of a subclass of `Map` (`Set`) whose `set`
     /// (`add`) is its own: that called with each, then `this` pushed.
     Feed { f: Value, this: Value, items: Vec<Value>, next: usize, pairs: bool },
+    /// (0029) Values inspected with their own inspections
+    /// (`[nodejs.util.inspect.custom]`) made as calls of the loop: the text
+    /// pushed, or written as a line of the console's (`Some(method)`).
+    Inspect { req: super::show::Req, results: Vec<Value>, waiting: bool, console: Option<Arc<str>> },
 }
 
 /// (0025) Where `JSON.parse`'s reviver is: the values being walked, each
@@ -430,6 +434,25 @@ impl Task {
                 };
                 Ok(Step::Call(Pending::new(f.clone(), this.clone(), args)))
             }
+            Task::Inspect { req, results, waiting, console } => {
+                if std::mem::take(waiting) {
+                    results.push(input.unwrap_or_default());
+                }
+                match vm.render(req, results) {
+                    Err(call) => {
+                        *waiting = true;
+                        vm.tracker.track_allocation(&vm.limits)?;
+                        Ok(Step::Call(call))
+                    }
+                    Ok(text) => match console.take() {
+                        Some(method) => {
+                            vm.console_text(&method, &text);
+                            Ok(Step::Done(vec![Value::Undefined]))
+                        }
+                        None => Ok(Step::New(Value::String(Arc::from(crate::utf16::display(&text).as_ref())))),
+                    },
+                }
+            }
             Task::Fill { call, items } => match call.take() {
                 Some(c) => Ok(Step::Call(*c)),
                 None => {
@@ -522,7 +545,12 @@ impl Task {
                 pending(call, out);
                 out.push(raise.clone());
             }
-            Task::Prim(t) => out.extend(t.values.iter().cloned()),
+            Task::Prim(t) => {
+                out.extend(t.values.iter().cloned());
+                if let PrimOp::JoinIn(_, outer) = &t.op {
+                    out.extend(outer.iter().cloned());
+                }
+            }
             Task::Clone(t) => t.collect(out),
             Task::Replace(t) => t.collect(out),
             Task::Clock(t) => t.collect(out),
@@ -548,6 +576,10 @@ impl Task {
             Task::Feed { f, this, items, .. } => {
                 out.extend([f.clone(), this.clone()]);
                 out.extend(items.iter().cloned());
+            }
+            Task::Inspect { req, results, .. } => {
+                req.collect(out);
+                out.extend(results.iter().cloned());
             }
             Task::Revive(t) => {
                 out.push(t.reviver.clone());
@@ -1469,13 +1501,35 @@ impl Json {
     /// Check that `v` may be begun: not one being written (a cycle), not
     /// too deep.
     fn enter(&self, v: &Value) -> Result<()> {
-        let circular = self.stack.iter().any(|f| match (f, v) {
+        let circular = self.stack.iter().position(|f| match (f, v) {
             (JsonFrame::Array { arr, .. }, Value::Array(a)) => arr.ptr_eq(a),
             (JsonFrame::Object { own, .. }, Value::Object(o)) => own.obj.ptr_eq(o),
             _ => false,
         });
-        if circular {
-            return Err(ZapcodeError::TypeError("Converting circular structure to JSON".to_string()));
+        if let Some(start) = circular {
+            // (0029) V8's account of the cycle: where it starts, the path
+            // around it, the key that closes it.
+            let ctor = |f: &JsonFrame| match f {
+                JsonFrame::Array { .. } => "Array".to_string(),
+                JsonFrame::Object { own, .. } => match super::lookup(&own.obj, "constructor") {
+                    super::Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()).or_else(|| super::builtins::builtin_name(&Value::Object(c.clone())).map(|n| n.to_string())).unwrap_or_else(|| "Object".to_string()),
+                    super::Found::Data(f @ Value::Function(_)) => match f.to_js_string() {
+                        t if t.starts_with("function ") => t[9..].split('(').next().unwrap_or("Object").to_string(),
+                        _ => "Object".to_string(),
+                    },
+                    _ => "Object".to_string(),
+                },
+            };
+            let key = |f: &JsonFrame| match f {
+                JsonFrame::Array { next, .. } => format!("index {}", next.saturating_sub(1)),
+                JsonFrame::Object { own, .. } => format!("property '{}'", own.keys.get(own.next.saturating_sub(1)).map_or("", |k| k.as_ref())),
+            };
+            let mut msg = format!("Converting circular structure to JSON\n    --> starting at object with constructor '{}'", ctor(&self.stack[start]));
+            for j in start + 1..self.stack.len() {
+                msg.push_str(&format!("\n    |     {} -> object with constructor '{}'", key(&self.stack[j - 1]), ctor(&self.stack[j])));
+            }
+            msg.push_str(&format!("\n    --- {} closes the circle", key(&self.stack[self.stack.len() - 1])));
+            return Err(ZapcodeError::TypeError(msg));
         }
         if self.stack.len() >= MAX_VALUE_DEPTH {
             return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
@@ -2416,7 +2470,14 @@ pub(crate) enum PrimOp {
     /// (0028) `new String(x)`, `new Number(x)`: a wrapper of what `String(x)`
     /// gives (made into `this`, a subclass's instance, if any).
     Boxed(Arc<str>, Option<Value>),
+    /// (0029) A `join` inside the `join`s of these arrays (an item that is
+    /// one of them gives `""`, as V8's cycle check has it).
+    JoinIn(Arc<str>, Vec<Value>),
 }
+
+/// (0029) What marks the arrays a nested `join` is inside (its hidden
+/// second argument).
+pub(crate) const JOIN_MARK: &str = "\u{1}join";
 
 /// (0028) See `Task::closer`.
 #[derive(Debug, Clone)]
@@ -2484,6 +2545,21 @@ impl Prim {
             if is_primitive(&v) {
                 self.done_with(v);
                 continue;
+            }
+            // (0029) A plain array whose items convert by their own
+            // methods: its `join()` (a call of the loop) is its primitive.
+            if matches!(v, Value::Array(_)) && self.stage != 6 && super::subclass::custom_proto(&v).is_none() && super::needs_prim(&v) {
+                self.waiting = true;
+                self.stage = 2;
+                let inside = match &self.op {
+                    PrimOp::JoinIn(_, outer) => {
+                        let mut a = vec![Value::String(Arc::from(JOIN_MARK))];
+                        a.extend(outer.iter().cloned());
+                        vec![Value::String(Arc::from(",")), Value::array(a)]
+                    }
+                    _ => Vec::new(),
+                };
+                return Ok(Step::Call(Pending::new(super::builtin_method("__array__", "join"), v, inside)));
             }
             let o = match &v {
                 Value::Object(o) if super::needs_prim(&v) => o.clone(),

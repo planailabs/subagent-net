@@ -176,6 +176,7 @@ fn named_error(name: &str, message: &str) -> Value {
         let mut d = o.borrow_mut();
         d.insert(std::sync::Arc::from("name"), Value::String(std::sync::Arc::from(name)));
         d.hide(std::sync::Arc::from("name"));
+        d.set_symbol(std::sync::Arc::from(crate::value::DOM_MARK), Value::Bool(true));
     }
     e
 }

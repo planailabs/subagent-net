@@ -471,7 +471,9 @@ impl<'o> Ctx<'o> {
         let ob = match n {
             Node::Object(ob) | Node::Truncated(ob) => ob,
             Node::Circular(id) => return format!("[Circular *{}]", self.circular_index(*id)),
-            Node::Raw(s) => return s.clone(),
+            // (0029) Also what a custom inspection gave, re-indented as
+            // node does.
+            Node::Raw(s) => return self.reindent(s),
             Node::Null => return "null".into(),
             p => return self.format_primitive(p),
         };

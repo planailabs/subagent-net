@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::builtins::{promise_state, PromiseState};
+use super::tasks::Pending;
 use super::{lookup, Found, Vm};
 use crate::inspect::{self, Key, Kind, Node, Obj, Prop, PropValue};
 use crate::parser::ir::ParamPattern;
@@ -18,7 +19,28 @@ struct Build {
     path: Vec<usize>,
     /// (0026) `showHidden` (`%o`): keys that are not enumerable too.
     hidden: bool,
+    /// (0029) `customInspect`: an object's `[nodejs.util.inspect.custom]`
+    /// is called (as node calls it, before its depth or a cycle is looked
+    /// at). The calls are the loop's: each build takes what the calls made
+    /// so far gave, in the order the walk meets them, and stops at the
+    /// first not made yet (`need`), which an inspect task makes before it
+    /// builds again.
+    custom: bool,
+    /// (0029) Whether calls may be made at all (not by the sync fallback).
+    calls: bool,
+    results: Vec<Value>,
+    next: usize,
+    need: Option<Pending>,
+    /// (0029) The options it was asked for (what a custom function gets).
+    opts: inspect::Options,
+    user: Value,
+    /// (0029) Objects built so far: past `MAX_NODES` (a shared graph shown
+    /// without a depth cut) the rest are cut, as at the depth.
+    count: usize,
 }
+
+/// (0029) See `Build::count`.
+const MAX_NODES: usize = 200_000;
 
 impl Build {
     fn id(&mut self, addr: usize) -> usize {
@@ -53,54 +75,269 @@ pub(crate) fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// (0029) `Symbol.for('nodejs.util.inspect.custom')`, as the VM keys it.
+pub(crate) const INSPECT_CUSTOM: &str = "\u{1}for\u{1}nodejs.util.inspect.custom";
+
+pub(crate) use crate::value::HOST_VIEW;
+
+/// (0029) What is inspected: `console.log`'s arguments, or one value as
+/// `util.inspect(value, options)` has it (`__inspect`'s depth apart).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Req {
+    Format(Vec<Value>),
+    Inspect { value: Value, depth: Option<Value>, opts: Value },
+}
+
+impl Req {
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        match self {
+            Req::Format(args) => out.extend(args.iter().cloned()),
+            Req::Inspect { value, depth, opts } => out.extend([value.clone(), depth.clone().unwrap_or_default(), opts.clone()]),
+        }
+    }
+}
+
+/// A number option (`null` and `Infinity` as no limit).
+fn limit(v: Option<Value>, d: usize) -> usize {
+    match v {
+        Some(Value::Null) => usize::MAX,
+        Some(v @ (Value::Int(_) | Value::Float(_))) => {
+            let n = v.to_number();
+            if n.is_infinite() && n > 0.0 {
+                usize::MAX
+            } else if n.is_nan() {
+                d
+            } else {
+                n.max(0.0) as usize
+            }
+        }
+        _ => d,
+    }
+}
+
+impl Build {
+    fn new(depth: usize, hidden: bool, custom: bool, opts: inspect::Options, user: Value, results: Vec<Value>, next: usize) -> Self {
+        Build { depth, max: opts.max_array_length, ids: HashMap::new(), path: Vec::new(), hidden, custom, calls: custom, results, next, need: None, opts: inspect::Options { depth, ..opts }, user, count: 0 }
+    }
+
+    /// (0029) What the next custom call gave, or `None` (it is `need`).
+    fn take(&mut self, call: Pending) -> Option<Value> {
+        if self.need.is_some() {
+            return None;
+        }
+        match self.results.get(self.next) {
+            Some(v) => {
+                self.next += 1;
+                Some(v.clone())
+            }
+            None => {
+                self.need = Some(call);
+                None
+            }
+        }
+    }
+}
+
 impl Vm {
     /// `v` as inspect's tree, cut past `depth`.
     pub(crate) fn to_node(&self, v: &Value, depth: usize) -> Node {
-        let mut b = Build { depth, max: 100, ids: HashMap::new(), path: Vec::new(), hidden: false };
+        let mut b = Build::new(depth, false, false, inspect::Options { max_array_length: 100, ..inspect::Options::default() }, Value::Undefined, Vec::new(), 0);
         self.node(v, 0, &mut b)
     }
 
-    /// (0026) `v` as `%o` shows it: `showHidden`, depth 4.
-    fn to_node_hidden(&self, v: &Value) -> Node {
-        let mut b = Build { depth: 4, max: 100, ids: HashMap::new(), path: Vec::new(), hidden: true };
-        self.node(v, 0, &mut b)
-    }
-
-    /// What `console.log(...args)` writes (without the newline).
+    /// What `console.log(...args)` writes (without the newline), custom
+    /// inspections left out where one would have to be made.
     pub(crate) fn format_args(&self, args: &[Value]) -> String {
-        // (0026) The arguments a `%o` takes (by their place).
-        let mut with_o = Vec::new();
-        if let Some(Value::String(f)) = args.first() {
-            let f = f.as_bytes();
-            let (mut i, mut a) = (0, 0);
-            while i + 1 < f.len() {
-                if f[i] == b'%' {
-                    match f[i + 1] {
-                        b's' | b'd' | b'i' | b'f' | b'j' | b'O' | b'c' => a += 1,
-                        b'o' => {
-                            a += 1;
-                            with_o.push(a);
-                        }
-                        _ => {}
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
+        match self.render(&Req::Format(args.to_vec()), &[]) {
+            Ok(t) => t,
+            Err(_) => self.render_with(&Req::Format(args.to_vec()), &[], false).unwrap_or_default(),
+        }
+    }
+
+    /// (0029) The text of `req`, with what the custom inspections made so
+    /// far gave (`Err`: the next one to make).
+    pub(crate) fn render(&self, req: &Req, results: &[Value]) -> std::result::Result<String, Pending> {
+        self.render_with(req, results, true)
+    }
+
+    fn render_with(&self, req: &Req, results: &[Value], custom: bool) -> std::result::Result<String, Pending> {
+        match req {
+            Req::Inspect { value, depth, opts } => {
+                let get = |k: &str| match opts {
+                    Value::Object(o) => o.borrow().get(k).cloned(),
+                    _ => None,
+                };
+                let d = inspect::Options::default();
+                let depth = match depth {
+                    Some(v) => limit(Some(v.clone()), 2),
+                    None => limit(get("depth"), 2),
+                };
+                let compact = match get("compact") {
+                    Some(Value::Bool(false)) => 0,
+                    Some(v @ (Value::Int(_) | Value::Float(_))) => v.to_number().max(0.0) as usize,
+                    _ => d.compact,
+                };
+                let o = inspect::Options {
+                    depth,
+                    break_length: limit(get("breakLength"), d.break_length),
+                    compact,
+                    max_array_length: limit(get("maxArrayLength"), d.max_array_length),
+                    max_string_length: limit(get("maxStringLength"), d.max_string_length),
+                    sorted: get("sorted").is_some_and(|v| v.is_truthy()),
+                };
+                let hidden = get("showHidden").is_some_and(|v| v.is_truthy());
+                let calls = custom;
+                let custom = custom && get("customInspect").is_none_or(|v| v.is_truthy());
+                let mut b = Build::new(depth, hidden, custom, o.clone(), opts.clone(), results.to_vec(), 0);
+                b.calls = calls;
+                let n = self.node(value, 0, &mut b);
+                match b.need {
+                    Some(p) => Err(p),
+                    None => Ok(inspect::inspect(&n, &o)),
                 }
             }
+            Req::Format(args) => {
+                // (0026) The arguments a `%o` takes (by their place), and
+                // (0029) those a `%s` takes (inspected at depth 0).
+                let mut with_o = Vec::new();
+                let mut with_s = Vec::new();
+                if let Some(Value::String(f)) = args.first() {
+                    let f = f.as_bytes();
+                    let (mut i, mut a) = (0, 0);
+                    while i + 1 < f.len() {
+                        if f[i] == b'%' {
+                            match f[i + 1] {
+                                b'd' | b'i' | b'f' | b'j' | b'O' | b'c' => a += 1,
+                                b's' => {
+                                    a += 1;
+                                    with_s.push(a);
+                                }
+                                b'o' => {
+                                    a += 1;
+                                    with_o.push(a);
+                                }
+                                _ => {}
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                let mut next = 0;
+                let mut nodes = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let (depth, hidden) = if with_o.contains(&i) { (4, true) } else if with_s.contains(&i) { (0, false) } else { (2, false) };
+                    let mut b = Build::new(depth, hidden, custom, inspect::Options::default(), Value::Undefined, results.to_vec(), next);
+                    nodes.push(self.node(a, 0, &mut b));
+                    if let Some(p) = b.need {
+                        return Err(p);
+                    }
+                    next = b.next;
+                }
+                Ok(inspect::format_log_with(&nodes, &inspect::Options::default(), &mut |i, how| match (how, args.get(i)) {
+                    // A function's `String()` is its source.
+                    (inspect::Coerce::StringIfCustom, Some(f @ (Value::Function(_) | Value::BuiltinMethod { .. }))) => Some(Node::String(f.to_js_string())),
+                    (inspect::Coerce::StringIfCustom, Some(Value::Object(o))) if o.borrow().class().is_some() => Some(Node::String(args[i].to_js_string())),
+                    (inspect::Coerce::Json, Some(v)) => Some(match super::builtins::json_plain(v) {
+                        Some(s) => Node::String(s),
+                        None => Node::Undefined,
+                    }),
+                    _ => None,
+                }))
+            }
         }
-        let nodes: Vec<Node> = args.iter().enumerate().map(|(i, a)| if with_o.contains(&i) { self.to_node_hidden(a) } else { self.to_node(a, 2) }).collect();
-        let text = inspect::format_log_with(&nodes, &inspect::Options::default(), &mut |i, how| match (how, args.get(i)) {
-            // A function's `String()` is its source.
-            (inspect::Coerce::StringIfCustom, Some(f @ (Value::Function(_) | Value::BuiltinMethod { .. }))) => Some(Node::String(f.to_js_string())),
-            (inspect::Coerce::StringIfCustom, Some(Value::Object(o))) if o.borrow().class().is_some() => Some(Node::String(args[i].to_js_string())),
-            (inspect::Coerce::Json, Some(v)) => Some(match super::builtins::json_plain(v) {
-                Some(s) => Node::String(s),
-                None => Node::Undefined,
-            }),
-            _ => None,
-        });
-        text
+    }
+
+    /// (0029) An object's own inspection, as node's `formatValue` calls it
+    /// (`None`: it has none, or it gave the object itself back).
+    fn custom_node(&self, o: &ObjectRef, v: &Value, level: usize, b: &mut Build) -> Option<Node> {
+        // A `Timeout`'s and a `TimersList`'s: `inspect(this, { ...options,
+        // depth: 0, customInspect: false })`.
+        let timer = matches!(o.borrow().ext(), Some(value::Ext::Timer { kind, .. }) if *kind != super::timers::Kind::Immediate);
+        if timer || self.is_timers_list(o) {
+            let opts = inspect::Options { depth: 0, ..b.opts.clone() };
+            let mut sub = Build::new(0, b.hidden, false, opts.clone(), Value::Undefined, Vec::new(), 0);
+            let n = self.node(v, 0, &mut sub);
+            return Some(Node::Raw(inspect::inspect(&n, &opts)));
+        }
+        // A proxy's target has it (no trap is run), called on the proxy.
+        let target = match o.borrow().ext() {
+            Some(value::Ext::Proxy { target, .. }) => target.clone(),
+            _ => v.clone(),
+        };
+        let Value::Object(t) = &target else { return None };
+        let f = match super::lookup_symbol_found(t, INSPECT_CUSTOM) {
+            Found::Data(f) => f,
+            Found::Accessor(a) => match &a.get {
+                Some(g) => match b.take(Pending::new(g.clone(), v.clone(), Vec::new())) {
+                    Some(f) => f,
+                    None => return Some(Node::Undefined),
+                },
+                None => return None,
+            },
+            Found::Missing => return None,
+        };
+        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") {
+            return None;
+        }
+        // Not a prototype's own (`value.constructor.prototype === value`).
+        if let Found::Data(c) = lookup(t, "constructor") {
+            let proto = match &c {
+                Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
+                Value::Function(fr) => fr.borrow().properties.get("prototype").cloned(),
+                _ => None,
+            };
+            if matches!(proto, Some(Value::Object(p)) if p.addr() == t.addr()) {
+                return None;
+            }
+        }
+        let depth = if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64 - level as i64) };
+        let call = Pending::new(f, v.clone(), vec![depth, self.inspect_options(b), super::builtin_method("__inspect__", "inspect")]);
+        let r = match b.take(call) {
+            Some(r) => r,
+            None => return Some(Node::Undefined),
+        };
+        match &r {
+            Value::Object(x) if matches!(v, Value::Object(y) if x.addr() == y.addr()) => None,
+            Value::String(s) => Some(Node::Raw(s.to_string())),
+            _ => Some(self.node(&r, level, b)),
+        }
+    }
+
+    /// (0029) The options a custom inspection is given: node's (its
+    /// context's), then the ones it was asked for.
+    fn inspect_options(&self, b: &Build) -> Value {
+        let n = |x: usize| if x == usize::MAX { Value::Float(f64::INFINITY) } else { Value::Int(x as i64) };
+        let mut m = indexmap::IndexMap::new();
+        let mut put = |k: &str, v: Value| {
+            m.insert(Arc::from(k), v);
+        };
+        put("stylize", super::builtin_method("__inspect__", "stylizeNoColor"));
+        put("showHidden", Value::Bool(b.hidden));
+        put("depth", if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64) });
+        put("colors", Value::Bool(false));
+        put("customInspect", Value::Bool(true));
+        put("showProxy", Value::Bool(false));
+        put("maxArrayLength", n(b.opts.max_array_length));
+        put("maxStringLength", n(b.opts.max_string_length));
+        put("breakLength", n(b.opts.break_length));
+        put("compact", Value::Int(b.opts.compact as i64));
+        put("sorted", Value::Bool(b.opts.sorted));
+        put("getters", Value::Bool(false));
+        put("numericSeparator", Value::Bool(false));
+        if let Value::Object(u) = &b.user {
+            let own: Vec<(Arc<str>, Value)> = u.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (k, v) in own {
+                m.insert(k, v);
+            }
+        }
+        Value::object(m)
+    }
+
+    /// (0028) A timers' list (the VM's), as its `constructor` says.
+    fn is_timers_list(&self, o: &ObjectRef) -> bool {
+        self.ctor_of(o).as_deref() == Some("TimersList") && matches!(lookup(o, "constructor"), Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Builtin(_)))
     }
 
     fn node(&self, v: &Value, level: usize, b: &mut Build) -> Node {
@@ -124,12 +361,23 @@ impl Vm {
                     Value::BuiltinMethod { object_name, method_name } => Arc::as_ptr(object_name) as *const u8 as usize ^ Arc::as_ptr(method_name) as *const u8 as usize,
                     _ => 0,
                 };
+                if b.need.is_some() {
+                    return Node::Undefined;
+                }
+                if b.custom {
+                    if let Value::Object(o) = v {
+                        if let Some(n) = self.custom_node(o, v, level, b) {
+                            return n;
+                        }
+                    }
+                }
                 if b.path.contains(&addr) {
                     return Node::Circular(b.id(addr));
                 }
                 let id = b.id(addr);
                 b.path.push(addr);
-                let shallow = level > b.depth;
+                b.count += 1;
+                let shallow = level > b.depth || b.count > MAX_NODES;
                 let obj = self.obj(v, id, level, shallow, b);
                 b.path.pop();
                 if shallow {
@@ -192,6 +440,31 @@ impl Vm {
         if matches!(o.borrow().proto_of(), Proto::Null) {
             return None;
         }
+        // (0029) A prototype's own `constructor` is not its (it is no
+        // instance of it): its prototype's is, as node's
+        // `getConstructorName` has it (`A.prototype` is `{}`).
+        if let Some(c) = o.borrow().get("constructor").cloned().filter(|_| o.borrow().accessor("constructor").is_none()) {
+            let proto = match &c {
+                Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
+                Value::Function(fr) => fr.borrow().properties.get("prototype").cloned(),
+                _ => None,
+            };
+            if matches!(proto, Some(Value::Object(p)) if p.addr() == o.addr()) {
+                return match o.proto_of() {
+                    Proto::Object(p) => self.ctor_found(&p),
+                    Proto::Null => None,
+                    _ => Some("Object".to_string()),
+                };
+            }
+        }
+        self.ctor_found(o)
+    }
+
+    /// The name of the first `constructor` along `o`'s chain.
+    fn ctor_found(&self, o: &ObjectRef) -> Option<String> {
+        if matches!(o.borrow().proto_of(), Proto::Null) && !o.borrow().has_own("constructor") {
+            return None;
+        }
         match lookup(o, "constructor") {
             Found::Data(Value::Object(c)) => match c.borrow().kind() {
                 ObjectKind::Class(cd) => Some(cd.name.to_string()),
@@ -237,8 +510,11 @@ impl Vm {
                 let kind_name = if is_set { "Set" } else { "Map" };
                 let sub = super::subclass::custom_proto(v).and_then(|p| self.ctor_of_proto(&p)).filter(|n| n != kind_name && !n.is_empty());
                 let props = m.borrow().props.clone().map(|p| self.props_of(&p, level, shallow, b, &[])).unwrap_or_default();
+                // (0029) One off `Map.prototype`'s chain (node's own
+                // `SafeMap`s, whose prototype has none) without the tag.
+                let off_chain = super::subclass::custom_proto(v).is_some_and(|p| matches!(p.proto_of(), Proto::Null));
                 let (ctor, tag) = match sub {
-                    Some(n) => (n, Some(kind_name.to_string())),
+                    Some(n) => (n, (!off_chain).then(|| kind_name.to_string())),
                     None => (kind_name.to_string(), None),
                 };
                 if is_set {
@@ -352,8 +628,11 @@ impl Vm {
                 mk(Some("Function".to_string()), None, Kind::Function { name: format!("bound {inner}"), class: false, extends: None, is_async: false, generator: false }, Vec::new())
             }
             ObjectKind::Builtin(n) if value::is_builtin_function(&n) || super::builtins::ERRORS.contains(&n.as_ref()) => {
-                mk(Some("Function".to_string()), None, Kind::Function { name: n.to_string(), class: false, extends: None, is_async: false, generator: false }, Vec::new())
+                // (0029) `Intl.DateTimeFormat` by its own name (`DateTimeFormat`).
+                mk(Some("Function".to_string()), None, Kind::Function { name: n.trim_start_matches("Intl.").to_string(), class: false, extends: None, is_async: false, generator: false }, Vec::new())
             }
+            // (0029) The global object, as node shows it.
+            ObjectKind::Builtin(n) if n.as_ref() == "globalThis" => mk(Some("Object".to_string()), Some("global".to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
             ObjectKind::Builtin(n) => mk(Some("Object".to_string()), Some(n.trim_end_matches(".prototype").to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
             ObjectKind::Promise => {
                 let state = match promise_state(&Value::Object(o.clone())) {
@@ -395,7 +674,7 @@ impl Vm {
             }
             _ if o.is_error() => {
                 // (0028) A host's error's name and message may be its view's.
-                let view = match o.borrow().symbol(INSPECT_VIEW) {
+                let view = match o.borrow().symbol(HOST_VIEW) {
                     Some(Value::Object(v)) => Some(v.clone()),
                     _ => None,
                 };
@@ -403,8 +682,48 @@ impl Vm {
                     Some(Value::String(s)) => Some(s.to_string()),
                     _ => None,
                 };
-                let stack = text("stack").unwrap_or_default();
-                let name = text("name").unwrap_or_else(|| "Error".to_string());
+                // (0029) A `name` getter's (node reads it): a call.
+                let getter = match (&view, lookup(o, "name")) {
+                    (None, Found::Accessor(value::Accessor { get: Some(g), .. })) if b.calls => Some(g),
+                    _ => None,
+                };
+                let named_by_getter = getter.is_some();
+                let name = match getter {
+                    Some(g) => match b.take(Pending::new(g, Value::Object(o.clone()), Vec::new())) {
+                        Some(Value::String(n)) => n.to_string(),
+                        Some(Value::Undefined | Value::Null) | None => "Error".to_string(),
+                        Some(v) => v.to_js_string(),
+                    },
+                    None => text("name").unwrap_or_else(|| "Error".to_string()),
+                };                // (0029) Its `stack` accessor's (or what replaced it).
+                let ours = |a: &value::Accessor| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__stackget__");
+                let acc = o.borrow().accessor("stack").cloned();
+                // (0029) Its first line not made yet and its `name` a getter's:
+                // made with what that gave (as V8 makes it when first read).
+                let fresh = o.borrow().symbol(value::ERR_STACK).is_none() && o.borrow().symbol(value::ERR_FRAMES).is_some();
+                if fresh && named_by_getter && acc.as_ref().is_some_and(|a| ours(a)) && b.need.is_none() {
+                    let message = text("message").unwrap_or_default();
+                    let head = match (name.is_empty(), message.is_empty()) {
+                        (true, _) => message.clone(),
+                        (_, true) => name.clone(),
+                        _ => format!("{name}: {message}"),
+                    };
+                    let frames = o.borrow().symbol(value::ERR_FRAMES).cloned().map(|f| f.to_js_string()).unwrap_or_default();
+                    o.borrow_mut().set_symbol(Arc::from(value::ERR_STACK), Value::String(Arc::from(format!("{head}{frames}").as_str())));
+                }
+                let stack = match acc {
+                    // (Not read while a call is to be made first: that reading makes it.)
+                    Some(a) if ours(&a) && b.need.is_some() => Value::Undefined,
+                    Some(a) if ours(&a) => o.stack_value(),
+                    Some(_) => Value::Undefined,
+                    None if o.borrow().has_own("stack") => o.borrow().get("stack").cloned().unwrap_or_default(),
+                    None => o.stack_value(),
+                };
+                let stack = match stack {
+                    Value::String(s) => s.to_string(),
+                    _ => String::new(),
+                };
+
                 let message = text("message").unwrap_or_default();
                 let cause = o.borrow().get("cause").cloned().map(|c| self.child(&c, level, shallow, b));
                 let errors = match o.borrow().get("errors").cloned() {
@@ -417,12 +736,16 @@ impl Vm {
             }
             _ => {
                 let ctor = self.ctor_of(o);
-                // (0028) A timers' list, as node's own inspection has it.
-                if ctor.as_deref() == Some("TimersList") && matches!(lookup(o, "constructor"), Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Builtin(_))) {
-                    let props = self.depth_zero(o, level, b);
-                    return mk(ctor, None, Kind::Plain, props);
+                let mut tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG));
+                // (0029) A `[Symbol.toStringTag]` getter's (node reads it): a call.
+                if tag.is_none() && b.calls {
+                    if let Some(g) = super::tag_getter(o) {
+                        match b.take(Pending::new(g, Value::Object(o.clone()), Vec::new())) {
+                            Some(Value::String(t)) if !t.is_empty() => tag = Some(t.to_string()),
+                            _ => {}
+                        }
+                    }
                 }
-                let tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG));
                 // The prelude's `Date` (a class named `Date` holding its time
                 // value in `t`).
                 if ctor.as_deref() == Some("Date") && matches!(o.borrow().get("t"), Some(Value::Int(_) | Value::Float(_))) {
@@ -430,54 +753,13 @@ impl Vm {
                         return mk(Some("Date".to_string()), None, Kind::Date(iso(t)), Vec::new());
                     }
                 }
-                // (0027) A host's object shown as node shows it (`AbortSignal {
-                // aborted: false }`): its hidden `Symbol.for('zapcode.inspect')`
-                // holds what to show.
-                let view = match o.borrow().symbol(INSPECT_VIEW) {
-                    Some(Value::Object(v)) => Some(v.clone()),
-                    _ => None,
-                };
-                // (0028) Shown by its view, as a host's custom inspection
-                // shows it: by its constructor's name alone (no tag).
-                let (props, tag) = match view {
-                    Some(v) => (self.props_of(&v, level, shallow, b, &[]), None),
-                    None => (self.props_of(o, level, shallow, b, &[]), tag),
-                };
+                let props = self.props_of(o, level, shallow, b, &[]);
                 mk(ctor, tag, Kind::Plain, props)
             }
         }
     }
 }
 
-impl Vm {
-    /// (0028) An object's own enumerable fields as node's `inspect` with
-    /// `depth: 0` has them (what `Timeout`s and `TimersList`s show).
-    fn depth_zero(&self, o: &ObjectRef, level: usize, b: &mut Build) -> Vec<Prop> {
-        let fields: Vec<(Arc<str>, Value)> = o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
-        fields
-            .into_iter()
-            .map(|(k, x)| {
-                let node = match &x {
-                    Value::Function(_) | Value::BuiltinMethod { .. } => self.node(&x, level + 1, b),
-                    Value::Array(_) => Node::Raw("[Array]".to_string()),
-                    Value::Object(c) if !matches!(c.borrow().kind(), ObjectKind::Class(_) | ObjectKind::Bound(_)) => {
-                        let name = match c.borrow().ext() {
-                            Some(value::Ext::Timer { kind, .. }) => Some(if *kind == super::timers::Kind::Immediate { "Immediate" } else { "Timeout" }.to_string()),
-                            _ => None,
-                        };
-                        Node::Raw(format!("[{}]", name.or_else(|| self.ctor_of(c)).unwrap_or_else(|| "Object".to_string())))
-                    }
-                    Value::Map(m) => Node::Raw(if m.borrow().is_set { "[Set]".to_string() } else { "[Map]".to_string() }),
-                    _ => self.node(&x, level + 1, b),
-                };
-                Prop { key: Key::Str(k.to_string()), value: PropValue::Value(node) }
-            })
-            .collect()
-    }
-}
-
-/// (0027) `Symbol.for('zapcode.inspect')`, as the VM keys it.
-const INSPECT_VIEW: &str = "\u{1}for\u{1}zapcode.inspect";
 
 impl Vm {
     fn ext_obj(&self, o: &ObjectRef, x: &value::Ext, id: usize, level: usize, shallow: bool, b: &mut Build) -> Obj {
@@ -509,37 +791,9 @@ impl Vm {
             Ext::Arguments => mk("Object", None, Kind::Arguments, props),
             // (0027) `Object [Iterator Helper] {}`.
             Ext::Helper(h) => mk("Object", Some(if h.op == value::HelperOp::Wrap { "Iterator" } else { "Iterator Helper" }), Kind::Plain, props),
-            // (0027) Every field node shows (at depth 0, as a `Timeout`'s own
-            // inspection has it), their values from the run's timers.
-            Ext::Timer { id: tid, kind } => {
-                // (0028) Its own fields (what the timers keep up to date, and
-                // any a script added), at depth 0 as a `Timeout`'s own
-                // inspection has them; then node's symbols.
-                let sym = |k: &str, v: Node| Prop { key: Key::Symbol(Some(k.into())), value: PropValue::Value(v) };
-                let pending = self.timers.find(*tid).cloned();
-                let gone = self.timers.find_gone(*tid).cloned();
-                let (aid, trig, refed, prim) = match (&pending, &gone) {
-                    (Some(t), _) => (t.async_id, t.trigger, t.refed, t.primitive),
-                    (None, Some(g)) => (g.async_id, g.trigger, g.refed, false),
-                    _ => (0, 0, true, false),
-                };
-                // (An `Immediate` has no inspection of its own.)
-                let mut v = if *kind == super::timers::Kind::Immediate {
-                    props.into_iter().filter(|p| matches!(p.key, Key::Str(_))).collect()
-                } else {
-                    self.depth_zero(o, level, b)
-                };
-                let ids = [sym("asyncId", Node::Number(aid as f64)), sym("triggerId", Node::Number(trig as f64)), sym("kAsyncContextFrame", Node::Undefined)];
-                v.push(sym("refed", Node::Bool(refed)));
-                if *kind == super::timers::Kind::Immediate {
-                    v.extend(ids);
-                    mk("Immediate", None, Kind::Plain, v)
-                } else {
-                    v.push(sym("kHasPrimitive", Node::Bool(prim || self.timers.had_primitive(*tid))));
-                    v.extend(ids);
-                    mk("Timeout", None, Kind::Plain, v)
-                }
-            }
+            // (0029) Its own fields and node's symbols (a `Timeout`'s own
+            // inspection, at depth 0, is `custom_node`'s).
+            Ext::Timer { kind, .. } => mk(if *kind == super::timers::Kind::Immediate { "Immediate" } else { "Timeout" }, None, Kind::Plain, props),
             Ext::Encoder => mk("TextEncoder", None, Kind::Plain, vec![Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) }]),
             Ext::Decoder { fatal, ignore_bom } => mk(
                 "TextDecoder",

@@ -1,0 +1,2239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Sun, 29 Nov 2026 07:35:20 +0100
+Subject: [PATCH 29/29] own inspections, node's symbols, errors' stack
+ accessor, collections' own methods, the global object's accessors
+
+console.log showed host objects by a hidden Symbol.for('zapcode.inspect')
+view, never called a script's [nodejs.util.inspect.custom], kept errors'
+stack as data, shared one has() between Map and Set, and lost the global
+object's attributes on every resume.
+
+Objects' own inspections are called as node's util.inspect calls them
+(depth left, node's options, an inspect of the VM's; before the depth cut
+and the cycle check; not a prototype's own), as calls of the loop: an
+inspection needing one is built again with what the calls so far gave,
+in walk order (Task::Inspect; __format, __inspect, console.log & co.).
+Tag and error-name getters are read the same way. A Timeout and a
+TimersList inspect themselves at depth 0. Timers' node symbols are own
+properties. A host's view is a private name (__hostView). Errors' stack
+is V8's shared accessor, its first line made when first read;
+Error.captureStackTrace, stackTraceLimit, prepareStackTrace. Each
+collection kind has its own methods with V8's receiver errors.
+performance, crypto and navigator are accessors of the global object,
+global is globalThis itself, and its attributes are kept by snapshots.
+Arrays convert their items by their own toString (cycle-safe, bounded
+walk); slice past the end; %s with own toString in __format; V8's cycle
+account in JSON.stringify; DataCloneErrors become a host's DOMException;
+WeakMaps aren't cloned; Intl constructors by their names; async callers
+through .then and adoption. An inspection builds at most 200 000 objects.
+---
+ crates/zapcode-core/src/inspect.rs          |   4 +-
+ crates/zapcode-core/src/snapshot.rs         |   9 +
+ crates/zapcode-core/src/value.rs            |  69 ++-
+ crates/zapcode-core/src/vm/builtins.rs      |  36 +-
+ crates/zapcode-core/src/vm/clone.rs         |  11 +-
+ crates/zapcode-core/src/vm/ext.rs           |   9 +
+ crates/zapcode-core/src/vm/global.rs        |  21 +-
+ crates/zapcode-core/src/vm/jobs.rs          |  11 +-
+ crates/zapcode-core/src/vm/mod.rs           | 358 ++++++++++++--
+ crates/zapcode-core/src/vm/show.rs          | 492 +++++++++++++++-----
+ crates/zapcode-core/src/vm/tasks.rs         |  84 +++-
+ crates/zapcode-core/src/vm/timers.rs        |  37 +-
+ crates/zapcode-core/src/vm/webapi.rs        |   1 +
+ crates/zapcode-core/tests/subnet_patches.rs | 401 +++++++++++++++-
+ 14 files changed, 1330 insertions(+), 213 deletions(-)
+
+diff --git a/crates/zapcode-core/src/inspect.rs b/crates/zapcode-core/src/inspect.rs
+index fb87deb..fec6756 100644
+--- a/crates/zapcode-core/src/inspect.rs
++++ b/crates/zapcode-core/src/inspect.rs
+@@ -471,7 +471,9 @@ impl<'o> Ctx<'o> {
+         let ob = match n {
+             Node::Object(ob) | Node::Truncated(ob) => ob,
+             Node::Circular(id) => return format!("[Circular *{}]", self.circular_index(*id)),
+-            Node::Raw(s) => return s.clone(),
++            // (0029) Also what a custom inspection gave, re-indented as
++            // node does.
++            Node::Raw(s) => return self.reindent(s),
+             Node::Null => return "null".into(),
+             p => return self.format_primitive(p),
+         };
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index af810da..14fcee7 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -65,6 +65,10 @@ struct VmSnapshot {
+     /// (0026) The timers.
+     #[serde(default)]
+     timers: crate::vm::timers::Timers,
++    /// (0029) The global object (what was defined on it: its properties'
++    /// attributes, a host's hidden globals).
++    #[serde(default)]
++    global_this: Option<Value>,
+ }
+ 
+ /// A snapshot of VM state at a suspension point.
+@@ -119,6 +123,7 @@ impl ZapcodeSnapshot {
+             templates: vm.templates.clone(),
+             console: (vm.console_indent, vm.console_counts.clone()),
+             timers: vm.timers.clone(),
++            global_this: vm.globals.get("globalThis").cloned(),
+         };
+ 
+         // (subnet patch) Arrays and objects are written once each, by id, so
+@@ -194,6 +199,10 @@ impl ZapcodeSnapshot {
+         vm.templates = vm_snap.templates;
+         (vm.console_indent, vm.console_counts) = vm_snap.console;
+         vm.timers = vm_snap.timers;
++        if let Some(g) = vm_snap.global_this {
++            vm.globals.insert("globalThis".to_string(), g.clone());
++            vm.globals.insert("global".to_string(), g);
++        }
+ 
+         // Push the return value onto the stack — this is the result the
+         // `CallExternal` instruction was waiting for.
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index b46d926..347a17a 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -124,6 +124,22 @@ pub fn new_symbol_key(id: u64, description: Option<&str>) -> Arc<str> {
+     }
+ }
+ 
++/// (0029) Where a host's object keeps what its inspection shows (a
++/// `DOMException`'s name and message): a private name no class has, so no
++/// listing of keys shows it.
++pub const HOST_VIEW: &str = "\u{2}0\u{2}host\u{2}#view";
++
++/// (0029) An error's frames (`\n    at …`, captured when it was made) and
++/// the `stack` its accessor gives once asked for (or was assigned): kept
++/// where no listing sees them.
++pub const ERR_FRAMES: &str = "\u{2}0\u{2}host\u{2}#frames";
++pub const ERR_STACK: &str = "\u{2}0\u{2}host\u{2}#stack";
++
++/// (0029) An error the VM made that is a `DOMException` in node
++/// (`DataCloneError`, …): made one when it is thrown, if the host has the
++/// class.
++pub const DOM_MARK: &str = "\u{2}0\u{2}host\u{2}#dom";
++
+ /// (0024) What marks a class's private name (`#x`): a symbol key of its
+ /// own, which no listing of keys shows.
+ pub const PRIVATE_MARK: char = '\u{2}';
+@@ -1896,12 +1912,61 @@ impl ObjectRef {
+         false
+     }
+ 
++    /// (0029) Its `stack` as V8's accessor gives it: what was assigned, or
++    /// the frames captured when it was made under `name: message` as they
++    /// are when first asked for (then kept), on it or its chain.
++    pub fn stack_value(&self) -> Value {
++        let mut cur = self.clone();
++        for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
++            let next = {
++                let d = cur.borrow();
++                if let Some(v) = d.symbol(ERR_STACK) {
++                    return v.clone();
++                }
++                if let Some(Value::String(frames)) = d.symbol(ERR_FRAMES).cloned() {
++                    drop(d);
++                    let v = Value::String(Arc::from(format!("{}{frames}", cur.error_text()).as_str()));
++                    cur.borrow_mut().set_symbol(Arc::from(ERR_STACK), v.clone());
++                    return v;
++                }
++                match d.proto_of() {
++                    Proto::Object(p) => p,
++                    _ => return Value::Undefined,
++                }
++            };
++            cur = next;
++        }
++        Value::Undefined
++    }
++
++    /// (0029) Its own `stack`: V8's accessor (the one getter and setter all
++    /// errors share), its first own property; what it gives is kept apart.
++    pub fn define_stack(&self, frames: Option<Value>, stack: Option<Value>) {
++        let mut d = self.borrow_mut();
++        let k: Arc<str> = Arc::from("stack");
++        if d.accessor("stack").is_none() || !d.has_own("stack") {
++            d.remove("stack");
++            d.insert_first(k.clone(), Value::Undefined);
++            d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__stackget__"), method_name: Arc::from("") }, false);
++            d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__stackset__"), method_name: Arc::from("") }, true);
++            d.hide(k);
++        }
++        d.remove_symbol(ERR_STACK);
++        d.remove_symbol(ERR_FRAMES);
++        if let Some(f) = frames {
++            d.set_symbol(Arc::from(ERR_FRAMES), f);
++        }
++        if let Some(v) = stack {
++            d.set_symbol(Arc::from(ERR_STACK), v);
++        }
++    }
++
+     /// (subnet patch) What `Error.prototype.toString` gives: `name: message`
+     /// (either alone if the other is empty).
+     pub fn error_text(&self) -> String {
+         // (0028) A host's error whose name and message are its view's
+-        // (`Symbol.for('zapcode.inspect')`, as the prelude's `DOMException`).
+-        let view = match self.borrow().symbol("\u{1}for\u{1}zapcode.inspect") {
++        // (`HOST_VIEW`, as the prelude's `DOMException`'s).
++        let view = match self.borrow().symbol(HOST_VIEW) {
+             Some(Value::Object(v)) => Some(v.clone()),
+             _ => None,
+         };
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 18a6845..bb6e424 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -29,7 +29,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     // (subnet patch) The built-in global functions, as values
+     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
+     // compiled to `CallBuiltin`.
+-    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
++    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
+         globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(*name) });
+     }
+     // (subnet patch) The built-in error classes.
+@@ -54,7 +54,9 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+         globals.insert(name.to_string(), v);
+     }
+     // (0026) node's other name for it.
+-    globals.insert("global".to_string(), builtin("globalThis", IndexMap::new()));
++    // (0029) The same object (its inspection's `global: [Circular *1]`).
++    let g = globals.get("globalThis").cloned().unwrap_or_else(|| builtin("globalThis", IndexMap::new()));
++    globals.insert("global".to_string(), g);
+     let intl: IndexMap<Arc<str>, Value> = ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeFormat", "ListFormat", "Collator", "DisplayNames", "Segmenter", "Locale"]
+         .iter()
+         .map(|n| (Arc::from(*n), builtin(&format!("Intl.{n}"), IndexMap::new())))
+@@ -178,7 +180,17 @@ pub(crate) fn error_class(name: &str) -> Value {
+             span: (0, 0),
+         })),
+     );
+-    // Its statics are the parent's (as a class's are).
++    // Its statics are the parent's (as a class's are). (0029) `Error`'s
++    // own: V8's `captureStackTrace` and `stackTraceLimit`, node's
++    // `prepareStackTrace`.
++    if name == "Error" {
++        for k in ["captureStackTrace", "prepareStackTrace"] {
++            let shown = if k == "prepareStackTrace" { "ErrorPrepareStackTrace" } else { k };
++            data.insert(Arc::from(k), Value::BuiltinMethod { object_name: Arc::from("__errorstatic__"), method_name: Arc::from(shown) });
++            data.hide(Arc::from(k));
++        }
++        data.insert(Arc::from("stackTraceLimit"), Value::Int(10));
++    }
+     data.proto = parent;
+     Value::Object(ObjectRef::new(data))
+ }
+@@ -196,14 +208,11 @@ pub(crate) fn make_error(name: &str, message: &str) -> Value {
+ pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
+     // (0025) `new AggregateError(errors, message, options)`: its `errors`.
+     let aggregate = matches!(this.lookup_data("name"), Some(Value::String(n)) if n.as_ref() == "AggregateError") && this.borrow().get("name").is_none();
+-    let args = if aggregate {
+-        let errors = args.first().and_then(Value::iterable_items).unwrap_or_default();
+-        let mut o = this.borrow_mut();
+-        o.insert(Arc::from("errors"), Value::array(errors));
+-        o.hide(Arc::from("errors"));
+-        &args[args.len().min(1)..]
++    // (0029) Its `errors` after its `message` and `cause`, as V8 has them.
++    let (args, errors) = if aggregate {
++        (&args[args.len().min(1)..], Some(args.first().and_then(Value::iterable_items).unwrap_or_default()))
+     } else {
+-        args
++        (args, None)
+     };
+     let mut o = this.borrow_mut();
+     match args.first() {
+@@ -219,6 +228,10 @@ pub(crate) fn init_error(this: &ObjectRef, args: &[Value]) {
+             o.hide(Arc::from("cause"));
+         }
+     }
++    if let Some(errors) = errors {
++        o.insert(Arc::from("errors"), Value::array(errors));
++        o.hide(Arc::from("errors"));
++    }
+ }
+ 
+ /// (subnet patch) What `Object.getPrototypeOf(v)` and `v.__proto__` give.
+@@ -1259,7 +1272,8 @@ fn call_array_method(arr: &[Value], method: &str, args: &[Value]) -> Result<Opti
+             } else {
+                 len as usize
+             };
+-            if start >= end {
++            // (0029) A start past the end is an empty slice.
++            if start >= end || start >= arr.len() {
+                 Value::array(Vec::new())
+             } else {
+                 Value::array(arr[start..end.min(arr.len())].to_vec())
+diff --git a/crates/zapcode-core/src/vm/clone.rs b/crates/zapcode-core/src/vm/clone.rs
+index 12fecca..f63c92a 100644
+--- a/crates/zapcode-core/src/vm/clone.rs
++++ b/crates/zapcode-core/src/vm/clone.rs
+@@ -42,6 +42,7 @@ pub(crate) fn data_clone_error(what: &str) -> ZapcodeError {
+         b.hide(Arc::from("name"));
+         b.insert(Arc::from("code"), Value::Int(25));
+         b.hide(Arc::from("code"));
++        b.set_symbol(Arc::from(crate::value::DOM_MARK), Value::Bool(true));
+     }
+     ZapcodeError::Thrown(e)
+ }
+@@ -87,6 +88,8 @@ impl CloneTask {
+                 self.stack.push(Frame::Arr { src: a.clone(), dst: dst.clone(), next: 0 });
+                 Value::Array(dst)
+             }
++            // (0029) A WeakMap or WeakSet can't be.
++            Value::Map(m) if m.borrow().weak => return Err(data_clone_error(if m.borrow().is_set { "#<WeakSet>" } else { "#<WeakMap>" })),
+             Value::Map(m) => {
+                 let is_set = m.borrow().is_set;
+                 let Value::Map(dst) = Value::new_map(is_set) else { unreachable!() };
+@@ -127,10 +130,10 @@ impl CloneTask {
+                     if o.borrow().get("message").is_none() {
+                         dst.borrow_mut().remove("message");
+                     }
+-                    if let Some(st) = o.borrow().get("stack").cloned() {
+-                        let mut d = dst.borrow_mut();
+-                        d.insert(Arc::from("stack"), st);
+-                        d.hide(Arc::from("stack"));
++                    if o.borrow().has_own("stack") {
++                        let accessor = o.borrow().accessor("stack").is_some();
++                        let st = if accessor { o.stack_value() } else { o.borrow().get("stack").cloned().unwrap_or_default() };
++                        dst.define_stack(None, Some(st));
+                     }
+                     self.stack.push(Frame::Cause { dst: dst.clone(), cause: o.borrow().get("cause").cloned() });
+                     e
+diff --git a/crates/zapcode-core/src/vm/ext.rs b/crates/zapcode-core/src/vm/ext.rs
+index 8c47521..b93b070 100644
+--- a/crates/zapcode-core/src/vm/ext.rs
++++ b/crates/zapcode-core/src/vm/ext.rs
+@@ -315,6 +315,15 @@ impl Vm {
+         Ok(())
+     }
+ 
++    /// (0029) A line of `console.log` & co. (the text its arguments made).
++    pub(crate) fn console_text(&mut self, method: &str, text: &str) {
++        if method == "trace" {
++            self.console_line(&format!("Trace: {text}"));
++        } else {
++            self.console_line(text);
++        }
++    }
++
+     fn console_line(&mut self, line: &str) {
+         let line = crate::utf16::display(line);
+         if self.console_indent == 0 {
+diff --git a/crates/zapcode-core/src/vm/global.rs b/crates/zapcode-core/src/vm/global.rs
+index 4b438ef..93f87dd 100644
+--- a/crates/zapcode-core/src/vm/global.rs
++++ b/crates/zapcode-core/src/vm/global.rs
+@@ -22,6 +22,9 @@ pub(crate) fn is_global(v: &Value) -> bool {
+     matches!(v, Value::Object(_)) && builtins::builtin_name(v).as_deref() == Some("globalThis")
+ }
+ 
++/// (0029) The globals node has as accessors of the global object.
++const ACCESSORS: [&str; 3] = ["performance", "navigator", "crypto"];
++
+ /// A name `Object.keys(globalThis)` lists (not the host's internals).
+ fn listed(name: &str) -> bool {
+     !name.starts_with("__")
+@@ -94,8 +97,9 @@ impl Vm {
+         let Value::Object(o) = &v else { return v };
+         let mut listed_props: Vec<(Arc<str>, Value)> = Vec::new();
+         // node's own enumerable globals first (those there are here), in its order.
+-        // (0028) `performance` and `crypto` too (node's `fetch` and `navigator` aren't here).
+-        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "performance", "crypto"] {
++        // (0028) `performance` and `crypto` too (node's `fetch` isn't
++        // here), (0029) and a host's `navigator`.
++        for n in ["global", "clearImmediate", "setImmediate", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "performance", "navigator", "crypto"] {
+             if let Some(x) = self.global_get(n) {
+                 listed_props.push((Arc::from(n), x));
+             }
+@@ -133,6 +137,19 @@ impl Vm {
+             }
+         }
+         for (k, x) in listed_props {
++            // (0029) node's accessors (`get performance`, …): what they
++            // give is the global's (reads through it are the global's).
++            if ACCESSORS.contains(&k.as_ref()) && d.accessor(&k).is_none_or(|a| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__globalget__")) {
++                if d.accessor(&k).is_none() {
++                    let old = d.insert(k.clone(), Value::Undefined);
++                    drop(old);
++                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalget__"), method_name: Arc::from(format!("get {k}").as_str()) }, false);
++                    if k.as_ref() == "performance" {
++                        d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalset__"), method_name: Arc::from(format!("set {k}").as_str()) }, true);
++                    }
++                }
++                continue;
++            }
+             let old = d.insert(k, x);
+             drop(old);
+         }
+diff --git a/crates/zapcode-core/src/vm/jobs.rs b/crates/zapcode-core/src/vm/jobs.rs
+index 4c7bfae..1440abb 100644
+--- a/crates/zapcode-core/src/vm/jobs.rs
++++ b/crates/zapcode-core/src/vm/jobs.rs
+@@ -622,10 +622,10 @@ impl Vm {
+         let e = builtins::make_error("AggregateError", "All promises were rejected");
+         if let Value::Object(o) = &e {
+             let mut b = o.borrow_mut();
+-            b.insert(Arc::from("errors"), errors);
+-            b.hide(Arc::from("errors"));
+             b.insert(Arc::from("message"), Value::String(Arc::from("All promises were rejected")));
+             b.hide(Arc::from("message"));
++            b.insert(Arc::from("errors"), errors);
++            b.hide(Arc::from("errors"));
+             drop(b);
+             self.set_stack(o)?;
+         }
+@@ -855,7 +855,12 @@ impl Vm {
+             if out.len() >= 10 {
+                 break;
+             }
+-            match self.reactions.iter().find(|(q, r)| same(q, &pr) && matches!(r, Reaction::Await(_) | Reaction::Top | Reaction::All { .. } | Reaction::Any { .. })) {
++            // (0029) Through `.then`/`.catch`/`.finally` and adoption
++            // (an `async` function's `return p`) to what waits further, as
++            // V8 follows them.
++            match self.reactions.iter().find(|(q, r)| same(q, &pr) && matches!(r, Reaction::Await(_) | Reaction::Top | Reaction::All { .. } | Reaction::Any { .. } | Reaction::Then { .. } | Reaction::Finally { .. } | Reaction::Adopt(_))) {
++                Some((_, Reaction::Then { derived, .. } | Reaction::Finally { derived, .. })) => p = Some(derived.clone()),
++                Some((_, Reaction::Adopt(next))) => p = Some(next.clone()),
+                 // (0028) The host's frames aren't shown.
+                 Some((_, Reaction::Await(af))) => {
+                     if let Some(l) = self.shown_frame(&af.frame) {
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 1ceb746..48a3799 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -451,7 +451,7 @@ impl Vm {
+     /// Names of all builtin globals registered by `register_globals`.
+     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
+         &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError",
+-          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
++          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
+           "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+           "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics", "Iterator", "performance", "crypto",
+           "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global"];
+@@ -1098,14 +1098,50 @@ impl Vm {
+     }
+ 
+     fn set_stack(&mut self, o: &ObjectRef) -> Result<()> {
+-        let mut stack = o.error_text();
++        self.dom_exception(o);
++        self.capture_stack(o, None)
++    }
++
++    /// (0029) An error the VM made that node throws as a `DOMException`
++    /// (`DataCloneError`): one of the host's class (its prototype, its view:
++    /// name and message), if the host has it.
++    fn dom_exception(&self, o: &ObjectRef) {
++        if o.borrow().symbol(value::DOM_MARK).is_none() {
++            return;
++        }
++        let proto = match self.global_get("DOMException") {
++            Some(Value::Object(c)) => c.borrow().class().map(|cd| cd.prototype.clone()),
++            _ => None,
++        };
++        let Some(proto @ Value::Object(_)) = proto else { return };
++        let text = |k: &str| o.lookup_data(k).map_or(String::new(), |v| v.to_js_string());
++        let mut view = indexmap::IndexMap::new();
++        view.insert(Arc::from("name"), Value::String(Arc::from(text("name").as_str())));
++        view.insert(Arc::from("message"), Value::String(Arc::from(text("message").as_str())));
++        let mut d = o.borrow_mut();
++        for k in ["name", "message", "code"] {
++            d.remove(k);
++        }
++        d.remove_symbol(value::DOM_MARK);
++        d.set_symbol(Arc::from(show::HOST_VIEW), Value::object(view));
++        d.proto = Some(proto);
++    }
++
++    /// (0029) `Error.captureStackTrace(o, above)`: the frames of the calls
++    /// below the innermost call of `above` (all, without it).
++    fn capture_stack(&mut self, o: &ObjectRef, above: Option<usize>) -> Result<()> {
+         // (0027) The top level waiting at `await` is not running: it shows
+         // as an `async` caller, as V8 shows it.
+         let top_waiting = matches!(self.idle, Some(jobs::Idle::Waiting { .. })) && self.frames.len() > 1;
+         // (0028) As V8's: not the frames of the constructors making it
+         // (`new ValidationError` calling `super(m)`).
+         let making = |f: &CallFrame| f.construct != Construct::No && matches!(&f.this_value, Some(Value::Object(t)) if t.same(o));
+-        let running: Vec<(usize, &CallFrame)> = self.frames.iter().enumerate().rev().filter(|(_, f)| !(top_waiting && f.func_index.is_none()) && !making(f)).collect();
++        let mut running: Vec<(usize, &CallFrame)> = self.frames.iter().enumerate().rev().filter(|(_, f)| !(top_waiting && f.func_index.is_none()) && !making(f)).collect();
++        if let Some(fi) = above {
++            if let Some(at) = running.iter().position(|(_, f)| f.func_index == Some(fi)) {
++                running.drain(..=at);
++            }
++        }
+         let mut lines: Vec<String> = Vec::new();
+         for (k, f) in &running {
+             if lines.len() >= 10 {
+@@ -1140,15 +1176,15 @@ impl Vm {
+                 }
+             }
+         }
++        // (0029) The frames, under `name: message` as they are when the
++        // `stack` accessor is first read.
++        let mut frames = String::new();
+         for l in lines {
+-            stack.push_str("\n    at ");
+-            stack.push_str(&l);
++            frames.push_str("\n    at ");
++            frames.push_str(&l);
+         }
+         self.tracker.track_allocation(&self.limits)?;
+-        let mut data = o.borrow_mut();
+-        // (0028) Its first own property, as V8's.
+-        data.insert_first(Arc::from("stack"), Value::String(Arc::from(stack.as_str())));
+-        data.hide(Arc::from("stack"));
++        o.define_stack(Some(Value::String(Arc::from(frames.as_str()))), None);
+         Ok(())
+     }
+ 
+@@ -1973,7 +2009,7 @@ impl Vm {
+         };
+ 
+         if !is_callable(&callback) {
+-            return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
++            return Err(ZapcodeError::TypeError(not_callable(&callback)));
+         }
+         let mut acc = None;
+         let mut start = 0;
+@@ -3887,14 +3923,29 @@ impl Vm {
+                 }
+                 let result = match object_name.as_ref() {
+                     // (0026) `join` of elements with a `toString` of their own: called.
+-                    "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(Value::Array(a)) if a.borrow().iter().any(needs_prim)) => {
++                    "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(r @ Value::Array(_)) if array_needs_prim(r, &mut std::collections::HashSet::new())) => {
+                         let Some(Value::Array(a)) = &receiver else { unreachable!() };
+                         let sep = match (method_name.as_ref(), args.first()) {
+                             ("join", Some(s)) if !matches!(s, Value::Undefined) => Arc::from(s.to_js_string().as_str()),
+                             _ => Arc::from(","),
+                         };
++                        // (0029) Inside the `join`s of arrays (a nested one's):
++                        // one of them again gives `""` (V8's cycle check).
++                        let mut outer: Vec<Value> = match args.get(1) {
++                            Some(Value::Array(m)) if matches!(m.get(0), Some(Value::String(k)) if k.as_ref() == tasks::JOIN_MARK) => m.to_vec().into_iter().skip(1).collect(),
++                            _ => Vec::new(),
++                        };
++                        if outer.iter().any(|x| matches!(x, Value::Array(o) if o.addr() == a.addr())) {
++                            self.push_new(Value::String(Arc::from("")))?;
++                            return Ok(None);
++                        }
++                        if outer.len() > 200 {
++                            self.push_new(Value::String(Arc::from(Value::Array(a.clone()).to_js_string().as_str())))?;
++                            return Ok(None);
++                        }
+                         let items = a.to_vec();
+-                        self.drive_task(Task::prim(items, tasks::Hint::String, tasks::PrimOp::Join(sep)), None)?;
++                        outer.push(Value::Array(a.clone()));
++                        self.drive_task(Task::prim(items, tasks::Hint::String, tasks::PrimOp::JoinIn(sep, outer)), None)?;
+                         return Ok(None);
+                     }
+                     // (0028) A method that changes its object, on what is no array of
+@@ -4100,8 +4151,10 @@ impl Vm {
+                         }
+                     }
+                     // (subnet patch) Set and Map methods.
+-                    "__collection__" => match receiver {
+-                        Some(Value::Map(m)) => match self.call_collection_method(m, &method_name, args)? {
++                    // (0029) Each kind's own (`Set.prototype.has` isn't
++                    // `Map.prototype.has`), on its kind only.
++                    "__collection__" | "__setcoll__" | "__weakmap__" | "__weakset__" => match receiver {
++                        Some(Value::Map(m)) if coll_object(m.borrow().is_set, m.borrow().weak) == object_name.as_ref() => match self.call_collection_method(m, &method_name, args)? {
+                             Collected::Existing(v) => {
+                                 self.push(v)?;
+                                 return Ok(None);
+@@ -4344,6 +4397,20 @@ impl Vm {
+                         self.drive_task(Task::prim(values, tasks::Hint::String, tasks::PrimOp::ConsoleSome(method_name.clone(), args, at)), None)?;
+                         return Ok(None);
+                     }
++                    // (0029) Their own inspections are calls of the loop.
++                    "console" if matches!(method_name.as_ref(), "log" | "info" | "debug" | "warn" | "error" | "trace") => {
++                        let req = show::Req::Format(args);
++                        match self.render(&req, &[]) {
++                            Ok(t) => {
++                                self.console_text(&method_name, &t);
++                                Some(Value::Undefined)
++                            }
++                            Err(_) => {
++                                self.drive_task(Task::Inspect { req, results: Vec::new(), waiting: false, console: Some(method_name.clone()) }, None)?;
++                                return Ok(None);
++                            }
++                        }
++                    }
+                     "console" => {
+                         self.console(&method_name, &args)?;
+                         Some(Value::Undefined)
+@@ -4378,26 +4445,93 @@ impl Vm {
+                         }
+                         Some(Value::Undefined)
+                     }
+-                    "__global__" if method_name.as_ref() == "__format" => Some(Value::String(Arc::from(crate::utf16::display(&self.format_args(&args)).as_ref()))),
+-                    "__global__" if method_name.as_ref() == "__inspect" => {
+-                        let depth = match args.get(1) {
+-                            Some(Value::Null) => usize::MAX,
+-                            Some(v @ (Value::Int(_) | Value::Float(_))) => if v.to_number().is_infinite() { usize::MAX } else { v.to_number().max(0.0) as usize },
+-                            _ => 2,
++                    // (0029) `__format(...args)` (what `console.log` writes),
++                    // `__inspect(v, depth, options)` and `util.inspect(v,
++                    // options)` (what a custom inspection is given):
++                    // their own inspections made as calls of the loop.
++                    "__global__" | "__inspect__" if matches!(method_name.as_ref(), "__format" | "__inspect" | "inspect") => {
++                        let mut a = args.into_iter();
++                        let req = match method_name.as_ref() {
++                            // (0029) A `%s` of an object with a `toString` of its own: run first.
++                            "__format" if !console_converts(&a.as_slice().to_vec()).is_empty() => {
++                                let args: Vec<Value> = a.collect();
++                                let at = console_converts(&args);
++                                let values = at.iter().map(|&i| args[i].clone()).collect();
++                                self.drive_task(Task::prim(values, tasks::Hint::String, tasks::PrimOp::ConsoleSome(Arc::from(FORMAT_MARK), args, at)), None)?;
++                                return Ok(None);
++                            }
++                            "__format" => show::Req::Format(a.collect()),
++                            "__inspect" => {
++                                let value = a.next().unwrap_or_default();
++                                let depth = Some(a.next().unwrap_or(Value::Int(2)));
++                                show::Req::Inspect { value, depth, opts: a.next().unwrap_or_default() }
++                            }
++                            _ => {
++                                let value = a.next().unwrap_or_default();
++                                show::Req::Inspect { value, depth: None, opts: a.next().unwrap_or_default() }
++                            }
++                        };
++                        match self.render(&req, &[]) {
++                            Ok(t) => Some(Value::String(Arc::from(crate::utf16::display(&t).as_ref()))),
++                            Err(_) => {
++                                self.drive_task(Task::Inspect { req, results: Vec::new(), waiting: false, console: None }, None)?;
++                                return Ok(None);
++                            }
++                        }
++                    }
++                    // (0029) A host's object's view (what its inspection and
++                    // `String(e)` show of it), kept where no listing sees it.
++                    "__global__" if method_name.as_ref() == "__hostView" => match (args.first(), args.len()) {
++                        // Its view (`undefined` if it has none).
++                        (Some(Value::Object(o)), 1) => Some(o.borrow().symbol(show::HOST_VIEW).cloned().unwrap_or_default()),
++                        (Some(Value::Object(o)), _) => {
++                            o.borrow_mut().set_symbol(Arc::from(show::HOST_VIEW), args.get(1).cloned().unwrap_or_default());
++                            Some(Value::Undefined)
++                        }
++                        _ => Some(Value::Undefined),
++                    },
++                    // (0029) `Error.captureStackTrace(o, f)`.
++                    "__errorstatic__" if method_name.as_ref() == "captureStackTrace" => {
++                        let Some(Value::Object(o)) = args.first().cloned() else {
++                            return Err(ZapcodeError::TypeError("invalid_argument".to_string()));
+                         };
+-                        let n = self.to_node(args.first().unwrap_or(&Value::Undefined), depth);
+-                        // (0028) And `maxArrayLength`/`breakLength` (`console.table`'s).
+-                        let opt = |k: &str, d: usize| match args.get(2) {
+-                            Some(Value::Object(o)) => match o.borrow().get(k) {
+-                                Some(v @ (Value::Int(_) | Value::Float(_))) => if v.to_number().is_infinite() { usize::MAX } else { v.to_number().max(0.0) as usize },
+-                                _ => d,
++                        let above = match args.get(1) {
++                            Some(Value::Function(f)) => Some(f.func_id().0),
++                            Some(Value::Object(c)) => match c.borrow().class().map(|cd| cd.constructor.clone()) {
++                                Some(Value::Function(f)) => Some(f.func_id().0),
++                                _ => None,
+                             },
+-                            _ => d,
++                            _ => None,
+                         };
+-                        let d = crate::inspect::Options::default();
+-                        let o = crate::inspect::Options { depth, max_array_length: opt("maxArrayLength", d.max_array_length), break_length: opt("breakLength", d.break_length), ..d };
+-                        Some(Value::String(Arc::from(crate::inspect::inspect(&n, &o).as_str())))
++                        self.capture_stack(&o, above)?;
++                        Some(Value::Undefined)
+                     }
++                    "__errorstatic__" => Some(match args.first() {
++                        Some(Value::Object(o)) => o.stack_value(),
++                        _ => Value::Undefined,
++                    }),
++                    // (0029) Errors' `stack` accessor.
++                    "__stackget__" => Some(match receiver.as_ref() {
++                        Some(Value::Object(o)) => o.stack_value(),
++                        _ => Value::Undefined,
++                    }),
++                    "__stackset__" => {
++                        if let Some(Value::Object(o)) = receiver.as_ref() {
++                            o.borrow_mut().set_symbol(Arc::from(crate::value::ERR_STACK), args.into_iter().next().unwrap_or_default());
++                        }
++                        Some(Value::Undefined)
++                    }
++                    // (0029) The global object's accessors (`get performance`).
++                    "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
++                    "__globalset__" => {
++                        self.globals.insert(method_name.trim_start_matches("set ").to_string(), args.into_iter().next().unwrap_or_default());
++                        Some(Value::Undefined)
++                    }
++                    "__inspect__" => Some(match args.into_iter().next() {
++                        Some(v @ Value::String(_)) => v,
++                        Some(v) => Value::String(Arc::from(v.to_js_string().as_str())),
++                        None => Value::String(Arc::from("undefined")),
++                    }),
+                     "__global__" => {
+                         symbol_to_number(&method_name, &args)?;
+                         check_uri(&method_name, &args)?;
+@@ -4783,7 +4917,7 @@ impl Vm {
+             }
+             tasks::PrimOp::Unary(instr) => tasks::Step::New(self.unary_value(instr, next())?),
+             tasks::PrimOp::Tag => tasks::Step::New(next()),
+-            tasks::PrimOp::Join(sep) => {
++            tasks::PrimOp::Join(sep) | tasks::PrimOp::JoinIn(sep, _) => {
+                 let parts: Vec<String> = values.by_ref().map(|v| if matches!(v, Value::Undefined | Value::Null | Value::Hole) { String::new() } else { v.to_js_string() }).collect();
+                 tasks::Step::New(Value::String(Arc::from(parts.join(sep).as_str())))
+             }
+@@ -4816,6 +4950,23 @@ impl Vm {
+                 for (i, v) in at.iter().zip(values) {
+                     args[*i] = v;
+                 }
++                // (0029) `__format`'s (`method` its mark) and `console.log`
++                // & co.'s with their own inspections (calls of the loop).
++                let format = method.as_ref() == FORMAT_MARK;
++                if format || matches!(method.as_ref(), "log" | "info" | "debug" | "warn" | "error" | "trace") {
++                    let req = show::Req::Format(args);
++                    return Ok(match self.render(&req, &[]) {
++                        Ok(t) if format => tasks::Step::New(Value::String(Arc::from(crate::utf16::display(&t).as_ref()))),
++                        Ok(t) => {
++                            self.console_text(method, &t);
++                            tasks::Step::Done(vec![Value::Undefined])
++                        }
++                        Err(_) => {
++                            self.drive_task(Task::Inspect { req, results: Vec::new(), waiting: false, console: (!format).then(|| method.clone()) }, None)?;
++                            tasks::Step::Done(Vec::new())
++                        }
++                    });
++                }
+                 self.console(method, &args)?;
+                 tasks::Step::Done(vec![Value::Undefined])
+             }
+@@ -6257,7 +6408,7 @@ impl Vm {
+                     ));
+                 }
+                 if !is_callable(&callback) {
+-                    return Err(ZapcodeError::TypeError(format!("{} is not a function", callback.to_js_string())));
++                    return Err(ZapcodeError::TypeError(not_callable(&callback)));
+                 }
+                 // (subnet patch) As a task: the callback may suspend.
+                 let (keys, items): (Vec<Value>, Vec<Value>) = m.borrow().entries().map(|(k, v)| (k.clone(), if is_set { k.clone() } else { v.clone() })).unzip();
+@@ -6292,7 +6443,7 @@ impl Vm {
+                     v => {
+                         return Err(ZapcodeError::TypeError(match v {
+                             Value::Object(_) | Value::Array(_) => "The .size property is NaN".to_string(),
+-                            other => format!("{} is not an object", other.to_js_string()),
++                            _ => format!("Set.prototype.{method} argument must be an object"),
+                         }))
+                     }
+                 };
+@@ -6680,9 +6831,9 @@ impl Vm {
+                 let is_set = m.borrow().is_set;
+                 match name {
+                     "constructor" => builtins::builtin_constructor(if is_set { "WeakSet" } else { "WeakMap" }),
+-                    "has" | "delete" => builtin_method("__collection__", name),
+-                    "add" if is_set => builtin_method("__collection__", name),
+-                    "get" | "set" if !is_set => builtin_method("__collection__", name),
++                    "has" | "delete" => builtin_method(coll_object(is_set, true), name),
++                    "add" if is_set => builtin_method(coll_object(is_set, true), name),
++                    "get" | "set" if !is_set => builtin_method(coll_object(is_set, true), name),
+                     _ => inherited(name),
+                 }
+             }
+@@ -6692,7 +6843,7 @@ impl Vm {
+                 "size" => Value::Int(m.borrow().len() as i64),
+                 "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
+                 _ if is_collection_method(name, m.borrow().is_set) => Value::BuiltinMethod {
+-                    object_name: Arc::from("__collection__"),
++                    object_name: Arc::from(coll_object(m.borrow().is_set, false)),
+                     method_name: Arc::from(name),
+                 },
+                 _ => inherited(name),
+@@ -6826,23 +6977,24 @@ fn array_like(v: &Value) -> Vec<Value> {
+     }
+ }
+ 
+-/// (0025) An error's `stack` once its constructor is done: its first line
+-/// what `String(e)` gives now, without the frames of the constructors.
++/// (0025) An error's `stack` once its constructor is done: without the
++/// frames of the constructors. (0029) Its first line is made when it is
++/// first read.
+ fn refresh_stack(o: &ObjectRef) {
+-    let Some(Value::String(st)) = o.borrow().get("stack").cloned() else { return };
++    let Some(Value::String(st)) = o.borrow().symbol(crate::value::ERR_FRAMES).cloned() else { return };
++    if o.borrow().symbol(crate::value::ERR_STACK).is_some() {
++        return;
++    }
+     let mut frames: Vec<&str> = st.split("\n    at ").skip(1).collect();
+     while frames.first() == Some(&"constructor") {
+         frames.remove(0);
+     }
+-    let mut out = o.error_text();
++    let mut out = String::new();
+     for f in frames {
+         out.push_str("\n    at ");
+         out.push_str(f);
+     }
+-    let mut d = o.borrow_mut();
+-    if d.get("stack").is_some() {
+-        d.insert(Arc::from("stack"), Value::String(Arc::from(out.as_str())));
+-    }
++    o.borrow_mut().set_symbol(Arc::from(crate::value::ERR_FRAMES), Value::String(Arc::from(out.as_str())));
+ }
+ 
+ /// (0025) The program's source and functions, for `String(f)`.
+@@ -7067,6 +7219,11 @@ fn lookup_symbol_data(obj: &ObjectRef, sym: &str) -> Option<std::result::Result<
+             if data.is_iterator() && sym == builtins::ITERATOR {
+                 return Some(Ok(builtin_method("__iterator__", "@@iterator")));
+             }
++            // (0029) A `Timeout`'s number as its primitive: its prototype's
++            // in node, not its own.
++            if sym == builtins::TO_PRIMITIVE && matches!(data.ext(), Some(value::Ext::Timer { kind, .. }) if *kind != timers::Kind::Immediate) {
++                return Some(Ok(builtin_method("__ext__", "@@toPrimitive")));
++            }
+             match data.proto_of() {
+                 value::Proto::Object(p) => p,
+                 _ => return None,
+@@ -7218,7 +7375,9 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+         "Function.prototype" if key == "length" => Some(Value::Int(0)),
+         // (0025) The other built-in prototypes' methods (for `.call`).
+         "Map.prototype" if is_collection_method(key, false) || matches!(key, "has" | "get" | "set") => Some(builtin_method("__collection__", key)),
+-        "Set.prototype" if is_collection_method(key, true) => Some(builtin_method("__collection__", key)),
++        "Set.prototype" if is_collection_method(key, true) => Some(builtin_method("__setcoll__", key)),
++        "WeakMap.prototype" if matches!(key, "get" | "set" | "has" | "delete") => Some(builtin_method("__weakmap__", key)),
++        "WeakSet.prototype" if matches!(key, "add" | "has" | "delete") => Some(builtin_method("__weakset__", key)),
+         "String.prototype" if is_string_method(key) => Some(builtin_method("__string__", key)),
+         "Number.prototype" if matches!(key, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__numproto__", key)),
+         "Promise.prototype" if is_promise_method(key) => Some(builtin_method("__promise__", key)),
+@@ -7237,6 +7396,9 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
+         // (0027) An iterator is its own iterable.
+         "Iterator.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__iterator__", "@@iterator")),
+         "Iterator.prototype" if sym == value::TO_STRING_TAG => Some(Value::String(Arc::from("Iterator"))),
++        // (0029) A Map's and a Set's (for `.call`).
++        "Map.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__collection__", "@@iterator")),
++        "Set.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__setcoll__", "@@iterator")),
+         _ => None,
+     }
+ }
+@@ -7260,7 +7422,7 @@ fn symbol_property(v: &Value, sym: &str) -> Value {
+         // (0025) An array's own symbol-keyed properties.
+         Value::Array(a) if a.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) => a.props().and_then(|p| p.borrow().symbol(sym).cloned()).unwrap_or_default(),
+         Value::Array(_) if iterator => builtin_method("__array__", "@@iterator"),
+-        Value::Map(_) if iterator => builtin_method("__collection__", "@@iterator"),
++        Value::Map(m) if iterator => builtin_method(coll_object(m.borrow().is_set, false), "@@iterator"),
+         Value::String(_) if iterator => builtin_method("__string__", "@@iterator"),
+         Value::Generator(_) if iterator => builtin_method("__generator__", "@@iterator"),
+         _ => Value::Undefined,
+@@ -7484,6 +7646,11 @@ fn needs_prim(v: &Value) -> bool {
+     if let Some(p) = subclass::custom_proto(v) {
+         return lookup_symbol(&p, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) || ["valueOf", "toString"].iter().any(|k| matches!(lookup(&p, k), Found::Data(Value::Function(_))));
+     }
++    // (0029) An array whose items (or theirs) convert by methods of their
++    // own: its `join` makes them.
++    if let Value::Array(_) = v {
++        return array_needs_prim(v, &mut std::collections::HashSet::new());
++    }
+     let Value::Object(o) = v else { return false };
+     if lookup_symbol(o, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) {
+         return true;
+@@ -7495,13 +7662,44 @@ fn needs_prim(v: &Value) -> bool {
+     ["valueOf", "toString"].iter().any(|k| matches!(lookup(o, k), Found::Data(f) if is_callable(&f)))
+ }
+ 
++/// (0029) Whether an array's items (or their items) convert by methods of
++/// their own: each array looked at once (a cycle or a shared one too), at
++/// most `ARRAY_PRIM_BUDGET` items in all (past it, as if none did: the
++/// VM's own writing, which its limits stop).
++fn array_needs_prim(v: &Value, seen: &mut std::collections::HashSet<usize>) -> bool {
++    let mut stack = vec![v.clone()];
++    let mut budget = ARRAY_PRIM_BUDGET;
++    while let Some(x) = stack.pop() {
++        let Value::Array(a) = &x else { continue };
++        if !seen.insert(a.addr()) {
++            continue;
++        }
++        let items: Vec<Value> = a.borrow().iter().take(budget + 1).cloned().collect();
++        for it in items {
++            if budget == 0 {
++                return false;
++            }
++            budget -= 1;
++            match &it {
++                Value::Array(_) if subclass::custom_proto(&it).is_none() => stack.push(it),
++                _ if needs_prim(&it) => return true,
++                _ => {}
++            }
++        }
++    }
++    false
++}
++
++/// (0029) See `array_needs_prim`.
++const ARRAY_PRIM_BUDGET: usize = 10_000;
++
+ /// (subnet patch) What an array method takes as its callback.
+ fn is_callable(v: &Value) -> bool {
+     match v {
+         Value::Function(_) => true,
+         // (0024) And the built-in globals' functions (`xs.flatMap(Object.keys)`,
+         // `xs.map(Math.abs)`), which need no `this`.
+-        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__"),
++        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
+         Value::Object(o) => o.borrow().bound().is_some(),
+         _ => false,
+     }
+@@ -7902,6 +8100,8 @@ fn builtin_length(object: &str, method: &str) -> i64 {
+         "__numproto__" => match method { "toExponential" => 1, "toFixed" => 1, "toPrecision" => 1, "toString" => 1, _ => 0 },
+         "__fn__" => match method { "apply" => 2, "bind" => 1, "call" => 1, _ => 0 },
+         "__regexp__" => match method { "exec" => 1, "compile" => 2, "test" => 1, _ => 0 },
++        "__stackset__" => 1,
++        "__errorstatic__" => 2,
+         "__iterproto__" => match method { "reduce" => 1, "forEach" => 1, "some" => 1, "every" => 1, "find" => 1, "map" => 1, "filter" => 1, "take" => 1, "drop" => 1, "flatMap" => 1, _ => 0 },
+         "__string_static__" => match method { "fromCharCode" => 1, "fromCodePoint" => 1, "raw" => 1, _ => 0 },
+         "Object.prototype" => match method { "__defineGetter__" => 2, "__defineSetter__" => 2, "hasOwnProperty" => 1, "__lookupGetter__" => 1, "__lookupSetter__" => 1, "isPrototypeOf" => 1, "propertyIsEnumerable" => 1, _ => 0 },
+@@ -7909,17 +8109,60 @@ fn builtin_length(object: &str, method: &str) -> i64 {
+         "Symbol" => match method { "for" => 1, "keyFor" => 1, _ => 0 },
+         "BigInt" => match method { "asUintN" => 2, "asIntN" => 2, _ => 0 },
+         "Intl" => match method { "getCanonicalLocales" => 1, "supportedValuesOf" => 1, "Locale" => 1, "DisplayNames" => 2, _ => 0 },
+-        "__collection__" => match method { "get" => 1, "set" => 2, "has" => 1, "delete" => 1, "forEach" => 1, "add" => 1, "union" => 1, "intersection" => 1, "difference" => 1, "symmetricDifference" => 1, "isSubsetOf" => 1, "isSupersetOf" => 1, "isDisjointFrom" => 1, _ => 0 },
++        "__collection__" | "__setcoll__" | "__weakmap__" | "__weakset__" => match method { "get" => 1, "set" => 2, "has" => 1, "delete" => 1, "forEach" => 1, "add" => 1, "union" => 1, "intersection" => 1, "difference" => 1, "symmetricDifference" => 1, "isSubsetOf" => 1, "isSupersetOf" => 1, "isDisjointFrom" => 1, _ => 0 },
+         _ => 0,
+     }
+ }
+ 
++/// (0029) `__format`'s conversions' mark (as a console's method).
++const FORMAT_MARK: &str = "\u{1}format";
++
++/// (0029) V8's words for a callback that is no function (`number 1 is
++/// not a function`).
++pub(crate) fn not_callable(v: &Value) -> String {
++    let what = match v {
++        Value::Undefined => "undefined".to_string(),
++        Value::Null => "object null".to_string(),
++        Value::Bool(b) => format!("boolean {b}"),
++        Value::Int(_) | Value::Float(_) => format!("number {}", v.to_js_string()),
++        Value::String(s) => format!("string \"{}\"", crate::utf16::display(s)),
++        Value::Symbol(_) => "symbol".to_string(),
++        Value::BigInt(_) => "bigint".to_string(),
++        _ => "object".to_string(),
++    };
++    format!("{what} is not a function")
++}
++
++/// (0029) The built-in methods' object a collection's kind has.
++fn coll_object(is_set: bool, weak: bool) -> &'static str {
++    match (is_set, weak) {
++        (false, false) => "__collection__",
++        (true, false) => "__setcoll__",
++        (false, true) => "__weakmap__",
++        (true, true) => "__weakset__",
++    }
++}
++
+ /// (0028) V8's `TypeError` for a built-in method called on a receiver it
+ /// can't take (`Array.prototype.map.call(null)`), if this is one.
+ fn receiver_error(object: &str, method: &str, receiver: Option<&Value>) -> Option<String> {
+     let nullish = matches!(receiver, None | Some(Value::Null | Value::Undefined));
+     let shown = |v: Option<&Value>| match v {
+         Some(Value::Array(_)) => "[object Array]".to_string(),
++        // (0029) A collection by its class (a subclass's name).
++        Some(m @ Value::Map(md)) => {
++            let kind = match (md.borrow().is_set, md.borrow().weak) {
++                (false, false) => "Map",
++                (true, false) => "Set",
++                (false, true) => "WeakMap",
++                (true, true) => "WeakSet",
++            };
++            let sub = subclass::custom_proto(m).and_then(|p| match lookup(&p, "constructor") {
++                Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()),
++                _ => None,
++            });
++            format!("#<{}>", sub.unwrap_or_else(|| kind.to_string()))
++        }
+         Some(Value::Object(o)) => {
+             let name = match lookup(o, "constructor") {
+                 Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()).or_else(|| builtins::builtin_name(&Value::Object(c.clone())).map(|n| n.to_string())),
+@@ -7939,8 +8182,21 @@ fn receiver_error(object: &str, method: &str, receiver: Option<&Value>) -> Optio
+             }
+         }
+         "__string__" if nullish => format!("String.prototype.{method} called on null or undefined"),
+-        "__collection__" if !matches!(receiver, Some(Value::Map(_))) => {
+-            let kind = if method == "add" { "Set" } else { "Map" };
++        "__collection__" | "__setcoll__" | "__weakmap__" | "__weakset__" if !matches!(receiver, Some(Value::Map(m)) if coll_object(m.borrow().is_set, m.borrow().weak) == object) => {
++            // (0029) By the kind the method is of (a Set's `keys` and
++            // iterator are its `values`, a Map's iterator its `entries`).
++            let kind = match object {
++                "__setcoll__" => "Set",
++                "__weakmap__" => "WeakMap",
++                "__weakset__" => "WeakSet",
++                _ => "Map",
++            };
++            let method = match (kind, method) {
++                ("Set", "keys" | "@@iterator") => "values",
++                ("Map", "@@iterator") => "entries",
++                (_, "size") => return Some(format!("Method get {kind}.prototype.size called on incompatible receiver {}", shown(receiver))),
++                (_, m) => m,
++            };
+             format!("Method {kind}.prototype.{method} called on incompatible receiver {}", shown(receiver))
+         }
+         _ => return None,
+diff --git a/crates/zapcode-core/src/vm/show.rs b/crates/zapcode-core/src/vm/show.rs
+index f1dc4b7..f75edb8 100644
+--- a/crates/zapcode-core/src/vm/show.rs
++++ b/crates/zapcode-core/src/vm/show.rs
+@@ -6,6 +6,7 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ 
+ use super::builtins::{promise_state, PromiseState};
++use super::tasks::Pending;
+ use super::{lookup, Found, Vm};
+ use crate::inspect::{self, Key, Kind, Node, Obj, Prop, PropValue};
+ use crate::parser::ir::ParamPattern;
+@@ -18,8 +19,29 @@ struct Build {
+     path: Vec<usize>,
+     /// (0026) `showHidden` (`%o`): keys that are not enumerable too.
+     hidden: bool,
++    /// (0029) `customInspect`: an object's `[nodejs.util.inspect.custom]`
++    /// is called (as node calls it, before its depth or a cycle is looked
++    /// at). The calls are the loop's: each build takes what the calls made
++    /// so far gave, in the order the walk meets them, and stops at the
++    /// first not made yet (`need`), which an inspect task makes before it
++    /// builds again.
++    custom: bool,
++    /// (0029) Whether calls may be made at all (not by the sync fallback).
++    calls: bool,
++    results: Vec<Value>,
++    next: usize,
++    need: Option<Pending>,
++    /// (0029) The options it was asked for (what a custom function gets).
++    opts: inspect::Options,
++    user: Value,
++    /// (0029) Objects built so far: past `MAX_NODES` (a shared graph shown
++    /// without a depth cut) the rest are cut, as at the depth.
++    count: usize,
+ }
+ 
++/// (0029) See `Build::count`.
++const MAX_NODES: usize = 200_000;
++
+ impl Build {
+     fn id(&mut self, addr: usize) -> usize {
+         let n = self.ids.len() + 1;
+@@ -53,54 +75,269 @@ pub(crate) fn civil(z: i64) -> (i64, i64, i64) {
+     (yoe + era * 400 + i64::from(m <= 2), m, d)
+ }
+ 
++/// (0029) `Symbol.for('nodejs.util.inspect.custom')`, as the VM keys it.
++pub(crate) const INSPECT_CUSTOM: &str = "\u{1}for\u{1}nodejs.util.inspect.custom";
++
++pub(crate) use crate::value::HOST_VIEW;
++
++/// (0029) What is inspected: `console.log`'s arguments, or one value as
++/// `util.inspect(value, options)` has it (`__inspect`'s depth apart).
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++pub(crate) enum Req {
++    Format(Vec<Value>),
++    Inspect { value: Value, depth: Option<Value>, opts: Value },
++}
++
++impl Req {
++    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
++        match self {
++            Req::Format(args) => out.extend(args.iter().cloned()),
++            Req::Inspect { value, depth, opts } => out.extend([value.clone(), depth.clone().unwrap_or_default(), opts.clone()]),
++        }
++    }
++}
++
++/// A number option (`null` and `Infinity` as no limit).
++fn limit(v: Option<Value>, d: usize) -> usize {
++    match v {
++        Some(Value::Null) => usize::MAX,
++        Some(v @ (Value::Int(_) | Value::Float(_))) => {
++            let n = v.to_number();
++            if n.is_infinite() && n > 0.0 {
++                usize::MAX
++            } else if n.is_nan() {
++                d
++            } else {
++                n.max(0.0) as usize
++            }
++        }
++        _ => d,
++    }
++}
++
++impl Build {
++    fn new(depth: usize, hidden: bool, custom: bool, opts: inspect::Options, user: Value, results: Vec<Value>, next: usize) -> Self {
++        Build { depth, max: opts.max_array_length, ids: HashMap::new(), path: Vec::new(), hidden, custom, calls: custom, results, next, need: None, opts: inspect::Options { depth, ..opts }, user, count: 0 }
++    }
++
++    /// (0029) What the next custom call gave, or `None` (it is `need`).
++    fn take(&mut self, call: Pending) -> Option<Value> {
++        if self.need.is_some() {
++            return None;
++        }
++        match self.results.get(self.next) {
++            Some(v) => {
++                self.next += 1;
++                Some(v.clone())
++            }
++            None => {
++                self.need = Some(call);
++                None
++            }
++        }
++    }
++}
++
+ impl Vm {
+     /// `v` as inspect's tree, cut past `depth`.
+     pub(crate) fn to_node(&self, v: &Value, depth: usize) -> Node {
+-        let mut b = Build { depth, max: 100, ids: HashMap::new(), path: Vec::new(), hidden: false };
++        let mut b = Build::new(depth, false, false, inspect::Options { max_array_length: 100, ..inspect::Options::default() }, Value::Undefined, Vec::new(), 0);
+         self.node(v, 0, &mut b)
+     }
+ 
+-    /// (0026) `v` as `%o` shows it: `showHidden`, depth 4.
+-    fn to_node_hidden(&self, v: &Value) -> Node {
+-        let mut b = Build { depth: 4, max: 100, ids: HashMap::new(), path: Vec::new(), hidden: true };
+-        self.node(v, 0, &mut b)
++    /// What `console.log(...args)` writes (without the newline), custom
++    /// inspections left out where one would have to be made.
++    pub(crate) fn format_args(&self, args: &[Value]) -> String {
++        match self.render(&Req::Format(args.to_vec()), &[]) {
++            Ok(t) => t,
++            Err(_) => self.render_with(&Req::Format(args.to_vec()), &[], false).unwrap_or_default(),
++        }
+     }
+ 
+-    /// What `console.log(...args)` writes (without the newline).
+-    pub(crate) fn format_args(&self, args: &[Value]) -> String {
+-        // (0026) The arguments a `%o` takes (by their place).
+-        let mut with_o = Vec::new();
+-        if let Some(Value::String(f)) = args.first() {
+-            let f = f.as_bytes();
+-            let (mut i, mut a) = (0, 0);
+-            while i + 1 < f.len() {
+-                if f[i] == b'%' {
+-                    match f[i + 1] {
+-                        b's' | b'd' | b'i' | b'f' | b'j' | b'O' | b'c' => a += 1,
+-                        b'o' => {
+-                            a += 1;
+-                            with_o.push(a);
++    /// (0029) The text of `req`, with what the custom inspections made so
++    /// far gave (`Err`: the next one to make).
++    pub(crate) fn render(&self, req: &Req, results: &[Value]) -> std::result::Result<String, Pending> {
++        self.render_with(req, results, true)
++    }
++
++    fn render_with(&self, req: &Req, results: &[Value], custom: bool) -> std::result::Result<String, Pending> {
++        match req {
++            Req::Inspect { value, depth, opts } => {
++                let get = |k: &str| match opts {
++                    Value::Object(o) => o.borrow().get(k).cloned(),
++                    _ => None,
++                };
++                let d = inspect::Options::default();
++                let depth = match depth {
++                    Some(v) => limit(Some(v.clone()), 2),
++                    None => limit(get("depth"), 2),
++                };
++                let compact = match get("compact") {
++                    Some(Value::Bool(false)) => 0,
++                    Some(v @ (Value::Int(_) | Value::Float(_))) => v.to_number().max(0.0) as usize,
++                    _ => d.compact,
++                };
++                let o = inspect::Options {
++                    depth,
++                    break_length: limit(get("breakLength"), d.break_length),
++                    compact,
++                    max_array_length: limit(get("maxArrayLength"), d.max_array_length),
++                    max_string_length: limit(get("maxStringLength"), d.max_string_length),
++                    sorted: get("sorted").is_some_and(|v| v.is_truthy()),
++                };
++                let hidden = get("showHidden").is_some_and(|v| v.is_truthy());
++                let calls = custom;
++                let custom = custom && get("customInspect").is_none_or(|v| v.is_truthy());
++                let mut b = Build::new(depth, hidden, custom, o.clone(), opts.clone(), results.to_vec(), 0);
++                b.calls = calls;
++                let n = self.node(value, 0, &mut b);
++                match b.need {
++                    Some(p) => Err(p),
++                    None => Ok(inspect::inspect(&n, &o)),
++                }
++            }
++            Req::Format(args) => {
++                // (0026) The arguments a `%o` takes (by their place), and
++                // (0029) those a `%s` takes (inspected at depth 0).
++                let mut with_o = Vec::new();
++                let mut with_s = Vec::new();
++                if let Some(Value::String(f)) = args.first() {
++                    let f = f.as_bytes();
++                    let (mut i, mut a) = (0, 0);
++                    while i + 1 < f.len() {
++                        if f[i] == b'%' {
++                            match f[i + 1] {
++                                b'd' | b'i' | b'f' | b'j' | b'O' | b'c' => a += 1,
++                                b's' => {
++                                    a += 1;
++                                    with_s.push(a);
++                                }
++                                b'o' => {
++                                    a += 1;
++                                    with_o.push(a);
++                                }
++                                _ => {}
++                            }
++                            i += 2;
++                        } else {
++                            i += 1;
+                         }
+-                        _ => {}
+                     }
+-                    i += 2;
+-                } else {
+-                    i += 1;
+                 }
++                let mut next = 0;
++                let mut nodes = Vec::new();
++                for (i, a) in args.iter().enumerate() {
++                    let (depth, hidden) = if with_o.contains(&i) { (4, true) } else if with_s.contains(&i) { (0, false) } else { (2, false) };
++                    let mut b = Build::new(depth, hidden, custom, inspect::Options::default(), Value::Undefined, results.to_vec(), next);
++                    nodes.push(self.node(a, 0, &mut b));
++                    if let Some(p) = b.need {
++                        return Err(p);
++                    }
++                    next = b.next;
++                }
++                Ok(inspect::format_log_with(&nodes, &inspect::Options::default(), &mut |i, how| match (how, args.get(i)) {
++                    // A function's `String()` is its source.
++                    (inspect::Coerce::StringIfCustom, Some(f @ (Value::Function(_) | Value::BuiltinMethod { .. }))) => Some(Node::String(f.to_js_string())),
++                    (inspect::Coerce::StringIfCustom, Some(Value::Object(o))) if o.borrow().class().is_some() => Some(Node::String(args[i].to_js_string())),
++                    (inspect::Coerce::Json, Some(v)) => Some(match super::builtins::json_plain(v) {
++                        Some(s) => Node::String(s),
++                        None => Node::Undefined,
++                    }),
++                    _ => None,
++                }))
+             }
+         }
+-        let nodes: Vec<Node> = args.iter().enumerate().map(|(i, a)| if with_o.contains(&i) { self.to_node_hidden(a) } else { self.to_node(a, 2) }).collect();
+-        let text = inspect::format_log_with(&nodes, &inspect::Options::default(), &mut |i, how| match (how, args.get(i)) {
+-            // A function's `String()` is its source.
+-            (inspect::Coerce::StringIfCustom, Some(f @ (Value::Function(_) | Value::BuiltinMethod { .. }))) => Some(Node::String(f.to_js_string())),
+-            (inspect::Coerce::StringIfCustom, Some(Value::Object(o))) if o.borrow().class().is_some() => Some(Node::String(args[i].to_js_string())),
+-            (inspect::Coerce::Json, Some(v)) => Some(match super::builtins::json_plain(v) {
+-                Some(s) => Node::String(s),
+-                None => Node::Undefined,
+-            }),
+-            _ => None,
+-        });
+-        text
++    }
++
++    /// (0029) An object's own inspection, as node's `formatValue` calls it
++    /// (`None`: it has none, or it gave the object itself back).
++    fn custom_node(&self, o: &ObjectRef, v: &Value, level: usize, b: &mut Build) -> Option<Node> {
++        // A `Timeout`'s and a `TimersList`'s: `inspect(this, { ...options,
++        // depth: 0, customInspect: false })`.
++        let timer = matches!(o.borrow().ext(), Some(value::Ext::Timer { kind, .. }) if *kind != super::timers::Kind::Immediate);
++        if timer || self.is_timers_list(o) {
++            let opts = inspect::Options { depth: 0, ..b.opts.clone() };
++            let mut sub = Build::new(0, b.hidden, false, opts.clone(), Value::Undefined, Vec::new(), 0);
++            let n = self.node(v, 0, &mut sub);
++            return Some(Node::Raw(inspect::inspect(&n, &opts)));
++        }
++        // A proxy's target has it (no trap is run), called on the proxy.
++        let target = match o.borrow().ext() {
++            Some(value::Ext::Proxy { target, .. }) => target.clone(),
++            _ => v.clone(),
++        };
++        let Value::Object(t) = &target else { return None };
++        let f = match super::lookup_symbol_found(t, INSPECT_CUSTOM) {
++            Found::Data(f) => f,
++            Found::Accessor(a) => match &a.get {
++                Some(g) => match b.take(Pending::new(g.clone(), v.clone(), Vec::new())) {
++                    Some(f) => f,
++                    None => return Some(Node::Undefined),
++                },
++                None => return None,
++            },
++            Found::Missing => return None,
++        };
++        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") {
++            return None;
++        }
++        // Not a prototype's own (`value.constructor.prototype === value`).
++        if let Found::Data(c) = lookup(t, "constructor") {
++            let proto = match &c {
++                Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
++                Value::Function(fr) => fr.borrow().properties.get("prototype").cloned(),
++                _ => None,
++            };
++            if matches!(proto, Some(Value::Object(p)) if p.addr() == t.addr()) {
++                return None;
++            }
++        }
++        let depth = if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64 - level as i64) };
++        let call = Pending::new(f, v.clone(), vec![depth, self.inspect_options(b), super::builtin_method("__inspect__", "inspect")]);
++        let r = match b.take(call) {
++            Some(r) => r,
++            None => return Some(Node::Undefined),
++        };
++        match &r {
++            Value::Object(x) if matches!(v, Value::Object(y) if x.addr() == y.addr()) => None,
++            Value::String(s) => Some(Node::Raw(s.to_string())),
++            _ => Some(self.node(&r, level, b)),
++        }
++    }
++
++    /// (0029) The options a custom inspection is given: node's (its
++    /// context's), then the ones it was asked for.
++    fn inspect_options(&self, b: &Build) -> Value {
++        let n = |x: usize| if x == usize::MAX { Value::Float(f64::INFINITY) } else { Value::Int(x as i64) };
++        let mut m = indexmap::IndexMap::new();
++        let mut put = |k: &str, v: Value| {
++            m.insert(Arc::from(k), v);
++        };
++        put("stylize", super::builtin_method("__inspect__", "stylizeNoColor"));
++        put("showHidden", Value::Bool(b.hidden));
++        put("depth", if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64) });
++        put("colors", Value::Bool(false));
++        put("customInspect", Value::Bool(true));
++        put("showProxy", Value::Bool(false));
++        put("maxArrayLength", n(b.opts.max_array_length));
++        put("maxStringLength", n(b.opts.max_string_length));
++        put("breakLength", n(b.opts.break_length));
++        put("compact", Value::Int(b.opts.compact as i64));
++        put("sorted", Value::Bool(b.opts.sorted));
++        put("getters", Value::Bool(false));
++        put("numericSeparator", Value::Bool(false));
++        if let Value::Object(u) = &b.user {
++            let own: Vec<(Arc<str>, Value)> = u.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
++            for (k, v) in own {
++                m.insert(k, v);
++            }
++        }
++        Value::object(m)
++    }
++
++    /// (0028) A timers' list (the VM's), as its `constructor` says.
++    fn is_timers_list(&self, o: &ObjectRef) -> bool {
++        self.ctor_of(o).as_deref() == Some("TimersList") && matches!(lookup(o, "constructor"), Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Builtin(_)))
+     }
+ 
+     fn node(&self, v: &Value, level: usize, b: &mut Build) -> Node {
+@@ -124,12 +361,23 @@ impl Vm {
+                     Value::BuiltinMethod { object_name, method_name } => Arc::as_ptr(object_name) as *const u8 as usize ^ Arc::as_ptr(method_name) as *const u8 as usize,
+                     _ => 0,
+                 };
++                if b.need.is_some() {
++                    return Node::Undefined;
++                }
++                if b.custom {
++                    if let Value::Object(o) = v {
++                        if let Some(n) = self.custom_node(o, v, level, b) {
++                            return n;
++                        }
++                    }
++                }
+                 if b.path.contains(&addr) {
+                     return Node::Circular(b.id(addr));
+                 }
+                 let id = b.id(addr);
+                 b.path.push(addr);
+-                let shallow = level > b.depth;
++                b.count += 1;
++                let shallow = level > b.depth || b.count > MAX_NODES;
+                 let obj = self.obj(v, id, level, shallow, b);
+                 b.path.pop();
+                 if shallow {
+@@ -192,6 +440,31 @@ impl Vm {
+         if matches!(o.borrow().proto_of(), Proto::Null) {
+             return None;
+         }
++        // (0029) A prototype's own `constructor` is not its (it is no
++        // instance of it): its prototype's is, as node's
++        // `getConstructorName` has it (`A.prototype` is `{}`).
++        if let Some(c) = o.borrow().get("constructor").cloned().filter(|_| o.borrow().accessor("constructor").is_none()) {
++            let proto = match &c {
++                Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
++                Value::Function(fr) => fr.borrow().properties.get("prototype").cloned(),
++                _ => None,
++            };
++            if matches!(proto, Some(Value::Object(p)) if p.addr() == o.addr()) {
++                return match o.proto_of() {
++                    Proto::Object(p) => self.ctor_found(&p),
++                    Proto::Null => None,
++                    _ => Some("Object".to_string()),
++                };
++            }
++        }
++        self.ctor_found(o)
++    }
++
++    /// The name of the first `constructor` along `o`'s chain.
++    fn ctor_found(&self, o: &ObjectRef) -> Option<String> {
++        if matches!(o.borrow().proto_of(), Proto::Null) && !o.borrow().has_own("constructor") {
++            return None;
++        }
+         match lookup(o, "constructor") {
+             Found::Data(Value::Object(c)) => match c.borrow().kind() {
+                 ObjectKind::Class(cd) => Some(cd.name.to_string()),
+@@ -237,8 +510,11 @@ impl Vm {
+                 let kind_name = if is_set { "Set" } else { "Map" };
+                 let sub = super::subclass::custom_proto(v).and_then(|p| self.ctor_of_proto(&p)).filter(|n| n != kind_name && !n.is_empty());
+                 let props = m.borrow().props.clone().map(|p| self.props_of(&p, level, shallow, b, &[])).unwrap_or_default();
++                // (0029) One off `Map.prototype`'s chain (node's own
++                // `SafeMap`s, whose prototype has none) without the tag.
++                let off_chain = super::subclass::custom_proto(v).is_some_and(|p| matches!(p.proto_of(), Proto::Null));
+                 let (ctor, tag) = match sub {
+-                    Some(n) => (n, Some(kind_name.to_string())),
++                    Some(n) => (n, (!off_chain).then(|| kind_name.to_string())),
+                     None => (kind_name.to_string(), None),
+                 };
+                 if is_set {
+@@ -352,8 +628,11 @@ impl Vm {
+                 mk(Some("Function".to_string()), None, Kind::Function { name: format!("bound {inner}"), class: false, extends: None, is_async: false, generator: false }, Vec::new())
+             }
+             ObjectKind::Builtin(n) if value::is_builtin_function(&n) || super::builtins::ERRORS.contains(&n.as_ref()) => {
+-                mk(Some("Function".to_string()), None, Kind::Function { name: n.to_string(), class: false, extends: None, is_async: false, generator: false }, Vec::new())
++                // (0029) `Intl.DateTimeFormat` by its own name (`DateTimeFormat`).
++                mk(Some("Function".to_string()), None, Kind::Function { name: n.trim_start_matches("Intl.").to_string(), class: false, extends: None, is_async: false, generator: false }, Vec::new())
+             }
++            // (0029) The global object, as node shows it.
++            ObjectKind::Builtin(n) if n.as_ref() == "globalThis" => mk(Some("Object".to_string()), Some("global".to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
+             ObjectKind::Builtin(n) => mk(Some("Object".to_string()), Some(n.trim_end_matches(".prototype").to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
+             ObjectKind::Promise => {
+                 let state = match promise_state(&Value::Object(o.clone())) {
+@@ -395,7 +674,7 @@ impl Vm {
+             }
+             _ if o.is_error() => {
+                 // (0028) A host's error's name and message may be its view's.
+-                let view = match o.borrow().symbol(INSPECT_VIEW) {
++                let view = match o.borrow().symbol(HOST_VIEW) {
+                     Some(Value::Object(v)) => Some(v.clone()),
+                     _ => None,
+                 };
+@@ -403,8 +682,48 @@ impl Vm {
+                     Some(Value::String(s)) => Some(s.to_string()),
+                     _ => None,
+                 };
+-                let stack = text("stack").unwrap_or_default();
+-                let name = text("name").unwrap_or_else(|| "Error".to_string());
++                // (0029) A `name` getter's (node reads it): a call.
++                let getter = match (&view, lookup(o, "name")) {
++                    (None, Found::Accessor(value::Accessor { get: Some(g), .. })) if b.calls => Some(g),
++                    _ => None,
++                };
++                let named_by_getter = getter.is_some();
++                let name = match getter {
++                    Some(g) => match b.take(Pending::new(g, Value::Object(o.clone()), Vec::new())) {
++                        Some(Value::String(n)) => n.to_string(),
++                        Some(Value::Undefined | Value::Null) | None => "Error".to_string(),
++                        Some(v) => v.to_js_string(),
++                    },
++                    None => text("name").unwrap_or_else(|| "Error".to_string()),
++                };                // (0029) Its `stack` accessor's (or what replaced it).
++                let ours = |a: &value::Accessor| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__stackget__");
++                let acc = o.borrow().accessor("stack").cloned();
++                // (0029) Its first line not made yet and its `name` a getter's:
++                // made with what that gave (as V8 makes it when first read).
++                let fresh = o.borrow().symbol(value::ERR_STACK).is_none() && o.borrow().symbol(value::ERR_FRAMES).is_some();
++                if fresh && named_by_getter && acc.as_ref().is_some_and(|a| ours(a)) && b.need.is_none() {
++                    let message = text("message").unwrap_or_default();
++                    let head = match (name.is_empty(), message.is_empty()) {
++                        (true, _) => message.clone(),
++                        (_, true) => name.clone(),
++                        _ => format!("{name}: {message}"),
++                    };
++                    let frames = o.borrow().symbol(value::ERR_FRAMES).cloned().map(|f| f.to_js_string()).unwrap_or_default();
++                    o.borrow_mut().set_symbol(Arc::from(value::ERR_STACK), Value::String(Arc::from(format!("{head}{frames}").as_str())));
++                }
++                let stack = match acc {
++                    // (Not read while a call is to be made first: that reading makes it.)
++                    Some(a) if ours(&a) && b.need.is_some() => Value::Undefined,
++                    Some(a) if ours(&a) => o.stack_value(),
++                    Some(_) => Value::Undefined,
++                    None if o.borrow().has_own("stack") => o.borrow().get("stack").cloned().unwrap_or_default(),
++                    None => o.stack_value(),
++                };
++                let stack = match stack {
++                    Value::String(s) => s.to_string(),
++                    _ => String::new(),
++                };
++
+                 let message = text("message").unwrap_or_default();
+                 let cause = o.borrow().get("cause").cloned().map(|c| self.child(&c, level, shallow, b));
+                 let errors = match o.borrow().get("errors").cloned() {
+@@ -417,12 +736,16 @@ impl Vm {
+             }
+             _ => {
+                 let ctor = self.ctor_of(o);
+-                // (0028) A timers' list, as node's own inspection has it.
+-                if ctor.as_deref() == Some("TimersList") && matches!(lookup(o, "constructor"), Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Builtin(_))) {
+-                    let props = self.depth_zero(o, level, b);
+-                    return mk(ctor, None, Kind::Plain, props);
++                let mut tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG));
++                // (0029) A `[Symbol.toStringTag]` getter's (node reads it): a call.
++                if tag.is_none() && b.calls {
++                    if let Some(g) = super::tag_getter(o) {
++                        match b.take(Pending::new(g, Value::Object(o.clone()), Vec::new())) {
++                            Some(Value::String(t)) if !t.is_empty() => tag = Some(t.to_string()),
++                            _ => {}
++                        }
++                    }
+                 }
+-                let tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG));
+                 // The prelude's `Date` (a class named `Date` holding its time
+                 // value in `t`).
+                 if ctor.as_deref() == Some("Date") && matches!(o.borrow().get("t"), Some(Value::Int(_) | Value::Float(_))) {
+@@ -430,54 +753,13 @@ impl Vm {
+                         return mk(Some("Date".to_string()), None, Kind::Date(iso(t)), Vec::new());
+                     }
+                 }
+-                // (0027) A host's object shown as node shows it (`AbortSignal {
+-                // aborted: false }`): its hidden `Symbol.for('zapcode.inspect')`
+-                // holds what to show.
+-                let view = match o.borrow().symbol(INSPECT_VIEW) {
+-                    Some(Value::Object(v)) => Some(v.clone()),
+-                    _ => None,
+-                };
+-                // (0028) Shown by its view, as a host's custom inspection
+-                // shows it: by its constructor's name alone (no tag).
+-                let (props, tag) = match view {
+-                    Some(v) => (self.props_of(&v, level, shallow, b, &[]), None),
+-                    None => (self.props_of(o, level, shallow, b, &[]), tag),
+-                };
++                let props = self.props_of(o, level, shallow, b, &[]);
+                 mk(ctor, tag, Kind::Plain, props)
+             }
+         }
+     }
+ }
+ 
+-impl Vm {
+-    /// (0028) An object's own enumerable fields as node's `inspect` with
+-    /// `depth: 0` has them (what `Timeout`s and `TimersList`s show).
+-    fn depth_zero(&self, o: &ObjectRef, level: usize, b: &mut Build) -> Vec<Prop> {
+-        let fields: Vec<(Arc<str>, Value)> = o.borrow().enumerable().map(|(k, v)| (k.clone(), v.clone())).collect();
+-        fields
+-            .into_iter()
+-            .map(|(k, x)| {
+-                let node = match &x {
+-                    Value::Function(_) | Value::BuiltinMethod { .. } => self.node(&x, level + 1, b),
+-                    Value::Array(_) => Node::Raw("[Array]".to_string()),
+-                    Value::Object(c) if !matches!(c.borrow().kind(), ObjectKind::Class(_) | ObjectKind::Bound(_)) => {
+-                        let name = match c.borrow().ext() {
+-                            Some(value::Ext::Timer { kind, .. }) => Some(if *kind == super::timers::Kind::Immediate { "Immediate" } else { "Timeout" }.to_string()),
+-                            _ => None,
+-                        };
+-                        Node::Raw(format!("[{}]", name.or_else(|| self.ctor_of(c)).unwrap_or_else(|| "Object".to_string())))
+-                    }
+-                    Value::Map(m) => Node::Raw(if m.borrow().is_set { "[Set]".to_string() } else { "[Map]".to_string() }),
+-                    _ => self.node(&x, level + 1, b),
+-                };
+-                Prop { key: Key::Str(k.to_string()), value: PropValue::Value(node) }
+-            })
+-            .collect()
+-    }
+-}
+-
+-/// (0027) `Symbol.for('zapcode.inspect')`, as the VM keys it.
+-const INSPECT_VIEW: &str = "\u{1}for\u{1}zapcode.inspect";
+ 
+ impl Vm {
+     fn ext_obj(&self, o: &ObjectRef, x: &value::Ext, id: usize, level: usize, shallow: bool, b: &mut Build) -> Obj {
+@@ -509,37 +791,9 @@ impl Vm {
+             Ext::Arguments => mk("Object", None, Kind::Arguments, props),
+             // (0027) `Object [Iterator Helper] {}`.
+             Ext::Helper(h) => mk("Object", Some(if h.op == value::HelperOp::Wrap { "Iterator" } else { "Iterator Helper" }), Kind::Plain, props),
+-            // (0027) Every field node shows (at depth 0, as a `Timeout`'s own
+-            // inspection has it), their values from the run's timers.
+-            Ext::Timer { id: tid, kind } => {
+-                // (0028) Its own fields (what the timers keep up to date, and
+-                // any a script added), at depth 0 as a `Timeout`'s own
+-                // inspection has them; then node's symbols.
+-                let sym = |k: &str, v: Node| Prop { key: Key::Symbol(Some(k.into())), value: PropValue::Value(v) };
+-                let pending = self.timers.find(*tid).cloned();
+-                let gone = self.timers.find_gone(*tid).cloned();
+-                let (aid, trig, refed, prim) = match (&pending, &gone) {
+-                    (Some(t), _) => (t.async_id, t.trigger, t.refed, t.primitive),
+-                    (None, Some(g)) => (g.async_id, g.trigger, g.refed, false),
+-                    _ => (0, 0, true, false),
+-                };
+-                // (An `Immediate` has no inspection of its own.)
+-                let mut v = if *kind == super::timers::Kind::Immediate {
+-                    props.into_iter().filter(|p| matches!(p.key, Key::Str(_))).collect()
+-                } else {
+-                    self.depth_zero(o, level, b)
+-                };
+-                let ids = [sym("asyncId", Node::Number(aid as f64)), sym("triggerId", Node::Number(trig as f64)), sym("kAsyncContextFrame", Node::Undefined)];
+-                v.push(sym("refed", Node::Bool(refed)));
+-                if *kind == super::timers::Kind::Immediate {
+-                    v.extend(ids);
+-                    mk("Immediate", None, Kind::Plain, v)
+-                } else {
+-                    v.push(sym("kHasPrimitive", Node::Bool(prim || self.timers.had_primitive(*tid))));
+-                    v.extend(ids);
+-                    mk("Timeout", None, Kind::Plain, v)
+-                }
+-            }
++            // (0029) Its own fields and node's symbols (a `Timeout`'s own
++            // inspection, at depth 0, is `custom_node`'s).
++            Ext::Timer { kind, .. } => mk(if *kind == super::timers::Kind::Immediate { "Immediate" } else { "Timeout" }, None, Kind::Plain, props),
+             Ext::Encoder => mk("TextEncoder", None, Kind::Plain, vec![Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) }]),
+             Ext::Decoder { fatal, ignore_bom } => mk(
+                 "TextDecoder",
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index 2f80eb0..9296875 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -141,6 +141,10 @@ pub(crate) enum Task {
+     /// (0026) `super(entries)` of a subclass of `Map` (`Set`) whose `set`
+     /// (`add`) is its own: that called with each, then `this` pushed.
+     Feed { f: Value, this: Value, items: Vec<Value>, next: usize, pairs: bool },
++    /// (0029) Values inspected with their own inspections
++    /// (`[nodejs.util.inspect.custom]`) made as calls of the loop: the text
++    /// pushed, or written as a line of the console's (`Some(method)`).
++    Inspect { req: super::show::Req, results: Vec<Value>, waiting: bool, console: Option<Arc<str>> },
+ }
+ 
+ /// (0025) Where `JSON.parse`'s reviver is: the values being walked, each
+@@ -430,6 +434,25 @@ impl Task {
+                 };
+                 Ok(Step::Call(Pending::new(f.clone(), this.clone(), args)))
+             }
++            Task::Inspect { req, results, waiting, console } => {
++                if std::mem::take(waiting) {
++                    results.push(input.unwrap_or_default());
++                }
++                match vm.render(req, results) {
++                    Err(call) => {
++                        *waiting = true;
++                        vm.tracker.track_allocation(&vm.limits)?;
++                        Ok(Step::Call(call))
++                    }
++                    Ok(text) => match console.take() {
++                        Some(method) => {
++                            vm.console_text(&method, &text);
++                            Ok(Step::Done(vec![Value::Undefined]))
++                        }
++                        None => Ok(Step::New(Value::String(Arc::from(crate::utf16::display(&text).as_ref())))),
++                    },
++                }
++            }
+             Task::Fill { call, items } => match call.take() {
+                 Some(c) => Ok(Step::Call(*c)),
+                 None => {
+@@ -522,7 +545,12 @@ impl Task {
+                 pending(call, out);
+                 out.push(raise.clone());
+             }
+-            Task::Prim(t) => out.extend(t.values.iter().cloned()),
++            Task::Prim(t) => {
++                out.extend(t.values.iter().cloned());
++                if let PrimOp::JoinIn(_, outer) = &t.op {
++                    out.extend(outer.iter().cloned());
++                }
++            }
+             Task::Clone(t) => t.collect(out),
+             Task::Replace(t) => t.collect(out),
+             Task::Clock(t) => t.collect(out),
+@@ -549,6 +577,10 @@ impl Task {
+                 out.extend([f.clone(), this.clone()]);
+                 out.extend(items.iter().cloned());
+             }
++            Task::Inspect { req, results, .. } => {
++                req.collect(out);
++                out.extend(results.iter().cloned());
++            }
+             Task::Revive(t) => {
+                 out.push(t.reviver.clone());
+                 for f in &t.stack {
+@@ -1469,13 +1501,35 @@ impl Json {
+     /// Check that `v` may be begun: not one being written (a cycle), not
+     /// too deep.
+     fn enter(&self, v: &Value) -> Result<()> {
+-        let circular = self.stack.iter().any(|f| match (f, v) {
++        let circular = self.stack.iter().position(|f| match (f, v) {
+             (JsonFrame::Array { arr, .. }, Value::Array(a)) => arr.ptr_eq(a),
+             (JsonFrame::Object { own, .. }, Value::Object(o)) => own.obj.ptr_eq(o),
+             _ => false,
+         });
+-        if circular {
+-            return Err(ZapcodeError::TypeError("Converting circular structure to JSON".to_string()));
++        if let Some(start) = circular {
++            // (0029) V8's account of the cycle: where it starts, the path
++            // around it, the key that closes it.
++            let ctor = |f: &JsonFrame| match f {
++                JsonFrame::Array { .. } => "Array".to_string(),
++                JsonFrame::Object { own, .. } => match super::lookup(&own.obj, "constructor") {
++                    super::Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()).or_else(|| super::builtins::builtin_name(&Value::Object(c.clone())).map(|n| n.to_string())).unwrap_or_else(|| "Object".to_string()),
++                    super::Found::Data(f @ Value::Function(_)) => match f.to_js_string() {
++                        t if t.starts_with("function ") => t[9..].split('(').next().unwrap_or("Object").to_string(),
++                        _ => "Object".to_string(),
++                    },
++                    _ => "Object".to_string(),
++                },
++            };
++            let key = |f: &JsonFrame| match f {
++                JsonFrame::Array { next, .. } => format!("index {}", next.saturating_sub(1)),
++                JsonFrame::Object { own, .. } => format!("property '{}'", own.keys.get(own.next.saturating_sub(1)).map_or("", |k| k.as_ref())),
++            };
++            let mut msg = format!("Converting circular structure to JSON\n    --> starting at object with constructor '{}'", ctor(&self.stack[start]));
++            for j in start + 1..self.stack.len() {
++                msg.push_str(&format!("\n    |     {} -> object with constructor '{}'", key(&self.stack[j - 1]), ctor(&self.stack[j])));
++            }
++            msg.push_str(&format!("\n    --- {} closes the circle", key(&self.stack[self.stack.len() - 1])));
++            return Err(ZapcodeError::TypeError(msg));
+         }
+         if self.stack.len() >= MAX_VALUE_DEPTH {
+             return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
+@@ -2416,8 +2470,15 @@ pub(crate) enum PrimOp {
+     /// (0028) `new String(x)`, `new Number(x)`: a wrapper of what `String(x)`
+     /// gives (made into `this`, a subclass's instance, if any).
+     Boxed(Arc<str>, Option<Value>),
++    /// (0029) A `join` inside the `join`s of these arrays (an item that is
++    /// one of them gives `""`, as V8's cycle check has it).
++    JoinIn(Arc<str>, Vec<Value>),
+ }
+ 
++/// (0029) What marks the arrays a nested `join` is inside (its hidden
++/// second argument).
++pub(crate) const JOIN_MARK: &str = "\u{1}join";
++
+ /// (0028) See `Task::closer`.
+ #[derive(Debug, Clone)]
+ pub(crate) enum TaskCloser {
+@@ -2485,6 +2546,21 @@ impl Prim {
+                 self.done_with(v);
+                 continue;
+             }
++            // (0029) A plain array whose items convert by their own
++            // methods: its `join()` (a call of the loop) is its primitive.
++            if matches!(v, Value::Array(_)) && self.stage != 6 && super::subclass::custom_proto(&v).is_none() && super::needs_prim(&v) {
++                self.waiting = true;
++                self.stage = 2;
++                let inside = match &self.op {
++                    PrimOp::JoinIn(_, outer) => {
++                        let mut a = vec![Value::String(Arc::from(JOIN_MARK))];
++                        a.extend(outer.iter().cloned());
++                        vec![Value::String(Arc::from(",")), Value::array(a)]
++                    }
++                    _ => Vec::new(),
++                };
++                return Ok(Step::Call(Pending::new(super::builtin_method("__array__", "join"), v, inside)));
++            }
+             let o = match &v {
+                 Value::Object(o) if super::needs_prim(&v) => o.clone(),
+                 // (0026) A subclass's array, Set or Map: its class's methods.
+diff --git a/crates/zapcode-core/src/vm/timers.rs b/crates/zapcode-core/src/vm/timers.rs
+index 4460284..b3014bf 100644
+--- a/crates/zapcode-core/src/vm/timers.rs
++++ b/crates/zapcode-core/src/vm/timers.rs
+@@ -228,9 +228,6 @@ impl Timers {
+         }
+     }
+ 
+-    pub(crate) fn had_primitive(&self, id: u64) -> bool {
+-        self.primitives.contains(&id)
+-    }
+ 
+ }
+ 
+@@ -381,17 +378,6 @@ pub(crate) fn timer_object(id: u64, kind: Kind) -> Value {
+     for k in fields {
+         put(&o, k, Value::Null);
+     }
+-    // (0027) An `Immediate` has no number.
+-    if kind == Kind::Immediate {
+-        return Value::Object(o);
+-    }
+-    // Its number as a primitive (`+t`): a function of its own (bound to it).
+-    let to_prim = super::ext::bound_call(super::builtin_method("__ext__", "@@toPrimitive"), Value::Object(o.clone()), Vec::new());
+-    {
+-        let mut data = o.borrow_mut();
+-        data.set_symbol(Arc::from(super::builtins::TO_PRIMITIVE), to_prim);
+-        data.hide_symbol(Arc::from(super::builtins::TO_PRIMITIVE));
+-    }
+     Value::Object(o)
+ }
+ 
+@@ -482,6 +468,17 @@ impl Vm {
+                 let async_id = id;
+                 let trigger = self.timers.running_async;
+                 let obj = timer_object(id, kind);
++                // (0029) node's symbols, its own properties as node's are.
++                if let Value::Object(o) = &obj {
++                    let mut d = o.borrow_mut();
++                    d.set_symbol(node_symbol("refed"), Value::Bool(true));
++                    if kind != Kind::Immediate {
++                        d.set_symbol(node_symbol("kHasPrimitive"), Value::Bool(false));
++                    }
++                    d.set_symbol(node_symbol("asyncId"), Value::Int(async_id as i64));
++                    d.set_symbol(node_symbol("triggerId"), Value::Int(trigger as i64));
++                    d.set_symbol(node_symbol("kAsyncContextFrame"), Value::Undefined);
++                }
+                 let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true, start: 0.0, async_id, trigger, primitive: false, obj: obj.clone() };
+                 if kind == Kind::Immediate {
+                     self.timers.immediates.push_back(timer);
+@@ -525,6 +522,9 @@ impl Vm {
+                 if let Some(g) = self.timers.gone.iter_mut().find(|g| g.id == id) {
+                     g.refed = method == "ref";
+                 }
++                if let Value::Object(o) = this {
++                    o.borrow_mut().set_symbol(node_symbol("refed"), Value::Bool(method == "ref"));
++                }
+                 this.clone()
+             }
+             "hasRef" => Value::Bool(match self.timers.find(id) {
+@@ -543,6 +543,9 @@ impl Vm {
+             }
+             "@@toPrimitive" => {
+                 self.timers.mark_primitive(id);
++                if let Value::Object(o) = this {
++                    o.borrow_mut().set_symbol(node_symbol("kHasPrimitive"), Value::Bool(true));
++                }
+                 Value::Int(id as i64)
+             }
+             _ => return Err(ZapcodeError::TypeError(format!("timer.{method} is not a function"))),
+@@ -699,6 +702,12 @@ impl Vm {
+ }
+ 
+ /// (0028) Set an own field of a timer's (or list's) object.
++/// (0029) One of node's own symbols (`Symbol(refed)`): the same in every
++/// run and snapshot, registered nowhere.
++pub(crate) fn node_symbol(name: &str) -> Arc<str> {
++    Arc::from(format!("\u{1}node\u{1}{name}").as_str())
++}
++
+ fn put(o: &ObjectRef, key: &str, v: Value) {
+     o.borrow_mut().insert(Arc::from(key), v);
+ }
+diff --git a/crates/zapcode-core/src/vm/webapi.rs b/crates/zapcode-core/src/vm/webapi.rs
+index 49fa2e6..89f7fee 100644
+--- a/crates/zapcode-core/src/vm/webapi.rs
++++ b/crates/zapcode-core/src/vm/webapi.rs
+@@ -176,6 +176,7 @@ fn named_error(name: &str, message: &str) -> Value {
+         let mut d = o.borrow_mut();
+         d.insert(std::sync::Arc::from("name"), Value::String(std::sync::Arc::from(name)));
+         d.hide(std::sync::Arc::from("name"));
++        d.set_symbol(std::sync::Arc::from(crate::value::DOM_MARK), Value::Bool(true));
+     }
+     e
+ }
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index af059aa..049775d 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -1315,8 +1315,8 @@ fn getters_may_call_tools_while_properties_are_listed() {
+     // A cycle is still one after a resume from bytes (the listing knows
+     // what it is writing by identity, not by address).
+     let (v, calls) = run_ext("const o = { n: 1, get self() { ext(1); return o; } }; let r; try { JSON.stringify(o); } catch (e) { r = String(e); } r");
+-    // (0017: caught as a TypeError.)
+-    assert_eq!((v, calls), (Value::String("TypeError: Converting circular structure to JSON".into()), 1));
++    // (0017: caught as a TypeError; 0029: with V8's account of the cycle.)
++    assert_eq!((v, calls), (Value::String("TypeError: Converting circular structure to JSON\n    --> starting at object with constructor 'Object'\n    --- property 'self' closes the circle".into()), 1));
+     // A getter that throws is caught where the listing was.
+     assert_eq!(text("const o = { get a() { throw 'no'; } }; let r; try { JSON.stringify(o); } catch (e) { r = e; } r"), "no");
+     // In a callback the listing still works (it can't suspend there).
+@@ -5695,3 +5695,400 @@ fn host_frames_are_left_out_of_stacks() {
+         "Error: x\n    at inner (script:1:27)\n    at script:2:11\nError: y\n    at script:4:12\nError: z\n    at script:4:74\n    at async script:4:34"
+     );
+ }
++
++// ── 0029: own inspections, node's symbols on timers, errors' stack accessor, captureStackTrace, collections' own methods, the global object's accessors kept by snapshots ──
++
++#[test]
++fn own_inspections_are_called_as_node_calls_them() {
++    // An object's `[Symbol.for('nodejs.util.inspect.custom')]` (its own, its class's, a getter's) called
++    // as node's `util.inspect` calls it: with the depth left, node's options and `inspect`, before the
++    // depth cut (so past it too) and the cycle check, not for a prototype's own (`A.prototype` is `{}`), a
++    // string shown as it is (re-indented), anything else inspected in its place, the object itself as if
++    // it had none; `%s` and `%o` call it, `customInspect: false` doesn't; what it throws is thrown.
++    as_node(
++        r###"
++const c = Symbol.for('nodejs.util.inspect.custom');
++const out = [];
++let seen;
++class A { [c](d, o, i) { seen = [d, o, i]; return 'A!'; } }
++out.push(__format([new A()]));
++out.push(__format(seen[0], Object.keys(seen[1]).join(), seen[1].depth, seen[1].stylize('x', 'number'), seen[2].name, typeof seen[2]));
++out.push(__format('%o', new A()), __format(seen[0], seen[1].showHidden, seen[1].depth));
++class B { constructor() { this.x = 1; } [c]() { return { y: 2, self: this }; } }
++out.push(__format(new B(), [new B()]));
++class C { [c]() { return 5; } }
++out.push(__format(new C(), '%s|%d|%j', new A(), new A(), new A()));
++class D { [c](d, o, inspect) { return 'D(' + inspect({ a: [1, 2, { b: 3 }] }, o) + ')'; } }
++out.push(__format({ d: new D() }));
++class E { [c]() { throw new Error('nope'); } }
++try { __format(new E()); } catch (e) { out.push('caught ' + e.message); }
++const o = { [c]: () => 'arrow' };
++out.push(__format(o, { o }), __format(A.prototype, Object.create(A.prototype)));
++class F { [c](d) { return `F${d}`; } }
++out.push(__format({ a: { b: { c: { d: new F() } } } }, { a: { b: { c: new F() } } }, [[[new F()]]]));
++class G { get [c]() { return () => 'getter'; } }
++out.push(__format(new G()));
++class M { [c](d, o, inspect) { return 'M ' + inspect({ x: 'a'.repeat(30), y: 'b'.repeat(30), z: 1 }, { ...o, depth: o.depth - 1 }); } }
++out.push(__format({ level1: { m: new M() } }));
++out.push(__inspect(new A(), 2, { customInspect: false }), __inspect({ f: new F() }, 0), __inspect({ f: new F() }, null));
++class P extends A {} class Q extends B {}
++out.push(__format(new P(), P.prototype, Q.prototype, new Map([[new F(), new F()]])));
++out.join('\n')
++"###,
++        r###"[ A! ]
++1 stylize,showHidden,depth,colors,customInspect,showProxy,maxArrayLength,maxStringLength,breakLength,compact,sorted,getters,numericSeparator 2 x inspect function
++A!
++4 true 4
++{ y: 2, self: { y: 2, self: { y: 2, self: [Object] } } } [ { y: 2, self: { y: 2, self: [Object] } } ]
++5 %s|%d|%j A! A! A!
++{ d: D({ a: [ 1, 2, { b: 3 } ] }) }
++caught nope
++arrow { o: arrow }
++{} A!
++{ a: { b: { c: [Object] } } } { a: { b: { c: F-1 } } } [ [ [ F-1 ] ] ]
++getter
++{
++  level1: {
++    m: M {
++      x: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
++      y: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
++      z: 1
++    }
++  }
++}
++A {}
++{ f: F-1 }
++{ f: Fnull }
++A! A {} B {} Map(1) { F1 => F1 }"###,
++    );
++}
++
++#[test]
++fn timers_have_nodes_symbols_and_own_inspection() {
++    // A `Timeout`'s and an `Immediate`'s node's symbols (`Symbol(refed)`, `Symbol(kHasPrimitive)`,
++    // `Symbol(asyncId)`, `Symbol(triggerId)`, `Symbol(kAsyncContextFrame)`) are their own properties, kept
++    // up to date by `ref`/`unref` and `+t`; a `Timeout`'s `[Symbol.toPrimitive]` is no own property; a
++    // `Timeout` is inspected at depth 0 wherever it is (its own inspection), not with `customInspect:
++    // false`; a prototype's own `constructor` doesn't name it (`A.prototype` is `{}`, a subclass's
++    // prototype its parent's).
++    as_node(
++        r###"
++const out = [];
++const t = setTimeout(() => {}, 5); const i = setImmediate(() => {});
++out.push(Reflect.ownKeys(t).map(String).join(), Reflect.ownKeys(i).map(String).join());
++const sym = (o, d) => o[Object.getOwnPropertySymbols(o).find((s) => s.description === d)];
++out.push(__format(sym(t, 'refed'), sym(t, 'kHasPrimitive'), typeof sym(t, 'asyncId')));
++t.unref(); +t; out.push(__format(sym(t, 'refed'), sym(t, 'kHasPrimitive'), t[Symbol.toPrimitive] === t[Symbol.toPrimitive], Object.getOwnPropertySymbols(t).length));
++out.push(__format({ a: { b: { t } } }).replace(/_idleStart: \d+/, '_idleStart: N').replace(/asyncId\)\]: \d+/, 'asyncId)]: N').replace(/expiry: \d+/g, 'expiry: N'));
++out.push(__inspect(t, 0, { customInspect: false }).split('\n').length > 3 ? 'raw' : 'custom');
++clearTimeout(t); clearImmediate(i);
++class A { m() {} } class B extends A {} function F() {}
++out.push(__format(A.prototype, B.prototype, Object.create(B.prototype), F.prototype, [A.prototype]));
++out.join('\n')
++"###,
++        r###"_idleTimeout,_idlePrev,_idleNext,_idleStart,_onTimeout,_timerArgs,_repeat,_destroyed,Symbol(refed),Symbol(kHasPrimitive),Symbol(asyncId),Symbol(triggerId),Symbol(kAsyncContextFrame)
++_idleNext,_idlePrev,_onImmediate,_argv,_destroyed,Symbol(refed),Symbol(asyncId),Symbol(triggerId),Symbol(kAsyncContextFrame)
++true false number
++false true true 5
++{
++  a: {
++    b: {
++      t: Timeout {
++        _idleTimeout: 5,
++        _idlePrev: [TimersList],
++        _idleNext: [TimersList],
++        _idleStart: N,
++        _onTimeout: [Function (anonymous)],
++        _timerArgs: undefined,
++        _repeat: null,
++        _destroyed: false,
++        [Symbol(refed)]: false,
++        [Symbol(kHasPrimitive)]: true,
++        [Symbol(asyncId)]: N,
++        [Symbol(triggerId)]: 0,
++        [Symbol(kAsyncContextFrame)]: undefined
++      }
++    }
++  }
++}
++raw
++{} A {} B {} {} [ {} ]"###,
++    );
++}
++
++#[test]
++fn an_errors_stack_is_v8s_accessor() {
++    // An error's `stack` is V8's own accessor (one anonymous getter and setter all errors share, not
++    // enumerable, its first own property), its first line made when it is first read (a `name` set in the
++    // constructor, a `message` changed before), then kept; assigning it keeps the accessor; `delete`
++    // removes it; `structuredClone` keeps it; `Error.captureStackTrace(o, f)` (leaving out `f` and the
++    // calls above it), `Error.stackTraceLimit`, `Error.prepareStackTrace`; an `AggregateError`'s `errors`
++    // after its `message`.
++    as_node(
++        r###"
++const out = [];
++const e = new Error('x'), e2 = new TypeError('y');
++const d = Object.getOwnPropertyDescriptor(e, 'stack'), d2 = Object.getOwnPropertyDescriptor(e2, 'stack');
++out.push(__format(d.get === d2.get, d.set === d2.set, JSON.stringify(d.get.name), d.get.length, d.set.length, String(d.get), d.enumerable, d.configurable, 'value' in d));
++out.push(__format(Object.getOwnPropertyNames(e), Object.getOwnPropertyNames(new Error('c', { cause: 1 })), Object.getOwnPropertyNames(new AggregateError([1], 'm'))));
++e.stack = 'custom'; out.push(__format(Object.getOwnPropertyDescriptor(e, 'stack').get === d.get, e.stack, d.get.call({}), d.get.call(Object.create(e))));
++class E extends Error { constructor(m) { super(m); this.name = 'E'; } }
++out.push(__format(Object.getOwnPropertyNames(new E('z')), new E('z').stack.split('\n')[0]));
++out.push(__format(delete e2.stack, e2.stack, Object.getOwnPropertyNames(e2)));
++const m = new Error('a'); m.message = 'b'; out.push(m.stack.split('\n')[0]); m.message = 'c'; out.push(m.stack.split('\n')[0]);
++out.push(__format(Object.getOwnPropertyDescriptor(Object.freeze(new Error('fz')), 'stack').configurable, { ...new Error('sp') }, JSON.stringify(new Error('j')), Object.keys(new Error('k'))));
++try { null.x; } catch (err) { out.push(__format(Object.getOwnPropertyDescriptor(err, 'stack').set === d.set)); }
++const c = structuredClone(new RangeError('cl')); out.push(c.stack.split('\n')[0]);
++const p = new Error('p'); Object.defineProperty(p, 'stack', { value: 'mine' }); out.push(__format(p));
++out.push(__format(typeof Error.captureStackTrace, Error.stackTraceLimit, Object.getOwnPropertyNames(Error), Object.getOwnPropertyNames(TypeError), String(Error.captureStackTrace), Error.captureStackTrace.length));
++class AppError extends Error { constructor(msg, code) { super(msg); this.name = 'AppError'; this.code = code; Error.captureStackTrace(this, AppError); } }
++function thrower() { throw new AppError('bad', 42); }
++try { thrower(); } catch (x) { out.push(__format(x.stack.split('\n')[0], x.stack.split('\n')[1].trim().split(' ')[1], x.code, Object.getOwnPropertyNames(x))); }
++const o = { message: 'hi' }; Error.captureStackTrace(o); out.push(__format(o.stack.split('\n')[0], Object.getOwnPropertyDescriptor(o, 'stack').enumerable, Object.keys(o)));
++function outer() { const x = {}; Error.captureStackTrace(x, outer); return x.stack.split('\n')[1].includes('outer'); } out.push(String(outer()));
++try { Error.captureStackTrace(5); } catch (x) { out.push(x.message); }
++out.join('\n')
++"###,
++        r###"true true "" 0 1 function () { [native code] } false true false
++[ 'stack', 'message' ] [ 'stack', 'message', 'cause' ] [ 'stack', 'message', 'errors' ]
++true custom undefined custom
++[ 'stack', 'message', 'name' ] E: z
++true undefined [ 'message' ]
++Error: b
++Error: b
++false {} {} []
++true
++RangeError: cl
++[mine]
++function 10 [
++  'length',
++  'name',
++  'prototype',
++  'captureStackTrace',
++  'prepareStackTrace',
++  'stackTraceLimit'
++] [ 'length', 'name', 'prototype' ] function captureStackTrace() { [native code] } 2
++AppError: bad thrower 42 [ 'stack', 'message', 'name', 'code' ]
++Error: hi false [ 'message' ]
++false
++invalid_argument"###,
++    );
++}
++
++#[test]
++fn collections_methods_are_their_kinds_own() {
++    // `Set.prototype.has` is no `Map.prototype.has`: each kind's methods (and `[Symbol.iterator]`) are its
++    // own, and called on any other receiver say whose they are (`Method Set.prototype.has called on
++    // incompatible receiver #<Map>`, a Set's `keys` and iterator its `values`); a callback that is no
++    // function in V8's words (`number 1 is not a function`); a Set method's argument that is no object.
++    as_node(
++        r###"
++const out = [];
++const recv = [{}, [], new Map(), new Set(), 1, null, new WeakMap(), new WeakSet()];
++const cases = [[Map, 'get'], [Map, 'forEach'], [Set, 'has'], [Set, 'add'], [Set, 'keys'], [Set, 'union'], [WeakMap, 'set'], [WeakSet, 'add'], [WeakSet, 'has']];
++for (const [C, k] of cases) for (const r of recv) { try { C.prototype[k].call(r, 1, 2); } catch (e) { out.push(`${C.name}.${k} ${e.message}`); } }
++for (const r of [{}, new Set()]) { try { Map.prototype[Symbol.iterator].call(r); } catch (e) { out.push(e.message); } try { Set.prototype[Symbol.iterator].call(r); } catch (e) { out.push(e.message); } }
++class Bag extends Set {} try { Map.prototype.get.call(new Bag()); } catch (e) { out.push(e.message); }
++out.push(__format(Set.prototype.has === Map.prototype.has, new Set().has === Set.prototype.has, new WeakMap().get === WeakMap.prototype.get, new Map()[Symbol.iterator] === Map.prototype[Symbol.iterator]));
++for (const v of [1, 'abc', {}, [], null, undefined, true, 10n]) { try { [1].forEach(v); } catch (e) { out.push(e.message); } try { new Map([[1, 1]]).forEach(v); } catch (e) { out.push(e.message); } try { new Set([1]).union(v); } catch (e) { out.push(e.message); } }
++out.join('\n')
++"###,
++        r###"Map.get Method Map.prototype.get called on incompatible receiver #<Object>
++Map.get Method Map.prototype.get called on incompatible receiver [object Array]
++Map.get Method Map.prototype.get called on incompatible receiver #<Set>
++Map.get Method Map.prototype.get called on incompatible receiver 1
++Map.get Method Map.prototype.get called on incompatible receiver null
++Map.get Method Map.prototype.get called on incompatible receiver #<WeakMap>
++Map.get Method Map.prototype.get called on incompatible receiver #<WeakSet>
++Map.forEach Method Map.prototype.forEach called on incompatible receiver #<Object>
++Map.forEach Method Map.prototype.forEach called on incompatible receiver [object Array]
++Map.forEach number 1 is not a function
++Map.forEach Method Map.prototype.forEach called on incompatible receiver #<Set>
++Map.forEach Method Map.prototype.forEach called on incompatible receiver 1
++Map.forEach Method Map.prototype.forEach called on incompatible receiver null
++Map.forEach Method Map.prototype.forEach called on incompatible receiver #<WeakMap>
++Map.forEach Method Map.prototype.forEach called on incompatible receiver #<WeakSet>
++Set.has Method Set.prototype.has called on incompatible receiver #<Object>
++Set.has Method Set.prototype.has called on incompatible receiver [object Array]
++Set.has Method Set.prototype.has called on incompatible receiver #<Map>
++Set.has Method Set.prototype.has called on incompatible receiver 1
++Set.has Method Set.prototype.has called on incompatible receiver null
++Set.has Method Set.prototype.has called on incompatible receiver #<WeakMap>
++Set.has Method Set.prototype.has called on incompatible receiver #<WeakSet>
++Set.add Method Set.prototype.add called on incompatible receiver #<Object>
++Set.add Method Set.prototype.add called on incompatible receiver [object Array]
++Set.add Method Set.prototype.add called on incompatible receiver #<Map>
++Set.add Method Set.prototype.add called on incompatible receiver 1
++Set.add Method Set.prototype.add called on incompatible receiver null
++Set.add Method Set.prototype.add called on incompatible receiver #<WeakMap>
++Set.add Method Set.prototype.add called on incompatible receiver #<WeakSet>
++Set.keys Method Set.prototype.values called on incompatible receiver #<Object>
++Set.keys Method Set.prototype.values called on incompatible receiver [object Array]
++Set.keys Method Set.prototype.values called on incompatible receiver #<Map>
++Set.keys Method Set.prototype.values called on incompatible receiver 1
++Set.keys Method Set.prototype.values called on incompatible receiver null
++Set.keys Method Set.prototype.values called on incompatible receiver #<WeakMap>
++Set.keys Method Set.prototype.values called on incompatible receiver #<WeakSet>
++Set.union Method Set.prototype.union called on incompatible receiver #<Object>
++Set.union Method Set.prototype.union called on incompatible receiver [object Array]
++Set.union Method Set.prototype.union called on incompatible receiver #<Map>
++Set.union Set.prototype.union argument must be an object
++Set.union Method Set.prototype.union called on incompatible receiver 1
++Set.union Method Set.prototype.union called on incompatible receiver null
++Set.union Method Set.prototype.union called on incompatible receiver #<WeakMap>
++Set.union Method Set.prototype.union called on incompatible receiver #<WeakSet>
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<Object>
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver [object Array]
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<Map>
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<Set>
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver 1
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver null
++WeakMap.set Invalid value used as weak map key
++WeakMap.set Method WeakMap.prototype.set called on incompatible receiver #<WeakSet>
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<Object>
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver [object Array]
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<Map>
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<Set>
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver 1
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver null
++WeakSet.add Method WeakSet.prototype.add called on incompatible receiver #<WeakMap>
++WeakSet.add Invalid value used in weak set
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<Object>
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver [object Array]
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<Map>
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<Set>
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver 1
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver null
++WeakSet.has Method WeakSet.prototype.has called on incompatible receiver #<WeakMap>
++Method Map.prototype.entries called on incompatible receiver #<Object>
++Method Set.prototype.values called on incompatible receiver #<Object>
++Method Map.prototype.entries called on incompatible receiver #<Set>
++Method Map.prototype.get called on incompatible receiver #<Bag>
++false true true true
++number 1 is not a function
++number 1 is not a function
++Set.prototype.union argument must be an object
++string "abc" is not a function
++string "abc" is not a function
++Set.prototype.union argument must be an object
++object is not a function
++object is not a function
++The .size property is NaN
++object is not a function
++object is not a function
++The .size property is NaN
++object null is not a function
++object null is not a function
++Set.prototype.union argument must be an object
++undefined is not a function
++undefined is not a function
++Set.prototype.union argument must be an object
++boolean true is not a function
++boolean true is not a function
++Set.prototype.union argument must be an object
++bigint is not a function
++bigint is not a function
++Set.prototype.union argument must be an object"###,
++    );
++}
++
++#[test]
++fn globals_node_has_as_accessors() {
++    // `performance` and `crypto` are the global object's accessors, as node's (`get performance`/`set
++    // performance`, `get crypto`), giving the globals.
++    as_node(
++        r###"
++const out = [];
++const show = (d) => __format(d.get && d.get.name, d.set && d.set.name, d.enumerable, d.configurable, 'value' in d);
++out.push(show(Object.getOwnPropertyDescriptor(globalThis, 'performance')), show(Object.getOwnPropertyDescriptor(globalThis, 'crypto')));
++out.push(__format(Object.getOwnPropertyDescriptor(globalThis, 'performance').get() === performance, globalThis.crypto === crypto));
++out.join('\n')
++"###,
++        r###"get performance set performance true true false
++get crypto undefined true true false
++true true"###,
++    );
++}
++
++#[test]
++fn own_inspections_and_hidden_globals_go_through_bytes() {
++    // An own inspection is a call of the loop: it may make a tool call (the
++    // run suspends and resumes from bytes in it); the global object's
++    // properties' attributes (a host's hidden globals) are kept by a
++    // snapshot.
++    let (v, calls) = run_ext(
++        r###"
++const c = Symbol.for('nodejs.util.inspect.custom');
++class T { constructor(n) { this.n = n; } [c](d, o, inspect) { return 'T' + ext(this.n) + inspect({ d }); } }
++var hidden = 1;
++Object.defineProperty(globalThis, 'hidden', { enumerable: false });
++const a = __format([new T(1), { t: new T(2) }]);
++const b = ext(3);
++JSON.stringify([a, b, Object.keys(globalThis).includes('hidden'), Object.getOwnPropertyDescriptor(globalThis, 'hidden').enumerable, hidden])
++"###,
++    );
++    assert_eq!(v.to_js_string(), r#"["[ T10{ d: 1 }, { t: T20{ d: 0 } } ]",30,false,false,1]"#);
++    assert_eq!(calls, 3);
++}
++
++#[test]
++fn what_the_0029_survey_found_as_node() {
++    // An array converted to a string (`String(xs)`, a template, `+`, a
++    // nested `join`) converts its items by their own `toString` (calls of
++    // the loop; an array inside its own `join` is `""`); `slice` from past
++    // the end; `%s` of an object with its own `toString` in `__format`;
++    // V8's account of a cycle in `JSON.stringify`; a `[Symbol.toStringTag]`
++    // getter and an error's `name` getter read by inspection; `Intl`'s
++    // constructors by their own names; `global` the global object itself
++    // (`<ref *1> Object [global]`); a WeakMap or WeakSet not cloned; the
++    // async callers through `.catch` and an `async` function's `return p`.
++    as_node(
++        r###"const out = [];
++class M { toString() { return 'M!'; } }
++const o = { toString() { return 'O!'; } };
++const cyc = [1]; cyc.push(cyc, new M());
++out.push(String([new M(), o]), `${[o, [new M()]]}`, [[new M()], o].join('|'), String(cyc), [new M()] + '', 'x' + [o]);
++out.push(__format([1, 2].slice(5), [1, 2].slice(5, 9), [1, 2, 3].slice(-10, 99)));
++out.push(__format('%s|%s|%s', new M(), o, [1]));
++const a = { name: 'a' }; a.self = a; const b = { list: [1, { back: null }] }; b.list[1].back = b;
++for (const v of [a, b]) { try { JSON.stringify(v); } catch (e) { out.push(e.message); } }
++class Temp { get [Symbol.toStringTag]() { return 'Temperature'; } }
++class Named extends Error { get name() { return 'NamedError'; } }
++out.push(__format(new Temp(), [new Temp()]), __format(new Named('m')).split('\n')[0]);
++out.push(__format(Intl.DateTimeFormat, [Intl.Locale], Intl.Collator.name));
++out.push(__format(global === globalThis, Object.prototype.toString.call(globalThis)), __inspect(globalThis, 0).split('\n')[0]);
++try { structuredClone(new WeakMap()); } catch (e) { out.push(`${e.name} ${e.message}`); }
++try { structuredClone(new WeakSet()); } catch (e) { out.push(`${e.name} ${e.message}`); }
++async function f(i) { await null; throw new Error('e' + i); }
++const caught = await Promise.allSettled([f(0), f(1).catch((e) => { throw e; }), (async () => f(2))()]);
++out.push(...caught.map((r) => r.reason.stack.split('\n').slice(1).join(' | ')));
++out.join('\n')
++"###,
++        r###"M!,O!
++O!,M!
++M!|O!
++1,,M!
++M!
++xO!
++[] [] [ 1, 2, 3 ]
++M!|O!|[ 1 ]
++Converting circular structure to JSON
++    --> starting at object with constructor 'Object'
++    --- property 'self' closes the circle
++Converting circular structure to JSON
++    --> starting at object with constructor 'Object'
++    |     property 'list' -> object with constructor 'Array'
++    |     index 1 -> object with constructor 'Object'
++    --- property 'back' closes the circle
++Temp [Temperature] {} [ Temp [Temperature] {} ]
++Named [NamedError]: m
++[Function: DateTimeFormat] [ [Function: Locale] ] Collator
++true [object global]
++<ref *1> Object [global] {
++DataCloneError #<WeakMap> could not be cloned.
++DataCloneError #<WeakSet> could not be cloned.
++    at f (script:17:41) |     at async Promise.allSettled (index 0) |     at async script:18:16
++    at f (script:17:41) |     at async Promise.allSettled (index 1) |     at async script:18:16
++    at f (script:17:41)"###,
++    );
++}

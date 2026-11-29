@@ -228,9 +228,6 @@ impl Timers {
         }
     }
 
-    pub(crate) fn had_primitive(&self, id: u64) -> bool {
-        self.primitives.contains(&id)
-    }
 
 }
 
@@ -381,17 +378,6 @@ pub(crate) fn timer_object(id: u64, kind: Kind) -> Value {
     for k in fields {
         put(&o, k, Value::Null);
     }
-    // (0027) An `Immediate` has no number.
-    if kind == Kind::Immediate {
-        return Value::Object(o);
-    }
-    // Its number as a primitive (`+t`): a function of its own (bound to it).
-    let to_prim = super::ext::bound_call(super::builtin_method("__ext__", "@@toPrimitive"), Value::Object(o.clone()), Vec::new());
-    {
-        let mut data = o.borrow_mut();
-        data.set_symbol(Arc::from(super::builtins::TO_PRIMITIVE), to_prim);
-        data.hide_symbol(Arc::from(super::builtins::TO_PRIMITIVE));
-    }
     Value::Object(o)
 }
 
@@ -482,6 +468,17 @@ impl Vm {
                 let async_id = id;
                 let trigger = self.timers.running_async;
                 let obj = timer_object(id, kind);
+                // (0029) node's symbols, its own properties as node's are.
+                if let Value::Object(o) = &obj {
+                    let mut d = o.borrow_mut();
+                    d.set_symbol(node_symbol("refed"), Value::Bool(true));
+                    if kind != Kind::Immediate {
+                        d.set_symbol(node_symbol("kHasPrimitive"), Value::Bool(false));
+                    }
+                    d.set_symbol(node_symbol("asyncId"), Value::Int(async_id as i64));
+                    d.set_symbol(node_symbol("triggerId"), Value::Int(trigger as i64));
+                    d.set_symbol(node_symbol("kAsyncContextFrame"), Value::Undefined);
+                }
                 let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true, start: 0.0, async_id, trigger, primitive: false, obj: obj.clone() };
                 if kind == Kind::Immediate {
                     self.timers.immediates.push_back(timer);
@@ -525,6 +522,9 @@ impl Vm {
                 if let Some(g) = self.timers.gone.iter_mut().find(|g| g.id == id) {
                     g.refed = method == "ref";
                 }
+                if let Value::Object(o) = this {
+                    o.borrow_mut().set_symbol(node_symbol("refed"), Value::Bool(method == "ref"));
+                }
                 this.clone()
             }
             "hasRef" => Value::Bool(match self.timers.find(id) {
@@ -543,6 +543,9 @@ impl Vm {
             }
             "@@toPrimitive" => {
                 self.timers.mark_primitive(id);
+                if let Value::Object(o) = this {
+                    o.borrow_mut().set_symbol(node_symbol("kHasPrimitive"), Value::Bool(true));
+                }
                 Value::Int(id as i64)
             }
             _ => return Err(ZapcodeError::TypeError(format!("timer.{method} is not a function"))),
@@ -699,6 +702,12 @@ impl Vm {
 }
 
 /// (0028) Set an own field of a timer's (or list's) object.
+/// (0029) One of node's own symbols (`Symbol(refed)`): the same in every
+/// run and snapshot, registered nowhere.
+pub(crate) fn node_symbol(name: &str) -> Arc<str> {
+    Arc::from(format!("\u{1}node\u{1}{name}").as_str())
+}
+
 fn put(o: &ObjectRef, key: &str, v: Value) {
     o.borrow_mut().insert(Arc::from(key), v);
 }

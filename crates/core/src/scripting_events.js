@@ -1,12 +1,15 @@
-// EventTarget, Event, CustomEvent, DOMException, AbortController and
-// AbortSignal for scripts, as node has them (`AbortSignal.timeout` on the
-// timers, so on the logged clock): their prototypes' members in node's
-// order, enumerable accessors and methods (WebIDL's), `Symbol.toStringTag`
-// a data property, the constants, the names and lengths node's functions
-// have. What node's inspection shows is kept in a hidden
-// `Symbol.for("zapcode.inspect")` (a `DOMException`'s name and message too).
-// The helpers the classes share are the `__ev…` functions their static
-// blocks make (they reach the private fields).
+// EventTarget, Event, CustomEvent, DOMException, AbortController,
+// AbortSignal, `performance`'s classes and `navigator` for scripts, as node
+// has them (`AbortSignal.timeout` on the timers, so on the logged clock):
+// their prototypes' members in node's order, enumerable accessors and
+// methods (WebIDL's), `Symbol.toStringTag` a data property, the constants,
+// the names and lengths node's functions have, node's internal symbols
+// (`Symbol(kEvents)` & co.) as their own properties, holding what node's
+// hold, and node's own inspections (`[nodejs.util.inspect.custom]`, which
+// the interpreter calls as node's `util.inspect` does). A `DOMException`'s
+// name and message are kept where only its inspection and `String(e)` see
+// them (`__hostView`). The helpers the classes share are the `__ev…`
+// functions their static blocks make (they reach the private fields).
 // node's errors: a code of their own, shown in the stack's first line.
 function __nodeError(C, code, message) {
   const e = new C(message);
@@ -14,8 +17,33 @@ function __nodeError(C, code, message) {
   e.stack = C.name + " [" + code + "]: " + message + e.stack.slice(e.stack.indexOf("\n") === -1 ? e.stack.length : e.stack.indexOf("\n"));
   return e;
 }
-const __view = Symbol.for("zapcode.inspect");
-function __show(o, v) { Object.defineProperty(o, __view, { value: v, configurable: true, enumerable: false, writable: true }); }
+const __custom = Symbol.for("nodejs.util.inspect.custom");
+// node's own symbols.
+const __kEvents = Symbol("kEvents"), __kMaxListeners = Symbol("events.maxEventTargetListeners"), __kMaxWarned = Symbol("events.maxEventTargetListenersWarned"), __kHandlers = Symbol("kHandlers");
+const __kType = Symbol("type"), __kTarget = Symbol("kTarget"), __kDispatching = Symbol("kIsBeingDispatched"), __kPassive = Symbol("kInPassiveListener"), __kStop = Symbol("kStop"), __kDetail = Symbol("detail");
+const __kAborted = Symbol("kAborted"), __kReason = Symbol("kReason"), __kComposite = Symbol("kComposite"), __kTimeout = Symbol("kTimeout"), __kSourceSignals = Symbol("kSourceSignals"), __kDependantSignals = Symbol("kDependantSignals");
+const __kName = Symbol("PerformanceEntry.Name"), __kEntryType = Symbol("PerformanceEntry.EntryType"), __kStart = Symbol("PerformanceEntry.StartTime"), __kDuration = Symbol("PerformanceEntry.Duration"), __kEntryDetail = Symbol("kDetail"), __kPerformance = Symbol("performance");
+const __kNewListener = Symbol("kNewListener"), __kRemoveListener = Symbol("kRemoveListener"), __kRemoveWeak = Symbol("kRemoveWeakListenerHelper"), __kHybrid = Symbol.for("nodejs.internal.kHybridDispatch"), __kCreateEvent = Symbol("kCreateEvent"), __kIsEventTarget = Symbol.for("nodejs.event_target");
+const __kTransferable = Symbol("kMakeTransferable"), __kTransfer = Symbol("messaging_transfer_symbol"), __kTransferList = Symbol("messaging_transfer_list_symbol"), __kDeserialize = Symbol("messaging_deserialize_symbol"), __kClone = Symbol("messaging_clone_symbol");
+// node's primordials' `SafeMap`, `SafeSet`, `SafeWeakRef`: their kind's
+// methods on a prototype of their own, off the kind's chain.
+function __makeSafe(unsafe, safe) {
+  for (const k of Reflect.ownKeys(unsafe.prototype)) {
+    if (k !== "constructor" && !Object.getOwnPropertyDescriptor(safe.prototype, k)) { Object.defineProperty(safe.prototype, k, Object.getOwnPropertyDescriptor(unsafe.prototype, k)); }
+  }
+  Object.setPrototypeOf(safe.prototype, null);
+  return safe;
+}
+const __SafeMap = __makeSafe(Map, class SafeMap extends Map { constructor(i) { super(i); } });
+const __SafeSet = __makeSafe(Set, class SafeSet extends Set { constructor(i) { super(i); } });
+const __SafeWeakRef = __makeSafe(WeakRef, class SafeWeakRef extends WeakRef { constructor(i) { super(i); } });
+// What node's `customInspect` of a host's object gives.
+function __customInspect(self, obj, depth, options, inspect) {
+  if (depth < 0) { return self; }
+  const opts = Object.assign({}, options, { depth: options.depth === null ? null : options.depth - 1 });
+  return `${self.constructor.name} ${inspect(obj, opts)}`;
+}
+function __invalidThis(type) { return __nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type ' + type); }
 // WebIDL's attributes and operations are enumerable; the tag is data.
 function __webidl(C, tag, names) {
   for (const k of names) { Object.defineProperty(C.prototype, k, { enumerable: true }); }
@@ -26,84 +54,95 @@ const __domNames = [["IndexSizeError", "INDEX_SIZE_ERR"], ["DOMStringSizeError",
 const __domCodes = {};
 for (let i = 0; i < __domNames.length; i++) { if (i !== 1 && i !== 5 && i !== 9 && i !== 15) { __domCodes[__domNames[i][0]] = i + 1; } }
 var DOMException = class DOMException extends Error {
-  #code;
   constructor(message = "", options = "Error") {
     super();
     delete this.message;
     const name = options !== null && typeof options === "object" ? (options.name === undefined ? "Error" : String(options.name)) : String(options);
     if (options !== null && typeof options === "object" && "cause" in options) { Object.defineProperty(this, "cause", { value: options.cause, configurable: true, writable: true, enumerable: false }); }
-    this.#code = __domCodes[name] || 0;
-    __show(this, { name: name, message: String(message) });
+    __hostView(this, { name: name, message: String(message) });
   }
-  get name() { return this[__view].name; }
-  get message() { return this[__view].message; }
-  get code() { return this.#code; }
+  get name() { return __domView(this).name; }
+  get message() { return __domView(this).message; }
+  get code() { return __domCodes[__domView(this).name] || 0; }
+  [__kClone]() {}
+  [__kDeserialize](data) {}
 };
+// Its name and message (also of those the interpreter makes, `DataCloneError`).
+function __domView(e) {
+  const v = typeof e === "object" && e !== null ? __hostView(e) : undefined;
+  if (v === undefined) { throw __invalidThis("DOMException"); }
+  return v;
+}
 Object.setPrototypeOf(DOMException, Function.prototype);
 __webidl(DOMException, "DOMException", ["name", "message", "code"]);
 __constants(DOMException, __domNames.map(([, k], i) => [k, i + 1]));
 __constants(DOMException.prototype, __domNames.map(([, k], i) => [k, i + 1]));
 let __eventKey = false;
-let __evBegin, __evEnd, __isEvent;
+let __isEvent;
 var Event = class Event {
-  #type; #cancelable; #bubbles; #composed; #defaultPrevented = false; #timeStamp; #target = null; #current = null; #phase = 0; #stop = false; #trusted = false; #dispatching = false;
+  #cancelable = false; #bubbles = false; #composed = false; #defaultPrevented = false; #timeStamp; #propagationStopped = false; #trusted = false;
   constructor(type, options = undefined) {
     if (arguments.length === 0) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "type" argument must be specified'); }
-    const o = options === undefined || options === null ? {} : options;
-    this.#type = String(type);
-    this.#cancelable = !!o.cancelable;
-    this.#bubbles = !!o.bubbles;
-    this.#composed = !!o.composed;
+    if (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object. Received ' + __argType(options)); }
+    const { bubbles, cancelable, composed } = { ...options };
     this.#timeStamp = performance.now();
+    this.#cancelable = !!cancelable;
+    this.#bubbles = !!bubbles;
+    this.#composed = !!composed;
+    this[__kType] = `${type}`;
     if (__eventKey) { this.#trusted = true; __eventKey = false; }
-    __show(this, { type: this.#type, defaultPrevented: false, cancelable: this.#cancelable, timeStamp: this.#timeStamp });
+    this[__kTarget] = null;
+    this[__kDispatching] = false;
+    this[__kPassive] = false;
   }
   initEvent(type, bubbles = false, cancelable = false) {
     if (arguments.length === 0) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "type" argument must be specified'); }
-    if (this.#dispatching) { return; }
-    this.#type = String(type);
+    if (this[__kDispatching]) { return; }
+    this[__kType] = `${type}`;
     this.#bubbles = !!bubbles;
     this.#cancelable = !!cancelable;
-    this[__view].type = this.#type;
-    this[__view].cancelable = this.#cancelable;
   }
-  stopImmediatePropagation() { this.#stop = true; __stopped.add(this); }
-  preventDefault() { if (this.#cancelable) { this.#defaultPrevented = true; this[__view].defaultPrevented = true; } }
-  get target() { return this.#target; }
-  get currentTarget() { return this.#current; }
-  get srcElement() { return this.#target; }
-  get type() { return this.#type; }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (!__isEvent(this)) { throw __invalidThis("Event"); }
+    const name = this.constructor.name;
+    if (depth < 0) { return name; }
+    const opts = Object.assign({}, options, { depth: Number.isInteger(options.depth) ? options.depth - 1 : options.depth });
+    return `${name} ${inspect({ type: this[__kType], defaultPrevented: this.#defaultPrevented, cancelable: this.#cancelable, timeStamp: this.#timeStamp }, opts)}`;
+  }
+  stopImmediatePropagation() { this[__kStop] = true; }
+  preventDefault() { if (this.#cancelable && !this[__kPassive]) { this.#defaultPrevented = true; } }
+  get target() { return this[__kTarget]; }
+  get currentTarget() { return this[__kDispatching] ? this[__kTarget] : null; }
+  get srcElement() { return this[__kTarget]; }
+  get type() { return this[__kType]; }
   get cancelable() { return this.#cancelable; }
   get defaultPrevented() { return this.#cancelable && this.#defaultPrevented; }
   get timeStamp() { return this.#timeStamp; }
-  composedPath() { return this.#dispatching ? [this.#current] : []; }
-  get returnValue() { return !this.defaultPrevented; }
+  composedPath() { return this[__kDispatching] ? [this[__kTarget]] : []; }
+  get returnValue() { return !(this.#cancelable && this.#defaultPrevented); }
   set returnValue(v) { if (!v) { this.preventDefault(); } }
   get bubbles() { return this.#bubbles; }
   get composed() { return this.#composed; }
-  get eventPhase() { return this.#phase; }
-  get cancelBubble() { return this.#stop; }
-  set cancelBubble(v) { if (v) { this.#stop = true; } }
-  stopPropagation() { this.#stop = true; }
+  get eventPhase() { return this[__kDispatching] ? Event.AT_TARGET : Event.NONE; }
+  get cancelBubble() { return this.#propagationStopped; }
+  set cancelBubble(v) { if (v) { this.#propagationStopped = true; } }
+  stopPropagation() { this.#propagationStopped = true; }
   get isTrusted() { return this.#trusted; }
   static {
-    __evBegin = (e, target) => { e.#target = target; e.#current = target; e.#phase = 2; e.#dispatching = true; };
-    __evEnd = (e) => { e.#current = null; e.#phase = 0; e.#dispatching = false; };
-    __isEvent = (e) => typeof e === "object" && e !== null && #type in e;
+    __isEvent = (e) => typeof e === "object" && e !== null && #cancelable in e;
   }
 };
-const __stopped = new WeakSet();
 __webidl(Event, "Event", ["initEvent", "stopImmediatePropagation", "preventDefault", "target", "currentTarget", "srcElement", "type", "cancelable", "defaultPrevented", "timeStamp", "composedPath", "returnValue", "bubbles", "composed", "eventPhase", "cancelBubble", "stopPropagation"]);
 Object.defineProperty(Event.prototype, "isTrusted", { enumerable: true, configurable: false });
 __constants(Event, [["NONE", 0], ["CAPTURING_PHASE", 1], ["AT_TARGET", 2], ["BUBBLING_PHASE", 3]]);
 var CustomEvent = class CustomEvent extends Event {
-  #detail;
   constructor(type, options = undefined) {
     if (arguments.length === 0) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "type" argument must be specified'); }
     super(type, options);
-    this.#detail = options !== undefined && options !== null && options.detail !== undefined ? options.detail : null;
+    this[__kDetail] = options?.detail ?? null;
   }
-  get detail() { return this.#detail; }
+  get detail() { return this[__kDetail]; }
 };
 __webidl(CustomEvent, "CustomEvent", ["detail"]);
 function __argType(v) {
@@ -114,100 +153,277 @@ function __argType(v) {
   let s = typeof v === "string" ? "'" + (v.length > 25 ? v.slice(0, 25) + "..." : v) + "'" : String(v);
   return "type " + typeof v + " (" + s + ")";
 }
+// A listener in its type's list, as node's.
+const __kFlagOnce = 1, __kFlagCapture = 2, __kFlagPassive = 4, __kFlagNodeStyle = 8, __kFlagWeak = 16, __kFlagRemoved = 32, __kFlagResist = 64;
+const __kWeakHandler = Symbol("kWeak"), __kResistStopPropagation = Symbol("kResistStopPropagation");
+class Listener {
+  constructor(eventTarget, eventType, previous, listener, once, capture, passive, isNodeStyleListener, weak, resistStopPropagation) {
+    this.next = undefined;
+    if (previous !== undefined) { previous.next = this; }
+    this.previous = previous;
+    this.listener = listener;
+    let flags = 0;
+    if (once) { flags |= __kFlagOnce; }
+    if (capture) { flags |= __kFlagCapture; }
+    if (passive) { flags |= __kFlagPassive; }
+    if (isNodeStyleListener) { flags |= __kFlagNodeStyle; }
+    if (weak) { flags |= __kFlagWeak; }
+    if (resistStopPropagation) { flags |= __kFlagResist; }
+    this.flags = flags;
+    if (typeof listener === "function") {
+      this.callback = listener;
+      this.listener = listener;
+    } else {
+      this.callback = async (...args) => { if (listener.handleEvent) { await Reflect.apply(listener.handleEvent, listener, args); } };
+      this.listener = listener;
+    }
+  }
+  get once() { return Boolean(this.flags & __kFlagOnce); }
+  get capture() { return Boolean(this.flags & __kFlagCapture); }
+  get passive() { return Boolean(this.flags & __kFlagPassive); }
+  get isNodeStyleListener() { return Boolean(this.flags & __kFlagNodeStyle); }
+  get weak() { return Boolean(this.flags & __kFlagWeak); }
+  get resistStopPropagation() { return Boolean(this.flags & __kFlagResist); }
+  get removed() { return Boolean(this.flags & __kFlagRemoved); }
+  set removed(value) { if (value) { this.flags |= __kFlagRemoved; } else { this.flags &= ~__kFlagRemoved; } }
+  same(listener, capture) { return this.listener === listener && this.capture === capture; }
+  remove() {
+    if (this.previous !== undefined) { this.previous.next = this.next; }
+    if (this.next !== undefined) { this.next.previous = this.previous; }
+    this.removed = true;
+  }
+}
+function __isEventTarget(o) { return o?.constructor?.[__kIsEventTarget] === true; }
+function __validListener(listener) {
+  if (typeof listener === "function" || typeof listener?.handleEvent === "function") { return true; }
+  if (listener == null) { return false; }
+  if (typeof listener === "object") { return true; }
+  throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "listener" argument must be an instance of EventListener. Received ' + __argType(listener));
+}
+function __initEventTarget(self) {
+  self[__kEvents] = new __SafeMap();
+  self[__kMaxListeners] = 10;
+  self[__kMaxWarned] = false;
+  self[__kHandlers] = new __SafeMap();
+}
 var EventTarget = class EventTarget {
-  #listeners = new Map();
-  constructor() { __show(this, {}); }
+  static [__kIsEventTarget] = true;
+  constructor() { __initEventTarget(this); }
+  [__kNewListener](size, type, listener, once, capture, passive, weak) {}
+  [__kRemoveListener](size, type, listener, capture) {}
   addEventListener(type, listener, options = {}) {
-    if (listener === null || listener === undefined) { return; }
-    if (typeof listener !== "function" && (typeof listener !== "object")) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "listener" argument must be an instance of EventListener. Received ' + __argType(listener)); }
-    const o = typeof options === "boolean" ? { capture: options } : (options || {});
-    const capture = !!o.capture;
+    if (!__isEventTarget(this)) { throw __invalidThis("EventTarget"); }
+    if (arguments.length < 2) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "type" and "listener" arguments must be specified'); }
+    if (typeof options === "boolean") { options = { capture: options }; }
+    if (options === null) { options = {}; }
+    if (typeof options !== "object" && typeof options !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object. Received ' + __argType(options)); }
+    const once = Boolean(options.once), capture = Boolean(options.capture), passive = Boolean(options.passive), signal = options.signal, weak = options[__kWeakHandler], resistStopPropagation = options[__kResistStopPropagation] ?? false;
+    if (signal !== undefined && (signal === null || typeof signal !== "object" || !("aborted" in signal))) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.signal" property must be an instance of AbortSignal. Received ' + __argType(signal)); }
+    if (!__validListener(listener)) { return; }
     type = String(type);
-    if (o.signal !== undefined && o.signal.aborted) { return; }
-    let list = this.#listeners.get(type);
-    if (list === undefined) { list = []; this.#listeners.set(type, list); }
-    if (list.some((l) => l.listener === listener && l.capture === capture)) { return; }
-    const entry = { listener, capture, once: !!o.once, removed: false };
-    list.push(entry);
-    if (o.signal !== undefined) { o.signal.addEventListener("abort", () => this.removeEventListener(type, listener, { capture }), { once: true }); }
+    if (signal) {
+      if (signal.aborted) { return; }
+      signal.addEventListener("abort", () => { this.removeEventListener(type, listener, options); }, { __proto__: null, once: true, [__kWeakHandler]: this, [__kResistStopPropagation]: true });
+    }
+    let root = this[__kEvents].get(type);
+    if (root === undefined) {
+      root = { size: 1, next: undefined, resistStopPropagation: Boolean(resistStopPropagation) };
+      new Listener(this, type, root, listener, once, capture, passive, false, weak, resistStopPropagation);
+      this[__kNewListener](root.size, type, listener, once, capture, passive, weak);
+      this[__kEvents].set(type, root);
+      return;
+    }
+    let handler = root.next;
+    let previous = root;
+    while (handler !== undefined && !handler.same(listener, capture)) { previous = handler; handler = handler.next; }
+    if (handler !== undefined) { return; }
+    new Listener(this, type, previous, listener, once, capture, passive, false, weak, resistStopPropagation);
+    root.size++;
+    root.resistStopPropagation ||= Boolean(resistStopPropagation);
+    this[__kNewListener](root.size, type, listener, once, capture, passive, weak);
   }
   removeEventListener(type, listener, options = {}) {
-    const capture = typeof options === "boolean" ? options : !!(options && options.capture);
-    const list = this.#listeners.get(String(type));
-    if (list === undefined) { return; }
-    const i = list.findIndex((l) => l.listener === listener && l.capture === capture);
-    if (i >= 0) { list[i].removed = true; list.splice(i, 1); }
+    if (!__isEventTarget(this)) { throw __invalidThis("EventTarget"); }
+    if (arguments.length < 2) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "type" and "listener" arguments must be specified'); }
+    if (!__validListener(listener)) { return; }
+    type = String(type);
+    const capture = options?.capture === true;
+    const root = this[__kEvents].get(type);
+    if (root === undefined || root.next === undefined) { return; }
+    let handler = root.next;
+    while (handler !== undefined) {
+      if (handler.same(listener, capture)) {
+        handler.remove();
+        root.size--;
+        if (root.size === 0) { this[__kEvents].delete(type); }
+        this[__kRemoveListener](root.size, type, listener, capture);
+        break;
+      }
+      handler = handler.next;
+    }
   }
   dispatchEvent(event) {
-    if (!__isEvent(event)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "event" argument must be an instance of Event. Received ' + __argType(event)); }
-    const list = this.#listeners.get(event.type);
-    __evBegin(event, this);
-    try {
-      for (const l of list === undefined ? [] : list.slice()) {
-        if (l.removed) { continue; }
-        if (l.once) { this.removeEventListener(event.type, l.listener, { capture: l.capture }); }
-        const f = l.listener;
-        if (typeof f === "function") { f.call(this, event); } else if (typeof f.handleEvent === "function") { f.handleEvent(event); }
-        if (__stopped.has(event)) { break; }
+    if (!__isEventTarget(this)) { throw __invalidThis("EventTarget"); }
+    if (arguments.length < 1) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "event" argument must be specified'); }
+    if (!(event instanceof Event)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "event" argument must be an instance of Event. Received ' + __argType(event)); }
+    if (event[__kDispatching]) { throw __nodeError(Error, "ERR_EVENT_RECURSION", 'The event "' + event.type + '" is already being dispatched'); }
+    this[__kHybrid](event, event.type, event);
+    return event.defaultPrevented !== true;
+  }
+  [__kHybrid](nodeValue, type, event) {
+    const createEvent = () => {
+      if (event === undefined) { event = this[__kCreateEvent](nodeValue, type); event[__kTarget] = this; event[__kDispatching] = true; }
+      return event;
+    };
+    if (event !== undefined) { event[__kTarget] = this; event[__kDispatching] = true; }
+    const root = this[__kEvents].get(type);
+    if (root === undefined || root.next === undefined) {
+      if (event !== undefined) { event[__kDispatching] = false; }
+      return true;
+    }
+    let handler = root.next;
+    let next;
+    const go = () => handler !== undefined && (root.resistStopPropagation || handler.passive || event?.[__kStop] !== true);
+    while (go()) {
+      next = handler.next;
+      if (handler.removed || (event?.[__kStop] === true && !handler.resistStopPropagation)) { handler = next; continue; }
+      if (handler.once) {
+        handler.remove();
+        root.size--;
+        const { listener, capture } = handler;
+        this[__kRemoveListener](root.size, type, listener, capture);
       }
-    } finally { __evEnd(event); }
-    return !event.defaultPrevented;
+      try {
+        const arg = handler.isNodeStyleListener ? nodeValue : createEvent();
+        const callback = handler.callback;
+        let result;
+        if (callback) {
+          if (handler.passive) { arg[__kPassive] = true; }
+          result = Reflect.apply(callback, this, [arg]);
+          if (handler.passive) { arg[__kPassive] = false; }
+          if (!handler.isNodeStyleListener) { arg[__kDispatching] = false; }
+        }
+        if (result !== undefined && result !== null && typeof result.then === "function") { result.then(undefined, (err) => { queueMicrotask(() => { throw err; }); }); }
+      } catch (err) {
+        // As node's: an uncaught exception, once the dispatch is over.
+        queueMicrotask(() => { throw err; });
+      }
+      handler = next;
+    }
+    if (event !== undefined) { event[__kDispatching] = false; }
+  }
+  [__kCreateEvent](nodeValue, type) { return new CustomEvent(type, { detail: nodeValue }); }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (!__isEventTarget(this)) { throw __invalidThis("EventTarget"); }
+    const name = this.constructor.name;
+    if (depth < 0) { return name; }
+    const opts = Object.assign({}, options, { depth: Number.isInteger(options.depth) ? options.depth - 1 : options.depth });
+    return `${name} ${inspect({}, opts)}`;
   }
 };
+Object.defineProperty(EventTarget.prototype, __kRemoveWeak, { value: { [__kRemoveWeak](type, listener) {} }[__kRemoveWeak], writable: true, enumerable: false, configurable: true });
+for (const k of [__kHybrid, __kCreateEvent, __custom]) {
+  const d = Object.getOwnPropertyDescriptor(EventTarget.prototype, k);
+  delete EventTarget.prototype[k];
+  Object.defineProperty(EventTarget.prototype, k, d);
+}
 __webidl(EventTarget, "EventTarget", ["addEventListener", "removeEventListener", "dispatchEvent"]);
 let __signalKey = false;
-let __sigMake, __sigAbort;
+function __abortSignal(signal, reason) {
+  if (signal[__kAborted]) { return; }
+  signal[__kAborted] = true;
+  signal[__kReason] = reason;
+  __eventKey = true;
+  signal.dispatchEvent(new Event("abort"));
+  signal[__kDependantSignals]?.forEach((s) => { const r = s.deref(); if (r) { __abortSignal(r, reason); } });
+}
+function __newSignal(init) { __signalKey = true; return new AbortSignal(init); }
 var AbortSignal = class AbortSignal extends EventTarget {
-  #aborted = false; #reason = undefined; #onabort = null;
-  constructor() {
+  constructor(init = undefined) {
     if (!__signalKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __signalKey = false;
     super();
-    __show(this, { aborted: false });
+    this[__kMaxListeners] = 0;
+    const { aborted = false, reason = undefined, composite = false } = init ?? {};
+    this[__kAborted] = aborted;
+    this[__kReason] = reason;
+    this[__kComposite] = composite;
   }
-  get aborted() { return this.#aborted; }
-  get reason() { return this.#reason; }
-  throwIfAborted() { if (this.#aborted) { throw this.#reason; } }
-  get onabort() { return this.#onabort; }
-  set onabort(f) {
-    if (this.#onabort !== null) { this.removeEventListener("abort", this.#onabort); }
-    this.#onabort = typeof f === "function" ? f : null;
-    if (this.#onabort !== null) { this.addEventListener("abort", this.#onabort); }
+  get aborted() { return !!this[__kAborted]; }
+  get reason() { return this[__kReason]; }
+  throwIfAborted() { if (this[__kAborted]) { throw this[__kReason]; } }
+  get onabort() { return this[__kHandlers]?.get("abort")?.handler ?? null; }
+  set onabort(value) {
+    let wrapped = this[__kHandlers].get("abort");
+    if (wrapped) {
+      if (typeof wrapped.handler === "function") { this[__kEvents].get("abort").size--; }
+      wrapped.handler = value;
+      if (typeof wrapped.handler === "function") { this[__kEvents].get("abort").size++; }
+    } else {
+      wrapped = function eventHandler(...args) {
+        if (typeof wrapped.handler !== "function") { return; }
+        return Reflect.apply(wrapped.handler, this, args);
+      };
+      wrapped.handler = value;
+      this.addEventListener("abort", wrapped);
+    }
+    this[__kHandlers].set("abort", wrapped);
   }
-  static abort(reason = undefined) { const s = __sigMake(); __sigAbort(s, reason); return s; }
+  static abort(reason = new DOMException("This operation was aborted", "AbortError")) { return __newSignal({ aborted: true, reason }); }
   static timeout(delay) {
-    const n = Number(delay);
-    if (typeof delay !== "number" || !Number.isFinite(n) || n < 0) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "delay" is out of range. It must be >= 0 && <= 4294967295. Received ' + String(delay)); }
-    const s = __sigMake();
-    setTimeout(() => __sigAbort(s, new DOMException("The operation was aborted due to timeout", "TimeoutError")), n).unref();
+    if (typeof delay !== "number") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "delay" argument must be of type number. Received ' + __argType(delay)); }
+    if (!Number.isInteger(delay)) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "delay" is out of range. It must be an integer. Received ' + String(delay)); }
+    if (delay < 0 || delay > 4294967295) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "delay" is out of range. It must be >= 0 && <= 4294967295. Received ' + String(delay)); }
+    const s = __newSignal({});
+    s[__kTimeout] = true;
+    setTimeout(() => __abortSignal(s, new DOMException("The operation was aborted due to timeout", "TimeoutError")), delay).unref();
     return s;
   }
   static any(signals) {
-    const s = __sigMake();
-    for (const x of signals) {
-      if (x.aborted) { __sigAbort(s, x.reason); return s; }
+    if (!Array.isArray(signals)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", "Value can not be converted to sequence."); }
+    for (let i = 0; i < signals.length; i++) {
+      if (!(signals[i] instanceof AbortSignal)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "signals[' + i + ']" argument must be an instance of AbortSignal. Received ' + __argType(signals[i])); }
     }
-    for (const x of signals) { x.addEventListener("abort", () => __sigAbort(s, x.reason), { once: true }); }
-    return s;
+    const result = __newSignal({ composite: true });
+    if (!signals.length) { return result; }
+    const ref = new __SafeWeakRef(result);
+    result[__kSourceSignals] = new __SafeSet();
+    for (const signal of signals) {
+      if (signal.aborted) { __abortSignal(result, signal.reason); return result; }
+      signal[__kDependantSignals] ??= new __SafeSet();
+      if (!signal[__kComposite]) {
+        result[__kSourceSignals].add(new __SafeWeakRef(signal));
+        signal[__kDependantSignals].add(ref);
+      } else if (signal[__kSourceSignals]) {
+        for (const source of signal[__kSourceSignals]) {
+          const r = source.deref();
+          if (!r) { continue; }
+          result[__kSourceSignals].add(source);
+          r[__kDependantSignals] ??= new __SafeSet();
+          r[__kDependantSignals].add(ref);
+        }
+      }
+    }
+    return result;
   }
-  static {
-    __sigMake = () => { __signalKey = true; return new AbortSignal(); };
-    __sigAbort = (s, reason) => {
-      if (s.#aborted) { return; }
-      s.#aborted = true;
-      s.#reason = reason === undefined ? new DOMException("This operation was aborted", "AbortError") : reason;
-      s[__view].aborted = true;
-      __eventKey = true;
-      s.dispatchEvent(new Event("abort"));
-    };
-  }
+  [__custom](depth, options) {
+    const inspect = arguments[2]; return __customInspect(this, { aborted: this.aborted }, depth, options, inspect); }
+  [__kNewListener](size, type, listener, once, capture, passive, weak) {}
+  [__kRemoveListener](size, type, listener, capture) {}
+  [__kTransfer]() {}
+  [__kTransferList]() {}
+  [__kDeserialize](data) {}
 };
 __webidl(AbortSignal, "AbortSignal", ["aborted", "onabort"]);
 var AbortController = class AbortController {
-  #signal = __sigMake();
-  constructor() { __show(this, { signal: this.#signal }); }
-  get signal() { return this.#signal; }
-  abort(reason = undefined) { __sigAbort(this.#signal, reason); }
+  #signal;
+  constructor() { this.#signal = __newSignal(); }
+  get signal() { this.#signal ??= __newSignal(); return this.#signal; }
+  abort(reason = new DOMException("This operation was aborted", "AbortError")) { __abortSignal(this.#signal ??= __newSignal(), reason); }
+  [__custom](depth, options) {
+    const inspect = arguments[2]; return __customInspect(this, { signal: this.signal }, depth, options, inspect); }
+  static [__kTransferable]() {}
 };
 __webidl(AbortController, "AbortController", ["signal", "abort"]);
 // `performance` as node has it, on the logged clock (the engine's
@@ -218,25 +434,29 @@ const __perf = performance;
 let __perfKey = false;
 const __perfEntries = [];
 var PerformanceEntry = class PerformanceEntry {
-  #name; #type; #start; #duration;
   constructor() {
     if (!__perfKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __perfKey = false;
     const [name, type, start, duration] = __perfInit;
-    this.#name = name; this.#type = type; this.#start = start; this.#duration = duration;
+    this[__kName] = name; this[__kEntryType] = type; this[__kStart] = start; this[__kDuration] = duration;
   }
-  get name() { return this.#name; }
-  get entryType() { return this.#type; }
-  get startTime() { return this.#start; }
-  get duration() { return this.#duration; }
-  toJSON() { return { name: this.#name, entryType: this.#type, startTime: this.#start, duration: this.#duration }; }
+  get name() { return this[__kName]; }
+  get entryType() { return this[__kEntryType]; }
+  get startTime() { return this[__kStart]; }
+  get duration() { return this[__kDuration]; }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `${this.constructor.name} ${inspect(this.toJSON(), opts)}`;
+  }
+  toJSON() { return { name: this[__kName], entryType: this[__kEntryType], startTime: this[__kStart], duration: this[__kDuration] }; }
 };
 __webidl(PerformanceEntry, "PerformanceEntry", ["name", "entryType", "startTime", "duration", "toJSON"]);
 delete PerformanceEntry.prototype[Symbol.toStringTag];
 let __perfInit = [];
 function __perfDetail(d) { return d === undefined || d === null ? null : structuredClone(d); }
 var PerformanceMark = class PerformanceMark extends PerformanceEntry {
-  #detail;
   constructor(name, options = undefined) {
     if (arguments.length === 0) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "name" argument must be specified'); }
     const o = options === undefined || options === null ? {} : options;
@@ -244,34 +464,36 @@ var PerformanceMark = class PerformanceMark extends PerformanceEntry {
     __perfKey = true;
     __perfInit = [String(name), "mark", start, 0];
     super();
-    this.#detail = __perfDetail(o.detail);
-    __show(this, { name: this.name, entryType: "mark", startTime: start, duration: 0, detail: this.#detail });
+    this[__kEntryDetail] = __perfDetail(o.detail);
   }
-  get detail() { return this.#detail; }
-  toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.#detail }; }
+  get detail() { return this[__kEntryDetail]; }
+  toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this[__kEntryDetail] }; }
 };
 __webidl(PerformanceMark, "PerformanceMark", ["detail"]);
 let __measureKey = false;
 var PerformanceMeasure = class PerformanceMeasure extends PerformanceEntry {
-  #detail;
   constructor() {
     if (!__measureKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __measureKey = false;
     const [name, , start, duration, detail] = __perfInit;
     __perfKey = true;
     super();
-    this.#detail = detail;
-    __show(this, { name: name, entryType: "measure", startTime: start, duration: duration, detail: detail });
+    this[__kEntryDetail] = detail;
   }
-  get detail() { return this.#detail; }
-  toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.#detail }; }
+  get detail() { return this[__kEntryDetail]; }
+  toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this[__kEntryDetail] }; }
 };
 __webidl(PerformanceMeasure, "PerformanceMeasure", ["detail"]);
 var PerformanceNodeTiming = class PerformanceNodeTiming {
   constructor() {
     if (!__perfKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __perfKey = false;
-    __show(this, { name: "node", entryType: "node", startTime: 0, duration: 0, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: 0, loopExit: -1, idleTime: 0 });
+  }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
   }
   get name() { return "node"; }
   get entryType() { return "node"; }
@@ -287,13 +509,9 @@ var PerformanceNodeTiming = class PerformanceNodeTiming {
   toJSON() { return { name: "node", entryType: "node", startTime: 0, duration: this.duration, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: 0, loopExit: -1, idleTime: 0 }; }
 };
 __webidl(PerformanceNodeTiming, "PerformanceNodeTiming", ["name", "entryType", "startTime", "duration", "nodeStart", "v8Start", "environment", "bootstrapComplete", "idleTime", "loopStart", "loopExit"]);
-// The clock read (what node's inspection of `performance` shows then too).
+// The clock read.
 function __perfNow() {
-  const t = __perf.now();
-  const timing = Performance.prototype.nodeTiming;
-  timing[__view].duration = t;
-  performance[__view].timeOrigin = __perf.timeOrigin;
-  return t;
+  return __perf.now();
 }
 function __perfTime(v, what) {
   if (typeof v === "number") { return v; }
@@ -314,7 +532,13 @@ var Performance = class Performance extends EventTarget {
     if (!__perfKeyMade) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __perfKeyMade = false;
     super();
-    __show(this, { nodeTiming: Performance.prototype.nodeTiming });
+    this[__kPerformance] = true;
+  }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `Performance ${inspect({ nodeTiming: this.nodeTiming, timeOrigin: this.timeOrigin }, opts)}`;
   }
   clearMarks(name = undefined) { for (let i = __perfEntries.length - 1; i >= 0; i--) { if (__perfEntries[i].entryType === "mark" && (name === undefined || __perfEntries[i].name === String(name))) { __perfEntries.splice(i, 1); } } }
   clearMeasures(name = undefined) { for (let i = __perfEntries.length - 1; i >= 0; i--) { if (__perfEntries[i].entryType === "measure" && (name === undefined || __perfEntries[i].name === String(name))) { __perfEntries.splice(i, 1); } } }
@@ -384,3 +608,21 @@ for (const k of ["eventLoopUtilization", "nodeTiming", "markResourceTiming", "ti
 }
 __perfKeyMade = true;
 performance = new Performance();
+// `navigator` as node 22's: fixed, nothing of the machine's.
+let __navKey = false;
+const __navLanguages = Object.freeze(["en-US"]);
+var Navigator = class Navigator {
+  constructor() {
+    if (!__navKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
+    __navKey = false;
+  }
+  get hardwareConcurrency() { return 1; }
+  get language() { return "en-US"; }
+  get languages() { return __navLanguages; }
+  get userAgent() { return "Node.js/22"; }
+  get platform() { return "Linux x86_64"; }
+};
+for (const k of ["hardwareConcurrency", "language", "languages", "userAgent", "platform"]) { Object.defineProperty(Navigator.prototype, k, { enumerable: true }); }
+__navKey = true;
+const __navigator = new Navigator();
+var navigator = __navigator;
