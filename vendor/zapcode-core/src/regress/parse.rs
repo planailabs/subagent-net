@@ -62,6 +62,9 @@ enum ClassAtom {
 struct ClassSet {
     codepoints: CodePointSet,
     alternatives: ClassSetAlternativeStrings,
+    /// (subnet 0027) The result of `--` or `&&` with `i`: its operands were
+    /// case-folded, it is not folded again (as V8 has it).
+    folded: bool,
 }
 
 impl ClassSet {
@@ -69,11 +72,12 @@ impl ClassSet {
         ClassSet {
             codepoints: CodePointSet::new(),
             alternatives: ClassSetAlternativeStrings::new(),
+            folded: false,
         }
     }
 
     fn node(self, icase: bool, negate_set: bool) -> ir::Node {
-        let codepoints = if icase {
+        let codepoints = if icase && !self.folded {
             unicode::add_icase_code_points(self.codepoints)
         } else {
             self.codepoints
@@ -1030,7 +1034,7 @@ where
         let first = match self.peek() {
             Some(0x5D /* ] */) => {
                 self.consume(']');
-                return Ok(result);
+                return Ok(self.op_result(result));
             }
             Some(_) => self.consume_class_set_operand(in_negated_class)?,
             None => {
@@ -1047,16 +1051,20 @@ where
         let op = match self.peek() {
             Some(0x5D /* ] */) => {
                 self.consume(']');
-                result.union_operand(first);
-                return Ok(result);
+                result.union_operand(self.case_folded(first));
+                return Ok(self.op_result(result));
             }
             Some(0x26 /* & */) => {
                 self.consume('&');
                 if self.peek() == Some(0x26 /* & */) {
                     self.consume('&');
-                    result.union_operand(first.clone());
+                    // V8 folds a first operand that is a nested class or an
+                    // escape, not one that is a character.
+                    let first_char = matches!(first, ClassSetOperand::ClassSetCharacter(_));
+                    result.union_operand(if first_char { first.clone() } else { self.case_folded(first.clone()) });
                     ClassSetOperator::Intersection
                 } else {
+                    result.union_operand(self.case_folded(first.clone()));
                     result.codepoints.add_one(0x26 /* & */);
                     ClassSetOperator::Union
                 }
@@ -1065,7 +1073,8 @@ where
                 self.consume('-');
                 if self.peek() == Some(0x2D /* - */) {
                     self.consume('-');
-                    result.union_operand(first.clone());
+                    let first_char = matches!(first, ClassSetOperand::ClassSetCharacter(_));
+                    result.union_operand(if first_char { first.clone() } else { self.case_folded(first.clone()) });
                     ClassSetOperator::Subtraction
                 } else {
                     match first {
@@ -1078,7 +1087,7 @@ where
                             if first > last {
                                 return error("Invalid class set range");
                             }
-                            result.codepoints.add(Interval { first, last });
+                            result.codepoints.add_set(self.case_closed(CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval { first, last }]))));
                         }
                         _ => {
                             return error("Invalid class set range");
@@ -1088,7 +1097,7 @@ where
                 }
             }
             Some(_) => {
-                result.union_operand(first.clone());
+                result.union_operand(self.case_folded(first.clone()));
                 ClassSetOperator::Union
             }
             None => {
@@ -1102,7 +1111,7 @@ where
                     let operand = match self.peek() {
                         Some(0x5D /* ] */) => {
                             self.consume(']');
-                            return Ok(result);
+                            return Ok(self.op_result(result));
                         }
                         Some(_) => self.consume_class_set_operand(in_negated_class)?,
                         None => return error("Unbalanced class set bracket"),
@@ -1119,14 +1128,14 @@ where
                                 if first > last {
                                     return error("Invalid class set range");
                                 }
-                                result.codepoints.add(Interval { first, last });
+                                result.codepoints.add_set(self.case_closed(CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval { first, last }]))));
                             }
                             _ => {
                                 return error("Invalid class set range");
                             }
                         };
                     } else {
-                        result.union_operand(operand);
+                        result.union_operand(self.case_folded(operand));
                     }
                 }
             }
@@ -1134,9 +1143,10 @@ where
             ClassSetOperator::Intersection => {
                 loop {
                     let operand = self.consume_class_set_operand(in_negated_class)?;
+                    let operand = self.case_folded(operand);
                     result.intersect_operand(operand);
                     match self.next() {
-                        Some(0x5D /* ] */) => return Ok(result),
+                        Some(0x5D /* ] */) => return Ok(self.op_result(result)),
                         Some(0x26 /* & */) => {}
                         Some(_) => return error("Unexpected character in class set intersection"),
                         _ => return error("Unbalanced class set bracket"),
@@ -1150,9 +1160,10 @@ where
             ClassSetOperator::Subtraction => {
                 loop {
                     let operand = self.consume_class_set_operand(in_negated_class)?;
+                    let operand = self.case_folded(operand);
                     result.subtract_operand(operand);
                     match self.next() {
-                        Some(0x5D /* ] */) => return Ok(result),
+                        Some(0x5D /* ] */) => return Ok(self.op_result(result)),
                         Some(0x2D /* - */) => {}
                         Some(_) => return error("Unexpected character in class set subtraction"),
                         _ => return error("Unbalanced class set bracket"),
@@ -1162,6 +1173,47 @@ where
                     }
                 }
             }
+        }
+    }
+
+    /// (subnet 0027) With `i` in `v` mode, a class set's code points closed
+    /// under simple case folding (and its strings folded), as the spec's
+    /// MaybeSimpleCaseFolding has each operand before `--`, `&&` and `[^…]`.
+    fn closed_set(&self, mut set: ClassSet) -> ClassSet {
+        if self.flags.icase && !set.folded {
+            set.codepoints = unicode::add_icase_code_points(set.codepoints);
+            set.alternatives = ClassSetAlternativeStrings(set.alternatives.0.into_iter().map(|a| a.iter().map(|c| unicode::fold(*c)).collect()).collect());
+        }
+        set
+    }
+
+    fn op_result(&self, mut set: ClassSet) -> ClassSet {
+        set.folded = self.flags.icase;
+        set
+    }
+
+    fn case_closed(&self, cps: CodePointSet) -> CodePointSet {
+        if self.flags.icase {
+            unicode::add_icase_code_points(cps)
+        } else {
+            cps
+        }
+    }
+
+    /// (subnet 0027) An operand of `--` or `&&`, case-folded with `i`.
+    fn case_folded(&self, op: ClassSetOperand) -> ClassSetOperand {
+        if !self.flags.icase {
+            return op;
+        }
+        match op {
+            ClassSetOperand::ClassSetCharacter(c) => {
+                let mut cps = CodePointSet::new();
+                cps.add_one(c);
+                ClassSetOperand::CharacterClassEscape(unicode::add_icase_code_points(cps))
+            }
+            ClassSetOperand::CharacterClassEscape(cps) => ClassSetOperand::CharacterClassEscape(unicode::add_icase_code_points(cps)),
+            ClassSetOperand::Class(c) => ClassSetOperand::Class(self.closed_set(c)),
+            ClassSetOperand::ClassStringDisjunction(s) => ClassSetOperand::ClassStringDisjunction(ClassSetAlternativeStrings(s.0.into_iter().map(|a| a.iter().map(|c| unicode::fold(*c)).collect()).collect())),
         }
     }
 
@@ -1185,6 +1237,7 @@ where
                 let negate_set = self.try_consume('^');
                 let mut result = self.consume_class_set_expression(negate_set)?;
                 if negate_set {
+                    // (subnet 0027) Its operands were case-folded first (with `i`).
                     result.codepoints = result.codepoints.inverted();
                 }
                 self.depth -= 1;
@@ -1285,9 +1338,10 @@ where
                         self.consume('P');
                         match self.try_consume_unicode_property_escape()? {
                             PropertyEscapeKind::CharacterClass(s) => {
-                                Ok(CharacterClassEscape(CodePointSet::from_sorted_disjoint_intervals(
-                                    s.to_vec(),
-                                ).inverted()))
+                                // (subnet 0027) With `i`, the complement of the property's
+                                // case closure (MaybeSimpleCaseFolding, then CharacterComplement).
+                                let cps = CodePointSet::from_sorted_disjoint_intervals(s.to_vec());
+                                Ok(CharacterClassEscape(self.case_closed(cps).inverted()))
                             }
                             PropertyEscapeKind::StringSet(_) => error("Invalid character escape"),
                         }

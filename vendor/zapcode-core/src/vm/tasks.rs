@@ -118,6 +118,16 @@ pub(crate) enum Task {
     Clock(Box<super::timers::Clock>),
     /// (0026) A proxy's traps (`ownKeys` & co.).
     Proxy(Box<super::proxy::ProxyTask>),
+    /// (0027) A proxy's `get`, `has`, `set` or `deleteProperty` trap, its
+    /// result checked against the target.
+    Checked(Box<super::proxy::Checked>),
+    /// (0027) A proxy of an array read through its traps.
+    ProxyRead(Box<super::proxy::ProxyRead>),
+    /// (0027) An iterator helper's `next()`/`return()`, or `toArray()` & co.
+    IterOp(Box<super::iterhelp::IterOp>),
+    /// (0027) `Iterator.from(v)`: `v[Symbol.iterator]()`, then what it
+    /// gave (wrapped unless it is one of `Iterator`'s).
+    IterFrom { call: Option<Box<Pending>> },
     /// (0026) A species `new`ed (`slice` of a subclass's array), then
     /// given these items.
     Fill { call: Option<Box<Pending>>, items: Vec<Value> },
@@ -372,6 +382,16 @@ impl Task {
             Task::Replace(t) => t.step(input),
             Task::Clock(t) => t.step(vm, input),
             Task::Proxy(t) => t.step(vm, input),
+            Task::Checked(t) => t.step(input),
+            Task::ProxyRead(t) => t.step(vm, input),
+            Task::IterOp(t) => t.step(vm, input),
+            Task::IterFrom { call } => match call.take() {
+                Some(c) => Ok(Step::Call(*c)),
+                None => match input.unwrap_or_default() {
+                    r @ (Value::Object(_) | Value::Generator(_)) => Ok(Step::New(super::iterhelp::wrap(r))),
+                    _ => Err(ZapcodeError::TypeError("Result of the Symbol.iterator method is not an object".to_string())),
+                },
+            },
             Task::Seq { calls, next, result } => match calls.get(*next).cloned() {
                 Some(c) => {
                     *next += 1;
@@ -496,6 +516,10 @@ impl Task {
             Task::Replace(t) => t.collect(out),
             Task::Clock(t) => t.collect(out),
             Task::Proxy(t) => t.collect(out),
+            Task::Checked(t) => t.collect(out),
+            Task::ProxyRead(t) => t.collect(out),
+            Task::IterOp(t) => t.collect(out),
+            Task::IterFrom { call } => pending(call, out),
             Task::Fill { call, items } => {
                 pending(call, out);
                 out.extend(items.iter().cloned());
@@ -709,8 +733,17 @@ impl Vm {
                     self.last_receiver = (!matches!(this, Value::Undefined)).then_some(this);
                     self.last_receiver_source = None;
                     self.callee_text = None;
-                    if self.call_value(f, args)?.is_some() {
-                        return Err(ZapcodeError::RuntimeError("a built-in suspended in a callback".to_string()));
+                    match self.call_value(f, args) {
+                        Ok(Some(_)) => return Err(ZapcodeError::RuntimeError("a built-in suspended in a callback".to_string())),
+                        Ok(None) => {}
+                        // (0027) What it started raises in the frame it runs
+                        // (a generator's `return()` at a `yield` in a `try`):
+                        // this task waits for that frame all the same.
+                        Err(e) if self.frames.len() > depth => {
+                            self.continuations.insert(conts, super::Continuation::Task { task: Box::new(task), caller_frame_depth: depth, callback_frame_index: depth });
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
                     }
                     if self.frames.len() == depth && self.continuations.len() == conts && self.stack.len() == height + 1 {
                         input = Some(self.pop()?);
@@ -1255,10 +1288,20 @@ impl Json {
         }
         // (0026) A proxy with `ownKeys`/`getOwnPropertyDescriptor` traps:
         // its properties read by them first (into a plain object).
+        // (0027) A proxy of an array: its elements read through its traps.
+        if stage < 3 && super::proxy::trapped_array(&v) {
+            self.pending = Some((slot, 3));
+            return Ok(Some(Step::Call(Pending::new(super::builtin_method("__proxy__", "arrayCopy"), Value::Undefined, vec![v]))));
+        }
         if stage < 3 && super::proxy::listed_by_traps(&v) {
             self.pending = Some((slot, 3));
             return Ok(Some(Step::Call(Pending::new(super::builtin_method("__proxy__", "json"), Value::Undefined, vec![v]))));
         }
+        // (0027) A wrapper (`new String(s)`) as its value.
+        let v = match super::builtins::unboxed(&v) {
+            Some(p @ (Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))) => p,
+            _ => v,
+        };
         match slot {
             Slot::Root if omitted(&v) => {}
             Slot::Root => self.value(v)?,
@@ -1413,6 +1456,10 @@ pub(crate) fn iterator_getter(v: &Value, sym: &str) -> Option<Value> {
 /// (not an array, string, Set, Map or built-in iterator: the VM iterates
 /// those itself).
 pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
+    // (0027) A proxy of an array with a `get` or `has` trap: iterated through them.
+    if super::proxy::trapped_array(v) {
+        return Some(super::builtin_method("__proxy__", "iterator"));
+    }
     if let Some(g) = iterator_getter(v, super::builtins::ITERATOR) {
         return Some(g);
     }
@@ -1605,6 +1652,8 @@ pub(crate) enum After {
     Group(Value, bool),
     /// (0026) `X.from(it, f?)` of a subclass `X` of `Array`: an `X`.
     ArrayFromOf(Option<Value>, Value),
+    /// (0027) `Object.fromEntries(it)`.
+    FromEntries,
 }
 
 /// Iterating `source` into an array: a generator stepped, a script's
@@ -1836,6 +1885,7 @@ impl Collect {
                 Step::Map(items, f)
             }
             After::Group(f, map) => Step::Group(items, f, map),
+            After::FromEntries => Step::New(super::builtins::call_object_method("fromEntries", &[Value::array(items)])?.unwrap_or_default()),
         })
     }
 }
@@ -1859,6 +1909,37 @@ pub(crate) enum EachKind {
     /// (`acc` the Map).
     GroupObj,
     GroupMap,
+}
+
+impl Task {
+    /// (0027) The built-in a callback it calls shows in a `stack` (`Array.map`).
+    pub(crate) fn shown(&self) -> Option<String> {
+        let Task::Each(e) = self else { return None };
+        let owner = match (&e.source, &e.typed) {
+            (_, Some((k, _))) => k.to_string(),
+            (Value::Map(m), _) if m.borrow().is_set => "Set".to_string(),
+            (Value::Map(_), _) => "Map".to_string(),
+            _ => "Array".to_string(),
+        };
+        let m = match (e.kind, e.reversed) {
+            (EachKind::Map, _) => "map",
+            (EachKind::Filter, _) => "filter",
+            (EachKind::ForEach | EachKind::Entries, _) => "forEach",
+            (EachKind::Find, false) => "find",
+            (EachKind::Find, true) => "findLast",
+            (EachKind::FindIndex, false) => "findIndex",
+            (EachKind::FindIndex, true) => "findLastIndex",
+            (EachKind::Every, _) => "every",
+            (EachKind::Some, _) => "some",
+            (EachKind::Reduce, false) => "reduce",
+            (EachKind::Reduce, true) => "reduceRight",
+            (EachKind::FlatMap, _) => "flatMap",
+            (EachKind::Sort, _) => "sort",
+            (EachKind::GroupObj, _) => return Some("Function.groupBy".to_string()),
+            (EachKind::GroupMap, _) => return Some("Map.groupBy".to_string()),
+        };
+        Some(format!("{owner}.{m}"))
+    }
 }
 
 impl EachKind {
@@ -1914,6 +1995,9 @@ pub(crate) struct Each {
     /// kind, or (sorting) written back into this one.
     #[serde(default)]
     pub(crate) typed: Option<(Arc<str>, Option<Value>)>,
+    /// (0027) The subclass's prototype what a typed `map`/`filter` makes gets.
+    #[serde(default)]
+    pub(crate) typed_proto: Option<Value>,
     /// (0026) `map`, `filter`, `flatMap` of a subclass's array whose class
     /// has a constructor of its own: that class, `new`ed first (with the
     /// length the result starts with); then what it made, which gets the
@@ -2176,7 +2260,11 @@ impl Each {
         }
         let out = std::mem::take(&mut self.out);
         if let (Some((kind, _)), EachKind::Map | EachKind::Filter) = (&self.typed, self.kind) {
-            return Ok(Step::New(super::binary::typed_of(kind, &out)?));
+            let made = super::binary::typed_of(kind, &out)?;
+            if let Some(p) = &self.typed_proto {
+                super::subclass::set_typed_proto(&made, p);
+            }
+            return Ok(Step::New(made));
         }
         Ok(match self.kind {
             EachKind::Map | EachKind::Filter | EachKind::FlatMap => match self.made.take() {
@@ -2363,6 +2451,13 @@ impl Prim {
             }
             let name = self.hint.order()[usize::from(self.stage - 2)];
             self.stage += 1;
+            // (0027) A wrapper's built-in `valueOf`: its value.
+            if name == "valueOf" && !matches!(super::lookup(&o, name), super::Found::Data(Value::Function(_))) {
+                if let Some(p) = super::builtins::unboxed(&v) {
+                    self.done_with(p);
+                    continue;
+                }
+            }
             match super::lookup(&o, name) {
                 super::Found::Data(f) if super::is_callable(&f) => {
                     self.waiting = true;

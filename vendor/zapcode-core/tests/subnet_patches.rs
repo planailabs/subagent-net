@@ -4791,3 +4791,465 @@ JSON.stringify([f(1, 2), g(1, 2), sum.apply(null, { length: 2, 0: 1, 1: 2 }), Re
         r#"[[1,2],3,3,7,false,"over",1.2345678901234568e+29]"#,
     );
 }
+
+// ── 0027: strings that round-trip, async stack traces, iterator helpers, wrappers, proxies through their traps, Timeout objects, performance and crypto, ICU4C's lunar calendars, v-flag folding, and the rest ──
+
+#[test]
+fn copy_within_as_node_0027() {
+    // `copyWithin` of arrays (holes copied as holes) and typed arrays, the array itself given back.
+    as_node(
+        r###"
+const a = [1, 2, 3, 4, 5];
+JSON.stringify([[1,2,3,4,5].copyWithin(0, 3), [1,2,3,4,5].copyWithin(-2), [1,2,3,4,5].copyWithin(0, 3, 4), [1,2,3,4,5].copyWithin(-2, -3, -1), a.copyWithin(1, 0) === a, a, 1 in [1, , 3].copyWithin(0, 1), [...new Uint8Array([1,2,3,4,5]).copyWithin(0, 3)], [...new Float64Array([1,2,3]).copyWithin(1, 0)]])
+"###,
+        r###"[[4,5,3,4,5],[1,2,3,1,2],[4,2,3,4,5],[1,2,3,3,4],true,[1,1,2,3,4],true,[4,5,3,4,5],[1,1,2]]"###,
+    );
+}
+
+#[test]
+fn typed_array_subclasses_keep_their_class_as_node() {
+    // What a typed array subclass's `map`, `filter`, `slice`, `subarray` and its `from`/`of` make is of the subclass (`toReversed`, `toSorted`, `with` make the base kind); inspected by its class.
+    as_node(
+        r###"
+class Bytes extends Uint8Array { sum() { return this.reduce((a, b) => a + b, 0); } }
+const b = new Bytes([1, 2, 3, 4]);
+const m = b.map((x) => x * 2), f = b.filter((x) => x > 1), s = b.slice(1), sa = b.subarray(1);
+JSON.stringify([m instanceof Bytes, f instanceof Bytes, s instanceof Bytes, sa instanceof Bytes, m.sum(), Bytes.from([5, 6]) instanceof Bytes, Bytes.of(1) instanceof Bytes, b.toReversed() instanceof Bytes, b.with(0, 9) instanceof Bytes, __inspect(b, 2)])
+"###,
+        r###"[true,true,true,true,20,true,true,false,false,"Bytes(4) [Uint8Array] [ 1, 2, 3, 4 ]"]"###,
+    );
+}
+
+#[test]
+fn wrapper_objects_as_node() {
+    // `new String`/`Number`/`Boolean` and `Object(primitive)`: objects (`typeof`, truthy, identity) converted to their value by the operators, `==`, `JSON.stringify`, with their value's methods and a string's characters; `instanceof`; inspected as node; `extends String`/`Number`/`Boolean`.
+    as_node(
+        r###"
+const s = new String('ab'), n = new Number(3), b = new Boolean(false);
+class Name extends String { shout() { return this.toUpperCase() + '!'; } }
+class Money extends Number { fmt() { return '$' + this.toFixed(2); } }
+const x = new Name('hi'), m = new Money(4.5);
+JSON.stringify([typeof s, typeof n, s.valueOf(), n + 1, b ? 'truthy' : 'falsy', s.length, s[1], s + 'c', s instanceof String, n instanceof Number, s == 'ab', s === 'ab', new String('a') == new String('a'), [s, n, b], Object.prototype.toString.call(s), n.toFixed(2), s.toUpperCase(), x.shout(), x.length, x instanceof String, `${x}`, m.fmt(), m + 1, __inspect([s, n, b, x, m, Object(1), Object('x')], 2)])
+"###,
+        r###"["object","object","ab",4,"truthy",2,"b","abc",true,true,true,false,false,["ab",3,false],"[object String]","3.00","AB","HI!",2,true,"hi","$4.50",5.5,"[\n  [String: 'ab'],\n  [Number: 3],\n  [Boolean: false],\n  [String (Name): 'hi'],\n  [Number (Money): 4.5],\n  [Number: 1],\n  [String: 'x']\n]"]"###,
+    );
+}
+
+#[test]
+fn a_promise_subclass_own_then_is_called_as_node() {
+    // `await` and `Promise.resolve` adopt a promise whose constructor is not `Promise` through its `then` (a subclass's own is called), in JavaScript's turns; `X.resolve(v)` of a subclass settles at once.
+    as_node(
+        r###"
+const log = [];
+class P extends Promise { then(a, b) { log.push('then'); return super.then(a, b); } }
+const p = P.resolve(1);
+(async () => { log.push('v' + await p); })();
+Promise.resolve(p).then((v) => log.push('r' + v));
+class Q extends Promise {}
+const q = Q.resolve(2);
+(async () => { await q; log.push('aq'); })();
+Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3')).then(() => log.push('t4'));
+const same = Promise.resolve(q) === q;
+await new Promise((r) => setTimeout(r, 1));
+JSON.stringify([log, same])
+"###,
+        r###"[["then","then","t1","t2","v1","r1","aq","t3","t4"],false]"###,
+    );
+}
+
+#[test]
+fn proxy_trap_invariants_as_node() {
+    // A proxy's `get`, `has`, `set` and `deleteProperty` traps checked against the target's non-configurable (and a non-extensible target's) properties, with V8's messages; `Reflect.set`/`deleteProperty` say `false` for a falsish trap.
+    as_node(
+        r###"
+const t = {}; Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false });
+Object.defineProperty(t, 'g', { set(v) {}, configurable: false });
+const p = new Proxy(t, { get: () => 2, has: () => false, deleteProperty: () => true, set: () => true });
+const fr = Object.preventExtensions({ k: 1 });
+const q = new Proxy(fr, { has: () => false, deleteProperty: () => true });
+const out = [];
+for (const f of [() => p.x, () => p['g'], () => 'x' in p, () => delete p.x, () => { p.x = 5; }, () => Reflect.get(p, 'x'), () => 'k' in q, () => delete q.k, () => Reflect.set(new Proxy({}, { set: () => false }), 'a', 1), () => { 'use strict'; new Proxy({}, { set: () => 0 }).a = 1; }]) {
+  try { out.push(f()); } catch (e) { out.push(e.name + ': ' + e.message); }
+}
+JSON.stringify(out)
+"###,
+        r###"["TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')","TypeError: 'get' on proxy: property 'g' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '2')","TypeError: 'has' on proxy: trap returned falsish for property 'x' which exists in the proxy target as non-configurable","TypeError: 'deleteProperty' on proxy: trap returned truish for property 'x' which is non-configurable in the proxy target","TypeError: 'set' on proxy: trap returned truish for property 'x' which exists in the proxy target as a non-configurable and non-writable data property with a different value","TypeError: 'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')","TypeError: 'has' on proxy: trap returned falsish for property 'k' but the proxy target is not extensible","TypeError: 'deleteProperty' on proxy: trap returned truish for property 'k' but the proxy target is non-extensible",false,"TypeError: 'set' on proxy: trap returned falsish for property 'a'"]"###,
+    );
+}
+
+#[test]
+fn proxies_of_arrays_through_their_traps_as_node() {
+    // `for … in` over a proxy asks for each key's descriptor as it gets to it; iterating a proxy of an array, spreading it, `JSON.stringify` and the reading array methods go through its `get` (and `has`) traps, as node calls them.
+    as_node(
+        r###"
+const log = [];
+const h = { ownKeys(t) { log.push('ownKeys'); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { log.push('gopd ' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); }, get(t, k, r) { log.push('get ' + String(k)); return Reflect.get(t, k, r); }, has(t, k) { log.push('has ' + String(k)); return Reflect.has(t, k); } };
+const p = new Proxy({ a: 1, b: 2 }, h);
+for (const k in p) { log.push('body ' + k); }
+const pa = new Proxy([10, 20], h);
+for (const x of pa) log.push('v' + x);
+const spread = [...pa];
+const mapped = pa.map((x) => x + 1);
+const json = JSON.stringify(pa);
+const joined = pa.join('-');
+JSON.stringify([log, spread, mapped, json, joined])
+"###,
+        r###"[["ownKeys","gopd a","body a","gopd b","body b","get Symbol(Symbol.iterator)","get length","get 0","v10","get length","get 1","v20","get length","get Symbol(Symbol.iterator)","get length","get 0","get length","get 1","get length","get map","get length","get constructor","has 0","get 0","has 1","get 1","get toJSON","get length","get 0","get 1","get join","get length","get 0","get 1"],[10,20],[11,21],"[10,20]","10-20"]"###,
+    );
+}
+
+#[test]
+fn iterator_helpers_as_node() {
+    // `Iterator`, `Iterator.from`, and `map`/`filter`/`take`/`drop`/`flatMap` (lazy: each item read when asked for) and `reduce`/`toArray`/`forEach`/`some`/`every`/`find` on generators, the built-in iterators, helpers and subclasses of `Iterator`; closing what they read; node's errors; `async` callbacks give promises.
+    as_node(
+        r###"
+const log = [];
+function* nums() { try { for (let i = 1; i <= 5; i++) { log.push('y' + i); yield i; } } finally { log.push('closed'); } }
+const it = nums().map((x) => { log.push('m' + x); return x * 2; }).filter((x) => x % 4 === 0).take(2);
+log.push('made');
+for (const v of it) log.push('v' + v);
+class Range extends Iterator { #i = 0; #n; constructor(n) { super(); this.#n = n; } next() { return this.#i < this.#n ? { value: this.#i++, done: false } : { value: undefined, done: true }; } }
+const errs = [];
+for (const f of [() => nums().map(1), () => nums().take(-1), () => [].values().reduce((a, b) => a), () => new Iterator(), () => Iterator.from(5)]) { try { f(); } catch (e) { errs.push(e.name + ': ' + e.message); } }
+const h = [1, 2].values().map((x) => x);
+const promised = await Promise.all(nums().map(async (x) => x * 3).toArray());
+JSON.stringify([log, nums().flatMap((x) => (x < 3 ? [x, x] : [])).toArray(), nums().reduce((a, x, i) => a + x * i, 0), nums().some((x) => x > 2), nums().every((x) => x > 0), nums().find((x) => x > 3), new Range(4).map((x) => x * x).toArray(), new Range(3) instanceof Iterator, [...new Range(2)], Iterator.from({ i: 0, next() { return this.i < 2 ? { value: this.i++, done: false } : { done: true }; } }).toArray(), Object.fromEntries(['a=1', 'b=2'].values().map((l) => l.split('='))), errs, String(h), __inspect(h, 2), promised])
+"###,
+        r###"[["made","y1","m1","y2","m2","v4","y3","m3","y4","m4","v8","closed","y1","y2","y3","y4","y5","closed","y1","y2","y3","y4","y5","closed","y1","y2","y3","y4","y5","closed","y1","y2","y3","closed","y1","y2","y3","y4","y5","closed","y1","y2","y3","y4","closed"],[1,1,2,2],40,true,true,4,[0,1,4,9],true,[0,1],[0,1],{"a":"1","b":"2"},["TypeError: string \"Iterator.prototype.map\" is not a function","RangeError: -1 must be positive","TypeError: Reduce of a done iterator with no initial value","TypeError: Abstract class Iterator not directly constructable","TypeError: Iterator.from called on non-object"],"[object Iterator Helper]","Object [Iterator Helper] {}",[3,6,9,12,15]]"###,
+    );
+}
+
+#[test]
+fn timer_objects_show_node_s_fields() {
+    // A `Timeout`'s and an `Immediate`'s fields as node shows them (`[TimersList]` while armed, `_destroyed` once fired or cleared, `-1` and `null` once cleared), with values
+    // that don't depend on the machine: `_idleStart` on the run's clock from its first reading, the `asyncId`s (a `Timeout`'s number) from 2 in the order the timers were made
+    // (node's also count its other resources). An `Immediate` has no number.
+    as_node(
+        r###"
+const a = setTimeout(() => {}, 10);
+const b = setInterval(function tick() {}, 20, 'x');
+const c = setImmediate(() => {}, 1);
+const armed = [__inspect(a, 2), __inspect(b, 2), __inspect(c, 2)];
+clearTimeout(a); clearInterval(b);
+const ids = [+a, +b, +c];
+armed.concat([__inspect(a, 2), JSON.stringify(ids)]).join('\n')
+"###,
+        r###"Timeout {
+  _idleTimeout: 10,
+  _idlePrev: [TimersList],
+  _idleNext: [TimersList],
+  _idleStart: 0,
+  _onTimeout: [Function (anonymous)],
+  _timerArgs: undefined,
+  _repeat: null,
+  _destroyed: false,
+  [Symbol(refed)]: true,
+  [Symbol(kHasPrimitive)]: false,
+  [Symbol(asyncId)]: 2,
+  [Symbol(triggerId)]: 0,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+Timeout {
+  _idleTimeout: 20,
+  _idlePrev: [TimersList],
+  _idleNext: [TimersList],
+  _idleStart: 0,
+  _onTimeout: [Function: tick],
+  _timerArgs: [Array],
+  _repeat: 20,
+  _destroyed: false,
+  [Symbol(refed)]: true,
+  [Symbol(kHasPrimitive)]: false,
+  [Symbol(asyncId)]: 3,
+  [Symbol(triggerId)]: 0,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+Immediate {
+  _idleNext: null,
+  _idlePrev: null,
+  _onImmediate: [Function (anonymous)],
+  _argv: [ 1 ],
+  _destroyed: false,
+  [Symbol(refed)]: true,
+  [Symbol(asyncId)]: 4,
+  [Symbol(triggerId)]: 0,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+Timeout {
+  _idleTimeout: -1,
+  _idlePrev: null,
+  _idleNext: null,
+  _idleStart: 0,
+  _onTimeout: null,
+  _timerArgs: undefined,
+  _repeat: null,
+  _destroyed: true,
+  [Symbol(refed)]: true,
+  [Symbol(kHasPrimitive)]: true,
+  [Symbol(asyncId)]: 2,
+  [Symbol(triggerId)]: 0,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+[2,3,null]"###,
+    );
+}
+
+#[test]
+fn timer_order_as_node() {
+    // Timers and immediates in node's order (a main module's first turn: an immediate before a 0 ms timeout; due timers before the immediates of a later check, those set by an immediate after them).
+    // (node's usual order: its timers are compared with the time elapsed, which varies from run to run; here time moves only by waiting.)
+    as_node(
+        r###"
+const log = [];
+setImmediate(() => { setTimeout(() => log.push('t-in-i'), 0); setImmediate(() => log.push('i-in-i')); });
+setTimeout(() => { setTimeout(() => log.push('t-in-t'), 0); setImmediate(() => log.push('i-in-t')); }, 0);
+setTimeout(() => log.push('t1'), 1); setTimeout(() => log.push('t2'), 2);
+setImmediate(() => log.push('i0'));
+await new Promise((r) => setTimeout(r, 50));
+log.join(' ')
+"###,
+        r###"i0 i-in-i t1 t-in-i i-in-t t2 t-in-t"###,
+    );
+}
+
+#[test]
+fn errors_stacks_have_async_callers_as_node() {
+    // An error's `stack` lists the `async` functions waiting at `await` for the one it was made in (`at async f (…)`, the top level too, `Promise.all` by index) and the built-in a callback ran in (`Array.map`), each with where it is.
+    as_node(
+        r###"
+async function leaf() { await null; throw new Error('deep'); }
+async function mid() { await leaf(); }
+async function top() { await mid(); }
+const o = { async m() { await null; return new Error('m').stack; } };
+async function par() { await Promise.all([1].map(async (x) => { await null; throw new Error('in all'); })); }
+const out = [];
+try { await top(); } catch (e) { out.push(e.stack); }
+out.push(await o.m());
+try { await par(); } catch (e) { out.push(e.stack); }
+[1].map(function cb() { out.push(new Error('in map').stack); });
+out.join('\n')
+"###,
+        r###"Error: deep
+    at leaf (script:2:43)
+    at async mid (script:3:24)
+    at async top (script:4:24)
+    at async script:8:7
+Error: m
+    at Object.m (script:5:44)
+    at async script:9:10
+Error: in all
+    at script:6:83
+    at async Promise.all (index 0)
+    at async par (script:6:24)
+    at async script:10:7
+Error: in map
+    at cb (script:11:34)
+    at Array.map (<anonymous>)
+    at script:11:5"###,
+    );
+}
+
+#[test]
+fn chinese_and_dangi_calendars_as_node() {
+    // The Chinese and Korean calendars' dates as node's ICU computes them (before 1900 too).
+    as_node(
+        r###"
+const fc = new Intl.DateTimeFormat('en-u-ca-chinese', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });
+const fd = new Intl.DateTimeFormat('en-u-ca-dangi', { timeZone: 'UTC', year: 'numeric', month: 'numeric', day: 'numeric' });
+const days = [-7000000000000, -4500000000000, -2524521600000, -2208988800000, -1700000000000, 1735689600000, 2745014400000, 3000000000000];
+days.map((t) => fc.format(t) + ' | ' + fd.format(t)).join('\n')
+"###,
+        r###"Second Month 8, 1748(wu-chen) | 2/8/1748
+Fifth Month 2, 1827(ding-hai) | 5/2/1827
+Twelfth Month 11, 1889(ji-chou) | 12/11/1889
+Twelfth Month 1, 1899(ji-hai) | 12/1/1899
+First Month 16, 1916(bing-chen) | 1/15/1916
+Twelfth Month 2, 2024(jia-chen) | 12/2/2024
+Eleventh Month 20, 2056(bing-zi) | 11/20/2056
+Twelfth Month 18, 2064(jia-shen) | 12/18/2064"###,
+    );
+}
+
+#[test]
+fn v_flag_case_insensitive_sets_as_node() {
+    // With `v` and `i` each operand of `--`, `&&` and `[^…]` is case-folded first (as V8 has it: not a first operand that is a single character, not an operation's result again).
+    as_node(
+        r###"
+const t = (p, x) => (new RegExp(p, 'vi').test(x) ? 1 : 0);
+[t('[\\p{L}--[a-z]]', 'A'), t('[\\p{Lu}&&[A-Z]]', 'a'), t('[[a-z]--[aeiou]]', 'E'), t('[^[a-z]--[x]]', 'X'), t('[\\q{abc}--\\q{ABC}]', 'abc'), t('[[ſ]--[s]]', 'S'), t('[a--b]', 'A'), t('[a&&a]', 'A'), t('[[a]&&a]', 'A'), t('[[a--b]x]', 'A'), t('[^a--b]', 'A'), t('[\\p{Ll}--a]', 'A')].join('')
+"###,
+        r###"010100001010"###,
+    );
+}
+
+#[test]
+fn performance_and_crypto_shapes_as_node() {
+    // `performance` and `crypto` are there (on the VM's own clock and sequence here: no host hooks), `crypto.subtle.digest` computing SHA-1/256/384/512, its errors as node's.
+    as_node(
+        r###"
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const enc = new TextEncoder().encode('hello');
+const out = [typeof performance.now(), typeof performance.timeOrigin, crypto.randomUUID().length, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()), crypto.getRandomValues(new Uint8Array(8)).length, Object.prototype.toString.call(crypto)];
+for (const alg of ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512', { name: 'sha-256' }]) out.push(hex(await crypto.subtle.digest(alg, enc)).slice(0, 16));
+try { await crypto.subtle.digest('MD5', enc); } catch (e) { out.push(e.name + ': ' + e.message); }
+try { crypto.getRandomValues(new Float64Array(1)); } catch (e) { out.push(e.name + ': ' + e.message); }
+JSON.stringify(out)
+"###,
+        r###"["number","number",36,true,8,"[object Crypto]","aaf4c61ddcc5e8a2","2cf24dba5fb0a30e","59e1748777448c69","9b71d224bd62f378","2cf24dba5fb0a30e","NotSupportedError: Unrecognized algorithm name","TypeMismatchError: The data argument must be an integer-type TypedArray"]"###,
+    );
+}
+
+#[test]
+fn iterator_helpers_and_proxy_traps_suspend_through_bytes() {
+    // An iterator helper's callbacks, the iterator it reads (a generator
+    // making tool calls), `toArray`/`reduce`/`some`'s, a checked `get` trap,
+    // a proxy of an array read through its traps, `for … in`'s descriptor
+    // trap and a typed subclass's `map` may each make a tool call: every
+    // suspension goes through bytes.
+    let (v, calls) = run_ext(
+        r#"
+function* g() { yield ext(1); yield ext(2); yield ext(3); }
+const lazy = g().map((x) => x + ext(4)).filter((x) => x !== 50);
+const a = [...lazy];
+const r = g().reduce((s, x) => s + ext(x), 0);
+const some = g().some((x) => ext(x) > 150);
+const flat = g().flatMap((x) => [x, ext(5)]).take(4).toArray();
+const p = new Proxy([7, 8], { get: (t, k, rc) => (k === '0' ? ext(9) : Reflect.get(t, k, rc)), has: (t, k) => ext(1) > 0 && k in t });
+const viaTraps = [[...p], p.map((x) => x), JSON.stringify(p)];
+const desc = [];
+for (const k in new Proxy({ x: 1, y: 2 }, { getOwnPropertyDescriptor: (t, k) => (desc.push(ext(6)), Reflect.getOwnPropertyDescriptor(t, k)) })) desc.push(k);
+const frozen = {}; Object.defineProperty(frozen, 'z', { value: 70, writable: false, configurable: false });
+const checked = new Proxy(frozen, { get: () => ext(7) }).z;
+class B extends Uint8Array {}
+const typed = new B([1, 2]).map((x) => ext(x));
+JSON.stringify([a, r, some, flat, viaTraps, desc, checked, typed instanceof B, [...typed]])
+"#,
+    );
+    assert_eq!(v.to_js_string(), r#"[[60,70],600,true,[10,50,20,50],[[90,8],[90,8],"[90,8]"],[60,"x",60,"y"],70,true,[10,20]]"#);
+    assert!(calls > 20, "{calls}");
+}
+
+#[test]
+fn strings_from_outside_round_trip_through_bytes() {
+    // (0027) U+10F800–U+10FFFF from the host are characters (two units),
+    // not lone surrogates, and leave the VM as they came, through
+    // suspensions too; a lone surrogate made inside still is one (and
+    // leaves as U+FFFD, as node writes it).
+    let text = "a\u{10F800}b\u{10FFFF}\u{1F600}";
+    let code = r#"const s = ext(t); [s.length, s.codePointAt(1).toString(16), [...s].length, s.isWellFormed(), encodeURIComponent(s.slice(1, 3)), JSON.parse(JSON.stringify(s)) === s, s, s.slice(1, 2)].join('|')"#;
+    let runner = ZapcodeRun::new(code.to_string(), vec!["t".into()], vec!["ext".into()], ResourceLimits::default()).unwrap();
+    let mut state = runner.start(vec![("t".to_string(), Value::String(text.into()))]).unwrap();
+    loop {
+        match state {
+            VmState::Complete(v) => {
+                assert_eq!(v.to_js_string(), format!("8|10f800|5|true|%F4%8F%A0%80|true|{text}|\u{FFFD}"));
+                break;
+            }
+            VmState::Suspended { args, snapshot, .. } => {
+                assert_eq!(args[0], Value::String(text.into()), "the host gets the text it gave");
+                let snapshot = ZapcodeSnapshot::load(&snapshot.dump().unwrap()).unwrap();
+                state = snapshot.resume(args[0].clone()).unwrap();
+            }
+        }
+    }
+}
+
+/// Runs `code` with `__now`, `__wait` and `__random` hooks on the host's
+/// clock and randomness (each a call through bytes), as `run_clock`.
+fn run_hooks(code: &str) -> (Value, Vec<String>) {
+    let code = format!("function __now() {{ return clock('now'); }}\nfunction __wait(t) {{ return clock(t); }}\nfunction __random() {{ return clock('random'); }}\n{code}");
+    let runner = ZapcodeRun::new(code, vec![], vec!["clock".into()], ResourceLimits::default()).unwrap();
+    let mut state = runner.start(vec![]).unwrap();
+    let (mut now, mut r) = (1_700_000_000_000.0, 0.125);
+    let mut calls = vec![];
+    loop {
+        match state {
+            VmState::Complete(v) => return (v, calls),
+            VmState::Suspended { args, snapshot, .. } => {
+                let snapshot = ZapcodeSnapshot::load(&snapshot.dump().unwrap()).unwrap();
+                let answer = match &args[0] {
+                    Value::String(s) if s.as_ref() == "now" => {
+                        calls.push("now".to_string());
+                        now += 3.0;
+                        now
+                    }
+                    Value::String(s) if s.as_ref() == "random" => {
+                        calls.push("random".to_string());
+                        r += 0.25;
+                        r
+                    }
+                    t => {
+                        let t = t.to_number();
+                        calls.push(format!("wait {t}"));
+                        now = f64::max(now, t);
+                        now
+                    }
+                };
+                state = snapshot.resume(Value::Float(answer)).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn performance_and_crypto_on_the_hosts_hooks_through_bytes() {
+    // `performance.now()` is the host's clock since its first reading
+    // (`timeOrigin`), read once in a turn; `crypto.randomUUID()` and
+    // `getRandomValues()` read the host's randomness once each: the same
+    // answers give the same bytes (a run replays to them).
+    let code = r#"
+const t0 = performance.now(), origin = performance.timeOrigin;
+await new Promise((r) => setTimeout(r, 100));
+const t1 = performance.now();
+const u = crypto.randomUUID();
+const bytes = crypto.getRandomValues(new Uint8Array(4));
+JSON.stringify([t0, origin, t1, u, [...bytes]])
+"#;
+    let (v, calls) = run_hooks(code);
+    let (again, _) = run_hooks(code);
+    assert_eq!(v.to_js_string(), again.to_js_string());
+    let out: Vec<String> = v.to_js_string().trim_matches(['[', ']']).split(',').map(String::from).collect();
+    assert_eq!(&out[..3], ["0", "1700000000003", "100"]);
+    assert!(out[3].len() == 38 && out[3].as_bytes()[15] == b'4', "{}", out[3]);
+    assert_eq!(calls, ["now", "wait 1700000000103", "random", "random"]);
+}
+
+#[test]
+fn an_interval_never_cleared_says_so_when_a_limit_ends_the_run() {
+    // As node's process, a run with an interval never cleared goes on
+    // until its limits end it; the error says an interval was pending.
+    let limits = ResourceLimits { time_limit_ms: 300, ..ResourceLimits::default() };
+    let r = ZapcodeRun::new("let n = 0; setInterval(() => { n++; }, 10); 'set'".to_string(), vec![], vec![], limits).unwrap().run_simple();
+    let e = r.unwrap_err();
+    assert!(e.to_string().starts_with("execution time limit exceeded (the run was kept going by an interval still pending"), "{e}");
+    // Cleared, it ends.
+    assert_eq!(eval_ts_text("const iv = setInterval(() => {}, 10); clearInterval(iv); 'done'"), "done");
+}
+#[test]
+fn collator_search_usage_as_node() {
+    // `Intl.Collator`'s `usage: "search"` compares by ICU's search collations (`de`: `ä` as `ae`; `da`: `aa` as `å`; Arabic's and Persian's letters alike), as node.
+    as_node(
+        r###"
+const words = ['a', 'A', 'á', 'ä', 'ae', 'aa', 'å', 'ö', 'oe', 'ø', 'ß', 'ss', 'ك', 'ک', 'ي', 'ی', 'ü', 'ue', '가', 'ㄱ'];
+const out = [];
+for (const loc of ['en', 'de', 'da', 'sv', 'fa', 'ar', 'ko', 'tr']) {
+  const c = new Intl.Collator(loc, { usage: 'search', sensitivity: 'base' });
+  let line = loc + ' ';
+  for (let i = 0; i < words.length; i++) for (let j = i + 1; j < words.length; j++) line += c.compare(words[i], words[j]) + 1;
+  out.push(line);
+}
+out.push(new Intl.Collator('de', { usage: 'search' }).resolvedOptions().collation, ['resume', 'Résumé', 'other'].filter((w) => new Intl.Collator('en', { usage: 'search', sensitivity: 'base' }).compare(w, 'resume') === 0).join());
+out.join('\n')
+"###,
+        r###"en 1110010000000000000110010000000000000100100000000000000010000000000000220000000000000200000000000000000000000000010000000000200000000000000000000100000000000000000002200002200022002200000002
+de 1100010000000000000100010000000000000000100000000000001220000000000000220000000000000200000000000000000000000000120000000000200000000000000000000100000000000000000002200002200022002200100002
+da 1100000000000000000100000000000000000000000000000000002000202200002200000000000000000122222000022002222200002200212200002200000000000002200002200100000000000000000002200002200022002200200002
+sv 1100000000000000000100000000000000000000000000000000002220202200002200200000000000000000000000000000202200002200212200002200000000000002200002200100000000000000000002200002200022002200200002
+fa 1110010000000000000110010000000000000100100000000000000010000000000000220000000000000200000000000000000000000000010000000000200000000000000000000100000000000000000002200002200022002200000002
+ar 1110010000000000000110010000000000000100100000000000000010000000000000220000000000000200000000000000000000000000010000000000200000000000000000000100000000000000000002200002200022002200000002
+ko 1110010000000000000110010000000000000100100000000000000010000000000000220000000000000200000000000000000000000000010000000000200000000000000000000100000000000000000002200002200022002200000002
+tr 1110010000000000000110010000000000000100100000000000000010000000000000220000000000000200000000000000000000000000220000000000200000000000000000000100000000000000000002200002200022002200200002
+default
+resume,Résumé"###,
+    );
+}

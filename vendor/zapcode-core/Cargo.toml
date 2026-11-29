@@ -30,9 +30,14 @@ url = "2"
 icu = { version = "=2.2.0", features = ["compiled_data", "unstable"] }
 icu_normalizer = "=2.2.0"
 icu_experimental = { version = "=0.5.0", features = ["compiled_data"] }
-icu_provider = { version = "=2.2.0", features = ["sync"] }
+icu_provider = { version = "=2.2.0", features = ["sync", "baked"] }
 icu_locale_core = { version = "=2.2.0" }
 jiff = { version = "=0.2.31", default-features = false, features = ["std", "alloc", "tzdb-bundle-always"] }
 jiff-tzdb = "=0.1.6"
 writeable = "0.6"
+# (0027) crypto.subtle.digest, and the bytes crypto draws from the logged randomness.
+sha1 = "0.10"
+sha2 = "0.10"
+# (0027) The search collations' baked data (src/intl/data/collation_search.rs.data).
+zerovec = "0.11"
 potential_utf = "0.1"

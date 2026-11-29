@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod chinese;
 mod data;
 mod dtpg;
 pub(crate) mod fmt;

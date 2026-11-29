@@ -6826,9 +6826,12 @@ dependencies = [
  "postcard",
  "potential_utf",
  "serde",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "url",
  "writeable",
+ "zerovec",
 ]
 
 [[package]]

@@ -92,6 +92,8 @@ fn ext_text(x: &Ext) -> String {
         Ext::Decoder { .. } => "[object TextDecoder]".to_string(),
         Ext::Proxy { target, .. } => target.to_js_string(),
         Ext::Intl(_) | Ext::Timer { .. } => "[object Object]".to_string(),
+        Ext::Helper(h) if h.op == HelperOp::Wrap => "[object Iterator]".to_string(),
+        Ext::Helper(_) => "[object Iterator Helper]".to_string(),
         Ext::Arguments => "[object Arguments]".to_string(),
     }
 }
@@ -99,7 +101,7 @@ fn ext_text(x: &Ext) -> String {
 /// (subnet patch) The built-in globals that are functions (constructors):
 /// `typeof` gives `"function"`, their `constructor` is `Function`.
 pub fn is_builtin_function(name: &str) -> bool {
-    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction") || crate::vm::is_ext_constructor(name)
+    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction" | "Iterator") || crate::vm::is_ext_constructor(name)
 }
 
 /// (0025) The name a built-in method handle shows (`function max() …`).
@@ -617,6 +619,36 @@ pub enum Ext {
     Timer { id: u64, kind: crate::vm::timers::Kind },
     /// (0026) A function's `arguments` (its items are its own properties).
     Arguments,
+    /// (0027) An iterator helper (`it.map(f)`, …) or `Iterator.from`'s wrapper.
+    Helper(Box<Helper>),
+}
+
+/// (0027) What an iterator helper does to its iterator's items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperOp {
+    Map,
+    Filter,
+    Take,
+    Drop,
+    FlatMap,
+    /// `Iterator.from`'s wrapper of an iterator that isn't one of `Iterator`'s.
+    Wrap,
+}
+
+/// (0027) An iterator helper: the iterator it reads (and its `next`), its
+/// callback, and how far it got.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Helper {
+    pub op: HelperOp,
+    pub src: Value,
+    pub next: Value,
+    pub f: Value,
+    pub counter: u64,
+    /// `take`'s and `drop`'s count left.
+    pub remaining: f64,
+    /// `flatMap`'s inner iterator and its `next`.
+    pub inner: Option<(Value, Value)>,
+    pub done: bool,
 }
 
 /// (subnet patch) What `f.bind(this, ...args)` makes: `f` called with that
@@ -1190,6 +1222,12 @@ impl ObjectData {
                 }
                 ObjectKind::Ext(x) => match &**x {
                     Ext::WeakRef(v) | Ext::Registry(v) | Ext::Boxed(v) => out.push(v.clone()),
+                    Ext::Helper(h) => {
+                        out.extend([h.src.clone(), h.next.clone(), h.f.clone()]);
+                        if let Some((a, b)) = &h.inner {
+                            out.extend([a.clone(), b.clone()]);
+                        }
+                    }
                     Ext::View { buffer, .. } => out.push(buffer.clone()),
                     Ext::Url { params: Some(p), .. } => out.push(p.clone()),
                     Ext::Params { url: Some(u), .. } => out.push(u.clone()),
@@ -2734,7 +2772,12 @@ impl Value {
     pub fn iterable_items(&self) -> Option<Vec<Value>> {
         match self {
             Value::Array(a) => Some(a.to_vec()),
-            Value::String(s) => Some(s.chars().map(|c| Value::String(Arc::from(c.to_string().as_str()))).collect()),
+            Value::String(s) => Some(crate::utf16::point_strs(s).into_iter().map(|c| Value::String(Arc::from(c))).collect()),
+            // (0027) A string's wrapper.
+            Value::Object(o) if matches!(o.borrow().ext(), Some(Ext::Boxed(Value::String(_)))) => match o.borrow().ext() {
+                Some(Ext::Boxed(s)) => s.iterable_items(),
+                _ => None,
+            },
             Value::Map(m) if m.borrow().weak => None,
             Value::Map(m) => Some(m.borrow().items()),
             // (0025) A typed array's elements, URLSearchParams' pairs.
@@ -2763,7 +2806,7 @@ impl Value {
     /// (a typed array, URLSearchParams).
     pub fn iterable_items_cheap(&self) -> bool {
         match self {
-            Value::Object(o) => matches!(o.borrow().ext(), Some(Ext::View { kind, .. }) if kind.as_ref() != "DataView") || matches!(o.borrow().ext(), Some(Ext::Params { .. })),
+            Value::Object(o) => matches!(o.borrow().ext(), Some(Ext::View { kind, .. }) if kind.as_ref() != "DataView") || matches!(o.borrow().ext(), Some(Ext::Params { .. }) | Some(Ext::Boxed(Value::String(_)))),
             _ => false,
         }
     }
@@ -2772,7 +2815,7 @@ impl Value {
     pub fn iterable_len(&self) -> Option<usize> {
         match self {
             Value::Array(a) => Some(a.len()),
-            Value::String(s) => Some(s.chars().count()),
+            Value::String(s) => Some(crate::utf16::point_strs(s).len()),
             Value::Map(m) => Some(m.borrow().len()),
             Value::Object(o) => match o.borrow().kind() {
                 ObjectKind::Iterator(it) if !it.is_custom() => Some(it.remaining()),
@@ -2868,6 +2911,11 @@ impl Value {
             Value::BigInt(b) => num_traits::ToPrimitive::to_f64(&**b).unwrap_or(f64::NAN),
             // (0025) An array as its `join()` reads (`Number([5])` is 5).
             Value::Array(_) => string_to_number(&self.to_js_string()),
+            // (0027) A wrapper as its value.
+            Value::Object(o) => match o.borrow().ext() {
+                Some(Ext::Boxed(v)) => v.to_number(),
+                _ => f64::NAN,
+            },
             _ => f64::NAN,
         }
     }
@@ -3054,4 +3102,55 @@ where
 fn first_sight(seen: &mut Option<HashSet<usize>>, s: &Arc<str>) -> bool {
     seen.get_or_insert_with(Default::default)
         .insert(Arc::as_ptr(s) as *const u8 as usize)
+}
+
+/// (0027) Every string in `v` (its elements' and properties', deeply, each
+/// container once) replaced by `f` of it where that gives one: text
+/// crossing between the VM and its host ([`crate::utf16::inward`],
+/// [`crate::utf16::outward`]).
+pub(crate) fn map_strings(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) {
+    fn walk(v: &mut Value, f: &dyn Fn(&str) -> Option<String>, seen: &mut std::collections::HashSet<usize>, depth: usize) {
+        if depth > crate::sandbox::MAX_VALUE_DEPTH {
+            return;
+        }
+        match v {
+            Value::String(s) => {
+                if let Some(n) = f(s) {
+                    *s = Arc::from(n.as_str());
+                }
+            }
+            Value::Array(a) => {
+                if !seen.insert(a.addr()) {
+                    return;
+                }
+                let n = a.len();
+                for i in 0..n {
+                    let Some(mut x) = a.get(i) else { continue };
+                    if matches!(x, Value::String(_) | Value::Array(_) | Value::Object(_)) {
+                        walk(&mut x, f, seen, depth + 1);
+                        if let Some(slot) = a.borrow_mut().items.get_mut(i) {
+                            *slot = x;
+                        }
+                    }
+                }
+            }
+            Value::Object(o) => {
+                if !seen.insert(o.addr()) {
+                    return;
+                }
+                let keys: Vec<Arc<str>> = o.borrow().props.keys().cloned().collect();
+                for k in keys {
+                    let Some(mut x) = o.borrow().props.get(&k).cloned() else { continue };
+                    if matches!(x, Value::String(_) | Value::Array(_) | Value::Object(_)) {
+                        walk(&mut x, f, seen, depth + 1);
+                        if let Some(slot) = o.borrow_mut().props.get_mut(&k) {
+                            *slot = x;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(v, f, &mut std::collections::HashSet::new(), 0);
 }

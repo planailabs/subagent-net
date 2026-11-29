@@ -377,6 +377,7 @@ impl Vm {
             species: None,
             made: None,
             constructing: false,
+            typed_proto: None,
         };
         self.drive_task(super::Task::each(each), None)
     }
@@ -512,14 +513,33 @@ impl Vm {
                 "constructor" => ctor("URLSearchParams"),
                 _ => Ok(None),
             },
+            // (0027) A wrapper (`new String(s)`): its value's properties
+            // and methods (called with the value as `this`), its string's
+            // characters by index.
             Ext::Boxed(v) => match name {
-                "valueOf" | "toString" => Ok(Some(ext_method(name))),
+                "valueOf" => Ok(Some(ext_method(name))),
+                "toString" if !matches!(v, Value::Int(_) | Value::Float(_)) => Ok(Some(ext_method(name))),
                 "length" if matches!(v, Value::String(_)) => Ok(Some(super::Got::Value(Value::Int(crate::utf16::len(&v.to_js_string()) as i64)))),
-                _ => Ok(None),
+                "constructor" => ctor(super::builtins::boxed_kind(v)),
+                k if matches!(v, Value::String(_)) && crate::value::is_index_key(k) => {
+                    let Value::String(t) = v else { unreachable!() };
+                    let i: usize = k.parse().unwrap_or(usize::MAX);
+                    Ok(Some(super::Got::Value(if i < crate::utf16::len(t) { s(crate::utf16::slice(t, i, i + 1)) } else { Value::Undefined })))
+                }
+                _ => match self.get_property(v, name)? {
+                    super::Got::Value(Value::Undefined) => Ok(None),
+                    got => Ok(Some(got)),
+                },
             },
             Ext::Intl(x) => Ok(self.intl_get(o, x, name).map(super::Got::Value)),
             Ext::Proxy { .. } => Ok(None),
             Ext::Arguments => Ok(None),
+            // (0027) `Iterator.prototype`'s methods.
+            Ext::Helper(_) => match name {
+                n if super::iterhelp::METHODS.contains(&n) => Ok(Some(super::Got::Value(super::builtin_method("__iterproto__", n)))),
+                "constructor" => ctor("Iterator"),
+                _ => Ok(None),
+            },
             // (0026) A timer's methods.
             Ext::Timer { kind, .. } => match name {
                 "ref" | "unref" | "hasRef" => Ok(Some(ext_method(name))),
@@ -620,20 +640,41 @@ impl Vm {
                     species: None,
                     made: None,
                     constructing: false,
+                    typed_proto: None,
                 };
                 self.drive_task(super::Task::each(each), None)?;
                 Called::Started
             }
             Ext::Params { .. } => Called::Value(super::web::params_call(o, method, &args).unwrap_or_default()),
             Ext::Boxed(v) => Called::Existing(if method == "toString" { s(v.to_js_string()) } else { v }),
+
             Ext::RegExp(_) => Called::Value(self.regexp_method(Some(this.clone()), method, &args)?.unwrap_or_default()),
-            Ext::Proxy { .. } | Ext::Intl(_) => return Err(ZapcodeError::TypeError(format!("{method} is not a function"))),
+            Ext::Proxy { .. } | Ext::Intl(_) | Ext::Helper(_) => return Err(ZapcodeError::TypeError(format!("{method} is not a function"))),
         })
     }
 
     /// A typed array's method.
     #[allow(clippy::too_many_arguments)]
     fn typed_call(&mut self, this: &Value, kind: &Arc<str>, buffer: &Value, offset: usize, len: usize, method: &str, args: Vec<Value>) -> Result<Called> {
+        // (0027) What `map`, `filter`, `slice` and `subarray` make is of the
+        // subclass `this` is an instance of (`TypedArraySpeciesCreate`).
+        let species = if matches!(method, "map" | "filter" | "slice" | "subarray") { super::subclass::typed_species(this) } else { None };
+        if species.is_some() && matches!(method, "map" | "filter") {
+            self.pending_typed_proto = species.clone();
+        }
+        let r = self.typed_call_inner(this, kind, buffer, offset, len, method, args);
+        self.pending_typed_proto = None;
+        match (r?, species) {
+            (Called::Value(v), Some(p)) => {
+                super::subclass::set_typed_proto(&v, &p);
+                Ok(Called::Value(v))
+            }
+            (r, _) => Ok(r),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn typed_call_inner(&mut self, this: &Value, kind: &Arc<str>, buffer: &Value, offset: usize, len: usize, method: &str, args: Vec<Value>) -> Result<Called> {
         let items = super::binary::typed_items(this).unwrap_or_default();
         let n = super::binary::elem_size(kind);
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
@@ -894,8 +935,9 @@ impl Vm {
                 let Some((target, Some(h))) = proxy_of(&arg(0)) else { unreachable!() };
                 let f = trap(&h, method).unwrap_or_default();
                 let key = if matches!(arg(1), Value::Symbol(_)) { arg(1) } else { Value::String(Arc::from(arg(1).to_js_string().as_str())) };
-                let args = if method == "set" { vec![target, key, arg(2), args.get(3).cloned().unwrap_or_else(|| arg(0))] } else { vec![target, key] };
-                self.drive_task(super::Task::get(super::tasks::Pending::new(f, h, args)), None)?;
+                let call_args = if method == "set" { vec![target.clone(), key.clone(), arg(2), args.get(3).cloned().unwrap_or_else(|| arg(0))] } else { vec![target.clone(), key.clone()] };
+                let trapped = if method == "set" { super::proxy::Trapped::Set { strict: false } } else { super::proxy::Trapped::Delete { strict: false } };
+                self.drive_task(super::proxy::Checked::task(super::tasks::Pending::new(f, h, call_args), trapped, target, key, arg(2), Some(Value::Bool(true))), None)?;
                 return Ok(None);
             }
             ("Reflect", "set") => {
@@ -1113,10 +1155,10 @@ impl Vm {
     pub(super) fn proxy_set(&mut self, proxy: Value, target: Value, handler: Value, key: Value, value: Value) -> Result<()> {
         match trap(&handler, "set") {
             // (0026) What it gives must be truthy (strict mode).
-            Some(t) => {
-                let error = format!("'set' on proxy: trap returned falsish for property '{}'", key.to_js_string());
-                self.drive_task(super::Task::Trap { call: Some(Box::new(super::tasks::Pending::new(t, handler, vec![target, key, value, proxy.clone()]))), then: Some(proxy), error }, None)
-            }
+            Some(t) => self.drive_task(
+                super::proxy::Checked::task(super::tasks::Pending::new(t, handler, vec![target.clone(), key.clone(), value.clone(), proxy.clone()]), super::proxy::Trapped::Set { strict: true }, target, key, value, Some(proxy)),
+                None,
+            ),
             // (0026) No `set` trap but a `defineProperty` one: that defines it.
             None if self.proxy_assign(&proxy, key.clone(), value.clone())? => Ok(()),
             None => match &target {

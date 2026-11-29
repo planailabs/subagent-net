@@ -54,6 +54,9 @@ pub enum Node {
     /// An object whose children were not built (past the depth cut). Printed
     /// exactly like `Object`; the variant only documents that it is shallow.
     Truncated(Box<Obj>),
+    /// (0027) Text shown as it is (a timer's `[TimersList]`, which node
+    /// shows at depth 0).
+    Raw(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -468,6 +471,7 @@ impl<'o> Ctx<'o> {
         let ob = match n {
             Node::Object(ob) | Node::Truncated(ob) => ob,
             Node::Circular(id) => return format!("[Circular *{}]", self.circular_index(*id)),
+            Node::Raw(s) => return s.clone(),
             Node::Null => return "null".into(),
             p => return self.format_primitive(p),
         };
@@ -1958,6 +1962,7 @@ fn to_js_string(n: &Node) -> String {
         Node::String(s) => s.clone(),
         Node::Symbol(d) => symbol_to_string(d),
         Node::Circular(_) => String::new(),
+        Node::Raw(s) => s.clone(),
         Node::Object(o) | Node::Truncated(o) => match &o.kind {
             Kind::Array { items, len } => {
                 let mut parts = vec![String::new(); *len.min(&100_000)];
@@ -1997,7 +2002,7 @@ fn to_js_number(n: &Node) -> f64 {
         Node::Number(x) => *x,
         Node::BigInt(b) => b.parse().unwrap_or(f64::NAN),
         Node::String(s) => string_to_number(s),
-        Node::Symbol(_) | Node::Circular(_) => f64::NAN,
+        Node::Symbol(_) | Node::Circular(_) | Node::Raw(_) => f64::NAN,
         Node::Object(o) | Node::Truncated(o) => match &o.kind {
             Kind::Boxed(b) => to_js_number(b),
             Kind::Date(Some(iso)) => iso_to_ms(iso).unwrap_or(f64::NAN),
@@ -2087,6 +2092,7 @@ fn json_stringify(n: &Node) -> Option<String> {
             Node::BigInt(_) => return Ok(false),
             Node::String(s) => quote(s, out),
             Node::Circular(_) => return Err(Circ),
+            Node::Raw(_) => return Ok(false),
             Node::Object(o) | Node::Truncated(o) => {
                 if stack.contains(&o.id) {
                     return Err(Circ);

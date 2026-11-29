@@ -146,8 +146,8 @@ impl Collator {
 
     fn key(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}",
-            self.data_locale, self.co, self.sensitivity, self.ignore_punctuation, self.numeric, self.case_first, self.case_first_set
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            self.data_locale, self.co, self.sensitivity, self.ignore_punctuation, self.numeric, self.case_first, self.case_first_set, self.usage
         )
     }
 
@@ -183,7 +183,20 @@ impl Collator {
                 o.case_level = Some(cl);
                 o.alternate_handling =
                     Some(if self.ignore_punctuation { AlternateHandling::Shifted } else { AlternateHandling::NonIgnorable });
-                let col = IcuCollator::try_new(prefs, o).expect("collation data");
+                // (0027) `usage: "search"`: the locale's search collation
+                // (ICU's `-u-co-search`), from the data that has it.
+                let col = if self.usage == "search" {
+                    let mut p = prefs;
+                    p.collation_type = Some(icu::collator::preferences::CollationType::Search);
+                    match IcuCollator::try_new_unstable(&search::SearchData, p, o) {
+                        // Kept for the run's life, as the compiled data is (one per
+                        // locale and options: the cache bounds them).
+                        Ok(owned) => Box::leak(Box::new(owned)).as_borrowed(),
+                        Err(_) => IcuCollator::try_new(prefs, o).expect("collation data"),
+                    }
+                } else {
+                    IcuCollator::try_new(prefs, o).expect("collation data")
+                };
                 c.insert(k.clone(), col);
             }
             f(&c[&k])
@@ -240,4 +253,40 @@ pub(crate) fn collation_types(base: &str) -> Vec<String> {
     let mut v: Vec<String> = coll_info(&dl).types.iter().map(|(t, _)| t.to_string()).collect();
     v.sort();
     v
+}
+
+/// (0027) The collation data with ICU's search collations (which ICU4X's
+/// compiled data leaves out): its tailorings, metadata, diacritics and
+/// reorderings (`search` ones too), the rest the compiled data's.
+#[allow(unused_unsafe, clippy::all)]
+mod search {
+    use icu::collator::provider::*;
+    use icu::normalizer::provider::{NormalizerNfdDataV1, NormalizerNfdTablesV1};
+    use icu_provider::prelude::*;
+
+    #[derive(Debug)]
+    pub(crate) struct SearchData;
+
+    impl SearchData {
+        #[allow(dead_code)]
+        pub(crate) const MUST_USE_MAKE_PROVIDER_MACRO: () = ();
+    }
+
+    include!("data/collation_search.rs.data");
+    __impl_collation_tailoring_search_v1!(SearchData);
+    __impl_collation_metadata_search_v1!(SearchData);
+    __impl_collation_diacritics_search_v1!(SearchData);
+    __impl_collation_reordering_search_v1!(SearchData);
+
+    macro_rules! compiled {
+        ($p:path, $($m:ty),*) => {$(
+            impl DataProvider<$m> for SearchData {
+                fn load(&self, req: DataRequest) -> Result<DataResponse<$m>, DataError> {
+                    DataProvider::<$m>::load(&$p, req)
+                }
+            }
+        )*};
+    }
+    compiled!(icu::collator::provider::Baked, CollationRootV1, CollationJamoV1, CollationSpecialPrimariesV1);
+    compiled!(icu::normalizer::provider::Baked, NormalizerNfdDataV1, NormalizerNfdTablesV1);
 }

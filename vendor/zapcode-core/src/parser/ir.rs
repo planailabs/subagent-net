@@ -421,7 +421,9 @@ pub enum Expr {
     },
 
     // Async
-    Await(Box<Expr>),
+    /// (0027) With where the `await` is (an error's `stack` shows a frame
+    /// waiting there).
+    Await(Box<Expr>, u32),
 
     // Generators
     Yield {

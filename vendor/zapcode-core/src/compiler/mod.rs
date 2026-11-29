@@ -2230,12 +2230,16 @@ impl Compiler {
                 let name = self.defs.get(*func_index).and_then(|f| f.name.clone());
                 self.with_own_name(name.as_deref(), |c| c.compile_closure(*func_index))?;
             }
-            Expr::Await(expr) => {
+            Expr::Await(expr, pos) => {
                 self.compile_expr(expr)?;
                 // Emit Await instruction to unwrap Promise objects.
                 // External call suspension is already handled by CallExternal
                 // before this point — Await only handles internal promise values.
                 self.emit(Instruction::Await);
+                // (0027) Where it waits, for an error's `stack`.
+                if *pos > 0 {
+                    self.positions.push((self.instructions.len() as u32 - 1, *pos));
+                }
             }
             // (subnet patch) `yield* it`: each of the iterable's values
             // yielded in turn (it was a plain `yield` of the iterable).

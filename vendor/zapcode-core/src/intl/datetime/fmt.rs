@@ -262,6 +262,18 @@ pub(crate) fn fields(cal: &str, local_ms: f64, utc_ms: f64) -> Fields {
         f.day = d;
         return f;
     }
+    // (0027) As ICU4C computes them (ICU4X's astronomy differs).
+    if matches!(cal, "chinese" | "dangi") {
+        let l = super::chinese::lunar_date(cal == "dangi", days, y, m);
+        f.year = l.year_of_cycle;
+        f.related_year = l.related_year;
+        let ext = l.related_year + if cal == "dangi" { 2333 } else { 2637 };
+        f.era = (ext - 1).div_euclid(60) + 1;
+        f.month = l.month;
+        f.leap_month = l.leap;
+        f.day = l.day;
+        return f;
+    }
     let Ok(iso) = Date::try_new_iso(y as i32, m as u8, d as u8) else {
         greg(&mut f);
         return f;

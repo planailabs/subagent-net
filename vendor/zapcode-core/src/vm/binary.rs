@@ -193,6 +193,20 @@ pub(crate) fn set_elem(v: &Value, i: usize, x: &Value) -> Result<()> {
     Ok(())
 }
 
+/// (0027) The bytes a typed array views, overwritten with `src`.
+pub(crate) fn write_bytes(v: &Value, src: &[u8]) -> Result<()> {
+    let Some((kind, b, off, len)) = view_of(v) else { return Ok(()) };
+    let n = (elem_size(&kind) * len).min(src.len());
+    if let Value::Object(bo) = &b {
+        if let Some(Ext::Buffer(bytes)) = bo.borrow_mut().ext_mut() {
+            if off + n <= bytes.len() {
+                bytes[off..off + n].copy_from_slice(&src[..n]);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Element `i` of a typed array.
 pub(crate) fn get_elem(v: &Value, i: usize) -> Option<Value> {
     let (kind, b, off, len) = view_of(v)?;
@@ -347,9 +361,9 @@ pub(crate) fn decode_utf8(v: &Value, fatal: bool, ignore_bom: bool) -> Result<St
     };
     let b: &[u8] = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes };
     if fatal {
-        return std::str::from_utf8(b).map(str::to_string).map_err(|_| ZapcodeError::TypeError("The encoded data was not valid for encoding utf-8".to_string()));
+        return std::str::from_utf8(b).map(|s| crate::utf16::inward(s).into_owned()).map_err(|_| ZapcodeError::TypeError("The encoded data was not valid for encoding utf-8".to_string()));
     }
-    Ok(String::from_utf8_lossy(b).into_owned())
+    Ok(crate::utf16::inward(&String::from_utf8_lossy(b)).into_owned())
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

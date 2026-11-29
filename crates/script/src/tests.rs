@@ -266,7 +266,7 @@ fn console_prints_what_json_has_no_text_for() {
     // the prelude's `prelude:…`), and their own properties.
     assert_eq!(
         console,
-        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at __main\n    at prelude:278:21\nToolError: 404\n    at new ToolError (prelude:1:78)\n    at __u (prelude:3:117)\n    at __c (prelude:4:35)\n    at fetch (prelude:22:70)\n    at __main (script:1:80)\n    at prelude:278:21 {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at __main (script:1:145)\n    at prelude:278:21"
+        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at __main\n    at prelude:448:21\nToolError: 404\n    at new ToolError (prelude:1:78)\n    at __u (prelude:3:117)\n    at __c (prelude:4:35)\n    at fetch (prelude:22:70)\n    at __main (script:1:80)\n    at prelude:448:21 {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at __main (script:1:145)\n    at prelude:448:21"
     );
 }
 
@@ -311,4 +311,88 @@ fn errors_say_where_in_the_code() {
     // Lines count from the code's first: the prelude's frames are `prelude:…`.
     let (step, _) = run_all(&prog("function f() {\n  return new Error('x');\n}\nreturn f().stack;"), |n, _| panic!("{n}"));
     assert_eq!(done_value(&step).as_str().unwrap().lines().take(3).collect::<Vec<_>>(), ["Error: x", "    at f (script:2:10)", "    at __main (script:4:8)"]);
+}
+
+#[test]
+fn abort_controllers_and_events_as_node() {
+    // The prelude's `AbortController`/`AbortSignal` (`AbortSignal.timeout`
+    // on the timers, so the logged clock), `EventTarget`, `Event`,
+    // `CustomEvent` and `DOMException`, printed as node prints them.
+    let code = r#"
+        const log = [];
+        const ac = new AbortController();
+        ac.signal.addEventListener('abort', (e) => log.push(e.type + ':' + (e.target === ac.signal) + ':' + e.isTrusted));
+        ac.signal.onabort = () => log.push('onabort');
+        const before = [ac.signal.aborted, String(ac.signal.reason)];
+        ac.abort();
+        let thrown; try { ac.signal.throwIfAborted(); } catch (e) { thrown = [e.name, e.message, e.code, e instanceof DOMException, e instanceof Error, String(e)]; }
+        const keep = setTimeout(() => {}, 50);
+        const t = AbortSignal.timeout(10);
+        const reason = await new Promise((r) => t.addEventListener('abort', () => r(t.reason)));
+        clearTimeout(keep);
+        const et = new EventTarget();
+        et.addEventListener('ping', (e) => log.push('ping ' + e.detail), { once: true });
+        et.dispatchEvent(new CustomEvent('ping', { detail: 7 })); et.dispatchEvent(new CustomEvent('ping', { detail: 8 }));
+        const ev = new Event('x', { cancelable: true }); et.addEventListener('x', (e) => e.preventDefault());
+        const c2 = new AbortController(); et.addEventListener('y', () => log.push('y'), { signal: c2.signal }); c2.abort(); et.dispatchEvent(new Event('y'));
+        let bad; try { new AbortSignal(); } catch (e) { bad = e.message; }
+        console.log(new AbortController(), new EventTarget());
+        return [before, log, thrown, [reason.name, reason.message, reason.code], et.dispatchEvent(ev), ev.defaultPrevented, AbortSignal.abort(42).reason, AbortSignal.any([t]).aborted, bad];
+    "#;
+    let (step, journal) = run_all(&prog(code), |name, input| match name {
+        "__now" => ("1000".into(), false),
+        "__sleep" => (input["until"].to_string(), false),
+        _ => ("?".into(), true),
+    });
+    assert_eq!(
+        done_value(&step).to_string(),
+        r#"[[false,"undefined"],["abort:true:true","onabort","ping 7"],["AbortError","This operation was aborted",20,true,true,"AbortError: This operation was aborted"],["TimeoutError","The operation was aborted due to timeout",23],false,true,42,true,"Illegal constructor"]"#
+    );
+    let Step::Done { console, .. } = &step else { unreachable!() };
+    assert_eq!(console, "AbortController { signal: AbortSignal { aborted: false } } EventTarget {}");
+    // The timeout signal's timer waited on the logged clock.
+    assert!(journal.iter().any(|s| s.calls[0].name == scripting::SLEEP && s.calls[0].input["until"] == json!(1010)));
+}
+
+#[test]
+fn crypto_randomness_is_the_logged_random_and_replays() {
+    // `crypto.randomUUID()`/`getRandomValues()` read `__random` once each:
+    // a replay of the journal gives the same bytes.
+    let code = r#"return [crypto.randomUUID(), [...crypto.getRandomValues(new Uint8Array(4))], performance.now()];"#;
+    let source = prog(code);
+    let mut r = 0.0;
+    let (step, journal) = run_all(&source, |name, _| match name {
+        "__random" => {
+            r += 0.3;
+            (r.to_string(), false)
+        }
+        "__now" => ("5000".into(), false),
+        _ => ("?".into(), true),
+    });
+    let names: Vec<&str> = journal.iter().map(|s| s.calls[0].name.as_str()).collect();
+    assert_eq!(names, ["__random", "__random", "__now"]);
+    let (again, _) = replay(&source, &lim(), &journal).unwrap();
+    assert_eq!(done_value(&again), done_value(&step));
+    let uuid = done_value(&step)[0].as_str().unwrap().to_string();
+    assert!(uuid.len() == 36 && &uuid[14..15] == "4", "{uuid}");
+}
+
+#[test]
+fn an_interval_never_cleared_says_so_when_max_calls_ends_it() {
+    // Each wait for an interval is a call: past `max_calls` the run fails,
+    // and the error says an interval kept it going.
+    let source = prog("setInterval(() => {}, 1000); return 'set';");
+    let mut until = 0u64;
+    let mut n = 0;
+    let (step, _) = run_all(&source, |name, input| match name {
+        "__now" => ("0".into(), false),
+        "__sleep" if n < 3 => {
+            n += 1;
+            until = input["until"].as_u64().unwrap();
+            (until.to_string(), false)
+        }
+        _ => ("error: the script made its 3 calls (max_calls)".into(), true),
+    });
+    let Step::Failed(e) = step else { panic!("{step:?}") };
+    assert!(e.contains("max_calls") && e.contains("interval still pending"), "{e}");
 }

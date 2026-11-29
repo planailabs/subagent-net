@@ -197,6 +197,8 @@ impl ZapcodeSnapshot {
 
         // Push the return value onto the stack — this is the result the
         // `CallExternal` instruction was waiting for.
+        let mut return_value = return_value;
+        crate::value::map_strings(&mut return_value, &crate::vm::inward_text);
         vm.stack.push(return_value);
 
         vm.resume_execution()

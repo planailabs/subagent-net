@@ -505,12 +505,11 @@ fn test_date_now_blocked() {
 
 #[test]
 fn test_performance_now_blocked() {
-    let result = eval_ts("performance.now()");
-    // High-resolution timer — should be blocked
-    assert!(
-        result.is_err(),
-        "VULN: performance.now() available in sandbox"
-    );
+    // (subnet patch 0027) `performance.now()` is there, on the run's own
+    // clock (the host's logged one, or the VM's, which only waiting moves):
+    // never the machine's, so it times nothing.
+    let result = eval_ts("const a = performance.now(); let x = 0; for (let i = 0; i < 2000; i++) { x += i; } [a, performance.now(), performance.timeOrigin].join(',')");
+    assert_eq!(result.unwrap().to_js_string(), "0,0,0", "VULN: performance.now() reads the machine's clock");
 }
 
 // ── 13. Error message information leakage ───────────────────────────

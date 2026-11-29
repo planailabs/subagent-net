@@ -21,7 +21,7 @@ use crate::value::{self, ObjectData, ObjectRef, Proto, Value};
 
 /// The built-ins a class may extend (besides the error classes).
 pub(crate) fn subclassable(name: &str) -> bool {
-    matches!(name, "Array" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Object")
+    matches!(name, "Array" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Object" | "String" | "Number" | "Boolean" | "Iterator")
         || (super::is_ext_constructor(name) && !matches!(name, "Proxy" | "Symbol"))
 }
 
@@ -98,6 +98,25 @@ pub(crate) fn symbol_found(v: &Value, sym: &str) -> super::Found {
     match custom_proto(v) {
         Some(p) => super::lookup_symbol_found(&p, sym),
         None => super::Found::Missing,
+    }
+}
+
+/// (0027) The prototype a typed array has of its own (a subclass's), as
+/// what its species makes gets it.
+pub(crate) fn typed_species(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o) if super::binary::view_of(v).is_some_and(|(k, ..)| k.as_ref() != "DataView") => match o.proto_of() {
+            Proto::Object(p) if p.builtin_identity().is_none() => Some(Value::Object(p)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// (0027) A typed array made one of the subclass whose prototype `p` is.
+pub(crate) fn set_typed_proto(v: &Value, p: &Value) {
+    if let Value::Object(o) = v {
+        o.borrow_mut().proto = Some(p.clone());
     }
 }
 
@@ -246,6 +265,10 @@ impl Vm {
                 }
                 p
             }
+            // (0027) A wrapper.
+            "String" => builtins::boxed(Value::String(Arc::from("")), Some(proto.clone())),
+            "Number" => builtins::boxed(Value::Int(0), Some(proto.clone())),
+            "Boolean" => builtins::boxed(Value::Bool(false), Some(proto.clone())),
             _ => Value::Object(ObjectRef::new(ObjectData::new(IndexMap::new(), Some(proto.clone())))),
         })
     }
@@ -299,7 +322,22 @@ impl Vm {
                 self.last_receiver = None;
                 self.drive_task(super::Task::executor(super::tasks::Pending::new(executor, Value::Undefined, vec![resolve, reject]), this, pair), None)
             }
-            ("Object", _) => self.push(this),
+            ("Object" | "Iterator", _) => self.push(this),
+            // (0027) A wrapper of what the built-in makes of its argument.
+            ("String" | "Number" | "Boolean", Value::Object(o)) => {
+                let v = if args.is_empty() && base != "Boolean" {
+                    if base == "String" { Value::String(Arc::from("")) } else { Value::Int(0) }
+                } else {
+                    builtins::call_global_function(base, &args).unwrap_or_default()
+                };
+                let proto = o.borrow().proto.clone();
+                if let Value::Object(m) = builtins::boxed(v, proto) {
+                    let data = std::mem::take(&mut *m.borrow_mut());
+                    let old = std::mem::replace(&mut *o.borrow_mut(), data);
+                    drop(old);
+                }
+                self.push(this)
+            }
             (_, Value::Object(o)) => {
                 // A newer kind: made, then its kind and contents are the instance's.
                 let made = self.construct_ext(base, args)?.unwrap_or_default();
@@ -332,6 +370,11 @@ impl Vm {
                     }
                 }
                 set_proto_of(&made, &proto);
+                Ok(Some(made))
+            }
+            // (0027) A typed array of the subclass.
+            (k, "from" | "of") if super::binary::is_typed(k) => {
+                set_typed_proto(&made, &Value::Object(proto));
                 Ok(Some(made))
             }
             // A promise of the subclass that adopts what was made.

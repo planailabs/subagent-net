@@ -8,8 +8,15 @@
 //! by a low one is always joined into the character they make, so a string
 //! reads, counts and compares as its units would. What leaves the VM as text
 //! has them as U+FFFD (as node writes a lone surrogate); `JSON.stringify`
-//! escapes them (`"\ud83d"`). A real character in that range coming from
-//! outside reads as a lone surrogate: the one place this differs.
+//! escapes them (`"\ud83d"`).
+//!
+//! (0027) A real character of that range (from outside, or made inside:
+//! `"\u{10F800}"`, `String.fromCodePoint`) is kept as the escapes of its two
+//! units (`U+10FBFE U+10FC00` for U+10F800): the one place a high escape
+//! is followed by a low one, as pairs of other characters are always
+//! joined. It reads, counts and compares as its units would, and leaves
+//! the VM as the character it is ([`outward`]); text coming in is made so
+//! by [`inward`]. So any Unicode text round-trips exactly.
 
 use std::cmp::Ordering;
 
@@ -76,7 +83,12 @@ pub fn from_units(u: &[u16]) -> String {
         let a = u[i];
         if (0xD800..0xDC00).contains(&a) && i + 1 < u.len() && (0xDC00..0xE000).contains(&u[i + 1]) {
             let c = 0x10000 + (((a as u32) - 0xD800) << 10) + ((u[i + 1] as u32) - 0xDC00);
-            out.push(char::from_u32(c).expect("valid pair"));
+            if c >= ESC_BASE {
+                out.push(escape(a));
+                out.push(escape(u[i + 1]));
+            } else {
+                out.push(char::from_u32(c).expect("valid pair"));
+            }
             i += 2;
         } else if (0xD800..0xE000).contains(&a) {
             out.push(escape(a));
@@ -151,9 +163,9 @@ pub fn push(a: &mut String, b: &str) {
         return;
     }
     if let (Some(h), Some(l)) = (a.chars().next_back().and_then(unescape), b.chars().next().and_then(unescape)) {
-        if (0xD800..0xDC00).contains(&h) && (0xDC00..0xE000).contains(&l) {
+        let c = 0x10000 + ((h as u32).wrapping_sub(0xD800) << 10) + (l as u32).wrapping_sub(0xDC00);
+        if (0xD800..0xDC00).contains(&h) && (0xDC00..0xE000).contains(&l) && c < ESC_BASE {
             a.pop();
-            let c = 0x10000 + (((h as u32) - 0xD800) << 10) + ((l as u32) - 0xDC00);
             a.push(char::from_u32(c).expect("pair"));
             a.push_str(&b[4..]);
             return;
@@ -170,18 +182,111 @@ pub fn concat(a: &str, b: &str) -> String {
     s
 }
 
-/// Whether the string holds a lone surrogate.
+/// Whether the string holds a lone surrogate (not a character kept as
+/// two escapes).
 pub fn has_lone(s: &str) -> bool {
-    !s.is_ascii() && s.chars().any(|c| unescape(c).is_some())
+    if !has_escape(s) {
+        return false;
+    }
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match unescape(c) {
+            Some(h) if (0xD800..0xDC00).contains(&h) && it.peek().copied().and_then(unescape).is_some_and(|l| (0xDC00..0xE000).contains(&l)) => {
+                it.next();
+            }
+            Some(_) => return true,
+            None => {}
+        }
+    }
+    false
 }
 
-/// The string as text for outside the VM: lone surrogates as U+FFFD.
+/// Whether the string holds an escape (a lone surrogate, or a character of
+/// U+10F800–U+10FFFF kept as two).
+fn has_escape(s: &str) -> bool {
+    // An escape is four bytes, starting F4 8F.
+    !s.is_ascii() && s.as_bytes().windows(2).any(|w| w == [0xF4, 0x8F])
+}
+
+/// The string as text for outside the VM: a character kept as its two
+/// escapes as itself, lone surrogates as U+FFFD (as node writes them).
 pub fn display(s: &str) -> std::borrow::Cow<'_, str> {
-    if has_lone(s) {
-        std::borrow::Cow::Owned(s.chars().map(|c| if unescape(c).is_some() { '\u{FFFD}' } else { c }).collect())
-    } else {
-        std::borrow::Cow::Borrowed(s)
+    outward(s)
+}
+
+/// (0027) The string as text for outside the VM (see [`display`]).
+pub fn outward(s: &str) -> std::borrow::Cow<'_, str> {
+    if !has_escape(s) {
+        return std::borrow::Cow::Borrowed(s);
     }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match unescape(c) {
+            Some(h) if (0xD800..0xDC00).contains(&h) => match it.peek().copied().and_then(unescape) {
+                Some(l) if (0xDC00..0xE000).contains(&l) => {
+                    it.next();
+                    let cp = 0x10000 + (((h as u32) - 0xD800) << 10) + ((l as u32) - 0xDC00);
+                    out.push(char::from_u32(cp).expect("a character"));
+                }
+                _ => out.push('\u{FFFD}'),
+            },
+            Some(_) => out.push('\u{FFFD}'),
+            None => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// (0027) Text from outside the VM as it keeps it: a character of
+/// U+10F800–U+10FFFF as the escapes of its two units.
+pub fn inward(s: &str) -> std::borrow::Cow<'_, str> {
+    if !has_escape(s) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        push_code_point(&mut out, c as u32);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// (0027) Append the code point `cp` as the VM keeps it: a surrogate as its
+/// escape (joined with a lone high one before it), a character of
+/// U+10F800–U+10FFFF as its two units' escapes.
+pub fn push_code_point(out: &mut String, cp: u32) {
+    if (0xD800..0xE000).contains(&cp) {
+        let mut b = [0u8; 4];
+        push(out, escape(cp as u16).encode_utf8(&mut b));
+    } else if cp >= ESC_BASE {
+        let n = cp - 0x10000;
+        out.push(escape((0xD800 + (n >> 10)) as u16));
+        out.push(escape((0xDC00 + (n & 0x3FF)) as u16));
+    } else if let Some(c) = char::from_u32(cp) {
+        out.push(c);
+    }
+}
+
+/// (0027) The code points of a string as JavaScript iterates it, each as
+/// the VM keeps it (a character of U+10F800–U+10FFFF as its two escapes).
+pub fn point_strs(s: &str) -> Vec<&str> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let mut end = i + c.len_utf8();
+        if let Some(h) = unescape(c) {
+            if (0xD800..0xDC00).contains(&h) {
+                if let Some(&(j, d)) = it.peek() {
+                    if unescape(d).is_some_and(|l| (0xDC00..0xE000).contains(&l)) {
+                        it.next();
+                        end = j + d.len_utf8();
+                    }
+                }
+            }
+        }
+        out.push(&s[i..end]);
+    }
+    out
 }
 
 /// JavaScript's string order: by UTF-16 units.
@@ -255,5 +360,27 @@ mod tests {
         assert_eq!(slice(s, 1, 2), hi);
         assert_eq!(unit_at(s, 2), Some(0xDE00));
         assert_eq!(cmp("\u{FF5E}", "😀"), Ordering::Greater);
+    }
+
+    #[test]
+    fn the_last_private_use_characters_round_trip() {
+        // (0027) U+10F800–U+10FFFF from outside are characters, not lone
+        // surrogates: two units each, the same text when they leave.
+        let outside = "a\u{10F800}b\u{10FFFF}";
+        let s = inward(outside).into_owned();
+        assert_eq!(len(&s), 6);
+        assert_eq!(units(&s)[1..3], [0xDBFE, 0xDC00]);
+        assert!(!has_lone(&s));
+        assert_eq!(outward(&s), outside);
+        assert_eq!(from_units(&units(&s)), s);
+        assert_eq!(point_strs(&s).len(), 4);
+        let hi = slice(&s, 1, 2);
+        let lo = slice(&s, 2, 3);
+        assert!(has_lone(&hi));
+        assert_eq!(concat(&hi, &lo), slice(&s, 1, 3));
+        assert_eq!(outward(&hi), "\u{FFFD}");
+        // A lone surrogate stays one, and leaves as U+FFFD.
+        let lone = from_units(&[0xD83D, 0x61]);
+        assert_eq!(outward(&lone), "\u{FFFD}a");
     }
 }

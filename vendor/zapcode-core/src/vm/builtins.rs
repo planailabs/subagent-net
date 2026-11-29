@@ -41,6 +41,18 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     for name in EXT_GLOBALS {
         globals.insert(name.to_string(), builtin(name, IndexMap::new()));
     }
+    // (0027) `Iterator` (`Iterator.from`, `Iterator.prototype`).
+    globals.insert("Iterator".to_string(), builtin("Iterator", IndexMap::new()));
+    // (0027) On the run's logged clock and randomness.
+    for name in ["performance", "crypto"] {
+        let v = builtin(name, IndexMap::new());
+        if let Value::Object(o) = &v {
+            let tag = if name == "crypto" { "Crypto" } else { "Performance" };
+            o.borrow_mut().set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from(tag)));
+            o.borrow_mut().hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
+        }
+        globals.insert(name.to_string(), v);
+    }
     // (0026) node's other name for it.
     globals.insert("global".to_string(), builtin("globalThis", IndexMap::new()));
     let intl: IndexMap<Arc<str>, Value> = ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeFormat", "ListFormat", "Collator", "DisplayNames", "Segmenter", "Locale"]
@@ -310,6 +322,7 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                     Some(crate::value::Ext::Arguments) => "Arguments".to_string(),
                     Some(crate::value::Ext::Decoder { .. }) => "TextDecoder".to_string(),
                     Some(crate::value::Ext::Intl(x)) => format!("Intl.{}", x.kind_name()),
+                    Some(crate::value::Ext::Helper(h)) => if h.op == crate::value::HelperOp::Wrap { "Iterator" } else { "Iterator Helper" }.to_string(),
                     Some(crate::value::Ext::Boxed(v)) => match v {
                         Value::String(_) => "String",
                         Value::Bool(_) => "Boolean",
@@ -563,11 +576,50 @@ fn call_json_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
     }
 }
 
+/// (0027) A built-in global object by name (`String` as a class's parent).
+pub(crate) fn builtin_object(name: &str) -> Value {
+    builtin_with(name, IndexMap::new())
+}
+
+/// (0027) The kind of wrapper a primitive has (`String`, `Number`, …).
+pub(crate) fn boxed_kind(v: &Value) -> &'static str {
+    match v {
+        Value::String(_) => "String",
+        Value::Bool(_) => "Boolean",
+        Value::BigInt(_) => "BigInt",
+        Value::Symbol(_) => "Symbol",
+        _ => "Number",
+    }
+}
+
+/// (0027) A wrapper object of the primitive `v` (`new String(s)`,
+/// `Object(1)`), with this prototype (a subclass's) if any.
+pub(crate) fn boxed(v: Value, proto: Option<Value>) -> Value {
+    let mut d = ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(crate::value::Ext::Boxed(v))));
+    if proto.is_some() {
+        d.proto = proto;
+    }
+    Value::Object(ObjectRef::new(d))
+}
+
+/// (0027) The primitive a wrapper holds.
+pub(crate) fn unboxed(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o) => match o.borrow().ext() {
+            Some(crate::value::Ext::Boxed(p)) => Some(p.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A JSON string literal, escaped as JSON requires (control characters too).
 pub(crate) fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
+    let mut pair_next = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -578,7 +630,19 @@ pub(crate) fn json_quote(s: &str) -> String {
             '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             // (0025) A lone surrogate escaped (well-formed JSON.stringify).
-            c if crate::utf16::unescape(c).is_some() => out.push_str(&format!("\\u{:04x}", crate::utf16::unescape(c).unwrap_or(0))),
+            c if crate::utf16::unescape(c).is_some() => {
+                // (0027) Unless it is the first of a character kept as two.
+                let u = crate::utf16::unescape(c).unwrap_or(0);
+                if pair_next {
+                    pair_next = false;
+                    out.push(c);
+                } else if (0xD800..0xDC00).contains(&u) && chars.peek().copied().and_then(crate::utf16::unescape).is_some_and(|l| (0xDC00..0xE000).contains(&l)) {
+                    pair_next = true;
+                    out.push(c);
+                } else {
+                    out.push_str(&format!("\\u{:04x}", u));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -774,7 +838,7 @@ impl JsonParser<'_> {
                                 self.i += 2;
                                 let lo = unit(self)?;
                                 if (0xDC00..0xE000).contains(&lo) {
-                                    out.push(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{FFFD}'));
+                                    crate::utf16::push_code_point(&mut out, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
                                 } else {
                                     self.i = save;
                                     out.push(crate::utf16::escape(hi as u16));
@@ -817,7 +881,7 @@ impl JsonParser<'_> {
                     self.i += 1;
                     return Ok(Value::array(items));
                 }
-                None => return Err(self.unexpected()),
+                // (0027) The end too, as V8 says.
                 _ => return Err(self.at("Expected ',' or ']' after array element", self.i)),
             }
         }
@@ -855,7 +919,6 @@ impl JsonParser<'_> {
                     self.i += 1;
                     return Ok(Value::object(map));
                 }
-                None => return Err(self.unexpected()),
                 _ => return Err(self.at("Expected ',' or '}' after property value", self.i)),
             }
         }
@@ -1410,6 +1473,9 @@ pub fn call_global_function(name: &str, args: &[Value]) -> Option<Value> {
         "encodeURIComponent" | "encodeURI" => {
             let keep: &[u8] = if name == "encodeURI" { b"-_.!~*'();/?:@&=+$,#" } else { b"-_.!~*'()" };
             let s = args.first().map_or_else(|| "undefined".to_string(), |v| v.to_js_string());
+            // (0027) A character kept as two escapes is itself (a lone
+            // surrogate, which has no UTF-8, `check_uri` refuses).
+            let s = crate::utf16::outward(&s);
             let mut out = String::with_capacity(s.len());
             for b in s.bytes() {
                 if b.is_ascii_alphanumeric() || keep.contains(&b) {
@@ -1443,11 +1509,12 @@ pub(crate) fn string_from_codes(method: &str, args: &[Value]) -> Result<Value> {
             if n.fract() != 0.0 || !(0.0..=1114111.0).contains(&n) {
                 return Err(ZapcodeError::RangeError(format!("Invalid code point {}", a.to_js_string())));
             }
-            char::from_u32(n as u32)
+            n as u32
         } else {
-            char::from_u32((n as i64 as u32) & 0xFFFF)
+            (n as i64 as u32) & 0xFFFF
         };
-        out.push(ch.unwrap_or('\u{FFFD}'));
+        // (0027) Surrogates as the VM keeps them (joined when they pair).
+        crate::utf16::push_code_point(&mut out, ch);
     }
     Ok(Value::String(Arc::from(out.as_str())))
 }
@@ -1473,7 +1540,7 @@ pub(crate) fn uri_decode(s: &str, reserved: bool) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().map(|s| crate::utf16::inward(&s).into_owned())
 }
 
 /// (subnet patch) `Number.x`.
@@ -1632,7 +1699,7 @@ fn parse_float(args: &[Value]) -> Value {
 pub(crate) fn is_mutating_array_method(method: &str) -> bool {
     matches!(
         method,
-        "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "fill"
+        "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "fill" | "copyWithin"
     )
 }
 
@@ -1691,6 +1758,16 @@ pub(crate) fn call_array_mutator(
             }
             return Some(MutatorResult::This);
         }
+        // (0027) `copyWithin(target, start, end)`: holes copied as holes.
+        "copyWithin" => {
+            let len = arr.len();
+            let (to, from, end) = copy_within_range(args, len);
+            let src: Vec<Value> = arr[from..end].to_vec();
+            for (i, v) in src.into_iter().enumerate().take(len - to) {
+                arr[to + i] = v;
+            }
+            return Some(MutatorResult::This);
+        }
         "splice" => {
             let len = arr.len() as i64;
             let raw_start = if args.is_empty() { 0 } else { arg_int(args, 0) };
@@ -1715,7 +1792,7 @@ pub(crate) fn call_array_mutator(
 
 // ── Object static methods ────────────────────────────────────────────
 
-fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
     // (0025) A proxy: as its target.
     let unwrapped: Vec<Value>;
     let args = if args.first().is_some_and(|a| super::ext::proxy_of(a).is_some()) {
@@ -1932,10 +2009,7 @@ fn call_array_static_method(
                         .saturating_mul(2 * std::mem::size_of::<Value>())
                         .saturating_add(s.len());
                     tracker.check_alloc_request(estimate, limits)?;
-                    let chars: Vec<Value> = s
-                        .chars()
-                        .map(|c| Value::String(Arc::from(c.to_string().as_str())))
-                        .collect();
+                    let chars: Vec<Value> = crate::utf16::point_strs(s).into_iter().map(|c| Value::String(Arc::from(c))).collect();
                     Ok(Some(Value::array(chars)))
                 }
                 _ => Ok(Some(Value::array(Vec::new()))),
@@ -2112,6 +2186,28 @@ fn arg_int(args: &[Value], idx: usize) -> i64 {
 
 fn arg_str(args: &[Value], idx: usize) -> String {
     args.get(idx).map(|v| v.to_js_string()).unwrap_or_default()
+}
+
+/// (0027) `copyWithin`'s target and source range, clamped to `len`.
+pub(crate) fn copy_within_range(args: &[Value], len: usize) -> (usize, usize, usize) {
+    let rel = |v: Option<&Value>, d: usize| -> usize {
+        match v {
+            None | Some(Value::Undefined) => d,
+            Some(v) => {
+                let n = v.to_number();
+                let n = if n.is_nan() { 0.0 } else { n.trunc() };
+                if n < 0.0 {
+                    (len as f64 + n).max(0.0) as usize
+                } else {
+                    n.min(len as f64) as usize
+                }
+            }
+        }
+    };
+    let to = rel(args.first().or(Some(&Value::Int(0))), 0);
+    let from = rel(args.get(1).or(Some(&Value::Int(0))), 0);
+    let end = rel(args.get(2), len).max(from);
+    (to, from, end)
 }
 
 fn normalize_index(idx: i64, len: i64) -> usize {

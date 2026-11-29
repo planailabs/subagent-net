@@ -66,6 +66,12 @@ pub enum ZapcodeError {
     /// and the generator is done with `v`. Never leaves the VM.
     #[error("runtime error: a generator's return escaped")]
     GeneratorReturn(crate::value::Value),
+
+    /// (0027) What ended a run (a limit, or the failed wait of a timer)
+    /// while an interval was still pending: a `setInterval` never cleared
+    /// keeps a run going, as it keeps node's process alive.
+    #[error("{0} (the run was kept going by an interval still pending: a setInterval never cleared with clearInterval)")]
+    IntervalPending(Box<ZapcodeError>),
 }
 
 /// A thrown value as text: an object's `message` (after its `name`, if it
@@ -93,6 +99,7 @@ impl ZapcodeError {
                 | ZapcodeError::TimeLimitExceeded
                 | ZapcodeError::StackOverflow(_)
                 | ZapcodeError::AllocationLimitExceeded
+                | ZapcodeError::IntervalPending(_)
         )
     }
 

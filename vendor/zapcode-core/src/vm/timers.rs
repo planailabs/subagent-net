@@ -51,7 +51,18 @@ pub(crate) struct Timer {
     pub(crate) args: Vec<Value>,
     pub(crate) delay: f64,
     /// Whether it keeps the run going (`unref()` says no).
-    refed: bool,
+    pub(crate) refed: bool,
+    /// (0027) When it was (re)armed, on the clock since its origin
+    /// (`_idleStart`), its `asyncId` and the one of what made it.
+    #[serde(default)]
+    pub(crate) start: f64,
+    #[serde(default)]
+    pub(crate) async_id: u64,
+    #[serde(default)]
+    pub(crate) trigger: u64,
+    /// (0027) Its primitive was asked for (`kHasPrimitive`).
+    #[serde(default)]
+    pub(crate) primitive: bool,
 }
 
 /// The timers a run holds.
@@ -72,6 +83,44 @@ pub(crate) struct Timers {
     /// The clock read this turn (none after a suspension).
     #[serde(skip)]
     clock: Option<f64>,
+    /// (0027) The clock's first reading (`performance.timeOrigin`).
+    #[serde(default)]
+    pub(crate) origin: Option<f64>,
+    /// (0027) What `crypto`'s bytes are drawn from: SHA-256 of the logged
+    /// randomness so far, and how many blocks were drawn since.
+    #[serde(default)]
+    pub(crate) entropy: Vec<u8>,
+    #[serde(default)]
+    pub(crate) drawn: u64,
+    /// (0027) The `asyncId` of the timer whose callback runs.
+    #[serde(default)]
+    running_async: u64,
+    /// (0027) What a timer's object shows once it fired or was cleared.
+    #[serde(default)]
+    gone: Vec<GoneTimer>,
+    /// (0027) The wait for the next deadline is under way (its call made).
+    #[serde(default)]
+    pub(crate) in_wait: bool,
+    /// (0027) The timers whose primitive was asked for.
+    #[serde(default)]
+    primitives: Vec<u64>,
+}
+
+/// (0027) A timer no longer pending, as its object shows it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GoneTimer {
+    pub(crate) id: u64,
+    pub(crate) kind: Kind,
+    pub(crate) delay: f64,
+    pub(crate) interval: bool,
+    pub(crate) start: f64,
+    pub(crate) f: Value,
+    pub(crate) args: Vec<Value>,
+    pub(crate) async_id: u64,
+    pub(crate) trigger: u64,
+    pub(crate) refed: bool,
+    /// Cleared (`_onTimeout: null`, `_idleTimeout: -1`), not fired.
+    pub(crate) cleared: bool,
 }
 
 impl Timers {
@@ -95,6 +144,65 @@ impl Timers {
     fn keeps_alive(&self) -> bool {
         self.list.iter().chain(&self.immediates).chain(&self.running).any(|t| t.refed)
     }
+
+    /// (0027) The clock's origin, from its first reading.
+    fn note_origin(&mut self) {
+        if self.origin.is_none() {
+            self.origin = self.clock;
+        }
+    }
+
+    /// (0027) A timer is gone (fired, or cleared): what its object shows.
+    fn retire(&mut self, t: &Timer, cleared: bool) {
+        if self.gone.iter().any(|g| g.id == t.id) {
+            return;
+        }
+        self.gone.push(GoneTimer {
+            id: t.id,
+            kind: t.kind,
+            delay: t.delay,
+            interval: t.kind == Kind::Interval,
+            start: t.start,
+            f: t.f.clone(),
+            args: t.args.clone(),
+            async_id: t.async_id,
+            trigger: t.trigger,
+            refed: t.refed,
+            cleared,
+        });
+        // Only the newest are kept (an object shows a fallback after).
+        if self.gone.len() > 256 {
+            self.gone.remove(0);
+        }
+    }
+
+    pub(crate) fn find_gone(&self, id: u64) -> Option<&GoneTimer> {
+        self.gone.iter().find(|g| g.id == id)
+    }
+
+    /// (0027) Whether a pending interval is what keeps the run going.
+    pub(crate) fn interval_pending(&self) -> bool {
+        self.list.iter().any(|t| t.refed && t.kind == Kind::Interval)
+    }
+
+    /// (0027) Mark that a timer's primitive was asked for.
+    pub(crate) fn mark_primitive(&mut self, id: u64) {
+        if let Some(t) = self.find_mut(id) {
+            t.primitive = true;
+        }
+        if !self.primitives.contains(&id) {
+            self.primitives.push(id);
+        }
+    }
+
+    pub(crate) fn had_primitive(&self, id: u64) -> bool {
+        self.primitives.contains(&id)
+    }
+
+    /// (0027) The `asyncId` of the timer whose callback runs (0: none).
+    pub(crate) fn running_async_id(&self) -> u64 {
+        self.running_async
+    }
 }
 
 /// The timer functions (globals).
@@ -110,6 +218,9 @@ pub(crate) enum Clock {
     /// `__now()` read for a caller (`Intl.DateTimeFormat#format()`): then
     /// `then` is called with the time (`this` and its other arguments).
     Read { then: Box<Pending>, waiting: bool, called: bool },
+    /// (0027) `__random()` read for a caller (`crypto`): then `then` is
+    /// called with it (the VM's own sequence without the hook).
+    Random { then: Box<Pending>, waiting: bool, called: bool },
 }
 
 impl Clock {
@@ -120,7 +231,7 @@ impl Clock {
                 out.extend(timer.args.iter().cloned());
             }
             Clock::Wait { .. } => {}
-            Clock::Read { then, .. } => then.collect(out),
+            Clock::Read { then, .. } | Clock::Random { then, .. } => then.collect(out),
         }
     }
 
@@ -136,9 +247,11 @@ impl Clock {
                     }
                     vm.timers.clock = Some(vm.timers.virt);
                 }
+                vm.timers.note_origin();
                 let now = vm.timers.clock.unwrap_or_default();
                 let mut t = (**timer).clone();
                 t.at = now + t.delay;
+                t.start = now - vm.timers.origin.unwrap_or(now);
                 t.seq = vm.timers.next_seq();
                 let (id, kind) = (t.id, t.kind);
                 if *refresh {
@@ -151,6 +264,7 @@ impl Clock {
                 if !*waiting {
                     if let Some(f) = vm.hook("__wait") {
                         *waiting = true;
+                        vm.timers.in_wait = true;
                         return Ok(Step::Call(Pending::new(f, Value::Undefined, vec![number(*until)])));
                     }
                     vm.timers.virt = vm.timers.virt.max(*until);
@@ -158,9 +272,27 @@ impl Clock {
                     return Ok(Step::Done(Vec::new()));
                 }
                 // It woke at the time it says (at least `until`).
+                vm.timers.in_wait = false;
                 let t = reading(input);
                 vm.timers.clock = Some(if t >= *until { t } else { *until });
                 Ok(Step::Done(Vec::new()))
+            }
+            Clock::Random { then, waiting, called } => {
+                if *called {
+                    return Ok(Step::Done(vec![input.unwrap_or_default()]));
+                }
+                let r = if *waiting {
+                    reading(input)
+                } else if let Some(f) = vm.hook("__random") {
+                    *waiting = true;
+                    return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
+                } else {
+                    vm.timers.drawn as f64
+                };
+                let mut call = (**then).clone();
+                call.push_arg(Value::Float(r));
+                *called = true;
+                Ok(Step::Call(call))
             }
             Clock::Read { then, waiting, called } => {
                 if *called {
@@ -177,6 +309,7 @@ impl Clock {
                     vm.timers.virt
                 };
                 vm.timers.clock = Some(t);
+                vm.timers.note_origin();
                 let mut call = (**then).clone();
                 call.push_arg(number(t));
                 *called = true;
@@ -207,6 +340,10 @@ fn number(n: f64) -> Value {
 /// What `setTimeout` & co. give: a `Timeout` (or `Immediate`) object.
 pub(crate) fn timer_object(id: u64, kind: Kind) -> Value {
     let o = ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Timer { id, kind }))));
+    // (0027) An `Immediate` has no number.
+    if kind == Kind::Immediate {
+        return Value::Object(o);
+    }
     // Its number as a primitive (`+t`): a function of its own (bound to it).
     let to_prim = super::ext::bound_call(super::builtin_method("__ext__", "@@toPrimitive"), Value::Object(o.clone()), Vec::new());
     {
@@ -297,9 +434,13 @@ impl Vm {
                     }
                 };
                 self.tracker.track_allocations(&self.limits, 2)?;
-                self.timers.next_id += 1;
+                // (0027) Its number is node's `asyncId` (a main module's
+                // first timer has 2), what `+t` gives.
+                self.timers.next_id = self.timers.next_id.max(1) + 1;
                 let id = self.timers.next_id;
-                let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true };
+                let async_id = id;
+                let trigger = self.timers.running_async;
+                let timer = Timer { id, kind, at: 0.0, seq: 0, f, args: args.collect(), delay, refed: true, start: 0.0, async_id, trigger, primitive: false };
                 if kind == Kind::Immediate {
                     self.timers.immediates.push_back(timer);
                     return Ok(Some(timer_object(id, kind)));
@@ -309,14 +450,13 @@ impl Vm {
             }
             "clearTimeout" | "clearInterval" => {
                 if let Some(id) = args.next().as_ref().and_then(id_of) {
-                    self.timers.list.retain(|t| t.id != id);
+                    self.clear_timer(id);
                 }
                 Ok(Some(Value::Undefined))
             }
             "clearImmediate" => {
                 if let Some(id) = args.next().as_ref().and_then(id_of) {
-                    self.timers.immediates.retain(|t| t.id != id);
-                    self.timers.running.retain(|t| t.id != id);
+                    self.clear_timer(id);
                 }
                 Ok(Some(Value::Undefined))
             }
@@ -338,11 +478,18 @@ impl Vm {
                 if let Some(t) = self.timers.find_mut(id) {
                     t.refed = method == "ref";
                 }
+                // (0027) One gone keeps what it says.
+                if let Some(g) = self.timers.gone.iter_mut().find(|g| g.id == id) {
+                    g.refed = method == "ref";
+                }
                 this.clone()
             }
-            "hasRef" => Value::Bool(self.timers.find(id).is_some_and(|t| t.refed)),
+            "hasRef" => Value::Bool(match self.timers.find(id) {
+                Some(t) => t.refed,
+                None => self.timers.find_gone(id).is_none_or(|g| g.refed),
+            }),
             "close" => {
-                self.timers.list.retain(|t| t.id != id);
+                self.clear_timer(id);
                 this.clone()
             }
             "refresh" if kind != Kind::Immediate => {
@@ -351,7 +498,10 @@ impl Vm {
                 self.drive_task(Task::Clock(Box::new(Clock::Arm { timer: Box::new(t), waiting: false, refresh: true })), None)?;
                 return Ok(None);
             }
-            "@@toPrimitive" => Value::Int(id as i64),
+            "@@toPrimitive" => {
+                self.timers.mark_primitive(id);
+                Value::Int(id as i64)
+            }
             _ => return Err(ZapcodeError::TypeError(format!("timer.{method} is not a function"))),
         }))
     }
@@ -362,10 +512,16 @@ impl Vm {
         self.drive_task(Task::Clock(Box::new(Clock::Read { then: Box::new(then), waiting: false, called: false })), None)
     }
 
+    /// (0027) `f(…args, r)` with the script's randomness read first.
+    pub(crate) fn with_random(&mut self, then: Pending) -> Result<()> {
+        self.drive_task(Task::Clock(Box::new(Clock::Random { then: Box::new(then), waiting: false, called: false })), None)
+    }
+
     /// The top level waits or has ended and no microtask is left: the next
     /// timer, immediate or wait (`Some(None)`: go on), the end of the run
     /// (`Some(Some(…))`), or nothing to do with timers (`None`).
     pub(crate) fn timer_turn(&mut self) -> Option<Option<Result<super::VmState>>> {
+        self.timers.running_async = 0;
         if !self.timers.keeps_alive() {
             if self.timers.waiters.is_empty() {
                 return None;
@@ -393,6 +549,7 @@ impl Vm {
                 if t.kind == Kind::Interval {
                     let mut again = t.clone();
                     again.at = now + t.delay;
+                    again.start = now - self.timers.origin.unwrap_or(now);
                     again.seq = self.timers.next_seq();
                     self.timers.list.push(again);
                 }
@@ -422,8 +579,24 @@ impl Vm {
         }
     }
 
+    /// (0027) A timer cleared: gone, its object showing it so.
+    fn clear_timer(&mut self, id: u64) {
+        let gone: Vec<Timer> = self.timers.list.iter().chain(&self.timers.immediates).chain(&self.timers.running).filter(|t| t.id == id).cloned().collect();
+        for t in &gone {
+            self.timers.retire(t, true);
+        }
+        self.timers.list.retain(|t| t.id != id);
+        self.timers.immediates.retain(|t| t.id != id);
+        self.timers.running.retain(|t| t.id != id);
+    }
+
     /// Run a timer's callback (`this` its timer object, as in node).
     fn fire(&mut self, t: Timer) -> Option<Option<Result<super::VmState>>> {
+        // (0027) A timeout or immediate is gone once it fires (an interval is armed again).
+        if t.kind != Kind::Interval {
+            self.timers.retire(&t, false);
+        }
+        self.timers.running_async = t.async_id;
         let this = timer_object(t.id, t.kind);
         match self.drive_task(Task::call(Pending::new(t.f, this, t.args), Vec::new()), None) {
             Ok(()) => Some(None),

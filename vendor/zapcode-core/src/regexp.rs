@@ -36,13 +36,13 @@
 //!
 //! 1. (0026: back-references with `i` but without `u`/`v` compare by Canonicalize, as
 //!    V8's: `/(ſ)\1/i.test("ſs")` is `false`.)
-//! 2. **`v` + `i` complements and set operations**: the spec (and V8, mostly) case-folds
-//!    the operands before `[^…]`, `\P{…}`, `--` and `&&`; regress folds only the final
-//!    set. Handled: a top-level `[^…]`, the `\P{…}` atom, a class whose only operand is
-//!    `\P{…}`. Not handled, e.g. `/[[^a]--b]/iv.test("A")` (node `false`, here `true`),
-//!    `/[\P{Ll}x]/iv`. V8 12.4 is itself inconsistent there (`/[a--b]/iv.test("A")` and
-//!    `/[\q{a}]/iv.test("A")` are `false` in node, `/[[a]--b]/iv.test("A")` is `true`);
-//!    this module follows the spec (all `true`).
+//! 2. **`v` + `i` complements and set operations** (0027): each operand is case-folded
+//!    before `[^…]`, `\P{…}`, `--` and `&&` (the vendored regress does it), and V8's own
+//!    deviations are kept: a first operand that is a single character is not folded
+//!    (`/[a--b]/iv.test("A")` and `/[a&&a]/iv.test("A")` are `false`), nor is the result
+//!    of an operation folded again where it is an operand (`/[[a--b]x]/iv.test("A")` is
+//!    `false`). Not reproduced: V8 doesn't fold the one-character strings of `\q{…}`
+//!    (`/[\q{a}]/iv.test("A")` is `false` in node, here `true`).
 //! 3. **Limits**: regress rejects more than 1,000 nested groups/classes ("Regular
 //!    expression is too deeply nested"; V8 fails on stack exhaustion, at about ten
 //!    thousand) and more than 65,535 groups (V8: 65,536). The error text of such a

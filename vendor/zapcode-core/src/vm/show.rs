@@ -401,12 +401,25 @@ impl Vm {
                         return mk(Some("Date".to_string()), None, Kind::Date(iso(t)), Vec::new());
                     }
                 }
-                let props = self.props_of(o, level, shallow, b, &[]);
+                // (0027) A host's object shown as node shows it (`AbortSignal {
+                // aborted: false }`): its hidden `Symbol.for('zapcode.inspect')`
+                // holds what to show.
+                let view = match o.borrow().symbol(INSPECT_VIEW) {
+                    Some(Value::Object(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                let props = match view {
+                    Some(v) => self.props_of(&v, level, shallow, b, &[]),
+                    None => self.props_of(o, level, shallow, b, &[]),
+                };
                 mk(ctor, tag.filter(|t| Some(t.as_str()) != None::<&str>), Kind::Plain, props)
             }
         }
     }
 }
+
+/// (0027) `Symbol.for('zapcode.inspect')`, as the VM keys it.
+const INSPECT_VIEW: &str = "\u{1}for\u{1}zapcode.inspect";
 
 impl Vm {
     fn ext_obj(&self, o: &ObjectRef, x: &value::Ext, id: usize, level: usize, shallow: bool, b: &mut Build) -> Obj {
@@ -428,28 +441,57 @@ impl Vm {
             }
             Ext::View { kind, len, .. } => {
                 let items = if shallow { Vec::new() } else { super::binary::typed_items(&Value::Object(o.clone())).unwrap_or_default().iter().take(b.max + 1 + props.len()).map(|v| self.node(v, level + 1, b)).collect() };
-                mk(kind, Some(kind), Kind::TypedArray { name: kind.to_string(), items, len: *len }, props)
+                // (0027) A subclass's instance by its class (`Bytes(4) [Uint8Array] […]`).
+                let ctor = match o.proto_of() {
+                    Proto::Object(p) if p.builtin_identity().is_none() => self.ctor_of_proto(&p).unwrap_or_else(|| kind.to_string()),
+                    _ => kind.to_string(),
+                };
+                mk(&ctor, Some(kind), Kind::TypedArray { name: kind.to_string(), items, len: *len }, props)
             }
             Ext::Arguments => mk("Object", None, Kind::Arguments, props),
-            // (0026) node's fields that don't change from run to run.
+            // (0027) `Object [Iterator Helper] {}`.
+            Ext::Helper(h) => mk("Object", Some(if h.op == value::HelperOp::Wrap { "Iterator" } else { "Iterator Helper" }), Kind::Plain, props),
+            // (0027) Every field node shows (at depth 0, as a `Timeout`'s own
+            // inspection has it), their values from the run's timers.
             Ext::Timer { id: tid, kind } => {
-                let t = self.timers.find(*tid).cloned();
-                let f = t.as_ref().map_or(Node::Undefined, |t| self.node(&t.f, level + 1, b));
-                let args = match t.as_ref().filter(|t| !t.args.is_empty()) {
-                    Some(t) => self.node(&Value::array(t.args.clone()), level + 1, b),
-                    None => Node::Undefined,
-                };
                 let p = |k: &str, v: Node| Prop { key: Key::Str(k.into()), value: PropValue::Value(v) };
-                let destroyed = Node::Bool(t.is_none());
+                let sym = |k: &str, v: Node| Prop { key: Key::Symbol(Some(k.into())), value: PropValue::Value(v) };
+                let raw = |s: &str| Node::Raw(s.to_string());
+                let pending = self.timers.find(*tid).cloned();
+                let gone = self.timers.find_gone(*tid).cloned();
+                // (f, args, delay, interval, start, async id, trigger, refed, primitive, pending, cleared)
+                let (f, args, delay, interval, start, aid, trig, refed, prim, live, cleared) = match (&pending, &gone) {
+                    (Some(t), _) => (t.f.clone(), t.args.clone(), t.delay, t.kind == super::timers::Kind::Interval, t.start, t.async_id, t.trigger, t.refed, t.primitive, true, false),
+                    (None, Some(g)) => (g.f.clone(), g.args.clone(), g.delay, g.interval, g.start, g.async_id, g.trigger, g.refed, false, false, g.cleared),
+                    _ => (Value::Undefined, Vec::new(), 1.0, false, 0.0, 0, 0, true, false, false, true),
+                };
+                let running = !live && aid != 0 && self.timers.running_async_id() == aid;
+                let destroyed = Node::Bool(!live && !running);
+                let fnode = if cleared { Node::Null } else { self.node(&f, level + 1, b) };
+                let tail = [sym("refed", Node::Bool(refed))];
+                let ids = [sym("asyncId", Node::Number(aid as f64)), sym("triggerId", Node::Number(trig as f64)), sym("kAsyncContextFrame", Node::Undefined)];
                 if *kind == super::timers::Kind::Immediate {
-                    mk("Immediate", None, Kind::Plain, vec![p("_onImmediate", f), p("_argv", args), p("_destroyed", destroyed)])
+                    let argv = if args.is_empty() { Node::Undefined } else { self.node(&Value::array(args), level + 1, b) };
+                    let mut v = vec![p("_idleNext", Node::Null), p("_idlePrev", Node::Null), p("_onImmediate", fnode), p("_argv", argv), p("_destroyed", destroyed)];
+                    v.extend(tail);
+                    v.extend(ids);
+                    mk("Immediate", None, Kind::Plain, v)
                 } else {
-                    let delay = t.as_ref().map_or(Node::Number(1.0), |t| Node::Number(t.delay));
-                    let repeat = match t.as_ref() {
-                        Some(t) if t.kind == super::timers::Kind::Interval => Node::Number(t.delay),
-                        _ => Node::Null,
-                    };
-                    mk("Timeout", None, Kind::Plain, vec![p("_idleTimeout", delay), p("_onTimeout", f), p("_timerArgs", args), p("_repeat", repeat), p("_destroyed", destroyed)])
+                    let list = if live { raw("[TimersList]") } else { Node::Null };
+                    let mut v = vec![
+                        p("_idleTimeout", Node::Number(if cleared { -1.0 } else { delay })),
+                        p("_idlePrev", list.clone()),
+                        p("_idleNext", list),
+                        p("_idleStart", Node::Number(start.floor())),
+                        p("_onTimeout", if matches!(fnode, Node::Object(_) | Node::Truncated(_) | Node::Null) { fnode } else { fnode }),
+                        p("_timerArgs", if args.is_empty() { Node::Undefined } else { raw("[Array]") }),
+                        p("_repeat", if interval { Node::Number(delay) } else { Node::Null }),
+                        p("_destroyed", destroyed),
+                    ];
+                    v.extend(tail);
+                    v.push(sym("kHasPrimitive", Node::Bool(prim || self.timers.had_primitive(*tid))));
+                    v.extend(ids);
+                    mk("Timeout", None, Kind::Plain, v)
                 }
             }
             Ext::Encoder => mk("TextEncoder", None, Kind::Plain, vec![Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) }]),
@@ -494,14 +536,13 @@ impl Vm {
                 _ => mk("Object", None, Kind::Plain, Vec::new()),
             },
             Ext::Boxed(v) => {
-                let ctor = match v {
-                    Value::String(_) => "String",
-                    Value::Bool(_) => "Boolean",
-                    Value::BigInt(_) => "BigInt",
-                    Value::Symbol(_) => "Symbol",
-                    _ => "Number",
+                let kind = super::builtins::boxed_kind(v);
+                // (0027) A subclass's by its class (`[String (Name): 'x']`).
+                let ctor = match o.proto_of() {
+                    Proto::Object(p) if p.builtin_identity().is_none() => self.ctor_of_proto(&p).unwrap_or_else(|| kind.to_string()),
+                    _ => kind.to_string(),
                 };
-                mk(ctor, None, Kind::Boxed(Box::new(self.node(v, level, b))), props)
+                mk(&ctor, None, Kind::Boxed(Box::new(self.node(v, level, b))), props)
             }
             Ext::Intl(i) => mk(&format!("{}", i.kind_name()), Some(&format!("Intl.{}", i.kind_name())), Kind::Plain, Vec::new()),
         }

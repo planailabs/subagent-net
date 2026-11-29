@@ -148,6 +148,24 @@ pub(crate) fn thenable(v: &Value) -> Option<Value> {
     }
 }
 
+/// (0027) A promise's `then` when it is a script's (a subclass's own
+/// `then`, or one set on it): resolving with it calls that, as
+/// JavaScript's NewPromiseResolveThenableJob does.
+pub(crate) fn own_then(v: &Value) -> Option<Value> {
+    let Value::Object(o) = v else { return None };
+    if !builtins::is_promise(v) {
+        return None;
+    }
+    if !o.borrow().has_own("then") && super::subclass::species_proto(v).is_none() {
+        return None;
+    }
+    match lookup(o, "then") {
+        Found::Data(f @ Value::Function(_)) => Some(f),
+        Found::Data(f @ Value::Object(_)) if is_callable(&f) && !super::is_builtin_global(&f) => Some(f),
+        _ => None,
+    }
+}
+
 /// A pair of resolving functions' shared "already resolved": `true` the
 /// first time (and marks it), `false` after.
 pub(crate) fn take_pair(pair: &Value) -> bool {
@@ -219,6 +237,11 @@ impl Vm {
             // runs a turn after that (it settled at once, before).
             Some(_) => {
                 self.tracker.track_allocation(&self.limits)?;
+                // (0027) Its own `then` (a subclass's) is called.
+                if let Some(then) = own_then(&v) {
+                    self.jobs.push_back(Job::Thenable { promise: p.clone(), thenable: v, then });
+                    return Ok(());
+                }
                 self.jobs.push_back(Job::Adopt { promise: p.clone(), source: v });
                 Ok(())
             }
@@ -236,8 +259,16 @@ impl Vm {
     /// `v` as a promise (`Promise.resolve(v)`): itself if it is one, a
     /// promise adopting it if it is a thenable, else one fulfilled with it.
     pub(crate) fn promise_of(&mut self, v: Value) -> Result<Value> {
-        if builtins::is_promise(&v) {
+        // (0027) Itself only if its constructor is `Promise` (a subclass's
+        // is adopted by a new one, its own `then` called).
+        if builtins::is_promise(&v) && super::subclass::species_proto(&v).is_none() {
             return Ok(v);
+        }
+        if builtins::is_promise(&v) {
+            self.tracker.track_allocation(&self.limits)?;
+            let p = builtins::pending_promise();
+            self.resolve_promise(&p, v)?;
+            return Ok(p);
         }
         self.tracker.track_allocation(&self.limits)?;
         if thenable(&v).is_some() {
@@ -809,5 +840,44 @@ impl Vm {
         if let Some(Idle::Ending { value, .. }) = &self.idle {
             out.push(value.clone());
         }
+    }
+}
+
+impl Vm {
+    /// (0027) What waits at `await` for the `async` function `frame` runs
+    /// (its promise), then for that one's, and so on, as lines of a
+    /// `stack` (`async f (script:1:2)`, `async Promise.all (index 0)`).
+    pub(crate) fn async_callers(&self, frame: &CallFrame) -> Vec<String> {
+        let mut out = Vec::new();
+        let is_async = frame.func_index.is_some_and(|i| self.program.functions.get(i).is_some_and(|f| f.is_async && !f.is_generator));
+        let mut p = if is_async { frame.async_promise.clone() } else { None };
+        while let Some(pr) = p.take() {
+            if out.len() >= 10 {
+                break;
+            }
+            match self.reactions.iter().find(|(q, r)| same(q, &pr) && matches!(r, Reaction::Await(_) | Reaction::Top | Reaction::All { .. } | Reaction::Any { .. })) {
+                Some((_, Reaction::Await(af))) => {
+                    out.push(format!("async {}", self.frame_line(&af.frame)));
+                    p = af.frame.async_promise.clone();
+                }
+                Some((_, Reaction::Top)) => out.push(format!("async {}", self.frame_line(&self.frames[0]))),
+                Some((_, Reaction::All { state, index, settled })) => {
+                    out.push(format!("async Promise.{} (index {index})", if *settled { "allSettled" } else { "all" }));
+                    p = match state {
+                        Value::Array(a) => a.get(2),
+                        _ => None,
+                    };
+                }
+                Some((_, Reaction::Any { state, index })) => {
+                    out.push(format!("async Promise.any (index {index})"));
+                    p = match state {
+                        Value::Array(a) => a.get(2),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }

@@ -300,7 +300,7 @@ impl ProxyTask {
                 Ok(Step::Done(vec![match on_chain {
                     None => p,
                     Some(Value::Object(want)) => Value::Bool(match &p {
-                        Value::Object(o) => o.ptr_eq(&want) || super::inherits_from(&p, &want),
+                        Value::Object(o) => o.same(&want) || super::inherits_from(&p, &want),
                         _ => false,
                     }),
                     Some(_) => Value::Bool(false),
@@ -490,6 +490,27 @@ impl ProxyTask {
                 1 => {
                     self.keys = self.checked_keys(input.clone().unwrap_or_default())?;
                     self.stage = 2;
+                }
+                // (0027) `for … in`: each key's descriptor asked as the loop
+                // gets to it (an iterator over the keys, then the target's
+                // chain's).
+                2 if matches!(self.op, Op::Keys(Keys::ForIn)) => {
+                    let own: Vec<Value> = std::mem::take(&mut self.keys).into_iter().filter(|k| !matches!(k, Value::Symbol(_))).collect();
+                    let mut keys = own.clone();
+                    let proto = builtins::proto_value(&self.target);
+                    for k in super::for_in_keys(&proto) {
+                        if !keys.iter().any(|x| same_key(x, &k)) {
+                            keys.push(k);
+                        }
+                    }
+                    let mut d = crate::value::ObjectData::new(IndexMap::new(), None);
+                    for (k, v) in [(ITER_PROXY, self.proxy.clone()), (ITER_INDEX, Value::Int(0)), ("keys", Value::array(keys)), ("own", Value::Int(own.len() as i64))] {
+                        d.insert(Arc::from(k), v);
+                        d.hide(Arc::from(k));
+                    }
+                    let state = Value::Object(ObjectRef::new(d));
+                    let it = crate::value::IterState::custom(state, super::builtin_method("__proxy__", "forInNext"));
+                    return Ok(Step::New(Value::Object(ObjectRef::new(crate::value::ObjectData::with_kind(IndexMap::new(), crate::value::ObjectKind::Iterator(Box::new(it)))))));
                 }
                 // Names only: done.
                 2 if !self.wants_descriptors() => {
@@ -706,4 +727,393 @@ impl Vm {
         self.drive_task(ProxyTask::new(v.clone(), target, handler, op), None)?;
         Ok(true)
     }
+}
+
+/// (0027) Which trap's result is checked against its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Trapped {
+    Get,
+    Has,
+    /// `strict`: a falsish result is a `TypeError` (an assignment), not
+    /// `false` (`Reflect.set`).
+    Set { strict: bool },
+    Delete { strict: bool },
+}
+
+/// (0027) A `get`, `has`, `set` or `deleteProperty` trap called, then what
+/// it gave checked as JavaScript checks it against the target's own
+/// property (V8's messages): a non-configurable, non-writable value can't be
+/// reported otherwise, nor a non-configurable or (of a non-extensible
+/// target) any property hidden or deleted.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Checked {
+    call: Option<Box<Pending>>,
+    trap: Trapped,
+    target: Value,
+    key: Value,
+    /// What `set` assigns.
+    value: Value,
+    /// What is pushed after a `set` that held (`true` without it).
+    then: Option<Value>,
+}
+
+/// How V8 shows a value in these messages.
+fn shown(v: &Value) -> String {
+    match v {
+        Value::Array(_) => "[object Array]".to_string(),
+        Value::Object(o) if o.borrow().class().is_none() && builtins::builtin_name(v).is_none() => {
+            let name = match super::lookup(o, "constructor") {
+                super::Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()).or_else(|| builtins::builtin_name(&Value::Object(c.clone())).map(|n| n.to_string())),
+                _ => None,
+            };
+            format!("#<{}>", name.unwrap_or_else(|| "Object".to_string()))
+        }
+        Value::Map(m) => format!("#<{}>", if m.borrow().is_set { "Set" } else { "Map" }),
+        v => v.to_js_string(),
+    }
+}
+
+impl Checked {
+    pub(crate) fn task(call: Pending, trap: Trapped, target: Value, key: Value, value: Value, then: Option<Value>) -> Task {
+        Task::Checked(Box::new(Checked { call: Some(Box::new(call)), trap, target, key, value, then }))
+    }
+
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        if let Some(c) = &self.call {
+            c.collect(out);
+        }
+        out.extend([self.target.clone(), self.key.clone(), self.value.clone()]);
+        out.extend(self.then.iter().cloned());
+    }
+
+    pub(crate) fn step(&mut self, input: Option<Value>) -> Result<Step> {
+        if let Some(c) = self.call.take() {
+            return Ok(Step::Call(*c));
+        }
+        let r = input.unwrap_or_default();
+        let k = key_text(&self.key);
+        let d = objects::descriptor(&self.target, &self.key);
+        let exists = !matches!(d, Value::Undefined);
+        let nc = exists && !truthy(field(&d, "configurable"));
+        let data = exists && field(&d, "get").is_none() && field(&d, "set").is_none();
+        let frozen_data = nc && data && !truthy(field(&d, "writable"));
+        let closed = objects::is_closed(&self.target, 1);
+        match self.trap {
+            Trapped::Get => {
+                if frozen_data {
+                    let actual = field(&d, "value").unwrap_or_default();
+                    if !super::same_value(&actual, &r) {
+                        return Err(type_error(format!(
+                            "'get' on proxy: property '{k}' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '{}' but got '{}')",
+                            shown(&actual),
+                            shown(&r)
+                        )));
+                    }
+                }
+                if nc && !data && matches!(field(&d, "get"), None | Some(Value::Undefined)) && !matches!(r, Value::Undefined) {
+                    return Err(type_error(format!(
+                        "'get' on proxy: property '{k}' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '{}')",
+                        shown(&r)
+                    )));
+                }
+                Ok(Step::Done(vec![r]))
+            }
+            Trapped::Has => {
+                if !r.is_truthy() {
+                    if nc {
+                        return Err(type_error(format!("'has' on proxy: trap returned falsish for property '{k}' which exists in the proxy target as non-configurable")));
+                    }
+                    if exists && closed {
+                        return Err(type_error(format!("'has' on proxy: trap returned falsish for property '{k}' but the proxy target is not extensible")));
+                    }
+                }
+                Ok(Step::Done(vec![Value::Bool(r.is_truthy())]))
+            }
+            Trapped::Set { strict } => {
+                if !r.is_truthy() {
+                    if strict {
+                        return Err(type_error(format!("'set' on proxy: trap returned falsish for property '{}'", self.key.to_js_string())));
+                    }
+                    return Ok(Step::Done(vec![Value::Bool(false)]));
+                }
+                if frozen_data && !super::same_value(&field(&d, "value").unwrap_or_default(), &self.value) {
+                    return Err(type_error(format!("'set' on proxy: trap returned truish for property '{k}' which exists in the proxy target as a non-configurable and non-writable data property with a different value")));
+                }
+                if nc && !data && matches!(field(&d, "set"), None | Some(Value::Undefined)) {
+                    return Err(type_error(format!("'set' on proxy: trap returned truish for property '{k}' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")));
+                }
+                Ok(Step::Done(vec![self.then.take().unwrap_or(Value::Bool(true))]))
+            }
+            Trapped::Delete { strict } => {
+                if !r.is_truthy() {
+                    if strict {
+                        return Err(type_error(format!("'deleteProperty' on proxy: trap returned falsish for property '{}'", self.key.to_js_string())));
+                    }
+                    return Ok(Step::Done(vec![Value::Bool(false)]));
+                }
+                if nc {
+                    return Err(type_error(format!("'deleteProperty' on proxy: trap returned truish for property '{k}' which is non-configurable in the proxy target")));
+                }
+                if exists && closed {
+                    return Err(type_error(format!("'deleteProperty' on proxy: trap returned truish for property '{k}' but the proxy target is non-extensible")));
+                }
+                Ok(Step::Done(vec![Value::Bool(true)]))
+            }
+        }
+    }
+}
+
+/// (0027) What a proxy of an array is read for, through its traps.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ReadMode {
+    /// Its elements as an array (`length`, then each index: `has` first
+    /// when the method asks, `get`; `constructor` first for a species),
+    /// then (`method`) that array method called on them.
+    Copy { has: bool, species: bool, method: Option<(Arc<str>, Vec<Value>)> },
+    /// `[Symbol.iterator]()`: its `get` for it, then the iterator.
+    Iterator,
+    /// That iterator's `next()`: `length`, then the next index.
+    Next(ObjectRef),
+    /// (0027) `for … in`'s next key: its descriptor asked first (an own key).
+    ForIn(ObjectRef),
+}
+
+/// (0027) A proxy of an array read as JavaScript reads one: each `length`
+/// and index through its `get` (and `has`) trap, a call of the loop.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProxyRead {
+    proxy: Value,
+    target: Value,
+    handler: Value,
+    mode: ReadMode,
+    stage: u8,
+    len: usize,
+    i: usize,
+    out: Vec<Value>,
+}
+
+/// The keys of an array proxy's iterator's state object.
+const ITER_PROXY: &str = "proxy";
+const ITER_INDEX: &str = "index";
+
+/// Whether `v` is a proxy of an array (its target, through proxies, one)
+/// whose handler has a `get` or `has` trap.
+pub(crate) fn trapped_array(v: &Value) -> bool {
+    match ext::proxy_of(v) {
+        Some((t, Some(h))) => matches!(ext::unwrap_proxy(&t), Value::Array(_)) && (ext::trap(&h, "get").is_some() || ext::trap(&h, "has").is_some()),
+        _ => false,
+    }
+}
+
+fn length_of(v: &Value) -> usize {
+    let n = v.to_number();
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else {
+        n.min(u32::MAX as f64) as usize
+    }
+}
+
+impl ProxyRead {
+    pub(crate) fn task(proxy: Value, mode: ReadMode) -> Task {
+        let (target, handler) = match ext::proxy_of(&proxy) {
+            Some((t, h)) => (t, h.unwrap_or_default()),
+            None => (Value::Undefined, Value::Undefined),
+        };
+        Task::ProxyRead(Box::new(ProxyRead { proxy, target, handler, mode, stage: 0, len: 0, i: 0, out: Vec::new() }))
+    }
+
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        out.extend([self.proxy.clone(), self.target.clone(), self.handler.clone()]);
+        out.extend(self.out.iter().cloned());
+        match &self.mode {
+            ReadMode::Copy { method: Some((_, args)), .. } => out.extend(args.iter().cloned()),
+            ReadMode::Next(s) | ReadMode::ForIn(s) => out.push(Value::Object(s.clone())),
+            _ => {}
+        }
+    }
+
+    /// `proxy[key]`: its `get` trap (checked), or the target's.
+    fn get(&self, key: Value) -> Step {
+        match ext::trap(&self.handler, "get") {
+            Some(t) => Step::Call(Pending::new(super::builtin_method("__proxy__", "get"), self.handler.clone(), vec![t, self.target.clone(), key, self.proxy.clone()])),
+            None => Step::Call(Pending::new(super::builtin_method("__proxy__", "read"), Value::Undefined, vec![self.target.clone(), key])),
+        }
+    }
+
+    /// `key in proxy`: its `has` trap (checked), or the target's.
+    fn has(&self, key: Value) -> Step {
+        match ext::trap(&self.handler, "has") {
+            Some(t) => Step::Call(Pending::new(super::builtin_method("__proxy__", "has"), self.handler.clone(), vec![t, self.target.clone(), key])),
+            None => Step::Call(Pending::new(super::builtin_method("__proxy__", "hasOwn"), Value::Undefined, vec![self.target.clone(), key])),
+        }
+    }
+
+    fn index(i: usize) -> Value {
+        Value::String(Arc::from(i.to_string().as_str()))
+    }
+
+    pub(crate) fn step(&mut self, vm: &mut Vm, input: Option<Value>) -> Result<Step> {
+        let input = input.unwrap_or_default();
+        match self.mode.clone() {
+            ReadMode::Copy { has, species, method } => loop {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        return Ok(self.get(Value::String(Arc::from("length"))));
+                    }
+                    1 => {
+                        self.len = length_of(&input);
+                        vm.tracker.check_alloc_request(self.len.saturating_mul(std::mem::size_of::<Value>()), &vm.limits)?;
+                        self.stage = 2;
+                        if species {
+                            return Ok(self.get(Value::String(Arc::from("constructor"))));
+                        }
+                    }
+                    2 => return self.copy_next(has),
+                    // A `has` answered.
+                    4 => {
+                        if input.is_truthy() {
+                            self.stage = 5;
+                            return Ok(self.get(Self::index(self.i)));
+                        }
+                        self.out.push(Value::Hole);
+                        self.i += 1;
+                        return self.copy_next(has);
+                    }
+                    // A `get` answered.
+                    5 => {
+                        self.out.push(input.clone());
+                        self.i += 1;
+                        return self.copy_next(has);
+                    }
+                    // The method called on the copy: what it gave.
+                    7 => return Ok(Step::Done(vec![input])),
+                    _ => {
+                        let items = std::mem::take(&mut self.out);
+                        return Ok(match &method {
+                            Some((m, args)) => {
+                                self.stage = 7;
+                                Step::Call(Pending::new(super::builtin_method("__array__", m), Value::array(items), args.clone()))
+                            }
+                            None => Step::New(Value::array(items)),
+                        });
+                    }
+                }
+            },
+            ReadMode::Iterator => match self.stage {
+                0 => {
+                    self.stage = 1;
+                    Ok(self.get(Value::Symbol(Arc::from(builtins::ITERATOR))))
+                }
+                1 => match &input {
+                    Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__array__" && matches!(method_name.as_ref(), "values" | "@@iterator") => {
+                        let mut d = crate::value::ObjectData::new(IndexMap::new(), None);
+                        for (k, v) in [(ITER_PROXY, self.proxy.clone()), (ITER_INDEX, Value::Int(0)), ("next", super::builtin_method("__proxy__", "next"))] {
+                            d.insert(Arc::from(k), v);
+                            d.hide(Arc::from(k));
+                        }
+                        Ok(Step::New(Value::Object(ObjectRef::new(d))))
+                    }
+                    f if super::is_callable(f) => {
+                        self.stage = 2;
+                        Ok(Step::Call(Pending::new(f.clone(), self.proxy.clone(), Vec::new())))
+                    }
+                    _ => Err(super::not_iterable(&self.proxy, None)),
+                },
+                _ => Ok(Step::Done(vec![input])),
+            },
+            ReadMode::ForIn(state) => loop {
+                let get = |k: &str| state.borrow().get(k).cloned().unwrap_or_default();
+                let i = get(ITER_INDEX).to_number() as usize;
+                let own = get("own").to_number() as usize;
+                let Value::Array(keys) = get("keys") else { return Ok(Step::New(vm.make_iterator_result(Value::Undefined, true))) };
+                if self.stage == 1 {
+                    self.stage = 0;
+                    let old = state.insert(Arc::from(ITER_INDEX), Value::Int(i as i64 + 1));
+                    drop(old);
+                    if !matches!(input, Value::Undefined) && truthy(field(&input, "enumerable")) {
+                        return Ok(Step::New(vm.make_iterator_result(keys.get(i).unwrap_or_default(), false)));
+                    }
+                    continue;
+                }
+                let Some(k) = keys.get(i) else { return Ok(Step::New(vm.make_iterator_result(Value::Undefined, true))) };
+                if i >= own {
+                    let old = state.insert(Arc::from(ITER_INDEX), Value::Int(i as i64 + 1));
+                    drop(old);
+                    return Ok(Step::New(vm.make_iterator_result(k, false)));
+                }
+                self.stage = 1;
+                return Ok(match ext::trap(&self.handler, "getOwnPropertyDescriptor") {
+                    Some(t) => Step::Call(Pending::new(t, self.handler.clone(), vec![self.target.clone(), k])),
+                    None => Step::Call(Pending::new(super::builtin_method("__proxy__", "identity"), Value::Undefined, vec![objects::descriptor(&self.target, &k)])),
+                });
+            },
+            ReadMode::Next(state) => {
+                let result = |vm: &Vm, v: Value, done: bool| Step::New(vm.make_iterator_result(v, done));
+                match self.stage {
+                    0 => {
+                        if matches!(state.borrow().get(ITER_INDEX), Some(Value::Undefined) | None) {
+                            return Ok(result(vm, Value::Undefined, true));
+                        }
+                        self.stage = 1;
+                        Ok(self.get(Value::String(Arc::from("length"))))
+                    }
+                    1 => {
+                        let i = state.borrow().get(ITER_INDEX).map_or(0, |v| v.to_number() as usize);
+                        if i >= length_of(&input) {
+                            let old = state.insert(Arc::from(ITER_INDEX), Value::Undefined);
+                            drop(old);
+                            return Ok(result(vm, Value::Undefined, true));
+                        }
+                        self.i = i;
+                        self.stage = 2;
+                        Ok(self.get(Self::index(i)))
+                    }
+                    _ => {
+                        let old = state.insert(Arc::from(ITER_INDEX), Value::Int(self.i as i64 + 1));
+                        drop(old);
+                        Ok(result(vm, input, false))
+                    }
+                }
+            }
+        }
+    }
+
+    fn copy_next(&mut self, has: bool) -> Result<Step> {
+        if self.i >= self.len {
+            self.stage = 6;
+            return self.step_end();
+        }
+        if has {
+            self.stage = 4;
+            return Ok(self.has(Self::index(self.i)));
+        }
+        self.stage = 5;
+        Ok(self.get(Self::index(self.i)))
+    }
+
+    fn step_end(&mut self) -> Result<Step> {
+        let ReadMode::Copy { method, .. } = &self.mode else { unreachable!() };
+        let items = std::mem::take(&mut self.out);
+        Ok(match method {
+            Some((m, args)) => {
+                self.stage = 7;
+                Step::Call(Pending::new(super::builtin_method("__array__", m), Value::array(items), args.clone()))
+            }
+            None => Step::New(Value::array(items)),
+        })
+    }
+}
+
+/// (0027) Whether an array method reads its elements with `HasProperty`
+/// first, and whether it makes its result by species (`constructor`).
+pub(crate) fn array_reads(method: &str) -> Option<(bool, bool)> {
+    Some(match method {
+        "map" | "filter" | "flatMap" | "flat" | "slice" => (true, true),
+        "concat" => (false, true),
+        "forEach" | "some" | "every" | "reduce" | "reduceRight" | "indexOf" | "lastIndexOf" => (true, false),
+        "join" | "toString" | "toLocaleString" | "includes" | "find" | "findIndex" | "findLast" | "findLastIndex" | "at" | "keys" | "values" | "entries" | "toReversed" | "toSorted" | "toSpliced" | "with" => (false, false),
+        _ => return None,
+    })
 }

@@ -56,10 +56,15 @@ fn oxc_lone(v: &str) -> String {
     crate::utf16::from_units(&units)
 }
 
+/// (0027) A string of the source as the VM keeps it.
+fn lit(v: &str) -> String {
+    crate::utf16::inward(v).into_owned()
+}
+
 /// (0025) A template's cooked string (`None`: an escape that is invalid,
 /// which only a tagged template allows).
 fn cooked(q: &ast::TemplateElement<'_>) -> Option<String> {
-    q.value.cooked.as_ref().map(|c| if q.lone_surrogates { oxc_lone(c) } else { c.to_string() })
+    q.value.cooked.as_ref().map(|c| if q.lone_surrogates { oxc_lone(c) } else { lit(c) })
 }
 
 /// Refuse source whose *shape* would overflow the native stack during parsing.
@@ -989,7 +994,7 @@ impl<'a> AstLowerer<'a> {
         for m in &e.body.members {
             let key = match &m.id {
                 ast::TSEnumMemberName::Identifier(id) => id.name.to_string(),
-                ast::TSEnumMemberName::String(s) | ast::TSEnumMemberName::ComputedString(s) => s.value.to_string(),
+                ast::TSEnumMemberName::String(s) | ast::TSEnumMemberName::ComputedString(s) => lit(&s.value),
                 ast::TSEnumMemberName::ComputedTemplateString(t) => t.quasis.iter().map(|q| q.value.raw.to_string()).collect(),
             };
             let value = match &m.initializer {
@@ -1305,7 +1310,7 @@ impl<'a> AstLowerer<'a> {
     fn lower_class_key(&mut self, key: &ast::PropertyKey<'_>, computed: bool, span: oxc_span::Span) -> Result<ClassKey> {
         Ok(match key {
             ast::PropertyKey::StaticIdentifier(id) if !computed => ClassKey::Name(id.name.to_string()),
-            ast::PropertyKey::StringLiteral(s) if !computed => ClassKey::Name(s.value.to_string()),
+            ast::PropertyKey::StringLiteral(s) if !computed => ClassKey::Name(lit(&s.value)),
             ast::PropertyKey::NumericLiteral(n) if !computed => ClassKey::Name(crate::value::js_number(n.value)),
             ast::PropertyKey::PrivateIdentifier(p) => ClassKey::Private(self.private_key(p.span, &p.name)?),
             k => match k.as_expression() {
@@ -1573,7 +1578,7 @@ impl<'a> AstLowerer<'a> {
         match expr {
             ast::Expression::NumericLiteral(lit) => Ok(Expr::NumberLit(lit.value)),
             ast::Expression::BigIntLiteral(lit) => Ok(Expr::BigIntLit(lit.value.to_string())),
-            ast::Expression::StringLiteral(lit) => Ok(Expr::StringLit(if lit.lone_surrogates { oxc_lone(&lit.value) } else { lit.value.to_string() })),
+            ast::Expression::StringLiteral(lit) => Ok(Expr::StringLit(if lit.lone_surrogates { oxc_lone(&lit.value) } else { self::lit(&lit.value) })),
             ast::Expression::BooleanLiteral(lit) => Ok(Expr::BoolLit(lit.value)),
             ast::Expression::NullLiteral(_) => Ok(Expr::NullLit),
             // (0025) The cooked strings (escapes read), not the raw ones.
@@ -1908,7 +1913,7 @@ impl<'a> AstLowerer<'a> {
             }
             ast::Expression::AwaitExpression(await_expr) => {
                 let expr = self.lower_expr(&await_expr.argument)?;
-                Ok(Expr::Await(Box::new(expr)))
+                Ok(Expr::Await(Box::new(expr), await_expr.span.start))
             }
             ast::Expression::ParenthesizedExpression(paren) => self.lower_expr(&paren.expression),
             // (0024) Marked as a chain: a `?.` in it ends all of it.
@@ -1922,7 +1927,7 @@ impl<'a> AstLowerer<'a> {
                 let strings = Expr::TemplateObject {
                     site,
                     cooked: t.quasi.quasis.iter().map(cooked).collect(),
-                    raw: t.quasi.quasis.iter().map(|q| q.value.raw.to_string()).collect(),
+                    raw: t.quasi.quasis.iter().map(|q| lit(&q.value.raw)).collect(),
                 };
                 let mut args = vec![strings];
                 for e in &t.quasi.expressions {
@@ -2183,7 +2188,7 @@ fn property_key_to_string(key: &ast::PropertyKey<'_>) -> String {
 fn property_key_to_string_from_key(key: &ast::PropertyKey<'_>) -> String {
     match key {
         ast::PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-        ast::PropertyKey::StringLiteral(s) => s.value.to_string(),
+        ast::PropertyKey::StringLiteral(s) => lit(&s.value),
         ast::PropertyKey::NumericLiteral(n) => crate::value::js_number(n.value),
         _ => "<computed>".to_string(),
     }
