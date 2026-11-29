@@ -900,10 +900,17 @@ impl Hub {
 
     pub async fn list_agents(&self) -> Vec<AgentSummary> {
         let st = self.st.lock().await;
-        let c = self.cluster.read().unwrap().spec.clone();
-        let mut v: Vec<_> = st.agents.iter().map(|(id, r)| summary(&st, &c, *id, r)).collect();
+        let c = self.cluster.read().unwrap();
+        let mut v: Vec<_> = st.agents.iter().map(|(id, r)| summary(&st, &c.spec, *id, r)).collect();
         v.sort_by_key(|a| a.id);
         v
+    }
+
+    /// One agent's summary, as `list_agents` has it.
+    pub async fn agent(&self, id: AgentId) -> Option<AgentSummary> {
+        let st = self.st.lock().await;
+        let c = self.cluster.read().unwrap();
+        st.agents.get(&id).map(|r| summary(&st, &c.spec, id, r))
     }
 
     pub async fn list_nodes(&self) -> Vec<NodeSummary> {
