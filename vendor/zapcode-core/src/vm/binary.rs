@@ -44,6 +44,10 @@ pub(crate) fn buffer(bytes: Vec<u8>) -> Value {
     Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Buffer(bytes))))))
 }
 
+/// (0033) A view's length that tracks its (resizable or growable) buffer's:
+/// what is left of it past the view's offset.
+pub(crate) const TRACK: usize = usize::MAX;
+
 /// A new view (typed array, or `DataView`) of `buffer`.
 pub(crate) fn view(kind: &str, buffer: Value, offset: usize, len: usize) -> Value {
     Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::View { kind: Arc::from(kind), buffer, offset, len })))))
@@ -77,11 +81,22 @@ pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
         Value::Object(o) => match o.borrow().ext() {
             Some(Ext::View { kind, buffer, offset, len }) => {
                 let n = if kind.as_ref() == "DataView" { 1 } else { elem_size(kind) };
-                let fits = buffer_len(buffer).is_some_and(|total| offset + len * n <= total);
+                let total = buffer_len(buffer).unwrap_or(0);
+                // (0033) A length-tracking one's: what its buffer has now
+                // past its offset (none past its end: out of bounds).
+                let len = if *len == TRACK {
+                    if *offset > total {
+                        return Some((kind.clone(), buffer.clone(), 0, 0));
+                    }
+                    (total - offset) / n
+                } else {
+                    *len
+                };
+                let fits = offset + len * n <= total;
                 if is_detached(buffer) || !fits {
                     return Some((kind.clone(), buffer.clone(), 0, 0));
                 }
-                Some((kind.clone(), buffer.clone(), *offset, *len))
+                Some((kind.clone(), buffer.clone(), *offset, len))
             }
             _ => None,
         },
@@ -103,6 +118,58 @@ fn buffer_len(b: &Value) -> Option<usize> {
 /// (0032) Whether `b` is a buffer that was transferred.
 pub(crate) fn is_detached(b: &Value) -> bool {
     matches!(b, Value::Object(o) if o.borrow().symbol(crate::value::DETACHED).is_some())
+}
+
+/// (0033) Whether `v` is a view out of its buffer's bounds (a detached
+/// one's, or past what a resized one has): V8's operations on it throw as
+/// on a detached one's.
+pub(crate) fn view_out_of_bounds(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => match o.borrow().ext() {
+            Some(Ext::View { kind, buffer, offset, len }) => {
+                let n = if kind.as_ref() == "DataView" { 1 } else { elem_size(kind) };
+                let total = buffer_len(buffer).unwrap_or(0);
+                is_detached(buffer) || if *len == TRACK { *offset > total } else { offset + len * n > total }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// (0033) Whether a view's length tracks its buffer's.
+pub(crate) fn view_tracks(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if matches!(o.borrow().ext(), Some(Ext::View { len, .. }) if *len == TRACK))
+}
+
+/// (0033) A resizable `ArrayBuffer`'s `maxByteLength` (or a growable
+/// `SharedArrayBuffer`'s): a buffer views of which track its length.
+pub(crate) fn resizable_max(b: &Value) -> Option<usize> {
+    let Value::Object(o) = b else { return None };
+    let d = o.borrow();
+    match d.symbol(crate::value::RESIZABLE).or_else(|| d.symbol(crate::value::SHARED)) {
+        Some(Value::Int(m)) => Some(*m as usize),
+        _ => None,
+    }
+}
+
+/// (0033) `{ maxByteLength }` of a buffer's constructor's options (`n` its
+/// length): `None` for none.
+fn max_option(opts: Option<&Value>, n: f64) -> Result<Option<usize>> {
+    Ok(match opts {
+        Some(Value::Object(o)) => match o.borrow().get("maxByteLength").cloned() {
+            None | Some(Value::Undefined) => None,
+            Some(m) => {
+                let m = m.to_number();
+                let m = if m.is_nan() { 0.0 } else { m.trunc() };
+                if !(m >= 0.0 && m <= 1e9) || m < n {
+                    return Err(ZapcodeError::RangeError("Invalid array buffer max length".to_string()));
+                }
+                Some(m as usize)
+            }
+        },
+        _ => None,
+    })
 }
 
 /// (0032) Whether `v` is a view of a detached buffer.
@@ -295,6 +362,13 @@ pub(crate) fn construct_typed(kind: &str, args: &[Value]) -> Result<Value> {
             }
             let off = off as usize;
             let len = match args.get(2) {
+                // (0033) Of a resizable (growable) buffer: tracking its length.
+                None | Some(Value::Undefined) if resizable_max(b).is_some() => {
+                    if off > total {
+                        return Err(ZapcodeError::RangeError(format!("Start offset {off} is outside the bounds of the buffer")));
+                    }
+                    return Ok(view(kind, b.clone(), off, TRACK));
+                }
                 None | Some(Value::Undefined) => {
                     if (total.saturating_sub(off)) % n != 0 {
                         return Err(ZapcodeError::RangeError(format!("byte length of {kind} should be a multiple of {n}")));
@@ -333,7 +407,29 @@ pub(crate) fn construct_buffer(args: &[Value]) -> Result<Value> {
     if !(n >= 0.0 && n <= 1e9) || n.is_nan() {
         return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
     }
-    Ok(buffer(vec![0; n as usize]))
+    // (0033) `{ maxByteLength }`: resizable.
+    let max = max_option(args.get(1), n.trunc())?;
+    let b = buffer(vec![0; n as usize]);
+    if let (Some(m), Value::Object(o)) = (max, &b) {
+        o.borrow_mut().set_symbol(Arc::from(crate::value::RESIZABLE), Value::Int(m as i64));
+    }
+    Ok(b)
+}
+
+/// (0033) A resizable buffer's `resize(n)` (not past its `maxByteLength`).
+pub(crate) fn resize(b: &Value, n: &Value) -> Result<()> {
+    let Some(max) = resizable_max(b) else { return Ok(()) };
+    let n = n.to_number();
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    if !(n >= 0.0) || n as usize > max {
+        return Err(ZapcodeError::RangeError("ArrayBuffer.prototype.resize: Invalid length parameter".to_string()));
+    }
+    if let Value::Object(o) = b {
+        if let Some(Ext::Buffer(bytes)) = o.borrow_mut().ext_mut() {
+            bytes.resize(n as usize, 0);
+        }
+    }
+    Ok(())
 }
 
 /// (0032) A `SharedArrayBuffer` of `bytes` (growable up to `max`).
@@ -351,26 +447,15 @@ pub(crate) fn construct_shared(args: &[Value]) -> Result<Value> {
     if !(n >= 0.0 && n <= 1e9) || n.is_nan() {
         return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
     }
-    let max = match args.get(1) {
-        Some(Value::Object(o)) => match o.borrow().get("maxByteLength").cloned() {
-            None | Some(Value::Undefined) => None,
-            Some(m) => {
-                let m = m.to_number();
-                if !(m >= 0.0 && m <= 1e9) || m < n {
-                    return Err(ZapcodeError::RangeError("Invalid array buffer max length".to_string()));
-                }
-                Some(m as usize)
-            }
-        },
-        _ => None,
-    };
+    let max = max_option(args.get(1), n.trunc())?;
     Ok(shared(vec![0; n as usize], max))
 }
 
 /// (0032) `Atomics.add(ta, i, v)` and the others: on an integer typed array
 /// (`wait`, `notify` an `Int32Array` or `BigInt64Array`), with V8's errors.
-/// There are no other threads: a `wait` that would block times out at once,
-/// a `notify` wakes none.
+/// There are no other threads: a `wait` that would block is `"timed-out"`
+/// here (the VM's `atomics_wait` blocks it first), a `notify` wakes none of
+/// another's.
 pub(crate) fn atomics(method: &str, args: &[Value]) -> Result<Value> {
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
     if method == "isLockFree" {
@@ -494,6 +579,8 @@ pub(crate) fn construct_dataview(args: &[Value]) -> Result<Value> {
         return Err(ZapcodeError::RangeError(format!("Start offset {off} is outside the bounds of the buffer")));
     }
     let len = match args.get(2) {
+        // (0033) Of a resizable (growable) buffer: tracking its length.
+        None | Some(Value::Undefined) if resizable_max(&b).is_some() => return Ok(view("DataView", b, off, TRACK)),
         None | Some(Value::Undefined) => bytes.len() - off,
         Some(l) => l.to_number().max(0.0) as usize,
     };
@@ -506,7 +593,7 @@ pub(crate) fn construct_dataview(args: &[Value]) -> Result<Value> {
 /// A `DataView`'s `getInt8(o)`, `setFloat64(o, v, le)` and the others.
 pub(crate) fn dataview_call(v: &Value, method: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((_, b, off, len)) = view_of(v) else { return Ok(None) };
-    if is_detached(&b) && (method.starts_with("get") || method.starts_with("set")) {
+    if view_out_of_bounds(v) && (method.starts_with("get") || method.starts_with("set")) {
         return Err(detached_error(&format!("DataView.prototype.{method}")));
     }
     let (get, ty) = match (method.strip_prefix("get"), method.strip_prefix("set")) {

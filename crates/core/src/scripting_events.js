@@ -499,7 +499,7 @@ var PerformanceMeasure = class PerformanceMeasure extends PerformanceEntry {
   toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this[__kEntryDetail] }; }
 };
 __webidl(PerformanceMeasure, "PerformanceMeasure", ["detail"]);
-var PerformanceNodeTiming = class PerformanceNodeTiming {
+const PerformanceNodeTiming = class PerformanceNodeTiming {
   constructor() {
     if (!__perfKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __perfKey = false;

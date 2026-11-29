@@ -330,6 +330,8 @@ pub(crate) fn proto_value(v: &Value) -> Value {
             _ => builtin_proto(if g.is_async { "AsyncGenerator.prototype" } else { "Generator.prototype" }),
         },
         Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
+        // (0033) One set (`Object.setPrototypeOf(f, g)`).
+        Value::Function(f) if f.props().is_some_and(|p| p.borrow().symbol(crate::value::FN_PROTO).is_some()) => f.props().and_then(|p| p.borrow().symbol(crate::value::FN_PROTO).cloned()).unwrap_or_default(),
         // (0032) A generator function's, an `async` one's: their own kinds'.
         Value::Function(f) => builtin_proto(match crate::value::function_kind(f.func_id().0) {
             3 => "AsyncGeneratorFunction.prototype",
@@ -2006,6 +2008,15 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
         "setPrototypeOf" => {
             let target = args.first().cloned().unwrap_or(Value::Undefined);
             let proto = args.get(1).cloned().unwrap_or(Value::Undefined);
+            // (0033) A function's: another function (static members
+            // inherited, as node's `ObjectSetPrototypeOf(Readable, Stream)`),
+            // an object or `null`.
+            if let (Value::Function(f), Value::Function(_) | Value::Object(_) | Value::Null) = (&target, &proto) {
+                let p = f.props_mut();
+                p.borrow_mut().set_symbol(Arc::from(crate::value::FN_PROTO), proto);
+                p.borrow_mut().hide_symbol(Arc::from(crate::value::FN_PROTO));
+                return Ok(Some(target));
+            }
             if !matches!(proto, Value::Object(_) | Value::Null) {
                 return Err(ZapcodeError::TypeError(format!(
                     "Object prototype may only be an Object or null: {}",

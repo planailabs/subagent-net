@@ -401,7 +401,14 @@ impl Vm {
         let ext = o.borrow().ext().cloned();
         Ok(match ext {
             Some(Ext::RegExp(_)) => Some(self.construct_regexp(&[Value::Object(o.clone())])?),
-            Some(Ext::Buffer(b)) => Some(super::binary::buffer(b)),
+            Some(Ext::Buffer(b)) => {
+                // (0033) A resizable one's clone is resizable as it is.
+                let out = super::binary::buffer(b);
+                if let (Some(m), Value::Object(r)) = (o.borrow().symbol(crate::value::RESIZABLE).cloned(), &out) {
+                    r.borrow_mut().set_symbol(Arc::from(crate::value::RESIZABLE), m);
+                }
+                Some(out)
+            }
             Some(Ext::View { kind, buffer, offset, len }) => {
                 let bytes = match &buffer {
                     Value::Object(b) => match b.borrow().ext() {
@@ -486,24 +493,35 @@ impl Vm {
                 }
             }
             Ext::Buffer(b) => match name {
-                "byteLength" | "maxByteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
-                "resizable" => Ok(Some(super::Got::Value(Value::Bool(false)))),
+                "byteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
+                // (0033) A resizable one's.
+                "maxByteLength" => Ok(Some(super::Got::Value(Value::Int(match o.borrow().symbol(crate::value::RESIZABLE) {
+                    Some(Value::Int(m)) if o.borrow().symbol(crate::value::DETACHED).is_none() => *m,
+                    _ => b.len() as i64,
+                })))),
+                "resizable" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::RESIZABLE).is_some())))),
                 // (0032) Whether it was transferred.
                 "detached" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::DETACHED).is_some())))),
                 "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method(name))),
                 "constructor" => ctor("ArrayBuffer"),
                 _ => Ok(None),
             },
-            Ext::View { kind, buffer, offset, len } => {
+            Ext::View { kind, buffer, .. } => {
                 let dv = kind.as_ref() == "DataView";
                 let n = if dv { 1 } else { super::binary::elem_size(kind) };
                 // (0032) Of a detached buffer: of nothing (a `DataView`'s
-                // sizes V8's `TypeError`s).
-                let gone = super::binary::is_detached(buffer);
+                // sizes V8's `TypeError`s). (0033) Out of its (resized)
+                // buffer's bounds too; a length-tracking one's what it has.
+                let me = Value::Object(o.clone());
+                let gone = super::binary::view_out_of_bounds(&me);
                 if gone && dv && matches!(name, "byteLength" | "byteOffset") {
                     return Err(super::binary::detached_error(&format!("get DataView.prototype.{name}")));
                 }
-                let (offset, len) = if gone { (&0, &0) } else { (offset, len) };
+                let (offset, len) = match super::binary::view_of(&me) {
+                    Some((_, _, off, len)) if !gone => (off, len),
+                    _ => (0, 0),
+                };
+                let (offset, len) = (&offset, &len);
                 match name {
                     "length" if !dv => Ok(Some(super::Got::Value(Value::Int(*len as i64)))),
                     "byteLength" => Ok(Some(super::Got::Value(Value::Int((*len * n) as i64)))),
@@ -599,8 +617,17 @@ impl Vm {
             },
             Ext::WeakRef(t) => Called::Existing(t),
             Ext::Registry(_) => Called::Value(Value::Undefined),
+            // (0033) A resizable one's `resize(n)`.
+            Ext::Buffer(_) if method == "resize" && o.borrow().symbol(crate::value::RESIZABLE).is_some() => {
+                if super::binary::is_detached(&this) {
+                    return Err(super::binary::detached_error("ArrayBuffer.prototype.resize"));
+                }
+                self.tracker.check_alloc_request(arg(0).to_number().max(0.0) as usize, &self.limits)?;
+                super::binary::resize(&this, &arg(0))?;
+                Called::Value(Value::Undefined)
+            }
             // (0031) A buffer that can't grow (no `maxByteLength` here).
-            Ext::Buffer(_) if method == "resize" => return Err(ZapcodeError::TypeError(format!("Method ArrayBuffer.prototype.resize called on incompatible receiver {}", self.object_tag(o)))),
+            Ext::Buffer(_) if method == "resize" => return Err(ZapcodeError::TypeError("Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>".to_string())),
             // (0031) `transfer(n)`: its bytes (cut or padded to `n`) in a new
             // buffer, this one left empty.
             // (0032) A `SharedArrayBuffer`'s `grow(n)` (not past its
@@ -646,11 +673,23 @@ impl Vm {
                         n as usize
                     }
                 };
+                // (0033) A resizable one's `transfer` is resizable as it was.
+                let max = match o.borrow().symbol(crate::value::RESIZABLE) {
+                    Some(Value::Int(m)) if method == "transfer" => Some(*m),
+                    _ => None,
+                };
+                if max.is_some_and(|m| n as i64 > m) {
+                    return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
+                }
                 self.tracker.check_alloc_request(n, &self.limits)?;
                 b.resize(n, 0);
                 // (0032) This one detached.
                 super::binary::detach(&this);
-                Called::Value(super::binary::buffer(b))
+                let out = super::binary::buffer(b);
+                if let (Some(m), Value::Object(r)) = (max, &out) {
+                    r.borrow_mut().set_symbol(Arc::from(crate::value::RESIZABLE), Value::Int(m));
+                }
+                Called::Value(out)
             }
             Ext::Buffer(b) => {
                 let len = b.len();
@@ -667,7 +706,12 @@ impl Vm {
             }
             Ext::View { kind, .. } if kind.as_ref() == "DataView" => Called::Value(super::binary::dataview_call(&this, method, &args)?.unwrap_or_default()),
             // (0032) A typed array of a detached buffer: V8's `TypeError`.
-            Ext::View { buffer, .. } if super::binary::is_detached(&buffer) => {
+            // (0033) Or one out of its resized buffer's bounds.
+            Ext::View { .. } if super::binary::view_out_of_bounds(&this) => {
+                // (0033) A comparator that is no function first, as V8's.
+                if matches!(method, "sort" | "toSorted") && !matches!(arg(0), Value::Undefined) && !super::is_callable(&arg(0)) {
+                    return Err(ZapcodeError::TypeError(format!("The comparison function must be either a function or undefined: {}", arg(0).to_js_string())));
+                }
                 return Err(super::binary::detached_error(&match method {
                     "subarray" => "Construct".to_string(),
                     "toString" => "%TypedArray%.prototype.join".to_string(),
@@ -675,7 +719,11 @@ impl Vm {
                     m => format!("%TypedArray%.prototype.{m}"),
                 }))
             }
-            Ext::View { kind, buffer, offset, len } => return self.typed_call(&this, &kind, &buffer, offset, len, method, args),
+            Ext::View { kind, buffer, .. } => {
+                // (0033) As long as it is now (a length-tracking one's).
+                let (offset, len) = super::binary::view_of(&this).map_or((0, 0), |v| (v.2, v.3));
+                return self.typed_call(&this, &kind, &buffer, offset, len, method, args);
+            }
             Ext::Encoder => match method {
                 "encode" => Called::Value(super::binary::encode_utf8(&match arg(0) {
                     Value::Undefined => String::new(),
@@ -801,7 +849,9 @@ impl Vm {
         Ok(match method {
             "subarray" => {
                 let (a, z) = (rel(arg(0), 0), rel(arg(1), len));
-                Called::Value(super::binary::view(kind, buffer.clone(), offset + a * n, z.saturating_sub(a)))
+                // (0033) Of a length-tracking one to its end: tracking too.
+                let count = if super::binary::view_tracks(this) && matches!(arg(1), Value::Undefined) { super::binary::TRACK } else { z.saturating_sub(a) };
+                Called::Value(super::binary::view(kind, buffer.clone(), offset + a * n, count))
             }
             "slice" => {
                 let (a, z) = (rel(arg(0), 0), rel(arg(1), len));
@@ -1055,6 +1105,17 @@ impl Vm {
                             }
                             return Ok(None);
                         }
+                        // (0033) A built-in prototype's getter (`buffer`,
+                        // `byteLength`, `size`, …): the receiver's.
+                        if let (Some(name), Value::String(k)) = (super::builtins::builtin_name(&arg(0)).filter(|n| n.ends_with(".prototype")), &key) {
+                            let typed = super::binary::is_typed(name.trim_end_matches(".prototype"));
+                            if (super::reflect::member_getter(&name, k) || (typed && super::reflect::member_getter("TypedArray.prototype", k))) && matches!(r, Value::Object(_) | Value::Map(_) | Value::Array(_)) {
+                                self.push(r.clone())?;
+                                self.push(key.clone())?;
+                                self.op_get_index()?;
+                                return Ok(None);
+                            }
+                        }
                     }
                 }
                 self.push(arg(0))?;
@@ -1193,6 +1254,23 @@ impl Vm {
                     v @ (Value::Object(_) | Value::Function(_)) => super::array_like(&v),
                     v => v.iterable_items().ok_or_else(|| ZapcodeError::TypeError("CreateListFromArrayLike called on non-object".to_string()))?,
                 };
+                // (0033) A `newTarget` other than a plain function target:
+                // an object of its `prototype`, the function called on it
+                // (what it gives unless that is an object of its own).
+                let nt = arg(2);
+                if let (Value::Function(f), true) = (arg(0), args.len() > 2 && !nt.strict_eq(&arg(0)) && matches!(nt, Value::Function(_) | Value::Object(_))) {
+                    let func = &self.program.functions[f.func_id().0];
+                    if !func.is_arrow && !func.is_method && !func.is_async && !func.is_generator {
+                        let proto = self.read_property(&nt, "prototype")?;
+                        let obj = ObjectRef::from(IndexMap::new());
+                        if matches!(proto, Value::Object(_) | Value::Null) {
+                            super::builtins::set_proto(&obj, &proto)?;
+                        }
+                        let this = Value::Object(obj);
+                        self.drive_task(super::Task::call(super::tasks::Pending::new(arg(0), this.clone(), list), vec![this]), None)?;
+                        return Ok(None);
+                    }
+                }
                 let n = list.len();
                 self.push(arg(0))?;
                 for v in list {
@@ -1225,6 +1303,11 @@ impl Vm {
                 Err(_) => Value::Null,
             },
             ("ArrayBuffer", "isView") => Value::Bool(super::binary::view_of(&arg(0)).is_some()),
+            // (0033) The run's own waiters.
+            ("Atomics", m @ ("wait" | "waitAsync" | "notify")) => match self.atomics_wait(m, &args)? {
+                Some(v) => v,
+                None => return Ok(None),
+            },
             ("Atomics", m) => super::binary::atomics(m, &args)?,
             (k, "of") => super::binary::typed_of(k, &args)?,
             (k, "from") if super::binary::is_typed(k) => {

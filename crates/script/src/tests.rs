@@ -899,3 +899,162 @@ setTimeout(() => Promise.reject(new TypeError('late')), 1);"#), &lim());
     assert!(error.starts_with("TypeError: late\n    at Timeout._onTimeout (script:3:33)"), "{error}");
     assert_eq!(console, "before\nexit 1 1");
 }
+
+// ── 0033: node:stream and the web streams, messaging, Headers and FormData, node:crypto and crypto.subtle ──
+
+/// Runs a program to its end as the node would, its tools answering
+/// (`web.fetch` gives "page <url>"), on a clock (`__now`, `__sleep`) and a
+/// fixed randomness (`__random`), every suspension through the snapshot's
+/// bytes; gives the end and how many tool calls it made.
+fn on_tools(source: &str) -> (Step, usize) {
+    let mut t = 1_000;
+    let mut calls = 0;
+    let (mut step, mut w) = start(source, &Limits { cpu_ms: 20_000, memory_mb: 128, ..Default::default() });
+    while let Step::Calls(cs) = &step {
+        let answers: Vec<Value> = cs
+            .iter()
+            .map(|c| match c.name.as_str() {
+                "__now" => scripting::host_answer(&t.to_string(), false, "__now"),
+                "__sleep" => {
+                    t = c.input["until"].as_i64().unwrap_or(t);
+                    scripting::host_answer(&t.to_string(), false, "__sleep")
+                }
+                "__random" => scripting::host_answer("0.375", false, "__random"),
+                "web.fetch" => {
+                    calls += 1;
+                    scripting::host_answer(&format!("page {}", c.input["url"].as_str().unwrap_or_default()), false, "web.fetch")
+                }
+                n => panic!("{n}"),
+            })
+            .collect();
+        let waiting = w.take().unwrap();
+        let waiting = Waiting { snapshot: ZapcodeSnapshot::load(&waiting.snapshot.dump().unwrap()).unwrap(), ..waiting };
+        (step, w) = resume(waiting, &answers);
+    }
+    (step, calls)
+}
+
+#[test]
+fn streams_are_nodes_through_bytes() {
+    // (0033) node:stream (node's own code): pipeline, a Transform whose
+    // callback calls a tool (a suspension in it), the operators, `finished`;
+    // the web streams (globals made when first used): a TransformStream
+    // calling a tool, TextEncoderStream, `Blob.stream()` a part at a time,
+    // `Readable.toWeb`, node's errors and inspections. (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const { Readable, Transform, Writable, PassThrough } = await import('node:stream');
+const { pipeline, finished } = await import('node:stream/promises');
+const out = [];
+await pipeline(Readable.from(['a', 'b']), new Transform({ async transform(chunk, enc, cb) { cb(null, (await tools.web.fetch({ url: String(chunk) })).toUpperCase()); } }), new Writable({ write(chunk, enc, cb) { out.push(String(chunk)); cb(); } }));
+console.log(out, await Readable.from([1, 2, 3]).filter((x) => x > 1).map((x) => x * 10).toArray());
+const p = new PassThrough(); p.end('xyz'); const got = []; p.on('data', (d) => got.push(d)); await finished(p); console.log(got);
+const rs = new ReadableStream({ start(c) { c.enqueue('w'); c.close(); } }).pipeThrough(new TransformStream({ async transform(ch, c) { c.enqueue(await tools.web.fetch({ url: ch })); } }));
+for await (const c of rs) console.log('web', c);
+const enc = new TextEncoderStream(); const ew = enc.writable.getWriter(); ew.write('é'); ew.close(); for await (const c of enc.readable) console.log(c);
+const chunks = []; for await (const c of new Blob(['ab', 'cd']).stream()) chunks.push(c.length); console.log(chunks);
+for await (const c of Readable.toWeb(Readable.from(['q']))) console.log('toWeb', c);
+const r = new ReadableStream(); r.getReader(); try { r.getReader(); } catch (e) { console.log(e.name, e.code, e.message); }
+console.log(new ReadableStream(), new CountQueuingStrategy({ highWaterMark: 2 }), Object.getOwnPropertyDescriptor(globalThis, 'WritableStream').writable);"#));
+    assert_eq!(done_console(&step), r#"[ 'PAGE A', 'PAGE B' ] [ 20, 30 ]
+[ <Buffer 78 79 7a> ]
+web page w
+Uint8Array(2) [ 195, 169 ]
+[ 2, 2 ]
+toWeb q
+TypeError ERR_INVALID_STATE Invalid state: ReadableStream is locked
+ReadableStream { locked: false, state: 'readable', supportsBYOB: false } CountQueuingStrategy { highWaterMark: 2 } true"#);
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn message_ports_deliver_on_the_loop_through_bytes() {
+    // (0033) MessageChannel: messages cloned and delivered in node's poll
+    // phase, a handler calling tools, a transferred buffer detached,
+    // node-style listeners getting the data, BroadcastChannel within the
+    // run, DataCloneError for what can't be cloned. (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const log = [];
+const { port1, port2 } = new MessageChannel();
+port2.onmessage = async (e) => { log.push(await tools.web.fetch({ url: JSON.stringify(e.data) })); if (e.data.n === 2) port2.close(); };
+setTimeout(() => log.push('timeout'), 5);
+setImmediate(() => log.push('immediate'));
+port1.postMessage({ n: 1 }); port1.postMessage({ n: 2 });
+const ab = new ArrayBuffer(4); const c = new MessageChannel(); c.port2.on('message', (d) => { log.push('ab ' + d.byteLength + ' ' + ab.byteLength); c.port2.close(); }); c.port1.postMessage(ab, [ab]);
+const bc = new BroadcastChannel('ch'), bc2 = new BroadcastChannel('ch'); bc2.onmessage = (e) => { log.push('bc ' + e.data); bc.close(); bc2.close(); }; bc.postMessage('hi');
+try { port1.postMessage(() => 1); } catch (e) { log.push(e.name + ': ' + e.message); }
+await new Promise((r) => setTimeout(r, 20));
+console.log(log.join('\n'));
+console.log(new MessageEvent('message', { data: 1 }).data, typeof MessagePort, bc);"#));
+    assert_eq!(done_console(&step), r#"DataCloneError: () => 1 could not be cloned.
+page {"n":1}
+page {"n":2}
+ab 4 0
+bc hi
+immediate
+timeout
+1 function BroadcastChannel { name: 'ch', active: false }"#);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn headers_and_form_data_are_undicis() {
+    // (0033) undici's Headers and FormData (node's globals): combined values,
+    // sorted iteration, set-cookie apart, its errors and inspection. (node
+    // 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const h = new Headers({ 'Content-Type': 'text/plain' }); h.append('X-A', 'one'); h.append('x-a', 'two'); h.append('Set-Cookie', 'a=1'); h.append('set-cookie', 'b=2');
+console.log(h, [...h], h.get('x-a'), h.getSetCookie());
+try { h.append('a b', 'x'); } catch (e) { console.log(e.name, e.message); }
+const fd = new FormData(); fd.append('a', '1'); fd.append('a', '2'); fd.set('f', new Blob(['xy']), 'n.txt');
+console.log(fd.getAll('a'), fd.get('f').name, fd.get('f').size, [...fd.keys()], String(fd));"#));
+    assert_eq!(done_console(&step), r#"Headers {
+  'Content-Type': 'text/plain',
+  'X-A': 'one, two',
+  'Set-Cookie': 'a=1, b=2'
+} [
+  [ 'content-type', 'text/plain' ],
+  [ 'set-cookie', 'a=1' ],
+  [ 'set-cookie', 'b=2' ],
+  [ 'x-a', 'one, two' ]
+] one, two [ 'a=1', 'b=2' ]
+TypeError Headers.append: "a b" is an invalid header name.
+[ '1', '2' ] n.txt 2 [ 'a', 'a', 'f' ] [object FormData]"#);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn crypto_is_nodes() {
+    // (0033) node:crypto on RustCrypto: AES (CBC, CTR, ECB, GCM) and
+    // ChaCha20-Poly1305 streamed, OpenSSL's errors, EC/Ed25519 keys and
+    // signatures, JWK and PEM, ECDH, PBKDF2 and scrypt, crypto.subtle; only
+    // the curves it has are listed. (node 22's output, but for `getCurves`.)
+    let (step, calls) = on_tools(&prog(r#"const c = await import('node:crypto');
+const key = Buffer.alloc(32, 7), iv = Buffer.alloc(16, 3);
+for (const alg of ['aes-256-cbc', 'aes-128-ctr', 'aes-192-ecb', 'aes-256-gcm', 'chacha20-poly1305']) {
+  const k = key.subarray(0, alg.includes('128') ? 16 : alg.includes('192') ? 24 : 32), v = alg.endsWith('ecb') ? null : alg.includes('gcm') || alg.includes('chacha') ? iv.subarray(0, 12) : iv;
+  const e = c.createCipheriv(alg, k, v); const ct = Buffer.concat([e.update('streamed '), e.update('text'), e.final()]);
+  const tag = alg.includes('gcm') || alg.includes('chacha') ? e.getAuthTag() : null;
+  const d = c.createDecipheriv(alg, k, v); if (tag) d.setAuthTag(tag);
+  console.log(alg, ct.toString('hex'), tag?.toString('hex'), Buffer.concat([d.update(ct), d.final()]).toString());
+}
+try { const d = c.createDecipheriv('aes-128-cbc', key.subarray(0, 16), iv); d.update(Buffer.alloc(16)); d.final(); } catch (e) { console.log(e.code, e.message, e.reason); }
+try { c.createCipheriv('aes-128-cbc', Buffer.alloc(5), iv); } catch (e) { console.log(e.name, e.code, e.message); }
+const { publicKey, privateKey } = c.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const sig = c.sign('sha256', Buffer.from('m'), privateKey);
+console.log(c.verify('sha256', Buffer.from('m'), publicKey, sig), c.verify('sha256', Buffer.from('n'), publicKey, sig), privateKey.asymmetricKeyDetails, Object.keys(publicKey.export({ format: 'jwk' })));
+const ed = c.generateKeyPairSync('ed25519', { privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+console.log(ed.privateKey.split('\n')[0], ed.publicKey.split('\n')[0], c.verify(null, Buffer.from('x'), ed.publicKey, c.sign(null, Buffer.from('x'), ed.privateKey)));
+const a = c.createECDH('prime256v1'), b = c.createECDH('prime256v1'); a.generateKeys(); b.generateKeys();
+console.log(a.computeSecret(b.getPublicKey()).equals(b.computeSecret(a.getPublicKey())), c.pbkdf2Sync('pw', 'salt', 100, 8, 'sha256').toString('hex'), c.scryptSync('pw', 'salt', 8).toString('hex'), c.getCurves());
+const sk = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']);
+console.log(Buffer.from(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, sk, new TextEncoder().encode('hi'))).toString('hex'), Buffer.from(await crypto.subtle.digest('SHA-256', new Uint8Array([1]))).toString('hex').slice(0, 16));"#));
+    assert_eq!(done_console(&step), r#"aes-256-cbc ac80e544d7c3a40e2b58b34ef7592317 undefined streamed text
+aes-128-ctr f388ed0a22c6a25debe46672cd undefined streamed text
+aes-192-ecb de507871fb4c915e5d5356d1bcefab19 undefined streamed text
+aes-256-gcm 568ad1663b453b265a3426249f 878ef7b7f8640faa2cf6d9e50f41b793 streamed text
+chacha20-poly1305 98d23f02f7f93d9d794ff4a5bf b6b393e110ec5df700fbe1c0b67318f6 streamed text
+ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt bad decrypt
+RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+true false { namedCurve: 'prime256v1' } [ 'kty', 'x', 'y', 'crv' ]
+-----BEGIN PRIVATE KEY----- -----BEGIN PUBLIC KEY----- true
+true 2abfac6a729e5abc c0b515908e61334c [ 'prime256v1', 'secp384r1' ]
+09b112bf7158df362422bbec53457bb66926 4bf5122f344554c5"#);
+    assert_eq!(calls, 0);
+}

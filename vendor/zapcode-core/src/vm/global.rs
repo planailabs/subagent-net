@@ -59,6 +59,11 @@ impl Vm {
 
     /// `globalThis[name] = v`: the global (a `var`'s slot, or one of its own).
     pub(crate) fn global_set(&mut self, obj: &ObjectRef, name: &str, v: Value) -> crate::error::Result<()> {
+        // (0033) A lazy global made (or assigned): a data property where it is.
+        if self.lazy_pending(name) {
+            self.lazy_settle(name, v);
+            return Ok(());
+        }
         if obj.borrow().has_own(name) && !obj.borrow().is_writable(name, false) {
             return Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'")));
         }
@@ -157,6 +162,50 @@ impl Vm {
         v
     }
 
+    /// (0033) The global object's own getter of `name` (and the object),
+    /// if it has one and no global of that name is there.
+    pub(crate) fn global_getter(&self, name: &str) -> Option<(Value, Value)> {
+        if self.globals.contains_key(name) || self.var_slot(name).is_some() {
+            return None;
+        }
+        let g = self.globals.get("globalThis")?.clone();
+        let Value::Object(o) = &g else { return None };
+        let f = o.borrow().accessor(name).and_then(|a| a.get.clone())?;
+        Some((f, g))
+    }
+
+    /// (0033) Whether `name` is a lazy global not yet made (`__lazyGlobal`).
+    pub(crate) fn lazy_pending(&self, name: &str) -> bool {
+        let Some(Value::Object(o)) = self.globals.get("globalThis") else { return false };
+        let d = o.borrow();
+        matches!(d.accessor(name).and_then(|a| a.set.as_ref()), Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == super::LAZY_SET)
+    }
+
+    /// (0033) The lazy globals not yet made that `Object.<method>(globalThis,
+    /// key)` reflects (`getOwnPropertyDescriptor`: the key's, if it is one;
+    /// `getOwnPropertyDescriptors`: all).
+    pub(crate) fn lazies_of(&self, method: &str, args: &[Value]) -> Vec<String> {
+        let Some(Value::Object(o)) = self.globals.get("globalThis") else { return Vec::new() };
+        let keys: Vec<String> = match method {
+            "getOwnPropertyDescriptor" => match args.get(1) {
+                Some(Value::String(k)) => vec![k.to_string()],
+                _ => Vec::new(),
+            },
+            _ => o.borrow().keys().map(|k| k.to_string()).collect(),
+        };
+        keys.into_iter().filter(|k| self.lazy_pending(k)).collect()
+    }
+
+    /// (0033) A lazy global made (or assigned): a data property of `v`
+    /// (writable, configurable, not enumerable, as node's).
+    pub(crate) fn lazy_settle(&mut self, name: &str, v: Value) {
+        if let Some(Value::Object(o)) = self.globals.get("globalThis").cloned() {
+            if self.lazy_pending(name) {
+                o.borrow_mut().settle_accessor(name, v);
+            }
+        }
+    }
+
     /// A global the script defined on the global object itself
     /// (`Object.defineProperty(globalThis, …)`), read as a plain name.
     pub(crate) fn global_own(&self, name: &str) -> Option<Value> {
@@ -172,6 +221,11 @@ impl Vm {
         let Some(Value::Object(o)) = self.globals.get("globalThis").cloned() else { return None };
         if !o.borrow().has_own(name) {
             return None;
+        }
+        // (0033) A lazy global assigned before it was made.
+        if self.lazy_pending(name) {
+            self.lazy_settle(name, v.clone());
+            return Some(Ok(()));
         }
         if !o.borrow().is_writable(name, false) {
             return Some(Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'"))));

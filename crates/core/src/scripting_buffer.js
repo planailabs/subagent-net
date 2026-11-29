@@ -22,10 +22,10 @@ var Buffer = class Buffer extends Uint8Array {
   }
   static get [Symbol.species]() { return FastBuffer; }
 };
-function FastBuffer(bufferOrLength, byteOffset, length) {
+const FastBuffer = function FastBuffer(bufferOrLength, byteOffset, length) {
   __fastMaking = true;
   return new Buffer(bufferOrLength, byteOffset, length);
-}
+};
 function __normEncoding(enc) {
   if (enc === undefined || enc === null || enc === "utf8" || enc === "utf-8") { return "utf8"; }
   switch (String(enc).toLowerCase()) {
@@ -561,11 +561,12 @@ const __bufferMethods = {
 __bufferMethods.toLocaleString = __bufferMethods.toString;
 Object.assign(Buffer.prototype, __bufferMethods);
 Object.defineProperty(Buffer.prototype, __custom, { value: Buffer.prototype.inspect, writable: true, enumerable: false, configurable: true });
-function SlowBuffer(size) { return Buffer.allocUnsafeSlow(size); }
+const SlowBuffer = function SlowBuffer(size) { return Buffer.allocUnsafeSlow(size); };
 Object.setPrototypeOf(SlowBuffer.prototype, Uint8Array.prototype);
 // node's `Blob` and `File` (globals, and `buffer`'s): their bytes kept
-// where no listing sees them; `stream()` needs the web streams a script
-// has none of.
+// where no listing sees them, (0033) and their parts' lengths (`stream()`
+// gives a part at a time, as node's).
+const __kBlobParts = Symbol("kLength");
 const __kBlobBytes = Symbol("kHandle"), __kBlobType = Symbol("kType"), __kFileName = Symbol("kName"), __kFileModified = Symbol("kLastModified");
 function __blobPart(p) {
   if (typeof p === "string") { return __encode(p, "utf8"); }
@@ -577,9 +578,10 @@ function __blobPart(p) {
 var Blob = class Blob {
   constructor(sources = [], options = undefined) {
     if (sources === null || typeof sources[Symbol.iterator] !== "function" || typeof sources === "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "sources" argument must be a sequence. Received ' + __argType(sources)); }
-    const parts = [];
+    const parts = [], lengths = [];
     let n = 0;
-    for (const p of sources) { const b = __blobPart(p); parts.push(b); n += b.length; }
+    for (const p of sources) { const b = __blobPart(p); parts.push(b); n += b.length; if (p instanceof Blob) { lengths.push(...(p[__kBlobParts] ?? [b.length])); } else { lengths.push(b.length); } }
+    this[__kBlobParts] = lengths;
     const bytes = new Uint8Array(n);
     let at = 0;
     for (const b of parts) { bytes.set(b, at); at += b.length; }
@@ -595,12 +597,54 @@ var Blob = class Blob {
     const b = new Blob([], { type: contentType });
     const a = rel(start), z = rel(end);
     b[__kBlobBytes] = this[__kBlobBytes].slice(a, Math.max(a, z));
+    // (0033) The parts it cuts.
+    const lengths = [];
+    let at = 0;
+    for (const len of this[__kBlobParts] ?? [n]) { const from = Math.max(at, a), to = Math.min(at + len, Math.max(a, z)); if (to > from) { lengths.push(to - from); } at += len; }
+    b[__kBlobParts] = lengths;
     return b;
   }
   text() { return Promise.resolve(new TextDecoder().decode(this[__kBlobBytes])); }
   arrayBuffer() { return Promise.resolve(this[__kBlobBytes].slice().buffer); }
   bytes() { return Promise.resolve(this[__kBlobBytes].slice()); }
-  stream() { throw __nodeError(Error, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "Blob.stream is not available in scripts (no web streams)"); }
+  // (0033) node's own (its reader's pull a part's bytes at a time).
+  stream() {
+    if (!(this instanceof Blob)) { throw new (__codes.ERR_INVALID_THIS)("Blob"); }
+    const bytes = this[__kBlobBytes], lengths = (this[__kBlobParts] ?? [bytes.length]).slice();
+    let at = 0;
+    const reader = { pull(cb) { const n = lengths.shift(); if (n === undefined) { cb(0); return; } const part = bytes.slice(at, at + n); at += n; cb(1, part.buffer); } };
+    return new ReadableStream({
+      type: "bytes",
+      start(c) { this.pendingPulls = []; },
+      pull(c) {
+        const { promise, resolve, reject } = Promise.withResolvers();
+        this.pendingPulls.push({ resolve, reject });
+        const readNext = () => {
+          reader.pull((status, buffer) => {
+            if (this.pendingPulls.length === 0) { return; }
+            if (status === 0) {
+              c.close();
+              c.byobRequest?.respond(0);
+              const pending = this.pendingPulls.shift();
+              pending.resolve();
+              return;
+            }
+            if (buffer !== undefined && buffer.byteLength !== 0) { c.enqueue(new Uint8Array(buffer)); }
+            queueMicrotask(() => {
+              if (c.desiredSize < 0) {
+                if (this.pendingPulls.length !== 0) { const pending = this.pendingPulls.shift(); pending.resolve(); }
+                return;
+              }
+              readNext();
+            });
+          });
+        };
+        readNext();
+        return promise;
+      },
+      cancel(reason) { for (const pending of this.pendingPulls) { pending.reject(reason); } this.pendingPulls = []; },
+    });
+  }
   [__custom](depth, options, inspect) {
     if (depth < 0) { return this; }
     const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };

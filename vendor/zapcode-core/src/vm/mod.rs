@@ -37,6 +37,8 @@ mod webapi;
 mod subclass;
 mod reflect;
 pub mod hostmod;
+mod timsort;
+mod crypto;
 
 pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
 use tasks::{Pending, Task};
@@ -493,7 +495,7 @@ impl Vm {
           "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__formatWith", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
           "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
           "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics", "Iterator", "performance", "crypto",
-          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf"];
+          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__lazyGlobal", "__crypto"];
 
     /// Restore a VM from snapshot state and continue execution.
     /// Builtins are re-registered after restoring user globals.
@@ -2832,15 +2834,18 @@ impl Vm {
         let gen_id = self.alloc_generator_id();
         // (0032) What it inherits from: its function's `prototype`.
         let proto = self.function_prototype(closure).ok();
+        let is_async = self.program.functions.get(closure.func_id().0).is_some_and(|f| f.is_async);
+        // (0033) An async generator has an object of its own properties.
+        let props = is_async.then(|| ObjectRef::from(IndexMap::new()));
         let gen_obj = GeneratorObject {
             id: gen_id,
             func_id: closure.func_id(),
             captured: closure.borrow().captured.clone(),
             args,
-            this: (this.is_some() || proto.is_some()).then(|| Box::new(value::GenLinks { this, proto })),
+            this: (this.is_some() || proto.is_some() || props.is_some()).then(|| Box::new(value::GenLinks { this, proto, props })),
             suspended: None,
             done: false,
-            is_async: self.program.functions.get(closure.func_id().0).is_some_and(|f| f.is_async),
+            is_async,
         };
         // Store in globals registry so we can look it up by ID later
         self.globals.insert(format!("__gen_{}", gen_id), Value::Generator(gen_obj.clone()));
@@ -2950,6 +2955,12 @@ impl Vm {
                 // (subnet patch) A name declared nowhere is a ReferenceError.
                 let val = match self.globals.get(&name) {
                     Some(v) => v.clone(),
+                    // (0033) An accessor of the global object (a lazy
+                    // global's, made now): its getter run.
+                    None if self.global_getter(&name).is_some() => {
+                        let (f, g) = self.global_getter(&name).expect("a getter");
+                        return self.call_getter(f, g).map(|_| None);
+                    }
                     // (0026) One the script defined on `globalThis` itself.
                     None => match self.global_own(&name) {
                         Some(v) => v,
@@ -3879,8 +3890,18 @@ impl Vm {
 
             // (subnet patch) `typeof name` of a name declared nowhere.
             Instruction::TypeOfGlobal(name) => {
-                // (0027) `typeof null` is "object".
-                let t = self.globals.get(&name).map_or("undefined", |v| if matches!(v, Value::Null) { "object" } else { v.type_name() });
+                // (0033) A lazy global: made (its getter defines it), then
+                // this again.
+                if !self.globals.contains_key(&name) && self.lazy_pending(&name) {
+                    let (f, g) = self.global_getter(&name).expect("a getter");
+                    self.current_frame_mut().ip -= 1;
+                    self.drive_task(Task::call(Pending::new(f, g, Vec::new()), Vec::new()), None)?;
+                    return Ok(None);
+                }
+                // (0027) `typeof null` is "object". (0033) One the script
+                // defined on `globalThis` itself too.
+                let own = if self.globals.contains_key(&name) { None } else { self.global_own(&name) };
+                let t = self.globals.get(&name).or(own.as_ref()).map_or("undefined", |v| if matches!(v, Value::Null) { "object" } else { v.type_name() });
                 self.push(Value::String(Arc::from(t)))?;
             }
             // Typeof
@@ -4181,6 +4202,15 @@ impl Vm {
                         self.push(p)?;
                         return Ok(None);
                     }
+                }
+                // (0033) The global object described: its lazy globals
+                // (those asked for) made first, as node's are there.
+                if matches!(object_name.as_ref(), "Object" | "Reflect") && matches!(method_name.as_ref(), "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors") && args.first().is_some_and(global::is_global) && !self.lazies_of(&method_name, &args).is_empty() {
+                    let names = self.lazies_of(&method_name, &args);
+                    let calls: Vec<Pending> = names.iter().filter_map(|n| self.global_getter(n)).map(|(f, g)| Pending::new(f, g, Vec::new())).collect();
+                    let last = Pending::new(Value::BuiltinMethod { object_name: object_name.clone(), method_name: method_name.clone() }, Value::Undefined, args);
+                    self.drive_task(Task::Redo { calls, next: 0, last: Some(Box::new(last)) }, None)?;
+                    return Ok(None);
                 }
                 // (0026) A proxy's other traps (`ownKeys` & co.).
                 if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") && self.proxy_method(&object_name, &method_name, receiver.as_ref(), &args)? {
@@ -5059,6 +5089,11 @@ impl Vm {
                     }
                     // (0029) The global object's accessors (`get performance`).
                     "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
+                    // (0033) A lazy global assigned: now a data property.
+                    "__lazyset__" => {
+                        self.lazy_settle(&method_name, args.into_iter().next().unwrap_or_default());
+                        Some(Value::Undefined)
+                    }
                     "__globalset__" => {
                         self.globals.insert(method_name.trim_start_matches("set ").to_string(), args.into_iter().next().unwrap_or_default());
                         Some(Value::Undefined)
@@ -5763,7 +5798,7 @@ impl Vm {
     }
 
     /// (subnet patch) A property's value at once, a getter run nested.
-    fn read_property(&mut self, obj: &Value, name: &str) -> Result<Value> {
+    pub(crate) fn read_property(&mut self, obj: &Value, name: &str) -> Result<Value> {
         match self.get_property(obj, name)? {
             Got::Value(v) => Ok(v),
             Got::Getter(g) => self.call_method_internal(&g, Some(obj.clone()), Vec::new()),
@@ -5962,6 +5997,13 @@ impl Vm {
                     None => self.push(then),
                     Some(call) => self.drive_task(Task::call(call, vec![then]), None),
                 }
+            }
+            // (0033) An async generator's own property.
+            Value::Generator(g) if g.props().is_some() => {
+                let p = g.props().cloned().expect("its object");
+                let old = p.borrow_mut().insert(Arc::from(name), value);
+                drop(old);
+                self.push(Value::Generator(g))
             }
             other => Err(set_on_primitive(&other, name)),
         }
@@ -7512,6 +7554,8 @@ impl Vm {
                 // (0027) `performance`'s and `crypto`'s members.
                 match builtins::builtin_name(obj).as_deref() {
                     Some("performance") => return Ok(webapi::performance_member(name).unwrap_or(Got::Value(Value::Undefined))),
+                    // (0033) A host's `crypto.subtle` (`__subtle()`, its getter).
+                    Some("crypto") if name == "subtle" && self.hook("__subtle").is_some() => return Ok(Got::Getter(self.hook("__subtle").expect("the hook"))),
                     Some(o @ ("crypto" | "crypto.subtle")) => return Ok(webapi::crypto_member(o, name).unwrap_or(Got::Value(Value::Undefined))),
                     _ => {}
                 }
@@ -7589,6 +7633,8 @@ impl Vm {
                 },
                 _ => inherited(name),
             },
+            // (0033) An async generator's own property.
+            Value::Generator(g) if g.props().is_some_and(|p| p.borrow().has_own(name)) => g.props().and_then(|p| p.borrow().get(name).cloned()).unwrap_or_default(),
             Value::Generator(g) => match name {
                 "next" | "return" | "throw" => Value::BuiltinMethod {
                     object_name: Arc::from("__generator__"),
@@ -7680,6 +7726,11 @@ impl Vm {
                     },
                     // (0025) Up to the first default or rest.
                     "length" => Value::Int(func.params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count() as i64),
+                    // (0033) What its prototype set has (a function's statics).
+                    _ if closure.props().is_some_and(|p| matches!(p.borrow().symbol(value::FN_PROTO), Some(Value::Function(_) | Value::Object(_)))) => {
+                        let parent = closure.props().and_then(|p| p.borrow().symbol(value::FN_PROTO).cloned()).unwrap_or_default();
+                        return self.get_property(&parent, name);
+                    }
                     _ => inherited(name),
                 }
             }
@@ -8338,7 +8389,45 @@ fn method_key(r: &Value, func: usize, own: Option<&str>) -> Option<(String, Opti
         };
         cur = next;
     }
-    found
+    if found.is_some() {
+        return found;
+    }
+    // (0033) A method no enumerable key holds: a class's (its keys not
+    // enumerable), one under a symbol (named `[s]`, `get [s]` by its
+    // closure, as V8 names it).
+    let mut cur = match r {
+        Value::Object(o) => Some(o.clone()),
+        Value::Array(a) => a.props(),
+        Value::Function(f) => f.props(),
+        _ => None,
+    };
+    for _ in 0..16 {
+        let Some(o) = cur else { break };
+        let next = {
+            let d = o.borrow();
+            let keys: Vec<Arc<str>> = d.keys().take(1000).cloned().collect();
+            for k in keys.iter().filter(|k| !k.bytes().all(|b| b.is_ascii_digit())) {
+                if let Some((n, acc)) = holds(&d, k) {
+                    return Some((k.to_string(), n, acc));
+                }
+            }
+            for sym in d.own_symbols() {
+                let hit_sym = match d.symbol_accessor(&sym) {
+                    Some(a) => a.get.as_ref().and_then(hit).or_else(|| a.set.as_ref().and_then(hit)).map(|n| (n, true)),
+                    None => d.symbol(&sym).and_then(hit).map(|n| (n, false)),
+                };
+                if let Some((Some(n), acc)) = hit_sym {
+                    return Some((n.clone(), Some(n), acc));
+                }
+            }
+            match d.proto_of() {
+                value::Proto::Object(p) => Some(p),
+                _ => None,
+            }
+        };
+        cur = next;
+    }
+    None
 }
 
 /// (0032) The running function's own name (its closure's, else its
@@ -9133,6 +9222,17 @@ fn builtin_length(object: &str, method: &str) -> i64 {
         "__string_static__" => match method { "fromCharCode" => 1, "fromCodePoint" => 1, "raw" => 1, _ => 0 },
         "Object.prototype" => match method { "__defineGetter__" => 2, "__defineSetter__" => 2, "hasOwnProperty" => 1, "__lookupGetter__" => 1, "__lookupSetter__" => 1, "isPrototypeOf" => 1, "propertyIsEnumerable" => 1, _ => 0 },
         "Date" => match method { "parse" => 1, "UTC" => 7, _ => 0 },
+        // (0033) The newer kinds' methods (`ArrayBuffer`'s, `%TypedArray%`'s,
+        // `DataView`'s, `URLSearchParams`'s, …), as V8 declares them.
+        "__ext__" => match method {
+            "slice" | "subarray" | "copyWithin" | "with" | "append" | "register" | "encodeInto" => 2,
+            m if m.starts_with("set") && m.len() > 3 => 2,
+            "resize" | "grow" | "at" | "every" | "fill" | "filter" | "find" | "findIndex" | "findLast" | "findLastIndex" | "forEach" | "includes" | "indexOf" | "join" | "lastIndexOf" | "map" | "reduce" | "reduceRight" | "set" | "some" | "sort" | "toSorted" | "get" | "getAll" | "has" | "delete" | "unregister" => 1,
+            m if m.starts_with("get") && m.len() > 3 => 1,
+            _ => 0,
+        },
+        // (0033)
+        "Atomics" => match method { "add" | "and" | "exchange" | "notify" | "or" | "store" | "sub" | "xor" => 3, "compareExchange" | "wait" | "waitAsync" => 4, "isLockFree" => 1, "load" => 2, _ => 0 },
         "Symbol" => match method { "for" => 1, "keyFor" => 1, _ => 0 },
         "BigInt" => match method { "asUintN" => 2, "asIntN" => 2, _ => 0 },
         "Intl" => match method { "getCanonicalLocales" => 1, "supportedValuesOf" => 1, "Locale" => 1, "DisplayNames" => 2, _ => 0 },
@@ -9140,6 +9240,10 @@ fn builtin_length(object: &str, method: &str) -> i64 {
         _ => 0,
     }
 }
+
+/// (0033) The setter of a global made when first used (`__lazyGlobal`):
+/// assigning it makes it a data property of that value.
+pub(crate) const LAZY_SET: &str = "__lazyset__";
 
 /// (0029) `__format`'s conversions' mark (as a console's method).
 const FORMAT_MARK: &str = "\u{1}format";

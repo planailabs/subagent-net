@@ -937,8 +937,10 @@ impl Vm {
                 let buf = self.child(buffer, level, shallow, b);
                 // (0032) Of a detached buffer: as node shows one (its
                 // `byteOffset` getter's throw leaving the rest indented on).
-                let detached = super::binary::is_detached(buffer);
-                let (len, offset) = if detached { (&0, None) } else { (len, Some(*offset)) };
+                let detached = super::binary::view_out_of_bounds(&Value::Object(o.clone()));
+                let _ = (len, offset);
+                let (off, n) = super::binary::view_of(&Value::Object(o.clone())).map_or((0, 0), |v| (v.2, v.3));
+                let (len, offset) = if detached { (&0, None) } else { (&n, Some(off)) };
                 mk("DataView", Some("DataView"), Kind::DataView { byte_length: *len, byte_offset: offset, buffer: buf }, props)
             }
             Ext::View { kind, .. } => {

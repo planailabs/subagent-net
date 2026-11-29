@@ -130,6 +130,37 @@ pub(crate) struct Timers {
     /// (0030) The event loop has run (a timer's turn): `nodeTiming.loopStart`.
     #[serde(default)]
     pub(crate) loop_started: bool,
+    /// (0033) `Atomics.waitAsync`'s waiters, in the order they wait: woken
+    /// by `Atomics.notify` (`"ok"`), or at their deadline (`"timed-out"`)
+    /// if the run is still going then (they keep none going, as V8's).
+    #[serde(default)]
+    pub(crate) atomic_waits: Vec<AtomicWait>,
+    /// (0033) The promises of the waiters a `notify` woke: fulfilled one a
+    /// turn (V8 posts a task for each), keeping the run going till then.
+    #[serde(default)]
+    pub(crate) atomic_woken: VecDeque<Value>,
+    /// (0033) node's poll phase: a host's callbacks of what arrived
+    /// (`__poll(f, ...args)`: a `MessagePort`'s messages), run one a turn
+    /// after the timers that are due and before the immediates.
+    #[serde(default)]
+    pub(crate) poll: VecDeque<(Value, Vec<Value>)>,
+    /// (0033) A host's handles that keep the run going (`__handles(n)`: a
+    /// started `MessagePort`'s); with nothing else, the run waits for ever
+    /// (a sleep of node's longest timer at a time), as node's process.
+    #[serde(default)]
+    pub(crate) handles: i64,
+}
+
+/// (0033) An `Atomics.waitAsync` waiting: on a shared buffer's byte, its
+/// promise, its deadline (none for an infinite one).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AtomicWait {
+    pub(crate) buffer: Value,
+    pub(crate) index: usize,
+    pub(crate) promise: Value,
+    pub(crate) delay: f64,
+    pub(crate) at: Option<f64>,
+    pub(crate) seq: u64,
 }
 
 /// (0027) A timer no longer pending, as its object shows it.
@@ -176,6 +207,15 @@ impl Timers {
         }
         out.push(self.ran.clone());
         out.extend(self.waiters.iter().cloned());
+        for w in &self.atomic_waits {
+            out.push(w.buffer.clone());
+            out.push(w.promise.clone());
+        }
+        out.extend(self.atomic_woken.iter().cloned());
+        for (f, args) in &self.poll {
+            out.push(f.clone());
+            out.extend(args.iter().cloned());
+        }
         for (f, args) in &self.ticks {
             out.push(f.clone());
             out.extend(args.iter().cloned());
@@ -191,7 +231,7 @@ impl Timers {
     }
 
     fn keeps_alive(&self) -> bool {
-        self.list.iter().chain(&self.immediates).chain(&self.running).any(|t| t.refed)
+        self.list.iter().chain(&self.immediates).chain(&self.running).any(|t| t.refed) || !self.atomic_woken.is_empty() || !self.poll.is_empty() || self.handles > 0
     }
 
     /// (0027) The clock's origin, from its first reading.
@@ -249,7 +289,7 @@ impl Timers {
 }
 
 /// The timer functions (globals).
-pub(crate) const FUNCTIONS: [&str; 17] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__loadModule"];
+pub(crate) const FUNCTIONS: [&str; 22] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__loadModule", "__lazyGlobal", "__crypto", "__poll", "__handles", "__promiseState"];
 
 /// Where a `Task::Clock` is.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -264,6 +304,13 @@ pub(crate) enum Clock {
     /// (0027) `__random()` read for a caller (`crypto`): then `then` is
     /// called with it (the VM's own sequence without the hook).
     Random { then: Box<Pending>, waiting: bool, called: bool },
+    /// (0033) `Atomics.wait` blocking the run `ms` (durably: a sleep), then
+    /// `"timed-out"` pushed; an infinite one blocks for ever, as node's main
+    /// thread does (a sleep of node's longest timer at a time).
+    Block { ms: f64, until: Option<f64>, waiting: bool },
+    /// (0033) An `Atomics.waitAsync` with a deadline: the clock read, then
+    /// it waits; `then` (its result object) pushed.
+    ArmWait { wait: Box<AtomicWait>, then: Value, waiting: bool },
 }
 
 impl Clock {
@@ -274,8 +321,9 @@ impl Clock {
                 out.extend(timer.args.iter().cloned());
                 out.push(timer.obj.clone());
             }
-            Clock::Wait { .. } => {}
+            Clock::Wait { .. } | Clock::Block { .. } => {}
             Clock::Read { then, .. } | Clock::Random { then, .. } => then.collect(out),
+            Clock::ArmWait { wait, then, .. } => out.extend([wait.buffer.clone(), wait.promise.clone(), then.clone()]),
         }
     }
 
@@ -322,6 +370,69 @@ impl Clock {
                 let t = reading(input);
                 vm.timers.clock = Some(if t >= *until { t } else { *until });
                 Ok(Step::Done(Vec::new()))
+            }
+            Clock::Block { ms, until, waiting } => {
+                if until.is_none() {
+                    // The clock first (when the wait began).
+                    let now = if *waiting {
+                        *waiting = false;
+                        reading(input.clone())
+                    } else if let Some(c) = vm.timers.clock {
+                        c
+                    } else if let Some(f) = vm.hook("__now") {
+                        *waiting = true;
+                        return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
+                    } else {
+                        vm.timers.virt
+                    };
+                    vm.timers.clock = Some(now);
+                    vm.timers.note_origin();
+                    *until = Some(now + ms.min(TIMEOUT_MAX));
+                } else if *waiting {
+                    // It woke.
+                    *waiting = false;
+                    vm.timers.in_wait = false;
+                    let u = until.unwrap_or_default();
+                    let t = reading(input);
+                    let now = if t >= u { t } else { u };
+                    vm.timers.clock = Some(now);
+                    if ms.is_finite() {
+                        return Ok(Step::Done(vec![Value::String(Arc::from("timed-out"))]));
+                    }
+                    *until = Some(now + TIMEOUT_MAX);
+                }
+                let u = until.unwrap_or_default();
+                if let Some(f) = vm.hook("__wait") {
+                    *waiting = true;
+                    vm.timers.in_wait = true;
+                    return Ok(Step::Call(Pending::new(f, Value::Undefined, vec![number(u)])));
+                }
+                if !ms.is_finite() {
+                    // No clock to wait on: no one can wake it.
+                    return Err(ZapcodeError::RuntimeError("Atomics.wait: blocked for ever (no other thread can notify it)".to_string()));
+                }
+                vm.timers.virt = vm.timers.virt.max(u);
+                vm.timers.clock = Some(vm.timers.virt);
+                Ok(Step::Done(vec![Value::String(Arc::from("timed-out"))]))
+            }
+            Clock::ArmWait { wait, then, waiting } => {
+                let now = if *waiting {
+                    reading(input)
+                } else if let Some(c) = vm.timers.clock {
+                    c
+                } else if let Some(f) = vm.hook("__now") {
+                    *waiting = true;
+                    return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
+                } else {
+                    vm.timers.virt
+                };
+                vm.timers.clock = Some(now);
+                vm.timers.note_origin();
+                let mut w = (**wait).clone();
+                w.at = Some(now + w.delay);
+                w.seq = vm.timers.next_seq();
+                vm.timers.atomic_waits.push(w);
+                Ok(Step::Done(vec![then.clone()]))
             }
             Clock::Random { then, waiting, called } => {
                 if *called {
@@ -529,6 +640,31 @@ impl Vm {
                 self.timers.ticks.push_back((f, args.collect()));
                 Ok(Some(Value::Undefined))
             }
+            // (0033) A callback of node's poll phase (see `Timers::poll`).
+            "__poll" => {
+                let f = args.next().unwrap_or_default();
+                if !is_callable(&f) {
+                    return Err(not_a_function(&f));
+                }
+                self.tracker.track_allocation(&self.limits)?;
+                self.timers.poll.push_back((f, args.collect()));
+                Ok(Some(Value::Undefined))
+            }
+            // (0033) `__handles(n)`: `n` more (or fewer) handles keep the run going.
+            "__handles" => {
+                let n = args.next().unwrap_or_default().to_number();
+                if n.is_finite() {
+                    self.timers.handles = (self.timers.handles + n as i64).max(0);
+                }
+                Ok(Some(Value::Int(self.timers.handles)))
+            }
+            // (0033) A promise's state (`"pending"`, `"fulfilled"`, `"rejected"`).
+            "__promiseState" => Ok(Some(match super::builtins::promise_state(&args.next().unwrap_or_default()) {
+                Some(super::builtins::PromiseState::Pending) => Value::String(Arc::from("pending")),
+                Some(super::builtins::PromiseState::Resolved(_)) => Value::String(Arc::from("fulfilled")),
+                Some(super::builtins::PromiseState::Rejected(..)) => Value::String(Arc::from("rejected")),
+                None => Value::Undefined,
+            })),
             // (0030) Whether a timer (`ref()`ed) keeps the run going.
             "__pending" => Ok(Some(Value::Bool(self.timers.keeps_alive()))),
             "__loopStarted" => Ok(Some(Value::Bool(self.timers.loop_started))),
@@ -622,6 +758,28 @@ impl Vm {
                     None => Value::Undefined,
                 }))
             }
+            // (0033) `__lazyGlobal(name, get)`: a global made when first
+            // used (a host's, whose code is loaded then): the global
+            // object's accessor until then (`get` defines it, as a data
+            // property, and gives it), read as a plain name too, a data
+            // property for what reflects it, assigning it its value.
+            "__lazyGlobal" => {
+                let name = args.next().unwrap_or_default().to_js_string();
+                let get = args.next().unwrap_or_default();
+                if let Some(Value::Object(g)) = self.globals.get("globalThis").cloned() {
+                    let k: Arc<str> = Arc::from(name.as_str());
+                    let mut d = g.borrow_mut();
+                    d.define_accessor(k.clone(), get, false);
+                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from(super::LAZY_SET), method_name: k.clone() }, true);
+                    d.hide(k);
+                }
+                Ok(Some(Value::Undefined))
+            }
+            // (0033) node's crypto's primitives (see `crypto`).
+            "__crypto" => {
+                let rest: Vec<Value> = args.collect();
+                Ok(Some(self.crypto_call(&rest)?))
+            }
             // (0032) A host's module (see `hostmod`).
             "__loadModule" => {
                 let name = args.next().unwrap_or_default().to_js_string();
@@ -684,6 +842,71 @@ impl Vm {
         }))
     }
 
+    /// (0033) `Atomics.wait`, `waitAsync` and `notify`: the run's own
+    /// waiters (no other thread can wake one). A `wait` that would block
+    /// blocks the run until its timeout (a durable sleep), for ever without
+    /// one (as node's main thread); a `waitAsync`'s promise is fulfilled by
+    /// a `notify` (`"ok"`) or at its deadline (`"timed-out"`) if the run is
+    /// still going then.
+    pub(crate) fn atomics_wait(&mut self, method: &str, args: &[Value]) -> Result<Option<Value>> {
+        let r = super::binary::atomics(method, args)?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+        let (buffer, index) = match super::binary::view_of(&arg(0)) {
+            Some((kind, b, off, _)) => (b, off + (arg(1).to_number().max(0.0) as usize) * super::binary::elem_size(&kind)),
+            None => (Value::Undefined, 0),
+        };
+        let same = |a: &Value, b: &Value| matches!((a, b), (Value::Object(x), Value::Object(y)) if x.ptr_eq(y));
+        if method == "notify" {
+            let c = arg(2);
+            let count = if matches!(c, Value::Undefined) {
+                f64::INFINITY
+            } else {
+                let n = c.to_number();
+                if n.is_nan() { 0.0 } else { n.trunc().max(0.0) }
+            };
+            let mut woken = 0usize;
+            let mut i = 0;
+            while i < self.timers.atomic_waits.len() && (woken as f64) < count {
+                let w = &self.timers.atomic_waits[i];
+                if w.index == index && same(&w.buffer, &buffer) {
+                    let w = self.timers.atomic_waits.remove(i);
+                    self.timers.atomic_woken.push_back(w.promise);
+                    woken += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            return Ok(Some(Value::Int(woken as i64)));
+        }
+        let t = match arg(3) {
+            Value::Undefined => f64::INFINITY,
+            v => {
+                let n = v.to_number();
+                if n.is_nan() { f64::INFINITY } else { n.max(0.0) }
+            }
+        };
+        let blocks = matches!(&r, Value::String(s) if s.as_ref() == "timed-out") || matches!(&r, Value::Object(o) if matches!(o.borrow().get("value"), Some(Value::String(s)) if s.as_ref() == "timed-out"));
+        if !blocks || t == 0.0 {
+            return Ok(Some(r));
+        }
+        if method == "wait" {
+            self.drive_task(Task::Clock(Box::new(Clock::Block { ms: t, until: None, waiting: false })), None)?;
+            return Ok(None);
+        }
+        let p = self.new_pending()?;
+        let mut m = IndexMap::new();
+        m.insert(Arc::from("async"), Value::Bool(true));
+        m.insert(Arc::from("value"), p.clone());
+        let result = Value::object(m);
+        let wait = AtomicWait { buffer, index, promise: p, delay: t, at: None, seq: 0 };
+        if t.is_finite() {
+            self.drive_task(Task::Clock(Box::new(Clock::ArmWait { wait: Box::new(wait), then: result, waiting: false })), None)?;
+            return Ok(None);
+        }
+        self.timers.atomic_waits.push(wait);
+        Ok(Some(result))
+    }
+
     /// `f(…args, now)` with the clock read first (a task: `f`'s result is
     /// pushed).
     pub(crate) fn with_clock(&mut self, then: Pending) -> Result<()> {
@@ -741,8 +964,26 @@ impl Vm {
         if let Some(t) = self.timers.running.pop_front() {
             return self.fire(t);
         }
+        // (0033) A waiter `Atomics.notify` woke.
+        if let Some(p) = self.timers.atomic_woken.pop_front() {
+            return match self.resolve_promise(&p, Value::String(Arc::from("ok"))) {
+                Ok(()) => Some(None),
+                Err(e) => Some(Some(Err(e))),
+            };
+        }
         let now = self.timers.clock.or_else(|| self.hook("__now").is_none().then_some(self.timers.virt));
         let earliest = self.timers.list.iter().enumerate().min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at).then(a.seq.cmp(&b.seq))).map(|(i, t)| (i, t.at));
+        // (0033) An `Atomics.waitAsync` at its deadline (before a timer due no earlier).
+        let wait_due = self.timers.atomic_waits.iter().enumerate().filter_map(|(i, w)| w.at.map(|a| (i, a, w.seq))).min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)));
+        if let (Some(now), Some((i, at, _))) = (now, wait_due) {
+            if at <= now && earliest.is_none_or(|(_, t)| at <= t) {
+                let w = self.timers.atomic_waits.remove(i);
+                return match self.resolve_promise(&w.promise, Value::String(Arc::from("timed-out"))) {
+                    Ok(()) => Some(None),
+                    Err(e) => Some(Some(Err(e))),
+                };
+            }
+        }
         if let (Some(now), Some((i, at))) = (now, earliest) {
             if at <= now {
                 let mut t = self.timers.list.remove(i);
@@ -757,12 +998,49 @@ impl Vm {
                 return self.fire(t);
             }
         }
+        // (0033) node's poll phase: what arrived (after the due timers, a
+        // timer due within the millisecond among them, as node's).
+        if !self.timers.poll.is_empty() {
+            if let (Some(now), Some((_, at))) = (now, earliest) {
+                if at <= now + 1.0 {
+                    self.timers.clock = Some(now.max(at));
+                    if self.hook("__now").is_none() {
+                        self.timers.virt = self.timers.virt.max(at);
+                    }
+                    return Some(None);
+                }
+            }
+        }
+        if let Some((f, args)) = self.timers.poll.pop_front() {
+            self.timers.ticking = true;
+            self.timers.loop_started = true;
+            return match self.drive_task(Task::call(Pending::new(f, Value::Undefined, args), Vec::new()), None) {
+                Ok(()) => Some(None),
+                Err(e) => match self.try_handle_error(&e, self.idle_floor()) {
+                    Ok(true) => Some(None),
+                    Ok(false) => match self.fatal_hook(&e, None) {
+                        Ok(true) => Some(None),
+                        Ok(false) => Some(Some(Err(e))),
+                        Err(e) => Some(Some(Err(e))),
+                    },
+                    Err(e) => Some(Some(Err(e))),
+                },
+            };
+        }
         if !self.timers.immediates.is_empty() {
             self.timers.running = std::mem::take(&mut self.timers.immediates);
             let t = self.timers.running.pop_front().expect("an immediate");
             return self.fire(t);
         }
-        let (_, at) = earliest?;
+        // (0033) No timer: an `Atomics.waitAsync`'s deadline, or for ever
+        // (a host's handle keeps the run going).
+        let at = match (earliest, wait_due) {
+            (Some((_, t)), Some((_, w, _))) => t.min(w),
+            (Some((_, t)), None) => t,
+            (None, Some((_, w, _))) => w,
+            (None, None) if self.timers.handles > 0 => now.unwrap_or(self.timers.virt) + TIMEOUT_MAX,
+            (None, None) => return None,
+        };
         // Due within the millisecond node's timers take at least: no wait.
         if let Some(now) = now {
             if at <= now + 1.0 {

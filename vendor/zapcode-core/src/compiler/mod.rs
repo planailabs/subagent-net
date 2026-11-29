@@ -3129,8 +3129,21 @@ pub fn compile_host_module(params: &str, source: &str, top: &[(String, usize)]) 
     }
     let head = format!("(function ({params}) {{");
     let text = format!("{head}{source}\n}})");
-    let program = crate::parser::parse_host_module(&text)?;
-    let mut compiled = compile_within(&program, HashSet::new(), top)?;
+    // (0033) On a thread of its own, with room for node's deepest
+    // expressions (a debug build's lowering takes kilobytes a level): once
+    // per process.
+    let compiled = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(s, || -> Result<CompiledProgram> {
+                let program = crate::parser::parse_host_module(&text)?;
+                compile_within(&program, HashSet::new(), top)
+            })
+            .map_err(|e| ZapcodeError::CompileError(format!("a host's module: {e}")))?
+            .join()
+            .map_err(|_| ZapcodeError::CompileError("a host's module failed to compile".to_string()))?
+    });
+    let mut compiled = compiled?;
     // node's own code has no guessed names in its frames (its builtins'
     // snapshot keeps none): a function there is named by its `name` alone.
     for f in &mut compiled.functions {

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 05:32:48 +0100
-Subject: [PATCH 23/32] fromAsync, node's TypeErrors, symbol keys in spread and
+Subject: [PATCH 23/33] fromAsync, node's TypeErrors, symbol keys in spread and
  rest, toString tags
 
 Array.fromAsync(items, mapFn, thisArg) is an async function of the

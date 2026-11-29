@@ -38,6 +38,12 @@ const __primordialSpecial = {
   DataViewPrototypeGetBuffer: (a) => a.buffer,
   DataViewPrototypeGetByteOffset: (a) => a.byteOffset,
   ErrorCaptureStackTrace: (e, f) => Error.captureStackTrace(e, f),
+  // (0033) The web streams'.
+  ArrayBufferViewGetBuffer: (v) => v.buffer,
+  ArrayBufferViewGetByteLength: (v) => v.byteLength,
+  ArrayBufferViewGetByteOffset: (v) => v.byteOffset,
+  ArrayPrototypePushApply: (a, items) => { a.push(...items); return a.length; },
+  ArrayPrototypeUnshiftApply: (a, items) => { a.unshift(...items); return a.length; },
   globalThis,
   uncurryThis: __uncurry,
   applyBind: (f) => (self, args) => Reflect.apply(f, self, args),
@@ -178,8 +184,45 @@ const __errorMessages = {
   ERR_CRYPTO_HASH_UPDATE_FAILED: "Hash update failed",
   ERR_CRYPTO_INVALID_DIGEST: "Invalid digest: %s",
   ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: "%s",
+  // (0033) node:stream's, the web streams', messaging's.
+  ERR_ARG_NOT_ITERABLE: "%s must be iterable",
+  ERR_MISSING_OPTION: "%s is required",
+  ERR_MULTIPLE_CALLBACK: "Callback called multiple times",
+  ERR_STREAM_ALREADY_FINISHED: "Cannot call %s after a stream was finished",
+  ERR_STREAM_CANNOT_PIPE: "Cannot pipe, not readable",
+  ERR_STREAM_DESTROYED: "Cannot call %s after a stream was destroyed",
+  ERR_STREAM_NULL_VALUES: "May not write null values to stream",
+  ERR_STREAM_PREMATURE_CLOSE: "Premature close",
+  ERR_STREAM_PUSH_AFTER_EOF: "stream.push() after EOF",
+  ERR_STREAM_UNSHIFT_AFTER_END_EVENT: "stream.unshift() after end event",
+  ERR_STREAM_WRITE_AFTER_END: "write after end",
+  ERR_STREAM_UNABLE_TO_PIPE: "Cannot pipe to a closed or destroyed stream",
+  ERR_INTERNAL_ASSERTION(message) {
+    const suffix = "This is caused by either a bug in Node.js or incorrect usage of Node.js internals.\nPlease open an issue with this stack trace at https://github.com/nodejs/node/issues\n";
+    return message === undefined ? suffix : `${message}\n${suffix}`;
+  },
+  ERR_INVALID_TUPLE: "%s must be an iterable %s tuple",
+  // (0033) crypto's.
+  ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED: "Custom engines not supported by this OpenSSL",
+  ERR_CRYPTO_ECDH_INVALID_FORMAT: "Invalid ECDH format: %s",
+  ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY: "Public key is not valid for specified curve",
+  ERR_CRYPTO_ENGINE_UNKNOWN: 'Engine "%s" was not found',
+  ERR_CRYPTO_FIPS_FORCED: "Cannot set FIPS mode, it was forced with --force-fips at startup.",
+  ERR_CRYPTO_INCOMPATIBLE_KEY: "Incompatible %s: %s",
+  ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS: "The selected key encoding %s %s.",
+  ERR_CRYPTO_INVALID_JWK: "Invalid JWK data",
+  ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE: "Invalid key object type %s, expected %s.",
+  ERR_CRYPTO_INVALID_STATE: "Invalid state for operation %s",
+  ERR_CRYPTO_SCRYPT_INVALID_PARAMETER: "Invalid scrypt parameter",
+  ERR_CRYPTO_SCRYPT_NOT_SUPPORTED: "Scrypt algorithm not supported",
+  ERR_CRYPTO_SIGN_KEY_REQUIRED: "No key provided to sign",
+  ERR_INCOMPATIBLE_OPTION_PAIR: 'Option "%s" cannot be used in combination with option "%s"',
+  ERR_OPERATION_FAILED: "Operation failed: %s",
+  ERR_WORKER_UNSUPPORTED_OPERATION: "%s is not supported in workers",
+  ERR_MISSING_PASSPHRASE: "%s",
 };
 const __errorBases = { ERR_INVALID_ARG_TYPE: TypeError, ERR_INVALID_ARG_VALUE: TypeError, ERR_OUT_OF_RANGE: RangeError, ERR_MISSING_ARGS: TypeError, ERR_INVALID_THIS: TypeError, ERR_PARSE_ARGS_INVALID_OPTION_VALUE: TypeError, ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL: TypeError, ERR_PARSE_ARGS_UNKNOWN_OPTION: TypeError, ERR_INVALID_URL: TypeError, ERR_AMBIGUOUS_ARGUMENT: TypeError, ERR_INVALID_URI: URIError, ERR_INVALID_RETURN_VALUE: TypeError, ERR_INVALID_STATE: Error, ERR_UNHANDLED_ERROR: Error, ERR_INVALID_FILE_URL_PATH: TypeError, ERR_INVALID_FILE_URL_HOST: TypeError, ERR_INVALID_URL_SCHEME: TypeError, ERR_FALSY_VALUE_REJECTION: Error, ERR_UNKNOWN_ENCODING: TypeError, ERR_METHOD_NOT_IMPLEMENTED: Error, ERR_UNKNOWN_SIGNAL: TypeError, ERR_ILLEGAL_CONSTRUCTOR: TypeError, ERR_CONSTRUCT_CALL_REQUIRED: TypeError, ERR_SOCKET_BAD_PORT: RangeError, ERR_INVALID_BUFFER_SIZE: RangeError, ERR_UNKNOWN_BUILTIN_MODULE: Error, ERR_MODULE_NOT_FOUND: Error, ERR_CRYPTO_HASH_FINALIZED: Error, ERR_CRYPTO_HASH_UPDATE_FAILED: Error, ERR_CRYPTO_INVALID_DIGEST: TypeError, ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: TypeError };
+Object.assign(__errorBases, { ERR_ARG_NOT_ITERABLE: TypeError, ERR_MISSING_OPTION: TypeError, ERR_STREAM_NULL_VALUES: TypeError, ERR_INVALID_TUPLE: TypeError, ERR_MISSING_PASSPHRASE: TypeError, ERR_CRYPTO_ECDH_INVALID_FORMAT: TypeError, ERR_CRYPTO_INVALID_JWK: TypeError, ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE: TypeError, ERR_INCOMPATIBLE_OPTION_PAIR: TypeError, ERR_WORKER_UNSUPPORTED_OPERATION: TypeError });
 function __formatMessage(msg, args) { let i = 0; return msg.replace(/%[sdj%]/g, (m) => (m === "%%" ? "%" : String(args[i++]))); }
 // A node error of `code`: `new codes.ERR_X(...args)` (with `RangeError`
 // & co. as `codes.ERR_X.RangeError` for codes of several kinds).
@@ -343,7 +386,7 @@ function __nodeRequire(id) {
     const wrapper = __loadModule(id);
     if (wrapper === undefined) { throw new Error(`Cannot find module '${id}'`); }
     __moduleCache[id] = module;
-    wrapper(module.exports, __nodeRequire, module, process, undefined, __primordials);
+    wrapper(module.exports, __nodeRequire, module, process, __internalBinding, __primordials);
     return module.exports;
   }
   __moduleCache[id] = module;
@@ -358,7 +401,7 @@ __defineModule("internal/constants", (module) => { module.exports = { CHAR_UPPER
 __defineModule("internal/options", (module) => { module.exports = { getOptionValue: () => false }; });
 // node's names of its modules (`import … from "node:x"`, `"x"`).
 const __builtinNames = ["_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common", "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2", "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls", "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib"];
-const __scriptModules = ["assert", "assert/strict", "buffer", "console", "crypto", "events", "os", "path", "path/posix", "perf_hooks", "process", "querystring", "string_decoder", "timers", "timers/promises", "url", "util", "util/types"];
+const __scriptModules = ["_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_writable", "assert", "assert/strict", "buffer", "console", "crypto", "events", "os", "path", "path/posix", "perf_hooks", "process", "querystring", "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder", "timers", "timers/promises", "url", "util", "util/types"];
 const __namespaces = { __proto__: null };
 function __namespace(id) {
   if (id in __namespaces) { return __namespaces[id]; }
@@ -545,9 +588,14 @@ Object.assign(__internalUtil, {
       __nodeRequire("internal/validators").validateFunction(fn, "util.promisify.custom");
       return Object.defineProperty(fn, kCustom, { value: fn, enumerable: false, writable: false, configurable: true });
     }
+    // (0033) Results named by `customPromisifyArgs` (crypto's key pairs).
+    const argumentNames = original[__internalUtil.customPromisifyArgs];
     function fn(...args) {
       return new Promise((resolve, reject) => {
-        args.push((err, ...values) => { if (err) { return reject(err); } resolve(values[0]); });
+        args.push((err, ...values) => {
+          if (err) { return reject(err); }
+          if (argumentNames !== undefined && values.length > 1) { const obj = {}; for (let i = 0; i < argumentNames.length; i++) { obj[argumentNames[i]] = values[i]; } resolve(obj); } else { resolve(values[0]); }
+        });
         if (Reflect.apply(original, this, args) instanceof Promise) { process.emitWarning("Calling promisify on a function that returns a Promise is likely a mistake.", "DeprecationWarning", "DEP0174"); }
       });
     }
@@ -570,6 +618,14 @@ Object.assign(__internalUtil, {
   },
   setOwnProperty(obj, key, value) { return Object.defineProperty(obj, key, { configurable: true, enumerable: true, value, writable: true }); },
   SymbolDispose: Symbol.dispose, SymbolAsyncDispose: Symbol.asyncDispose,
+  // (0033) What node's crypto needs of it.
+  assertCrypto() {},
+  cachedResult(fn) { let result; return () => { if (result === undefined) { result = fn(); } return result.slice(); }; },
+  filterDuplicateStrings(items, low) { const map = new Map(); for (let i = 0; i < items.length; i++) { const item = items[i]; const key = item.toLowerCase(); if (low) { map.set(key, key); } else { map.set(key, item); } } return [...map.values()].sort(); },
+  customPromisifyArgs: Symbol("customPromisifyArgs"),
+  encodingsMap: { __proto__: null, utf8: 1, "utf-8": 1, ucs2: 2, "ucs-2": 2, utf16le: 2, "utf-16le": 2, latin1: 3, binary: 3, base64: 4, base64url: 5, hex: 6, ascii: 7, buffer: 0 },
+  isPendingDeprecation: () => false,
+  getDeprecationWarningEmitter: (code, msg, deprecated, useEmitSync, shouldEmitWarning = () => true) => { const emit = __deprecationEmitter(code, msg, deprecated); return function () { if (shouldEmitWarning()) { emit(); } }; },
 });
 const __uvErrors = [[-7, "E2BIG", "argument list too long"], [-13, "EACCES", "permission denied"], [-98, "EADDRINUSE", "address already in use"], [-99, "EADDRNOTAVAIL", "address not available"], [-11, "EAGAIN", "resource temporarily unavailable"], [-9, "EBADF", "bad file descriptor"], [-16, "EBUSY", "resource busy or locked"], [-125, "ECANCELED", "operation canceled"], [-103, "ECONNABORTED", "software caused connection abort"], [-111, "ECONNREFUSED", "connection refused"], [-104, "ECONNRESET", "connection reset by peer"], [-17, "EEXIST", "file already exists"], [-14, "EFAULT", "bad address in system call argument"], [-27, "EFBIG", "file too large"], [-113, "EHOSTUNREACH", "host is unreachable"], [-4, "EINTR", "interrupted system call"], [-22, "EINVAL", "invalid argument"], [-5, "EIO", "i/o error"], [-21, "EISDIR", "illegal operation on a directory"], [-40, "ELOOP", "too many symbolic links encountered"], [-24, "EMFILE", "too many open files"], [-36, "ENAMETOOLONG", "name too long"], [-100, "ENETDOWN", "network is down"], [-101, "ENETUNREACH", "network is unreachable"], [-23, "ENFILE", "file table overflow"], [-19, "ENODEV", "no such device"], [-2, "ENOENT", "no such file or directory"], [-12, "ENOMEM", "not enough memory"], [-28, "ENOSPC", "no space left on device"], [-38, "ENOSYS", "function not implemented"], [-107, "ENOTCONN", "socket is not connected"], [-20, "ENOTDIR", "not a directory"], [-39, "ENOTEMPTY", "directory not empty"], [-88, "ENOTSOCK", "socket operation on non-socket"], [-95, "ENOTSUP", "operation not supported on socket"], [-1, "EPERM", "operation not permitted"], [-32, "EPIPE", "broken pipe"], [-30, "EROFS", "read-only file system"], [-29, "ESPIPE", "invalid seek"], [-3, "ESRCH", "no such process"], [-110, "ETIMEDOUT", "connection timed out"], [-26, "ETXTBSY", "text file is busy"], [-18, "EXDEV", "cross-device link not permitted"], [-4094, "UNKNOWN", "unknown error"], [-4095, "EOF", "end of file"]];
 // A script's `NODE_DEBUG` is empty: nothing is enabled (node's logger, its
@@ -599,14 +655,9 @@ __defineModule("internal/util/debuglog", (module) => {
   }
   module.exports = { debuglog, debugWithTimer: () => () => {} };
 });
-__defineModule("internal/streams/utils", (module) => {
-  module.exports = {
-    isReadableStream: (o) => false, isWritableStream: (o) => false,
-    isNodeStream: (obj) => !!(obj && (obj._readableState || obj._writableState || (typeof obj.write === "function" && typeof obj.on === "function") || (typeof obj.pipe === "function" && typeof obj.on === "function"))),
-  };
-});
 __defineModule("internal/abort_controller", (module) => {
   module.exports = {
+    AbortController, AbortSignal,
     transferableAbortSignal: (s) => s, transferableAbortController: () => new AbortController(),
     async aborted(signal, resource) {
       if (signal === undefined) { throw new __codes.ERR_INVALID_ARG_TYPE("signal", "AbortSignal", signal); }
@@ -647,13 +698,56 @@ __defineModule("internal/fixed_queue", (module) => {
     shift() { return this.items.shift(); }
   };
 });
-__defineModule("internal/event_target", (module) => { module.exports = { isEventTarget: __isEventTarget, kEvents: __kEvents, kResistStopPropagation: __kResistStopPropagation }; });
+__defineModule("internal/event_target", (module) => { module.exports = { isEventTarget: __isEventTarget, kEvents: __kEvents, kResistStopPropagation: __kResistStopPropagation, kWeakHandler: __kWeakHandler, Event, EventTarget }; });
 __defineModule("internal/events/symbols", (module) => { module.exports = { kFirstEventParam: Symbol("nodejs.kFirstEventParam") }; });
 __defineModule("internal/encoding", (module) => { module.exports = { TextEncoder, TextDecoder }; });
 __defineModule("internal/mime", (module) => { module.exports = {}; });
 __defineModule("internal/util/diff", (module) => { module.exports = {}; });
 __defineModule("internal/util/trace_sigint", (module) => { module.exports = { setTraceSigInt() {} }; });
-__defineModule("internal/assert", (module) => { module.exports = function assert(value, message) { if (!value) { throw new Error(message || "Assertion failed"); } }; });
+__defineModule("internal/assert", (module) => {
+  function assert(value, message) { if (!value) { throw new __codes.ERR_INTERNAL_ASSERTION(message); } }
+  assert.fail = (message) => { throw new __codes.ERR_INTERNAL_ASSERTION(message); };
+  module.exports = assert;
+});
+// (0033) What node's streams need of its internals: transfers, the blob
+// and buffer internals, and the bindings (`internalBinding(name)`).
+__defineModule("internal/worker/js_transferable", (module) => {
+  module.exports = {
+    kClone: Symbol("messaging_clone_symbol"), kDeserialize: Symbol("messaging_deserialize_symbol"), kTransfer: Symbol("messaging_transfer_symbol"), kTransferList: Symbol("messaging_transfer_list_symbol"),
+    markTransferMode() {}, structuredClone,
+  };
+});
+__defineModule("internal/worker/io", (module) => { module.exports = __nodeRequire("internal/messaging"); });
+__defineModule("internal/blob", (module) => { module.exports = { Blob, isBlob: (o) => o instanceof Blob }; });
+__defineModule("internal/buffer", (module) => { module.exports = { FastBuffer }; });
+// (0033) What undici's Headers and FormData load of what needs a machine.
+__defineModule("internal/deps/undici/machine/http", (module) => { module.exports = { IncomingMessage: class IncomingMessage {}, STATUS_CODES: {} }; });
+__defineModule("internal/deps/undici/machine/net", (module) => { module.exports = { isIP: (s) => (/^\d{1,3}(\.\d{1,3}){3}$/.test(s) ? 4 : /^[0-9a-f:]+$/i.test(s) && s.includes(":") ? 6 : 0) }; });
+__defineModule("internal/deps/undici/machine/zlib", (module) => { module.exports = { constants: {} }; });
+__defineModule("internal/deps/undici/machine/worker_threads", (module) => { module.exports = { markAsUncloneable() {} }; });
+for (const m of ["stream", "querystring", "events", "perf_hooks", "crypto"]) { __defineModule(`internal/deps/undici/machine/${m}`, (module) => { module.exports = __nodeRequire(m); }); }
+// (0033) node's `crypto.constants` (OpenSSL 3's figures).
+const __cryptoConstants = { OPENSSL_VERSION_NUMBER: 811597888, SSL_OP_ALL: 2147485776, SSL_OP_ALLOW_NO_DHE_KEX: 1024, SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 262144, SSL_OP_CIPHER_SERVER_PREFERENCE: 4194304, SSL_OP_CISCO_ANYCONNECT: 32768, SSL_OP_COOKIE_EXCHANGE: 8192, SSL_OP_CRYPTOPRO_TLSEXT_BUG: 2147483648, SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: 2048, SSL_OP_LEGACY_SERVER_CONNECT: 4, SSL_OP_NO_COMPRESSION: 131072, SSL_OP_NO_ENCRYPT_THEN_MAC: 524288, SSL_OP_NO_QUERY_MTU: 4096, SSL_OP_NO_RENEGOTIATION: 1073741824, SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: 65536, SSL_OP_NO_SSLv2: 0, SSL_OP_NO_SSLv3: 33554432, SSL_OP_NO_TICKET: 16384, SSL_OP_NO_TLSv1: 67108864, SSL_OP_NO_TLSv1_1: 268435456, SSL_OP_NO_TLSv1_2: 134217728, SSL_OP_NO_TLSv1_3: 536870912, SSL_OP_PRIORITIZE_CHACHA: 2097152, SSL_OP_TLS_ROLLBACK_BUG: 8388608, ENGINE_METHOD_RSA: 1, ENGINE_METHOD_DSA: 2, ENGINE_METHOD_DH: 4, ENGINE_METHOD_RAND: 8, ENGINE_METHOD_EC: 2048, ENGINE_METHOD_CIPHERS: 64, ENGINE_METHOD_DIGESTS: 128, ENGINE_METHOD_PKEY_METHS: 512, ENGINE_METHOD_PKEY_ASN1_METHS: 1024, ENGINE_METHOD_ALL: 65535, ENGINE_METHOD_NONE: 0, DH_CHECK_P_NOT_SAFE_PRIME: 2, DH_CHECK_P_NOT_PRIME: 1, DH_UNABLE_TO_CHECK_GENERATOR: 4, DH_NOT_SUITABLE_GENERATOR: 8, RSA_PKCS1_PADDING: 1, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4, RSA_X931_PADDING: 5, RSA_PKCS1_PSS_PADDING: 6, RSA_PSS_SALTLEN_DIGEST: -1, RSA_PSS_SALTLEN_MAX_SIGN: -2, RSA_PSS_SALTLEN_AUTO: -2, defaultCoreCipherList: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA", TLS1_VERSION: 769, TLS1_1_VERSION: 770, TLS1_2_VERSION: 771, TLS1_3_VERSION: 772, POINT_CONVERSION_COMPRESSED: 2, POINT_CONVERSION_UNCOMPRESSED: 4, POINT_CONVERSION_HYBRID: 6 };
+__cryptoConstants.defaultCipherList = __cryptoConstants.defaultCoreCipherList;
+// (0033) No zlib: node:stream/web has no CompressionStream or DecompressionStream.
+__defineModule("internal/webstreams/compression", (module) => { module.exports = {}; });
+__defineModule("internal/v8/startup_snapshot", (module) => { module.exports = { namespace: { addSerializeCallback() {}, addDeserializeCallback() {}, isBuildingSnapshot: () => false } }; });
+__defineModule("internal/worker", (module) => { module.exports = { ownsProcessState: true, isMainThread: true }; });
+__defineModule("internal/tls/common", (module) => { module.exports = { translatePeerCertificate: (c) => c }; });
+const __bindings = {
+  messaging: () => ({ DOMException }),
+  buffer: () => ({ copyArrayBuffer(dest, destOffset, src, srcOffset, len) { new Uint8Array(dest, destOffset, len).set(new Uint8Array(src, srcOffset, len)); } }),
+  util: () => ({ constants: { kPending: 0, kFulfilled: 1, kRejected: 2 }, getPromiseDetails(p) { const s = __promiseState(p); return s === undefined ? undefined : [s === "pending" ? 0 : s === "fulfilled" ? 1 : 2]; } }),
+  stream_wrap: () => ({ streamBaseState: [], kReadBytesOrError: 0, kLastWriteWasAsync: 0 }),
+  uv: () => ({ UV_EOF: -4095 }),
+  constants: () => ({ zlib: {}, crypto: __cryptoConstants, os: { signals: {} } }),
+  crypto: () => __nodeRequire("internal/crypto/binding"),
+};
+const __bindingCache = { __proto__: null };
+function __internalBinding(name) {
+  if (!(name in __bindingCache)) { __bindingCache[name] = __bindings[name](); }
+  return __bindingCache[name];
+}
 __defineModule("internal/assert/calltracker", (module) => {
   module.exports = class CallTracker { constructor() { throw new Error("assert.CallTracker is not available in scripts"); } };
 });
@@ -847,3 +941,19 @@ for (const [k, v] of [["kBindStreamsEager", () => {}], ["kBindStreamsLazy", () =
   Object.defineProperty(console, Symbol(k), { value: v, writable: true, enumerable: false, configurable: true });
 }
 { const t = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag); delete console[Symbol.toStringTag]; Object.defineProperty(console, Symbol.toStringTag, t); }
+// (0033) node's globals made when first used (their modules loaded then):
+// the web streams, messaging, `Headers` and `FormData`.
+for (const [id, names] of [
+  ["internal/webstreams/transformstream", ["TransformStream", "TransformStreamDefaultController"]],
+  ["internal/webstreams/writablestream", ["WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter"]],
+  ["internal/webstreams/readablestream", ["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController"]],
+  ["internal/webstreams/queuingstrategies", ["ByteLengthQueuingStrategy", "CountQueuingStrategy"]],
+  ["internal/webstreams/encoding", ["TextEncoderStream", "TextDecoderStream"]],
+  ["internal/messaging", ["BroadcastChannel", "MessageChannel", "MessagePort", "MessageEvent"]],
+  ["internal/deps/undici/undici", ["FormData", "Headers"]],
+  ["internal/crypto/webcrypto", ["Crypto", "CryptoKey", "SubtleCrypto"]],
+]) {
+  for (const n of names) { __lazyGlobal(n, function () { const v = __nodeRequire(id)[n]; globalThis[n] = v; return v; }); }
+}
+// (0033) `crypto.subtle`: node's SubtleCrypto (its module loaded when first asked for).
+function __subtle() { return __nodeRequire("internal/crypto/webcrypto").crypto.subtle; }

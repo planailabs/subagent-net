@@ -184,8 +184,16 @@ pending: an interval never cleared keeps it going, as it keeps node's process, u
 timers, `AbortSignal.any`), `EventTarget`/`Event`/`CustomEvent` (`once`, `signal`, `preventDefault`), `DOMException` (as node has \
 them, down to their prototypes' members), `performance` (`now()`, `timeOrigin`, `mark`/`measure`/`getEntries…`/`clearMarks`, \
 `timerify`, `eventLoopUtilization`, on the logged clock), `navigator`, `crypto.randomUUID()` and `crypto.getRandomValues()` \
-(on the logged randomness), `crypto.subtle.digest` (SHA-1, SHA-256, SHA-384, SHA-512), \
-typed arrays, `ArrayBuffer`, `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` and `URLSearchParams`, \
+(on the logged randomness), `crypto.subtle` (node's SubtleCrypto: `digest`, `encrypt`/`decrypt` with AES-GCM/CBC/CTR and \
+RSA-OAEP, `sign`/`verify` with HMAC, RSASSA-PKCS1-v1_5, RSA-PSS, ECDSA (P-256, P-384) and Ed25519, `generateKey`, \
+`importKey`/`exportKey` (raw, pkcs8, spki, jwk), `deriveBits`/`deriveKey` with ECDH, X25519, HKDF and PBKDF2; `CryptoKey`), \
+the web streams (`ReadableStream` with byte streams and BYOB readers, `WritableStream`, `TransformStream`, the queuing \
+strategies, `TextEncoderStream`/`TextDecoderStream`; node's own code), `MessageChannel`/`MessagePort`/`MessageEvent` \
+(messages cloned as `structuredClone` clones them, `transfer` moving buffers and ports, delivered on the event loop in \
+node's order: after the timers that are due, before the immediates; a port with a listener keeps the run going, as it \
+keeps node's process, until `close()` or `unref()`), `BroadcastChannel` (among the run's own), `Headers` and `FormData` \
+(undici's, node's), typed arrays, `ArrayBuffer` (resizable too: `maxByteLength`, `resize`, length-tracking views; a \
+detached or out-of-bounds view's operations V8's `TypeError`s), `DataView`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL` and `URLSearchParams`, \
 `escape`/`unescape`, `encodeURIComponent` and the like, `Symbol()`/`Symbol.for`, `queueMicrotask`, \
 promises (`new Promise`, `Promise.all`/`allSettled`/`race`/`any`/`withResolvers`, `AggregateError`; callbacks and `await` \
 continuations run as microtasks in JavaScript's order), the String, Array, Object, Math, Number, JSON (`stringify`'s \
@@ -235,16 +243,26 @@ never shows (a run replays alike anywhere).
 `Buffer` is node's (`Buffer.from(s, 'base64')`, `hex`, `base64url`, `latin1`, `utf16le`, …; `alloc`, `concat`, \
 `compare`, `byteLength`, `toString(enc, start, end)`, `subarray`/`slice` sharing memory, every `read…`/`write…`, \
 `indexOf`, `fill`, `copy`, `swap16`, `<Buffer 68 69>`; small ones share node's 8 KiB pool, `byteOffset`s as node's), \
-`Blob`/`File`, `SharedArrayBuffer` and `Atomics` (one thread: a wait that would block times out), `ArrayBuffer`'s \
-`transfer()` and `structuredClone`'s `transfer` (what they move is detached, as V8's). \
+`Blob`/`File` (`stream()` too, a part at a time), `SharedArrayBuffer` (growable) and `Atomics` (one thread: `Atomics.wait` \
+that would block blocks the run until its timeout, a durable sleep, `\"timed-out\"`; without a timeout for ever, as it blocks \
+node's main thread; `Atomics.waitAsync`'s promise is fulfilled by `Atomics.notify` or at its timeout if the run is still \
+going then), `ArrayBuffer`'s `transfer()` and `structuredClone`'s `transfer` (what they move is detached, as V8's). A sort's \
+comparator is called as V8 calls it (TimSort's order for arrays, the merge sort's for typed arrays). \
 node's modules are there: `import … from \"node:util\"` (or `\"util\"`) in a script agent's file, `await import(\"node:util\")` \
 anywhere (a static `import` in `scripting.run`'s code, a function's body, is a `SyntaxError`, as in node): `assert` and \
-`assert/strict` (node's own code and messages, diffs too), `buffer`, `console`, `crypto` (`createHash`/`createHmac`/`hash` \
-with md5, sha1, sha256, sha384, sha512; `randomUUID`, `randomBytes`, `randomInt`, `getRandomValues` on the logged \
-randomness; `timingSafeEqual`, `pbkdf2`, `hkdf`, `scrypt`, `createSecretKey`, `generatePrime`; no ciphers, signatures or key \
-pairs: those throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`), `events` (`EventEmitter`, `once`, `on`, `errorMonitor`, …), `os` (fixed figures: \
+`assert/strict` (node's own code and messages, diffs too), `buffer`, `console`, `crypto` (node's own code, on pure-Rust \
+primitives: `createHash`/`createHmac`/`hash` with md5, sha1, sha224, sha256, sha384, sha512 and its truncations; \
+`createCipheriv`/`createDecipheriv` with AES-128/192/256 in CBC, CTR, ECB and GCM and ChaCha20-Poly1305; `sign`/`verify` \
+and `createSign`/`createVerify` with RSA (PKCS#1 v1.5, PSS), ECDSA (P-256, P-384) and Ed25519; `publicEncrypt`/ \
+`privateDecrypt`/`privateEncrypt`/`publicDecrypt`; `generateKeyPair(Sync)` of rsa, ec, ed25519 and x25519 keys; \
+`createPublicKey`/`createPrivateKey`/`createSecretKey`/`KeyObject` with PEM, DER (pkcs1, pkcs8, spki, sec1, encrypted \
+pkcs8) and JWK; `createECDH`/`ECDH`, `diffieHellman`; `X509Certificate`; `pbkdf2`, `hkdf`, `scrypt`, `generatePrime`, \
+`checkPrime`; `randomUUID`, `randomBytes`, `randomInt`, `getRandomValues` and every key pair's and signature's randomness on \
+the logged randomness; `getCiphers`/`getHashes`/`getCurves` list what there is; OpenSSL's errors as node words them), `events` (`EventEmitter`, `once`, `on`, `errorMonitor`, …), `os` (fixed figures: \
 `linux`, one CPU, `homedir()` `/`, no memory figures), `path` and `path/posix` (`path.win32` too), `perf_hooks`, \
-`process`, `querystring`, `string_decoder`, `timers` and `timers/promises` (`setInterval`'s async iterator, `scheduler`), \
+`process`, `querystring`, `stream` (node's own code: `Readable`, `Writable`, `Duplex`, `Transform`, `PassThrough`, \
+`pipeline`, `finished`, `compose`, the operators, `Readable.from`/`toWeb`/`fromWeb`) with `stream/promises`, `stream/web` \
+and `stream/consumers` (and node's `_stream_*`), `string_decoder`, `timers` and `timers/promises` (`setInterval`'s async iterator, `scheduler`), \
 `url` (`parse`, `format`, `resolve`, `fileURLToPath`, …), `util` (`inspect`, `format`, `promisify`, `callbackify`, \
 `types`, `isDeepStrictEqual`, `deprecate`, `inherits`, `parseArgs`, `styleText`, `parseEnv`, `getCallSites`, \
 `formatWithOptions`, `inspect`'s `colors`/`compact`/`sorted`/`getters`/`numericSeparator` and `inspect.defaultOptions`, which \
@@ -253,8 +271,8 @@ pairs: those throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`), `events` (`EventEmitt
 a machine (`fs`, `child_process`, `net`, `http`, `worker_threads`, …) fails to import (`ERR_UNKNOWN_BUILTIN_MODULE`, saying \
 so), and so does a package or a file (`ERR_MODULE_NOT_FOUND`): there are none. `require`, `module`, `__dirname` are not \
 defined, as in an ES module. \
-Not there: `eval`/`new Function`, decorators, `using` declarations (node 22 has none: a `SyntaxError`), `fetch`, \
-`path.matchesGlob`, `assert.CallTracker`. `sleep(\"10m\")` pauses the whole run (timers fire after it); \
+Not there: `eval`/`new Function`, decorators, `using` declarations (node 22 has none: a `SyntaxError`), `fetch` (and \
+`Request`, `Response`, `WebSocket`), `WebAssembly`, `path.matchesGlob`, `assert.CallTracker`. `sleep(\"10m\")` pauses the whole run (timers fire after it); \
 `await new Promise((r) => setTimeout(r, ms))` lets other timers run meanwhile. \
 The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match`, `re.matchAll`, `re.replace` \
 (`$1` refers to a group), `re.split`. `Promise.all` works, but runs tool calls one after the other: use \
@@ -275,7 +293,15 @@ reading of it, not the machine's (a `Timeout`'s `_idleStart`, `performance.now()
 `console.time` are whole milliseconds, `performance.nodeTiming`'s start-up figures are 0, `eventLoopUtilization()` counts \
 all of the time as active, and a timer due within a millisecond fires without waiting that millisecond); the `Timeout` \
 objects' `asyncId`s count the run's own resources only (node's all of its process's); a `setImmediate` and a 1 ms \
-`setTimeout` set together at the top level always run in one fixed order (the immediate first), where node's varies.";
+`setTimeout` set together at the top level always run in one fixed order (the immediate first), where node's varies (and a 1 ms \
+`setTimeout` always before the messages of a `MessagePort`); there is no `WebAssembly` (scripts orchestrate tools, and a wasm \
+memory would swell every snapshot of a run); `crypto` has what node's has on the algorithms above only: its other ciphers, \
+digests and curves, DSA and finite-field Diffie-Hellman keys, rsa-pss, ed448 and x448 key types, RSA keys under 1024 bits, \
+AES-KW and the `Certificate` (SPKAC) functions throw (or are not listed), and a signature's randomness, an ECDSA signature's \
+nonce among it, is drawn from the logged randomness (signatures differ from node's as two of node's own do); there is no \
+zlib, so no `CompressionStream`/`DecompressionStream` (and `node:stream/web` has none); a web stream can't be transferred \
+through a `MessagePort`; a `MessagePort` moved in a `transfer` list may be nested in plain objects and arrays of the message \
+only.";
 
 /// A guide by name, for an agent with these tools (client tools named in `client`).
 pub fn guide(name: &str, tools: &[ToolDef], client: &[String]) -> Option<String> {
@@ -569,7 +595,7 @@ const MODULES: &str = include_str!("scripting_modules.js");
 /// frames' file `node:<id>`). Each is the module's body, its code on node's
 /// own lines and columns, so its frames read as node's
 /// (`at Object.join (node:path:1354:7)`).
-pub const NODE_MODULES: [(&str, &str); 17] = [
+pub const NODE_MODULES: [(&str, &str); 75] = [
     ("internal/validators", include_str!("scripting_node/validators.js")),
     ("path", include_str!("scripting_node/path.js")),
     ("internal/deps/minimatch/index", include_str!("scripting_node/minimatch.js")),
@@ -587,13 +613,76 @@ pub const NODE_MODULES: [(&str, &str); 17] = [
     ("events", include_str!("scripting_node/events.js")),
     ("internal/events/abort_listener", include_str!("scripting_node/abort_listener.js")),
     ("util", include_str!("scripting_node/util.js")),
+    // (0033) node:stream, the web streams.
+    ("internal/streams/add-abort-signal", include_str!("scripting_node/streams_add_abort_signal.js")),
+    ("internal/streams/compose", include_str!("scripting_node/streams_compose.js")),
+    ("internal/streams/destroy", include_str!("scripting_node/streams_destroy.js")),
+    ("internal/streams/duplexify", include_str!("scripting_node/streams_duplexify.js")),
+    ("internal/streams/duplex", include_str!("scripting_node/streams_duplex.js")),
+    ("internal/streams/duplexpair", include_str!("scripting_node/streams_duplexpair.js")),
+    ("internal/streams/end-of-stream", include_str!("scripting_node/streams_end_of_stream.js")),
+    ("internal/streams/from", include_str!("scripting_node/streams_from.js")),
+    ("internal/streams/legacy", include_str!("scripting_node/streams_legacy.js")),
+    ("internal/streams/operators", include_str!("scripting_node/streams_operators.js")),
+    ("internal/streams/passthrough", include_str!("scripting_node/streams_passthrough.js")),
+    ("internal/streams/pipeline", include_str!("scripting_node/streams_pipeline.js")),
+    ("internal/streams/readable", include_str!("scripting_node/streams_readable.js")),
+    ("internal/streams/state", include_str!("scripting_node/streams_state.js")),
+    ("internal/streams/transform", include_str!("scripting_node/streams_transform.js")),
+    ("internal/streams/utils", include_str!("scripting_node/streams_utils.js")),
+    ("internal/streams/writable", include_str!("scripting_node/streams_writable.js")),
+    ("internal/webstreams/adapters", include_str!("scripting_node/webstreams_adapters.js")),
+    ("internal/webstreams/encoding", include_str!("scripting_node/webstreams_encoding.js")),
+    ("internal/webstreams/queuingstrategies", include_str!("scripting_node/webstreams_queuingstrategies.js")),
+    ("internal/webstreams/readablestream", include_str!("scripting_node/webstreams_readablestream.js")),
+    ("internal/webstreams/transformstream", include_str!("scripting_node/webstreams_transformstream.js")),
+    ("internal/webstreams/util", include_str!("scripting_node/webstreams_util.js")),
+    ("internal/webstreams/writablestream", include_str!("scripting_node/webstreams_writablestream.js")),
+    ("stream", include_str!("scripting_node/stream.js")),
+    ("stream/promises", include_str!("scripting_node/stream_promises.js")),
+    ("stream/web", include_str!("scripting_node/stream_web.js")),
+    ("stream/consumers", include_str!("scripting_node/stream_consumers.js")),
+    ("_stream_duplex", include_str!("scripting_node/stream_duplex.js")),
+    ("_stream_passthrough", include_str!("scripting_node/stream_passthrough.js")),
+    ("_stream_readable", include_str!("scripting_node/stream_readable.js")),
+    ("_stream_transform", include_str!("scripting_node/stream_transform.js")),
+    ("_stream_writable", include_str!("scripting_node/stream_writable.js")),
+    // (0033) node:crypto (on the prelude's binding of it: `scripting_lib/crypto_binding.js`).
+    ("crypto", include_str!("scripting_node/crypto.js")),
+    ("internal/crypto/util", include_str!("scripting_node/crypto_util.js")),
+    ("internal/crypto/hashnames", include_str!("scripting_node/crypto_hashnames.js")),
+    ("internal/crypto/keys", include_str!("scripting_node/crypto_keys.js")),
+    ("internal/crypto/keygen", include_str!("scripting_node/crypto_keygen.js")),
+    ("internal/crypto/cipher", include_str!("scripting_node/crypto_cipher.js")),
+    ("internal/crypto/sig", include_str!("scripting_node/crypto_sig.js")),
+    ("internal/crypto/diffiehellman", include_str!("scripting_node/crypto_diffiehellman.js")),
+    ("internal/crypto/x509", include_str!("scripting_node/crypto_x509.js")),
+    ("internal/crypto/hkdf", include_str!("scripting_node/crypto_hkdf.js")),
+    ("internal/crypto/pbkdf2", include_str!("scripting_node/crypto_pbkdf2.js")),
+    ("internal/crypto/scrypt", include_str!("scripting_node/crypto_scrypt.js")),
+    ("internal/crypto/random", include_str!("scripting_node/crypto_random.js")),
+    ("internal/crypto/hash", include_str!("scripting_node/crypto_hash.js")),
+    ("internal/crypto/mac", include_str!("scripting_node/crypto_mac.js")),
+    ("internal/crypto/aes", include_str!("scripting_node/crypto_aes.js")),
+    ("internal/crypto/rsa", include_str!("scripting_node/crypto_rsa.js")),
+    ("internal/crypto/ec", include_str!("scripting_node/crypto_ec.js")),
+    ("internal/crypto/cfrg", include_str!("scripting_node/crypto_cfrg.js")),
+    ("internal/crypto/webcrypto", include_str!("scripting_node/crypto_webcrypto.js")),
+    ("internal/crypto/webidl", include_str!("scripting_node/crypto_webidl.js")),
+    ("internal/crypto/certificate", include_str!("scripting_node/crypto_certificate.js")),
+    ("internal/webidl", include_str!("scripting_node/webidl.js")),
+    ("internal/streams/lazy_transform", include_str!("scripting_node/streams_lazy_transform.js")),
+    // (0033) undici's Headers and FormData (the rest of it left out).
+    ("internal/deps/undici/undici", include_str!("scripting_node/undici.js")),
 ];
 
-/// The prelude's own modules (`scripting_lib/`: `crypto`, `os`, `buffer`'s
-/// namespace, …), compiled as [`NODE_MODULES`] are, when first required;
+/// The prelude's own modules (`scripting_lib/`: `os`, `buffer`'s namespace,
+/// messaging, crypto's binding (`internalBinding('crypto')`), …), compiled
+/// as [`NODE_MODULES`] are, when first required;
 /// their frames are the prelude's (not shown).
-pub const SCRIPT_MODULES: [(&str, &str); 7] = [
-    ("crypto", include_str!("scripting_lib/crypto.js")),
+pub const SCRIPT_MODULES: [(&str, &str); 8] = [
+    ("internal/messaging", include_str!("scripting_lib/messaging.js")),
+    ("internal/crypto/binding", include_str!("scripting_lib/crypto_binding.js")),
     ("os", include_str!("scripting_lib/os.js")),
     ("perf_hooks", include_str!("scripting_lib/perf_hooks.js")),
     ("buffer", include_str!("scripting_lib/buffer.js")),

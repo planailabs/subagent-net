@@ -165,6 +165,12 @@ pub const NODE_ERROR: &str = "\u{1}for\u{1}kIsNodeError";
 pub const DETACHED: &str = "\u{2}0\u{2}host\u{2}#detached";
 /// (0032) A `SharedArrayBuffer` (its `maxByteLength` when growable).
 pub const SHARED: &str = "\u{2}0\u{2}host\u{2}#shared";
+/// (0033) A function's prototype set (`Object.setPrototypeOf(f, g)`): what
+/// it inherits from (another function, an object, `null`), in its own
+/// object.
+pub const FN_PROTO: &str = "\u{2}0\u{2}host\u{2}#fnproto";
+/// (0033) A resizable `ArrayBuffer`: its `maxByteLength`.
+pub const RESIZABLE: &str = "\u{2}0\u{2}host\u{2}#resizable";
 /// (0031) A `queueMicrotask` callback's wrapper (node's frames below it).
 pub const MICROTASK_MARK: &str = "\u{2}0\u{2}host\u{2}#microtask";
 
@@ -490,12 +496,20 @@ pub struct GeneratorObject {
 pub struct GenLinks {
     pub this: Option<Value>,
     pub proto: Option<Value>,
+    /// (0033) An async generator's own properties (`iter.stream = s`, as
+    /// node's streams set): one object every copy of it shares.
+    #[serde(default)]
+    pub props: Option<ObjectRef>,
 }
 
 impl GeneratorObject {
     /// (0032) What it inherits from (its function's `prototype`).
     pub fn proto(&self) -> Option<&Value> {
         self.this.as_ref().and_then(|l| l.proto.as_ref())
+    }
+    /// (0033) Its own properties' object (an async generator's).
+    pub fn props(&self) -> Option<&ObjectRef> {
+        self.this.as_ref().and_then(|l| l.props.as_ref())
     }
     /// The `this` it was called with.
     pub fn this_value(&self) -> Option<Value> {
@@ -1216,6 +1230,19 @@ impl ObjectData {
     }
 
     /// (0024) Remove the own property `key` (data or accessor).
+    /// (0033) An accessor made a data property of `v` where it is (its
+    /// place among the keys kept), writable.
+    pub fn settle_accessor(&mut self, key: &str, v: Value) {
+        if let Some(e) = self.extra.as_mut() {
+            e.accessors.shift_remove(key);
+            e.readonly.retain(|k| k.as_ref() != key);
+        }
+        if let Some(slot) = self.props.get_mut(key) {
+            let old = std::mem::replace(slot, v);
+            drop(old);
+        }
+    }
+
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         if let Some(e) = self.extra.as_mut() {
             e.accessors.shift_remove(key);

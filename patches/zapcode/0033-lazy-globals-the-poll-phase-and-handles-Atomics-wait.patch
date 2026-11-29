@@ -1,0 +1,3870 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Sun, 29 Nov 2026 22:29:33 +0100
+Subject: [PATCH 33/33] lazy globals, the poll phase and handles, Atomics'
+ waits, resizable buffers, V8's sort order, functions' prototypes, node
+ crypto's primitives
+
+A host's prelude defined every global it had when a run started, and had
+no way to make node's web streams, messaging or fetch classes without
+paying for them in every run: `__lazyGlobal(name, get)` makes a global
+when first used (the global object's accessor until then; read by name,
+by `typeof`, through `globalThis`; described as the data property it then
+is, in its place). A host's message ports need node's poll phase
+(`__poll`: after the timers that are due, a timer due within the
+millisecond among them, before the immediates) and handles that keep a
+run going (`__handles`, a wait of node's longest timer at a time); the
+web streams a promise's state (`__promiseState`).
+
+`Atomics.wait` that would block blocks the run until its timeout, a
+durable wait on the host's clock (for ever without one, as node's main
+thread); `Atomics.waitAsync`'s promise is fulfilled by `notify` a turn
+later, or at its deadline if the run is still going. Resizable
+`ArrayBuffer`s: `maxByteLength`, `resize`, length-tracking views and
+subarrays, fixed views out of bounds as detached ones. A comparator is
+called as V8 calls it: TimSort for arrays (and proxies), the top-down
+merge sort for typed arrays (`vm/timsort.rs`, resumable at each call).
+
+node's streams set a function's prototype to another function
+(`Object.setPrototypeOf(Readable, Stream)`) and properties on async
+generators; node's crypto calls `Reflect.construct` with a `newTarget`
+and `Reflect.get` of a built-in getter for a receiver. A host's modules
+are compiled on a thread of their own: a debug build's lowering of
+node's deeper expressions overflowed a test thread's stack. A method's
+frame at a symbol key, or a class's, is named by its closure (`at [s]`,
+`at get [Symbol.iterator]`). The global object has no `length` or `name`.
+
+`__crypto(op, ...)` gives a host's `node:crypto` and `crypto.subtle`
+(`__subtle()`) their primitives on RustCrypto's pure-Rust crates: AES
+(ECB, CBC, CTR, GCM by GHASH), ChaCha20-Poly1305, RSA (PKCS#1 v1.5, PSS,
+OAEP, raw), ECDSA on P-256 and P-384, Ed25519, X25519 and ECDH, key
+encodings (PKCS#1, PKCS#8 encrypted or not, SPKI, SEC1, JWK), X.509,
+PBKDF2, HKDF and scrypt. It is stateless (the host keeps a cipher's
+state and the keys' DER), and what needs randomness is seeded by the
+host, from the run's logged randomness.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MjW6vZJmRytRd7nmKJvPc6
+---
+ crates/zapcode-core/Cargo.toml              |   29 +-
+ crates/zapcode-core/src/compiler/mod.rs     |   17 +-
+ crates/zapcode-core/src/value.rs            |   27 +
+ crates/zapcode-core/src/vm/binary.rs        |  125 +-
+ crates/zapcode-core/src/vm/builtins.rs      |   11 +
+ crates/zapcode-core/src/vm/crypto.rs        | 1308 +++++++++++++++++++
+ crates/zapcode-core/src/vm/ext.rs           |  107 +-
+ crates/zapcode-core/src/vm/global.rs        |   54 +
+ crates/zapcode-core/src/vm/mod.rs           |  118 +-
+ crates/zapcode-core/src/vm/reflect.rs       |   12 +
+ crates/zapcode-core/src/vm/show.rs          |    6 +-
+ crates/zapcode-core/src/vm/tasks.rs         |   94 +-
+ crates/zapcode-core/src/vm/timers.rs        |  286 +++-
+ crates/zapcode-core/src/vm/timsort.rs       |  824 ++++++++++++
+ crates/zapcode-core/tests/subnet_patches.rs |  198 ++-
+ 15 files changed, 3114 insertions(+), 102 deletions(-)
+ create mode 100644 crates/zapcode-core/src/vm/crypto.rs
+ create mode 100644 crates/zapcode-core/src/vm/timsort.rs
+
+diff --git a/crates/zapcode-core/Cargo.toml b/crates/zapcode-core/Cargo.toml
+index ab79a27..4a37636 100644
+--- a/crates/zapcode-core/Cargo.toml
++++ b/crates/zapcode-core/Cargo.toml
+@@ -36,10 +36,33 @@ jiff = { version = "=0.2.31", default-features = false, features = ["std", "allo
+ jiff-tzdb = "=0.1.6"
+ writeable = "0.6"
+ # (0027) crypto.subtle.digest, and the bytes crypto draws from the logged randomness.
+-sha1 = "0.10"
+-sha2 = "0.10"
++# (0033) The 0.11 generation, as the crates below.
++sha1 = { version = "0.11", features = ["oid"] }
++sha2 = { version = "0.11", features = ["oid"] }
+ # (0031) node's `crypto.createHash("md5")` (`__digest`).
+-md-5 = "0.10"
++md-5 = "0.11"
++# (0033) node's crypto (ciphers, signatures, key pairs, key encodings, key
++# agreement, certificates) and crypto.subtle: RustCrypto's pure-Rust crates;
++# their randomness a ChaCha20 stream seeded from the run's logged one.
++aes = "0.9"
++chacha20 = { version = "0.10", features = ["rng"] }
++chacha20poly1305 = "0.11"
++rand_core = "0.10"
++rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "pkcs5", "hazmat"] }
++p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
++p384 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
++ed25519-dalek = { version = "3", features = ["pkcs8"] }
++x25519-dalek = { version = "3", features = ["static_secrets"] }
++pkcs8 = { version = "0.11", features = ["pem", "encryption"] }
++spki = { version = "0.8", features = ["pem"] }
++der = { version = "0.8", features = ["pem", "oid"] }
++x509-cert = "0.3"
++hmac = "0.13"
++hkdf = "0.13"
++pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
++scrypt = { version = "0.12", default-features = false }
++pkcs1 = "0.8"
++signature = "3"
+ # (0027) The search collations' baked data (src/intl/data/collation_search.rs.data).
+ zerovec = "0.11"
+ potential_utf = "0.1"
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index c634df2..142a7de 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -3129,8 +3129,21 @@ pub fn compile_host_module(params: &str, source: &str, top: &[(String, usize)])
+     }
+     let head = format!("(function ({params}) {{");
+     let text = format!("{head}{source}\n}})");
+-    let program = crate::parser::parse_host_module(&text)?;
+-    let mut compiled = compile_within(&program, HashSet::new(), top)?;
++    // (0033) On a thread of its own, with room for node's deepest
++    // expressions (a debug build's lowering takes kilobytes a level): once
++    // per process.
++    let compiled = std::thread::scope(|s| {
++        std::thread::Builder::new()
++            .stack_size(64 << 20)
++            .spawn_scoped(s, || -> Result<CompiledProgram> {
++                let program = crate::parser::parse_host_module(&text)?;
++                compile_within(&program, HashSet::new(), top)
++            })
++            .map_err(|e| ZapcodeError::CompileError(format!("a host's module: {e}")))?
++            .join()
++            .map_err(|_| ZapcodeError::CompileError("a host's module failed to compile".to_string()))?
++    });
++    let mut compiled = compiled?;
+     // node's own code has no guessed names in its frames (its builtins'
+     // snapshot keeps none): a function there is named by its `name` alone.
+     for f in &mut compiled.functions {
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 8129ef5..464dac7 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -165,6 +165,12 @@ pub const NODE_ERROR: &str = "\u{1}for\u{1}kIsNodeError";
+ pub const DETACHED: &str = "\u{2}0\u{2}host\u{2}#detached";
+ /// (0032) A `SharedArrayBuffer` (its `maxByteLength` when growable).
+ pub const SHARED: &str = "\u{2}0\u{2}host\u{2}#shared";
++/// (0033) A function's prototype set (`Object.setPrototypeOf(f, g)`): what
++/// it inherits from (another function, an object, `null`), in its own
++/// object.
++pub const FN_PROTO: &str = "\u{2}0\u{2}host\u{2}#fnproto";
++/// (0033) A resizable `ArrayBuffer`: its `maxByteLength`.
++pub const RESIZABLE: &str = "\u{2}0\u{2}host\u{2}#resizable";
+ /// (0031) A `queueMicrotask` callback's wrapper (node's frames below it).
+ pub const MICROTASK_MARK: &str = "\u{2}0\u{2}host\u{2}#microtask";
+ 
+@@ -490,6 +496,10 @@ pub struct GeneratorObject {
+ pub struct GenLinks {
+     pub this: Option<Value>,
+     pub proto: Option<Value>,
++    /// (0033) An async generator's own properties (`iter.stream = s`, as
++    /// node's streams set): one object every copy of it shares.
++    #[serde(default)]
++    pub props: Option<ObjectRef>,
+ }
+ 
+ impl GeneratorObject {
+@@ -497,6 +507,10 @@ impl GeneratorObject {
+     pub fn proto(&self) -> Option<&Value> {
+         self.this.as_ref().and_then(|l| l.proto.as_ref())
+     }
++    /// (0033) Its own properties' object (an async generator's).
++    pub fn props(&self) -> Option<&ObjectRef> {
++        self.this.as_ref().and_then(|l| l.props.as_ref())
++    }
+     /// The `this` it was called with.
+     pub fn this_value(&self) -> Option<Value> {
+         self.this.as_ref().and_then(|l| l.this.clone())
+@@ -1216,6 +1230,19 @@ impl ObjectData {
+     }
+ 
+     /// (0024) Remove the own property `key` (data or accessor).
++    /// (0033) An accessor made a data property of `v` where it is (its
++    /// place among the keys kept), writable.
++    pub fn settle_accessor(&mut self, key: &str, v: Value) {
++        if let Some(e) = self.extra.as_mut() {
++            e.accessors.shift_remove(key);
++            e.readonly.retain(|k| k.as_ref() != key);
++        }
++        if let Some(slot) = self.props.get_mut(key) {
++            let old = std::mem::replace(slot, v);
++            drop(old);
++        }
++    }
++
+     pub fn remove(&mut self, key: &str) -> Option<Value> {
+         if let Some(e) = self.extra.as_mut() {
+             e.accessors.shift_remove(key);
+diff --git a/crates/zapcode-core/src/vm/binary.rs b/crates/zapcode-core/src/vm/binary.rs
+index cd03c8c..fa51ff2 100644
+--- a/crates/zapcode-core/src/vm/binary.rs
++++ b/crates/zapcode-core/src/vm/binary.rs
+@@ -44,6 +44,10 @@ pub(crate) fn buffer(bytes: Vec<u8>) -> Value {
+     Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Buffer(bytes))))))
+ }
+ 
++/// (0033) A view's length that tracks its (resizable or growable) buffer's:
++/// what is left of it past the view's offset.
++pub(crate) const TRACK: usize = usize::MAX;
++
+ /// A new view (typed array, or `DataView`) of `buffer`.
+ pub(crate) fn view(kind: &str, buffer: Value, offset: usize, len: usize) -> Value {
+     Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::View { kind: Arc::from(kind), buffer, offset, len })))))
+@@ -77,11 +81,22 @@ pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
+         Value::Object(o) => match o.borrow().ext() {
+             Some(Ext::View { kind, buffer, offset, len }) => {
+                 let n = if kind.as_ref() == "DataView" { 1 } else { elem_size(kind) };
+-                let fits = buffer_len(buffer).is_some_and(|total| offset + len * n <= total);
++                let total = buffer_len(buffer).unwrap_or(0);
++                // (0033) A length-tracking one's: what its buffer has now
++                // past its offset (none past its end: out of bounds).
++                let len = if *len == TRACK {
++                    if *offset > total {
++                        return Some((kind.clone(), buffer.clone(), 0, 0));
++                    }
++                    (total - offset) / n
++                } else {
++                    *len
++                };
++                let fits = offset + len * n <= total;
+                 if is_detached(buffer) || !fits {
+                     return Some((kind.clone(), buffer.clone(), 0, 0));
+                 }
+-                Some((kind.clone(), buffer.clone(), *offset, *len))
++                Some((kind.clone(), buffer.clone(), *offset, len))
+             }
+             _ => None,
+         },
+@@ -105,6 +120,58 @@ pub(crate) fn is_detached(b: &Value) -> bool {
+     matches!(b, Value::Object(o) if o.borrow().symbol(crate::value::DETACHED).is_some())
+ }
+ 
++/// (0033) Whether `v` is a view out of its buffer's bounds (a detached
++/// one's, or past what a resized one has): V8's operations on it throw as
++/// on a detached one's.
++pub(crate) fn view_out_of_bounds(v: &Value) -> bool {
++    match v {
++        Value::Object(o) => match o.borrow().ext() {
++            Some(Ext::View { kind, buffer, offset, len }) => {
++                let n = if kind.as_ref() == "DataView" { 1 } else { elem_size(kind) };
++                let total = buffer_len(buffer).unwrap_or(0);
++                is_detached(buffer) || if *len == TRACK { *offset > total } else { offset + len * n > total }
++            }
++            _ => false,
++        },
++        _ => false,
++    }
++}
++
++/// (0033) Whether a view's length tracks its buffer's.
++pub(crate) fn view_tracks(v: &Value) -> bool {
++    matches!(v, Value::Object(o) if matches!(o.borrow().ext(), Some(Ext::View { len, .. }) if *len == TRACK))
++}
++
++/// (0033) A resizable `ArrayBuffer`'s `maxByteLength` (or a growable
++/// `SharedArrayBuffer`'s): a buffer views of which track its length.
++pub(crate) fn resizable_max(b: &Value) -> Option<usize> {
++    let Value::Object(o) = b else { return None };
++    let d = o.borrow();
++    match d.symbol(crate::value::RESIZABLE).or_else(|| d.symbol(crate::value::SHARED)) {
++        Some(Value::Int(m)) => Some(*m as usize),
++        _ => None,
++    }
++}
++
++/// (0033) `{ maxByteLength }` of a buffer's constructor's options (`n` its
++/// length): `None` for none.
++fn max_option(opts: Option<&Value>, n: f64) -> Result<Option<usize>> {
++    Ok(match opts {
++        Some(Value::Object(o)) => match o.borrow().get("maxByteLength").cloned() {
++            None | Some(Value::Undefined) => None,
++            Some(m) => {
++                let m = m.to_number();
++                let m = if m.is_nan() { 0.0 } else { m.trunc() };
++                if !(m >= 0.0 && m <= 1e9) || m < n {
++                    return Err(ZapcodeError::RangeError("Invalid array buffer max length".to_string()));
++                }
++                Some(m as usize)
++            }
++        },
++        _ => None,
++    })
++}
++
+ /// (0032) Whether `v` is a view of a detached buffer.
+ pub(crate) fn view_detached(v: &Value) -> bool {
+     match v {
+@@ -295,6 +362,13 @@ pub(crate) fn construct_typed(kind: &str, args: &[Value]) -> Result<Value> {
+             }
+             let off = off as usize;
+             let len = match args.get(2) {
++                // (0033) Of a resizable (growable) buffer: tracking its length.
++                None | Some(Value::Undefined) if resizable_max(b).is_some() => {
++                    if off > total {
++                        return Err(ZapcodeError::RangeError(format!("Start offset {off} is outside the bounds of the buffer")));
++                    }
++                    return Ok(view(kind, b.clone(), off, TRACK));
++                }
+                 None | Some(Value::Undefined) => {
+                     if (total.saturating_sub(off)) % n != 0 {
+                         return Err(ZapcodeError::RangeError(format!("byte length of {kind} should be a multiple of {n}")));
+@@ -333,7 +407,29 @@ pub(crate) fn construct_buffer(args: &[Value]) -> Result<Value> {
+     if !(n >= 0.0 && n <= 1e9) || n.is_nan() {
+         return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
+     }
+-    Ok(buffer(vec![0; n as usize]))
++    // (0033) `{ maxByteLength }`: resizable.
++    let max = max_option(args.get(1), n.trunc())?;
++    let b = buffer(vec![0; n as usize]);
++    if let (Some(m), Value::Object(o)) = (max, &b) {
++        o.borrow_mut().set_symbol(Arc::from(crate::value::RESIZABLE), Value::Int(m as i64));
++    }
++    Ok(b)
++}
++
++/// (0033) A resizable buffer's `resize(n)` (not past its `maxByteLength`).
++pub(crate) fn resize(b: &Value, n: &Value) -> Result<()> {
++    let Some(max) = resizable_max(b) else { return Ok(()) };
++    let n = n.to_number();
++    let n = if n.is_nan() { 0.0 } else { n.trunc() };
++    if !(n >= 0.0) || n as usize > max {
++        return Err(ZapcodeError::RangeError("ArrayBuffer.prototype.resize: Invalid length parameter".to_string()));
++    }
++    if let Value::Object(o) = b {
++        if let Some(Ext::Buffer(bytes)) = o.borrow_mut().ext_mut() {
++            bytes.resize(n as usize, 0);
++        }
++    }
++    Ok(())
+ }
+ 
+ /// (0032) A `SharedArrayBuffer` of `bytes` (growable up to `max`).
+@@ -351,26 +447,15 @@ pub(crate) fn construct_shared(args: &[Value]) -> Result<Value> {
+     if !(n >= 0.0 && n <= 1e9) || n.is_nan() {
+         return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
+     }
+-    let max = match args.get(1) {
+-        Some(Value::Object(o)) => match o.borrow().get("maxByteLength").cloned() {
+-            None | Some(Value::Undefined) => None,
+-            Some(m) => {
+-                let m = m.to_number();
+-                if !(m >= 0.0 && m <= 1e9) || m < n {
+-                    return Err(ZapcodeError::RangeError("Invalid array buffer max length".to_string()));
+-                }
+-                Some(m as usize)
+-            }
+-        },
+-        _ => None,
+-    };
++    let max = max_option(args.get(1), n.trunc())?;
+     Ok(shared(vec![0; n as usize], max))
+ }
+ 
+ /// (0032) `Atomics.add(ta, i, v)` and the others: on an integer typed array
+ /// (`wait`, `notify` an `Int32Array` or `BigInt64Array`), with V8's errors.
+-/// There are no other threads: a `wait` that would block times out at once,
+-/// a `notify` wakes none.
++/// There are no other threads: a `wait` that would block is `"timed-out"`
++/// here (the VM's `atomics_wait` blocks it first), a `notify` wakes none of
++/// another's.
+ pub(crate) fn atomics(method: &str, args: &[Value]) -> Result<Value> {
+     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+     if method == "isLockFree" {
+@@ -494,6 +579,8 @@ pub(crate) fn construct_dataview(args: &[Value]) -> Result<Value> {
+         return Err(ZapcodeError::RangeError(format!("Start offset {off} is outside the bounds of the buffer")));
+     }
+     let len = match args.get(2) {
++        // (0033) Of a resizable (growable) buffer: tracking its length.
++        None | Some(Value::Undefined) if resizable_max(&b).is_some() => return Ok(view("DataView", b, off, TRACK)),
+         None | Some(Value::Undefined) => bytes.len() - off,
+         Some(l) => l.to_number().max(0.0) as usize,
+     };
+@@ -506,7 +593,7 @@ pub(crate) fn construct_dataview(args: &[Value]) -> Result<Value> {
+ /// A `DataView`'s `getInt8(o)`, `setFloat64(o, v, le)` and the others.
+ pub(crate) fn dataview_call(v: &Value, method: &str, args: &[Value]) -> Result<Option<Value>> {
+     let Some((_, b, off, len)) = view_of(v) else { return Ok(None) };
+-    if is_detached(&b) && (method.starts_with("get") || method.starts_with("set")) {
++    if view_out_of_bounds(v) && (method.starts_with("get") || method.starts_with("set")) {
+         return Err(detached_error(&format!("DataView.prototype.{method}")));
+     }
+     let (get, ty) = match (method.strip_prefix("get"), method.strip_prefix("set")) {
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 4b028ca..60b9cf9 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -330,6 +330,8 @@ pub(crate) fn proto_value(v: &Value) -> Value {
+             _ => builtin_proto(if g.is_async { "AsyncGenerator.prototype" } else { "Generator.prototype" }),
+         },
+         Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
++        // (0033) One set (`Object.setPrototypeOf(f, g)`).
++        Value::Function(f) if f.props().is_some_and(|p| p.borrow().symbol(crate::value::FN_PROTO).is_some()) => f.props().and_then(|p| p.borrow().symbol(crate::value::FN_PROTO).cloned()).unwrap_or_default(),
+         // (0032) A generator function's, an `async` one's: their own kinds'.
+         Value::Function(f) => builtin_proto(match crate::value::function_kind(f.func_id().0) {
+             3 => "AsyncGeneratorFunction.prototype",
+@@ -2006,6 +2008,15 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
+         "setPrototypeOf" => {
+             let target = args.first().cloned().unwrap_or(Value::Undefined);
+             let proto = args.get(1).cloned().unwrap_or(Value::Undefined);
++            // (0033) A function's: another function (static members
++            // inherited, as node's `ObjectSetPrototypeOf(Readable, Stream)`),
++            // an object or `null`.
++            if let (Value::Function(f), Value::Function(_) | Value::Object(_) | Value::Null) = (&target, &proto) {
++                let p = f.props_mut();
++                p.borrow_mut().set_symbol(Arc::from(crate::value::FN_PROTO), proto);
++                p.borrow_mut().hide_symbol(Arc::from(crate::value::FN_PROTO));
++                return Ok(Some(target));
++            }
+             if !matches!(proto, Value::Object(_) | Value::Null) {
+                 return Err(ZapcodeError::TypeError(format!(
+                     "Object prototype may only be an Object or null: {}",
+diff --git a/crates/zapcode-core/src/vm/crypto.rs b/crates/zapcode-core/src/vm/crypto.rs
+new file mode 100644
+index 0000000..3843781
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/crypto.rs
+@@ -0,0 +1,1308 @@
++//! (0033) node's crypto's primitives for a host's `node:crypto` and
++//! `crypto.subtle` (`__crypto(op, ...args)`): ciphers, signatures, key
++//! pairs, key encodings, key agreement, key derivation and certificates, on
++//! RustCrypto's pure-Rust crates. Stateless: what a cipher has done so far,
++//! a key's bytes, are the host's (its JavaScript keeps them); what needs
++//! randomness (key pairs, PSS and ECDSA signatures, RSA encryption) is given
++//! a seed the host drew from the run's logged randomness, so a run replays
++//! alike. Keys cross as DER: a private one as PKCS#8, a public one as SPKI.
++//! What fails as OpenSSL would is `{ err }` (the host words it as node).
++
++use std::sync::Arc;
++
++use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
++use indexmap::IndexMap;
++use rand_core::SeedableRng;
++
++use super::Vm;
++use crate::error::{Result, ZapcodeError};
++use crate::value::Value;
++
++type Rng = chacha20::ChaCha20Rng;
++
++fn bad(op: &str, what: &str) -> ZapcodeError {
++    ZapcodeError::TypeError(format!("__crypto {op}: {what}"))
++}
++
++/// What fails as OpenSSL fails: `{ err }`.
++fn fail(why: &str) -> Value {
++    let mut m = IndexMap::new();
++    m.insert(Arc::from("err"), s(why));
++    Value::object(m)
++}
++
++fn s(v: &str) -> Value {
++    Value::String(Arc::from(v))
++}
++
++fn u8a(b: Vec<u8>) -> Value {
++    let n = b.len();
++    super::binary::view("Uint8Array", super::binary::buffer(b), 0, n)
++}
++
++fn obj(pairs: Vec<(&str, Value)>) -> Value {
++    let mut m = IndexMap::new();
++    for (k, v) in pairs {
++        m.insert(Arc::from(k), v);
++    }
++    Value::object(m)
++}
++
++/// A typed array's bytes (a string's UTF-8; nothing for `undefined`).
++fn bytes_of(v: &Value) -> Option<Vec<u8>> {
++    match v {
++        Value::String(t) => Some(crate::utf16::display(t).into_owned().into_bytes()),
++        Value::Undefined | Value::Null => None,
++        v => super::binary::view_bytes(v).or_else(|| super::binary::buffer_bytes(v)),
++    }
++}
++
++fn rng_of(seed: &[u8]) -> Rng {
++    let mut k = [0u8; 32];
++    for (i, b) in seed.iter().enumerate() {
++        k[i % 32] ^= *b;
++    }
++    Rng::from_seed(k)
++}
++
++// ── AES ──
++
++enum Aes {
++    A128(aes::Aes128),
++    A192(aes::Aes192),
++    A256(aes::Aes256),
++}
++
++impl Aes {
++    fn new(key: &[u8]) -> Option<Aes> {
++        Some(match key.len() {
++            16 => Aes::A128(aes::Aes128::new_from_slice(key).ok()?),
++            24 => Aes::A192(aes::Aes192::new_from_slice(key).ok()?),
++            32 => Aes::A256(aes::Aes256::new_from_slice(key).ok()?),
++            _ => return None,
++        })
++    }
++    fn enc(&self, b: &mut [u8; 16]) {
++        let mut blk = aes::Block::from(*b);
++        match self {
++            Aes::A128(c) => c.encrypt_block(&mut blk),
++            Aes::A192(c) => c.encrypt_block(&mut blk),
++            Aes::A256(c) => c.encrypt_block(&mut blk),
++        }
++        b.copy_from_slice(&blk);
++    }
++    fn dec(&self, b: &mut [u8; 16]) {
++        let mut blk = aes::Block::from(*b);
++        match self {
++            Aes::A128(c) => c.decrypt_block(&mut blk),
++            Aes::A192(c) => c.decrypt_block(&mut blk),
++            Aes::A256(c) => c.decrypt_block(&mut blk),
++        }
++        b.copy_from_slice(&blk);
++    }
++}
++
++fn block(b: &[u8]) -> [u8; 16] {
++    let mut o = [0u8; 16];
++    o.copy_from_slice(&b[..16]);
++    o
++}
++
++/// The keystream of a 128-bit big-endian counter from `iv` (bits `width`
++/// of it counting: 128 for CTR, 32 for GCM), from byte `offset` on.
++fn ctr(aes: &Aes, iv: [u8; 16], width: u32, offset: usize, data: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(data.len());
++    let add = |iv: [u8; 16], n: u128| -> [u8; 16] {
++        let x = u128::from_be_bytes(iv);
++        let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
++        let lo = (x & mask).wrapping_add(n) & mask;
++        ((x & !mask) | lo).to_be_bytes()
++    };
++    let mut k = offset / 16;
++    let mut skip = offset % 16;
++    let mut i = 0;
++    while i < data.len() {
++        let mut ks = add(iv, k as u128);
++        aes.enc(&mut ks);
++        for &b in &ks[skip..] {
++            if i >= data.len() {
++                break;
++            }
++            out.push(data[i] ^ b);
++            i += 1;
++        }
++        skip = 0;
++        k += 1;
++    }
++    out
++}
++
++/// GF(2^128) multiplication as GCM has it.
++fn gmul(x: u128, y: u128) -> u128 {
++    let r: u128 = 0xe1 << 120;
++    let (mut z, mut v) = (0u128, y);
++    for i in 0..128 {
++        if (x >> (127 - i)) & 1 == 1 {
++            z ^= v;
++        }
++        v = if v & 1 == 1 { (v >> 1) ^ r } else { v >> 1 };
++    }
++    z
++}
++
++fn ghash(h: u128, parts: &[&[u8]]) -> u128 {
++    let mut y = 0u128;
++    for p in parts {
++        for c in p.chunks(16) {
++            let mut b = [0u8; 16];
++            b[..c.len()].copy_from_slice(c);
++            y = gmul(y ^ u128::from_be_bytes(b), h);
++        }
++    }
++    y
++}
++
++fn gcm_j0(aes: &Aes, iv: &[u8]) -> ([u8; 16], u128) {
++    let mut h = [0u8; 16];
++    aes.enc(&mut h);
++    let h = u128::from_be_bytes(h);
++    let j0 = if iv.len() == 12 {
++        let mut j = [0u8; 16];
++        j[..12].copy_from_slice(iv);
++        j[15] = 1;
++        j
++    } else {
++        let mut lens = [0u8; 16];
++        lens[8..].copy_from_slice(&((iv.len() as u64) * 8).to_be_bytes());
++        ghash(h, &[iv, &lens]).to_be_bytes()
++    };
++    (j0, h)
++}
++
++fn inc32(b: [u8; 16]) -> [u8; 16] {
++    let mut o = b;
++    let n = u32::from_be_bytes([b[12], b[13], b[14], b[15]]).wrapping_add(1);
++    o[12..].copy_from_slice(&n.to_be_bytes());
++    o
++}
++
++// ── Digests ──
++
++macro_rules! by_digest {
++    ($name:expr, $D:ident => $body:expr, $none:expr) => {
++        match $name {
++            "sha1" => {
++                type $D = sha1::Sha1;
++                $body
++            }
++            "sha224" => {
++                type $D = sha2::Sha224;
++                $body
++            }
++            "sha256" => {
++                type $D = sha2::Sha256;
++                $body
++            }
++            "sha384" => {
++                type $D = sha2::Sha384;
++                $body
++            }
++            "sha512" => {
++                type $D = sha2::Sha512;
++                $body
++            }
++            _ => $none,
++        }
++    };
++}
++
++fn digest(alg: &str, data: &[u8]) -> Option<Vec<u8>> {
++    super::webapi::hash(alg, data)
++}
++
++fn hmac(alg: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
++    use hmac::Mac;
++    by_digest!(alg, D => {
++        let mut m = <hmac::Hmac<D> as hmac::KeyInit>::new_from_slice(key).ok()?;
++        m.update(data);
++        Some(m.finalize().into_bytes().to_vec())
++    }, None)
++}
++
++// ── Keys ──
++
++const OID_RSA: &str = "1.2.840.113549.1.1.1";
++const OID_EC: &str = "1.2.840.10045.2.1";
++const OID_ED25519: &str = "1.3.101.112";
++const OID_X25519: &str = "1.3.101.110";
++const OID_P256: &str = "1.2.840.10045.3.1.7";
++const OID_P384: &str = "1.3.132.0.34";
++
++const ED_PKCS8: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
++const ED_SPKI: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
++
++/// An asymmetric key: its kind and its DER (PKCS#8 for a private one, SPKI
++/// for a public one).
++struct Key {
++    asym: &'static str,
++    curve: Option<&'static str>,
++    private: bool,
++    der: Vec<u8>,
++}
++
++fn x_pkcs8(oid_last: u8, k: &[u8]) -> Vec<u8> {
++    let mut v = ED_PKCS8.to_vec();
++    v[11] = oid_last;
++    v.extend_from_slice(k);
++    v
++}
++
++fn x_spki(oid_last: u8, k: &[u8]) -> Vec<u8> {
++    let mut v = ED_SPKI.to_vec();
++    v[8] = oid_last;
++    v.extend_from_slice(k);
++    v
++}
++
++fn spki_parts(der: &[u8]) -> Option<(String, Option<String>, Vec<u8>)> {
++    use der::Decode;
++    let info = spki::SubjectPublicKeyInfoRef::from_der(der).ok()?;
++    let oid = info.algorithm.oid.to_string();
++    let param = info.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<der::asn1::ObjectIdentifier>().ok()).map(|o| o.to_string());
++    Some((oid, param, info.subject_public_key.raw_bytes().to_vec()))
++}
++
++fn pkcs8_parts(der: &[u8]) -> Option<(String, Option<String>, Vec<u8>)> {
++    use der::Decode;
++    let info = pkcs8::PrivateKeyInfoRef::from_der(der).ok()?;
++    let oid = info.algorithm.oid.to_string();
++    let param = info.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<der::asn1::ObjectIdentifier>().ok()).map(|o| o.to_string());
++    Some((oid, param, info.private_key.as_bytes().to_vec()))
++}
++
++fn kind_of(oid: &str, param: Option<&str>) -> Option<(&'static str, Option<&'static str>)> {
++    Some(match oid {
++        OID_RSA => ("rsa", None),
++        OID_ED25519 => ("ed25519", None),
++        OID_X25519 => ("x25519", None),
++        OID_EC => (
++            "ec",
++            Some(match param? {
++                OID_P256 => "prime256v1",
++                OID_P384 => "secp384r1",
++                _ => return None,
++            }),
++        ),
++        _ => return None,
++    })
++}
++
++impl Key {
++    fn private(der: Vec<u8>) -> Option<Key> {
++        let (oid, param, _) = pkcs8_parts(&der)?;
++        let (asym, curve) = kind_of(&oid, param.as_deref())?;
++        Some(Key { asym, curve, private: true, der })
++    }
++    fn public(der: Vec<u8>) -> Option<Key> {
++        let (oid, param, _) = spki_parts(&der)?;
++        let (asym, curve) = kind_of(&oid, param.as_deref())?;
++        Some(Key { asym, curve, private: false, der })
++    }
++    fn rsa_private(&self) -> Option<rsa::PrivateKey> {
++        use pkcs8::DecodePrivateKey;
++        rsa::PrivateKey::from_pkcs8_der(&self.der).ok()
++    }
++    fn rsa_public(&self) -> Option<rsa::PublicKey> {
++        use pkcs8::DecodePublicKey;
++        if self.private {
++            return self.rsa_private().map(|k| k.to_public_key());
++        }
++        rsa::PublicKey::from_public_key_der(&self.der).ok()
++    }
++    /// The raw private key bytes of an Ed25519/X25519 key (its seed).
++    fn okp_private(&self) -> Option<[u8; 32]> {
++        let (_, _, inner) = pkcs8_parts(&self.der)?;
++        // An OCTET STRING of 32 bytes.
++        if inner.len() == 34 && inner[0] == 0x04 && inner[1] == 0x20 {
++            let mut k = [0u8; 32];
++            k.copy_from_slice(&inner[2..]);
++            return Some(k);
++        }
++        None
++    }
++    fn okp_public(&self) -> Option<[u8; 32]> {
++        if self.private {
++            let k = self.okp_private()?;
++            return Some(match self.asym {
++                "ed25519" => ed25519_dalek::SigningKey::from_bytes(&k).verifying_key().to_bytes(),
++                _ => x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(k)).to_bytes(),
++            });
++        }
++        let (_, _, raw) = spki_parts(&self.der)?;
++        raw.try_into().ok()
++    }
++    /// The public key's SPKI.
++    fn spki(&self) -> Option<Vec<u8>> {
++        if !self.private {
++            return Some(self.der.clone());
++        }
++        use pkcs8::EncodePublicKey;
++        Some(match (self.asym, self.curve) {
++            ("rsa", _) => self.rsa_public()?.to_public_key_der().ok()?.as_bytes().to_vec(),
++            ("ec", Some("prime256v1")) => p256::SecretKey::from_pkcs8_der(&self.der).ok()?.public_key().to_public_key_der().ok()?.as_bytes().to_vec(),
++            ("ec", Some("secp384r1")) => p384::SecretKey::from_pkcs8_der(&self.der).ok()?.public_key().to_public_key_der().ok()?.as_bytes().to_vec(),
++            ("ed25519", _) => x_spki(0x70, &self.okp_public()?),
++            ("x25519", _) => x_spki(0x6e, &self.okp_public()?),
++            _ => return None,
++        })
++    }
++}
++
++use pkcs8::DecodePrivateKey as _;
++
++/// A key from PEM text, DER (`type` saying which), or JWK (JSON).
++fn parse_key(want_private: bool, format: &str, ty: &str, data: &[u8], passphrase: Option<&[u8]>) -> std::result::Result<Key, &'static str> {
++    use der::Decode;
++    if format == "jwk" {
++        return key_from_jwk(std::str::from_utf8(data).map_err(|_| "jwk")?, want_private);
++    }
++    let (label, der) = if format == "pem" {
++        let text = std::str::from_utf8(data).map_err(|_| "pem")?;
++        let start = text.find("-----BEGIN ").ok_or("pem")?;
++        let (label, der) = pem_rfc7468_decode(&text[start..]).ok_or("pem")?;
++        (label, der)
++    } else {
++        (
++            match ty {
++                "pkcs1" if want_private => "RSA PRIVATE KEY".to_string(),
++                "pkcs1" => "RSA PUBLIC KEY".to_string(),
++                "sec1" => "EC PRIVATE KEY".to_string(),
++                "pkcs8" => if passphrase.is_some() && pkcs8::EncryptedPrivateKeyInfoRef::from_der(data).is_ok() { "ENCRYPTED PRIVATE KEY".to_string() } else { "PRIVATE KEY".to_string() },
++                _ => "PUBLIC KEY".to_string(),
++            },
++            data.to_vec(),
++        )
++    };
++    let key = match label.as_str() {
++        "PRIVATE KEY" => Key::private(der).ok_or("unsupported")?,
++        "ENCRYPTED PRIVATE KEY" => {
++            let Some(pass) = passphrase else { return Err("passphrase") };
++            let enc = pkcs8::EncryptedPrivateKeyInfoRef::from_der(&der).map_err(|_| "decode")?;
++            let doc = enc.decrypt(pass).map_err(|_| "bad decrypt")?;
++            Key::private(doc.as_bytes().to_vec()).ok_or("unsupported")?
++        }
++        "RSA PRIVATE KEY" => {
++            use pkcs1::DecodeRsaPrivateKey;
++            use pkcs8::EncodePrivateKey;
++            let k = rsa::PrivateKey::from_pkcs1_der(&der).map_err(|_| "decode")?;
++            Key { asym: "rsa", curve: None, private: true, der: k.to_pkcs8_der().map_err(|_| "decode")?.as_bytes().to_vec() }
++        }
++        "RSA PUBLIC KEY" => {
++            use pkcs1::DecodeRsaPublicKey;
++            use pkcs8::EncodePublicKey;
++            let k = rsa::PublicKey::from_pkcs1_der(&der).map_err(|_| "decode")?;
++            Key { asym: "rsa", curve: None, private: false, der: k.to_public_key_der().map_err(|_| "decode")?.as_bytes().to_vec() }
++        }
++        "EC PRIVATE KEY" => {
++            use pkcs8::EncodePrivateKey;
++            if let Ok(k) = p256::SecretKey::from_sec1_der(&der) {
++                Key { asym: "ec", curve: Some("prime256v1"), private: true, der: k.to_pkcs8_der().map_err(|_| "decode")?.as_bytes().to_vec() }
++            } else if let Ok(k) = p384::SecretKey::from_sec1_der(&der) {
++                Key { asym: "ec", curve: Some("secp384r1"), private: true, der: k.to_pkcs8_der().map_err(|_| "decode")?.as_bytes().to_vec() }
++            } else {
++                return Err("decode");
++            }
++        }
++        "PUBLIC KEY" => Key::public(der).ok_or("unsupported")?,
++        "CERTIFICATE" => {
++            let cert = x509_cert::Certificate::from_der(&der).map_err(|_| "decode")?;
++            use der::Encode;
++            Key::public(cert.tbs_certificate().subject_public_key_info().to_der().map_err(|_| "decode")?).ok_or("unsupported")?
++        }
++        _ => return Err("pem"),
++    };
++    if !want_private && key.private {
++        let spki = key.spki().ok_or("decode")?;
++        return Ok(Key { asym: key.asym, curve: key.curve, private: false, der: spki });
++    }
++    Ok(key)
++}
++
++fn pem_rfc7468_decode(text: &str) -> Option<(String, Vec<u8>)> {
++    let first = text.lines().next()?;
++    let label = first.strip_prefix("-----BEGIN ")?.strip_suffix("-----")?.to_string();
++    let end = format!("-----END {label}-----");
++    let body_end = text.find(&end)?;
++    let body: String = text[first.len()..body_end].lines().filter(|l| !l.contains(':')).collect::<Vec<_>>().join("");
++    let der = super::binary::bytes_of(body.trim(), "base64")?;
++    Some((label, der))
++}
++
++fn pem(label: &str, der: &[u8]) -> String {
++    let b64 = super::binary::text_of(der, "base64").unwrap_or_default();
++    let mut out = format!("-----BEGIN {label}-----\n");
++    for c in b64.as_bytes().chunks(64) {
++        out.push_str(std::str::from_utf8(c).unwrap_or_default());
++        out.push('\n');
++    }
++    out.push_str(&format!("-----END {label}-----\n"));
++    out
++}
++
++fn b64url(b: &[u8]) -> String {
++    super::binary::text_of(b, "base64url").unwrap_or_default()
++}
++
++fn unb64url(s: &str) -> Option<Vec<u8>> {
++    super::binary::bytes_of(s, "base64url")
++}
++
++fn jwk_of(k: &Key) -> Option<String> {
++    let mut m: Vec<(String, String)> = Vec::new();
++    match (k.asym, k.curve) {
++        ("rsa", _) => {
++            use rsa::traits::{PrivateKeyParts, PublicKeyParts};
++            let p = k.rsa_public()?;
++            m.push(("kty".into(), "RSA".into()));
++            m.push(("n".into(), b64url(&p.n().to_be_bytes_trimmed_vartime())));
++            m.push(("e".into(), b64url(&p.e().to_be_bytes_trimmed_vartime())));
++            if k.private {
++                let s = k.rsa_private()?;
++                m.push(("d".into(), b64url(&s.d().to_be_bytes_trimmed_vartime())));
++                let primes = s.primes();
++                m.push(("p".into(), b64url(&primes[0].to_be_bytes_trimmed_vartime())));
++                m.push(("q".into(), b64url(&primes[1].to_be_bytes_trimmed_vartime())));
++                m.push(("dp".into(), b64url(&s.dp()?.to_be_bytes_trimmed_vartime())));
++                m.push(("dq".into(), b64url(&s.dq()?.to_be_bytes_trimmed_vartime())));
++                m.push(("qi".into(), b64url(&s.crt_coefficient()?.to_be_bytes_trimmed_vartime())));
++            }
++        }
++        ("ec", Some(c)) => {
++            let (crv, pt, d) = ec_points(k, c)?;
++            let n = (pt.len() - 1) / 2;
++            m.push(("kty".into(), "EC".into()));
++            m.push(("x".into(), b64url(&pt[1..1 + n])));
++            m.push(("y".into(), b64url(&pt[1 + n..])));
++            m.push(("crv".into(), crv.into()));
++            if let Some(d) = d {
++                m.push(("d".into(), b64url(&d)));
++            }
++        }
++        (a @ ("ed25519" | "x25519"), _) => {
++            m.push(("crv".into(), if a == "ed25519" { "Ed25519" } else { "X25519" }.into()));
++            if k.private {
++                m.push(("d".into(), b64url(&k.okp_private()?)));
++            }
++            m.push(("x".into(), b64url(&k.okp_public()?)));
++            m.push(("kty".into(), "OKP".into()));
++        }
++        _ => return None,
++    }
++    // node's order: EC's `kty`, `x`, `y`, `crv`, `d`; RSA's `kty`, `n`, `e`, `d`, `p`, …; OKP's `crv`, `d`, `x`, `kty`.
++    Some(format!("{{{}}}", m.iter().map(|(a, b)| format!("{}:{}", serde_json_str(a), serde_json_str(b))).collect::<Vec<_>>().join(",")))
++}
++
++fn serde_json_str(s: &str) -> String {
++    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
++}
++
++/// An EC key's curve name (JWK's), its uncompressed point and its scalar.
++fn ec_points(k: &Key, curve: &str) -> Option<(&'static str, Vec<u8>, Option<Vec<u8>>)> {
++    use pkcs8::DecodePublicKey;
++    Some(match curve {
++        "prime256v1" => {
++            if k.private {
++                let s = p256::SecretKey::from_pkcs8_der(&k.der).ok()?;
++                ("P-256", s.public_key().to_sec1_bytes().to_vec(), Some(s.to_bytes().to_vec()))
++            } else {
++                ("P-256", p256::PublicKey::from_public_key_der(&k.der).ok()?.to_sec1_bytes().to_vec(), None)
++            }
++        }
++        _ => {
++            if k.private {
++                let s = p384::SecretKey::from_pkcs8_der(&k.der).ok()?;
++                ("P-384", s.public_key().to_sec1_bytes().to_vec(), Some(s.to_bytes().to_vec()))
++            } else {
++                ("P-384", p384::PublicKey::from_public_key_der(&k.der).ok()?.to_sec1_bytes().to_vec(), None)
++            }
++        }
++    })
++}
++
++fn jwk_field(json: &str, name: &str) -> Option<String> {
++    let pat = format!("\"{name}\"");
++    let i = json.find(&pat)? + pat.len();
++    let rest = json[i..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
++    Some(rest[..rest.find('"')?].to_string())
++}
++
++fn key_from_jwk(json: &str, want_private: bool) -> std::result::Result<Key, &'static str> {
++    use pkcs8::{EncodePrivateKey, EncodePublicKey};
++    let f = |n: &str| jwk_field(json, n);
++    let bytes = |n: &str| f(n).and_then(|v| unb64url(&v)).ok_or("jwk");
++    let kty = f("kty").ok_or("jwk")?;
++    let private = want_private && f("d").is_some();
++    if want_private && f("d").is_none() {
++        return Err("jwk");
++    }
++    Ok(match kty.as_str() {
++        "RSA" => {
++            let big = |n: &str| -> std::result::Result<rsa::BoxedUint, &'static str> {
++                let b = bytes(n)?;
++                Ok(rsa::BoxedUint::from_be_slice_vartime(&b))
++            };
++            if private {
++                let k = rsa::PrivateKey::from_p_q(big("p")?, big("q")?, big("e")?).map_err(|_| "jwk")?;
++                Key { asym: "rsa", curve: None, private: true, der: k.to_pkcs8_der().map_err(|_| "jwk")?.as_bytes().to_vec() }
++            } else {
++                let k = rsa::PublicKey::new(big("n")?, big("e")?).map_err(|_| "jwk")?;
++                Key { asym: "rsa", curve: None, private: false, der: k.to_public_key_der().map_err(|_| "jwk")?.as_bytes().to_vec() }
++            }
++        }
++        "EC" => {
++            let crv = f("crv").ok_or("jwk")?;
++            let (x, y) = (bytes("x")?, bytes("y")?);
++            let mut pt = vec![4u8];
++            pt.extend(&x);
++            pt.extend(&y);
++            match crv.as_str() {
++                "P-256" if private => Key { asym: "ec", curve: Some("prime256v1"), private: true, der: p256::SecretKey::from_slice(&bytes("d")?).map_err(|_| "jwk")?.to_pkcs8_der().map_err(|_| "jwk")?.as_bytes().to_vec() },
++                "P-256" => Key { asym: "ec", curve: Some("prime256v1"), private: false, der: p256::PublicKey::from_sec1_bytes(&pt).map_err(|_| "jwk")?.to_public_key_der().map_err(|_| "jwk")?.as_bytes().to_vec() },
++                "P-384" if private => Key { asym: "ec", curve: Some("secp384r1"), private: true, der: p384::SecretKey::from_slice(&bytes("d")?).map_err(|_| "jwk")?.to_pkcs8_der().map_err(|_| "jwk")?.as_bytes().to_vec() },
++                "P-384" => Key { asym: "ec", curve: Some("secp384r1"), private: false, der: p384::PublicKey::from_sec1_bytes(&pt).map_err(|_| "jwk")?.to_public_key_der().map_err(|_| "jwk")?.as_bytes().to_vec() },
++                _ => return Err("curve"),
++            }
++        }
++        "OKP" => {
++            let crv = f("crv").ok_or("jwk")?;
++            let last = match crv.as_str() {
++                "Ed25519" => 0x70,
++                "X25519" => 0x6e,
++                _ => return Err("curve"),
++            };
++            let asym = if last == 0x70 { "ed25519" } else { "x25519" };
++            if private {
++                Key { asym, curve: None, private: true, der: x_pkcs8(last, &bytes("d")?) }
++            } else {
++                Key { asym, curve: None, private: false, der: x_spki(last, &bytes("x")?) }
++            }
++        }
++        _ => return Err("jwk"),
++    })
++}
++
++fn details(k: &Key) -> Value {
++    match (k.asym, k.curve) {
++        ("rsa", _) => {
++            use rsa::traits::PublicKeyParts;
++            let Some(p) = k.rsa_public() else { return obj(vec![]) };
++            let e = p.e().to_be_bytes_trimmed_vartime().to_vec();
++            obj(vec![("modulusLength", Value::Int(p.n().bit_width() as i64)), ("publicExponent", u8a(e))])
++        }
++        ("ec", Some(c)) => obj(vec![("namedCurve", s(c))]),
++        _ => obj(vec![]),
++    }
++}
++
++/// A key's export: its private key as PKCS#8/PKCS#1/SEC1, its public one
++/// as SPKI/PKCS#1, PEM or DER (an encrypted PKCS#8 with a passphrase).
++fn export(k: &Key, ty: &str, format: &str, cipher: Option<&str>, pass: Option<&[u8]>, seed: &[u8]) -> Option<Value> {
++    use pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
++    let (label, der): (&str, Vec<u8>) = match (k.private, ty) {
++        (true, "pkcs8") => match (cipher, pass) {
++            (Some(_), Some(p)) => {
++                let info = pkcs8::PrivateKeyInfoRef::try_from(k.der.as_slice()).ok()?;
++                let mut rng = rng_of(seed);
++                let doc = info.encrypt_with_rng(&mut rng, p).ok()?;
++                ("ENCRYPTED PRIVATE KEY", doc.as_bytes().to_vec())
++            }
++            _ => ("PRIVATE KEY", k.der.clone()),
++        },
++        (true, "pkcs1") if k.asym == "rsa" => ("RSA PRIVATE KEY", k.rsa_private()?.to_pkcs1_der().ok()?.as_bytes().to_vec()),
++        (true, "sec1") if k.asym == "ec" => (
++            "EC PRIVATE KEY",
++            match k.curve? {
++                "prime256v1" => p256::SecretKey::from_pkcs8_der(&k.der).ok()?.to_sec1_der().ok()?.to_vec(),
++                _ => p384::SecretKey::from_pkcs8_der(&k.der).ok()?.to_sec1_der().ok()?.to_vec(),
++            },
++        ),
++        (false, "spki") => ("PUBLIC KEY", k.der.clone()),
++        (false, "pkcs1") if k.asym == "rsa" => ("RSA PUBLIC KEY", k.rsa_public()?.to_pkcs1_der().ok()?.as_bytes().to_vec()),
++        _ => return None,
++    };
++    Some(if format == "pem" { s(&pem(label, &der)) } else { u8a(der) })
++}
++
++fn keygen(asym: &str, opts: &Value, seed: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
++    use pkcs8::EncodePrivateKey;
++    let get = |k: &str| match opts {
++        Value::Object(o) => o.borrow().get(k).cloned().unwrap_or_default(),
++        _ => Value::Undefined,
++    };
++    let mut rng = rng_of(seed);
++    let k = match asym {
++        "rsa" => {
++            let bits = get("modulusLength").to_number() as usize;
++            let e = match get("publicExponent") {
++                Value::Undefined => 65537u64,
++                v => v.to_number() as u64,
++            };
++            let key = rsa::PrivateKey::new_with_exp_unchecked(&mut rng, bits, rsa::BoxedUint::from(e)).ok()?;
++            Key { asym: "rsa", curve: None, private: true, der: key.to_pkcs8_der().ok()?.as_bytes().to_vec() }
++        }
++        "ec" => match get("namedCurve").to_js_string().as_str() {
++            "prime256v1" | "P-256" => Key { asym: "ec", curve: Some("prime256v1"), private: true, der: <p256::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_pkcs8_der().ok()?.as_bytes().to_vec() },
++            "secp384r1" | "P-384" => Key { asym: "ec", curve: Some("secp384r1"), private: true, der: <p384::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_pkcs8_der().ok()?.as_bytes().to_vec() },
++            _ => return None,
++        },
++        "ed25519" | "x25519" => {
++            let mut k = [0u8; 32];
++            rand_core::Rng::fill_bytes(&mut rng, &mut k);
++            Key { asym: if asym == "ed25519" { "ed25519" } else { "x25519" }, curve: None, private: true, der: x_pkcs8(if asym == "ed25519" { 0x70 } else { 0x6e }, &k) }
++        }
++        _ => return None,
++    };
++    let spki = k.spki()?;
++    Some((k.der, spki))
++}
++
++// ── Signatures ──
++
++fn sign(k: &Key, alg: Option<&str>, data: &[u8], padding: i64, salt: Option<usize>, p1363: bool, seed: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
++    use signature::hazmat::RandomizedPrehashSigner;
++    let mut rng = rng_of(seed);
++    match (k.asym, k.curve) {
++        ("rsa", _) => {
++            let alg = alg.unwrap_or("sha256");
++            let key = k.rsa_private().ok_or("decode")?;
++            let hash = digest(alg, data).ok_or("digest")?;
++            by_digest!(alg, D => {
++                if padding == 6 {
++                    let len = salt.unwrap_or(hash.len());
++                    key.sign_with_rng(&mut rng, rsa::pss::Pss::<D>::new_with_salt(len), &hash).map_err(|_| "sign")
++                } else {
++                    key.sign_with_rng(&mut rng, rsa::Pkcs1v15Sign::new::<D>(), &hash).map_err(|_| "sign")
++                }
++            }, Err("digest"))
++        }
++        ("ec", Some(c)) => {
++            let hash = digest(alg.unwrap_or("sha256"), data).ok_or("digest")?;
++            if c == "prime256v1" {
++                let sk = p256::ecdsa::SigningKey::from(p256::SecretKey::from_pkcs8_der(&k.der).map_err(|_| "decode")?);
++                let sig: p256::ecdsa::Signature = sk.sign_prehash_with_rng(&mut rng, &hash).map_err(|_| "sign")?;
++                Ok(if p1363 { sig.to_bytes().to_vec() } else { sig.to_der().as_bytes().to_vec() })
++            } else {
++                let sk = p384::ecdsa::SigningKey::from(p384::SecretKey::from_pkcs8_der(&k.der).map_err(|_| "decode")?);
++                let sig: p384::ecdsa::Signature = sk.sign_prehash_with_rng(&mut rng, &hash).map_err(|_| "sign")?;
++                Ok(if p1363 { sig.to_bytes().to_vec() } else { sig.to_der().as_bytes().to_vec() })
++            }
++        }
++        ("ed25519", _) => {
++            use ed25519_dalek::Signer;
++            let sk = ed25519_dalek::SigningKey::from_bytes(&k.okp_private().ok_or("decode")?);
++            Ok(sk.sign(data).to_bytes().to_vec())
++        }
++        _ => Err("operation not supported for this keytype"),
++    }
++}
++
++fn verify(k: &Key, alg: Option<&str>, data: &[u8], sig: &[u8], padding: i64, salt: Option<usize>, p1363: bool) -> std::result::Result<bool, &'static str> {
++    use signature::hazmat::PrehashVerifier;
++    match (k.asym, k.curve) {
++        ("rsa", _) => {
++            let alg = alg.unwrap_or("sha256");
++            let key = k.rsa_public().ok_or("decode")?;
++            let hash = digest(alg, data).ok_or("digest")?;
++            by_digest!(alg, D => {
++                Ok(if padding == 6 {
++                    let scheme = rsa::pss::Pss::<D> { blinded: false, digest: <D as sha2::digest::Digest>::new(), salt_len: salt };
++                    key.verify(scheme, &hash, sig).is_ok()
++                } else {
++                    key.verify(rsa::Pkcs1v15Sign::new::<D>(), &hash, sig).is_ok()
++                })
++            }, Err("digest"))
++        }
++        ("ec", Some(c)) => {
++            let hash = digest(alg.unwrap_or("sha256"), data).ok_or("digest")?;
++            let pubk = k.spki().ok_or("decode")?;
++            use pkcs8::DecodePublicKey;
++            if c == "prime256v1" {
++                let vk = p256::ecdsa::VerifyingKey::from_public_key_der(&pubk).map_err(|_| "decode")?;
++                let sig = if p1363 { p256::ecdsa::Signature::from_slice(sig) } else { p256::ecdsa::Signature::from_der(sig) };
++                Ok(sig.is_ok_and(|s| vk.verify_prehash(&hash, &s).is_ok()))
++            } else {
++                let vk = p384::ecdsa::VerifyingKey::from_public_key_der(&pubk).map_err(|_| "decode")?;
++                let sig = if p1363 { p384::ecdsa::Signature::from_slice(sig) } else { p384::ecdsa::Signature::from_der(sig) };
++                Ok(sig.is_ok_and(|s| vk.verify_prehash(&hash, &s).is_ok()))
++            }
++        }
++        ("ed25519", _) => {
++            let vk = ed25519_dalek::VerifyingKey::from_bytes(&k.okp_public().ok_or("decode")?).map_err(|_| "decode")?;
++            let Ok(sig) = <[u8; 64]>::try_from(sig) else { return Ok(false) };
++            Ok(vk.verify_strict(data, &ed25519_dalek::Signature::from_bytes(&sig)).is_ok())
++        }
++        _ => Err("operation not supported for this keytype"),
++    }
++}
++
++// ── RSA encryption ──
++
++fn rsa_crypt(k: &Key, encrypt: bool, private_op: bool, data: &[u8], padding: i64, oaep: &str, label: Option<Vec<u8>>, seed: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
++    let mut rng = rng_of(seed);
++    match (encrypt, private_op) {
++        // publicEncrypt / RSA-OAEP's encrypt.
++        (true, false) => {
++            let key = k.rsa_public().ok_or("decode")?;
++            match padding {
++                1 => key.encrypt(&mut rng, rsa::Pkcs1v15Encrypt, data).map_err(|_| "data too large for key size"),
++                4 => by_digest!(oaep, D => {
++                    let p = match label { Some(l) if !l.is_empty() => rsa::Oaep::<D>::new_with_label(l), _ => rsa::Oaep::<D>::new() };
++                    key.encrypt(&mut rng, p, data).map_err(|_| "data too large for key size")
++                }, Err("digest")),
++                _ => Err("unknown padding type"),
++            }
++        }
++        // privateDecrypt / RSA-OAEP's decrypt.
++        (false, true) => {
++            let key = k.rsa_private().ok_or("decode")?;
++            match padding {
++                1 => key.decrypt(rsa::Pkcs1v15Encrypt, data).map_err(|_| "decryption failed"),
++                4 => by_digest!(oaep, D => {
++                    let p = match label { Some(l) if !l.is_empty() => rsa::Oaep::<D>::new_with_label(l), _ => rsa::Oaep::<D>::new() };
++                    key.decrypt(p, data).map_err(|_| "oaep decoding error")
++                }, Err("digest")),
++                _ => Err("unknown padding type"),
++            }
++        }
++        // privateEncrypt: PKCS#1 type 1 padding, the private operation.
++        (true, true) => {
++            let key = k.rsa_private().ok_or("decode")?;
++            key.sign(rsa::Pkcs1v15Sign::new_unprefixed(), data).map_err(|_| "data too large for key size")
++        }
++        // publicDecrypt: the public operation, type 1 padding taken off.
++        (false, false) => {
++            use rsa::traits::PublicKeyParts;
++            let key = k.rsa_public().ok_or("decode")?;
++            let n = key.size();
++            let c = rsa::BoxedUint::from_be_slice_vartime(data);
++            let m = rsa::hazmat::rsa_encrypt(&key, &c).map_err(|_| "decryption failed")?;
++            let mut em = m.to_be_bytes_trimmed_vartime().to_vec();
++            while em.len() < n {
++                em.insert(0, 0);
++            }
++            if em.len() < 11 || em[0] != 0 || em[1] != 1 {
++                return Err("padding check failed");
++            }
++            let mut i = 2;
++            while i < em.len() && em[i] == 0xff {
++                i += 1;
++            }
++            if i >= em.len() || em[i] != 0 || i < 10 {
++                return Err("padding check failed");
++            }
++            Ok(em[i + 1..].to_vec())
++        }
++    }
++}
++
++// ── Key agreement ──
++
++fn ec_secret(curve: &str, private: &[u8], public: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
++    match curve {
++        "prime256v1" => {
++            let sk = p256::SecretKey::from_slice(private).map_err(|_| "private")?;
++            let pk = p256::PublicKey::from_sec1_bytes(public).map_err(|_| "public")?;
++            Ok(p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine()).raw_secret_bytes().to_vec())
++        }
++        "secp384r1" => {
++            let sk = p384::SecretKey::from_slice(private).map_err(|_| "private")?;
++            let pk = p384::PublicKey::from_sec1_bytes(public).map_err(|_| "public")?;
++            Ok(p384::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine()).raw_secret_bytes().to_vec())
++        }
++        _ => Err("curve"),
++    }
++}
++
++fn ec_public_point(curve: &str, private: &[u8], compressed: bool) -> Option<Vec<u8>> {
++    use p256::elliptic_curve::sec1::ToSec1Point;
++    Some(match curve {
++        "prime256v1" => p256::SecretKey::from_slice(private).ok()?.public_key().to_sec1_point(compressed).as_bytes().to_vec(),
++        "secp384r1" => p384::SecretKey::from_slice(private).ok()?.public_key().to_sec1_point(compressed).as_bytes().to_vec(),
++        _ => return None,
++    })
++}
++
++fn ec_convert(curve: &str, point: &[u8], compressed: bool) -> Option<Vec<u8>> {
++    use p256::elliptic_curve::sec1::ToSec1Point;
++    Some(match curve {
++        "prime256v1" => p256::PublicKey::from_sec1_bytes(point).ok()?.to_sec1_point(compressed).as_bytes().to_vec(),
++        "secp384r1" => p384::PublicKey::from_sec1_bytes(point).ok()?.to_sec1_point(compressed).as_bytes().to_vec(),
++        _ => return None,
++    })
++}
++
++// ── Certificates ──
++
++fn oid_name(oid: &str) -> Option<&'static str> {
++    Some(match oid {
++        "2.5.4.3" => "CN",
++        "2.5.4.6" => "C",
++        "2.5.4.7" => "L",
++        "2.5.4.8" => "ST",
++        "2.5.4.10" => "O",
++        "2.5.4.11" => "OU",
++        "2.5.4.5" => "serialNumber",
++        "2.5.4.9" => "street",
++        "2.5.4.12" => "title",
++        "2.5.4.17" => "postalCode",
++        "2.5.4.42" => "GN",
++        "2.5.4.4" => "SN",
++        "2.5.4.46" => "dnQualifier",
++        "0.9.2342.19200300.100.1.25" => "DC",
++        "0.9.2342.19200300.100.1.1" => "UID",
++        "1.2.840.113549.1.9.1" => "emailAddress",
++        _ => return None,
++    })
++}
++
++fn name_text(name: &x509_cert::name::Name) -> String {
++    let mut lines = Vec::new();
++    for rdn in name.iter_rdn() {
++        for atv in rdn.iter() {
++            let oid = atv.oid.to_string();
++            let key = oid_name(&oid).map(str::to_string).unwrap_or(oid);
++            let v = &atv.value;
++            let text = std::str::from_utf8(v.value()).unwrap_or("").to_string();
++            lines.push(format!("{key}={text}"));
++        }
++    }
++    lines.join("\n")
++}
++
++fn asn1_time(t: &x509_cert::time::Time) -> (String, f64) {
++    let dt = t.to_date_time();
++    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
++    let text = format!("{} {:>2} {:02}:{:02}:{:02} {} GMT", MONTHS[dt.month() as usize - 1], dt.day(), dt.hour(), dt.minutes(), dt.seconds(), dt.year());
++    let secs = dt.unix_duration().as_secs_f64();
++    (text, secs * 1000.0)
++}
++
++fn colon_hex(b: &[u8]) -> String {
++    b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":")
++}
++
++fn x509(der: &[u8]) -> Option<Value> {
++    use der::{Decode, Encode};
++    let cert = x509_cert::Certificate::from_der(der).ok()?;
++    let tbs = cert.tbs_certificate();
++    let (from, from_ms) = asn1_time(&tbs.validity().not_before);
++    let (to, to_ms) = asn1_time(&tbs.validity().not_after);
++    let serial = tbs.serial_number().as_bytes().iter().map(|x| format!("{x:02X}")).collect::<String>();
++    let spki = tbs.subject_public_key_info().to_der().ok()?;
++    let mut san = Vec::new();
++    let mut ca = false;
++    let mut key_usage: Option<Vec<String>> = None;
++    let mut info = Vec::new();
++    if let Some(exts) = tbs.extensions() {
++        for e in exts.iter() {
++            let oid = e.extn_id.to_string();
++            let raw = e.extn_value.as_bytes();
++            match oid.as_str() {
++                "2.5.29.17" => {
++                    if let Ok(names) = x509_cert::ext::pkix::SubjectAltName::from_der(raw) {
++                        for n in names.0.iter() {
++                            san.push(general_name(n));
++                        }
++                    }
++                }
++                "2.5.29.19" => {
++                    if let Ok(bc) = x509_cert::ext::pkix::BasicConstraints::from_der(raw) {
++                        ca = bc.ca;
++                    }
++                }
++                "2.5.29.37" => {
++                    if let Ok(eku) = x509_cert::ext::pkix::ExtendedKeyUsage::from_der(raw) {
++                        key_usage = Some(eku.0.iter().map(|o| o.to_string()).collect());
++                    }
++                }
++                "1.3.6.1.5.5.7.1.1" => {
++                    if let Ok(aia) = x509_cert::ext::pkix::AuthorityInfoAccessSyntax::from_der(raw) {
++                        for ad in aia.0.iter() {
++                            let method = match ad.access_method.to_string().as_str() {
++                                "1.3.6.1.5.5.7.48.1" => "OCSP".to_string(),
++                                "1.3.6.1.5.5.7.48.2" => "CA Issuers".to_string(),
++                                o => o.to_string(),
++                            };
++                            info.push(format!("{method} - {}", general_name(&ad.access_location)));
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
++    let fp = |alg: &str| colon_hex(&digest(alg, der).unwrap_or_default());
++    Some(obj(vec![
++        ("subject", s(&name_text(tbs.subject()))),
++        ("issuer", s(&name_text(tbs.issuer()))),
++        ("subjectAltName", if san.is_empty() { Value::Undefined } else { s(&san.join(", ")) }),
++        ("infoAccess", if info.is_empty() { Value::Undefined } else { s(&(info.join("\n") + "\n")) }),
++        ("validFrom", s(&from)),
++        ("validTo", s(&to)),
++        ("validFromMs", Value::Float(from_ms)),
++        ("validToMs", Value::Float(to_ms)),
++        ("serialNumber", s(&serial)),
++        ("fingerprint", s(&fp("sha1"))),
++        ("fingerprint256", s(&fp("sha256"))),
++        ("fingerprint512", s(&fp("sha512"))),
++        ("keyUsage", key_usage.map_or(Value::Undefined, |k| Value::array(k.iter().map(|x| s(x)).collect()))),
++        ("ca", Value::Bool(ca)),
++        ("spki", u8a(spki)),
++        ("selfIssued", Value::Bool(tbs.subject() == tbs.issuer())),
++    ]))
++}
++
++fn general_name(n: &x509_cert::ext::pkix::name::GeneralName) -> String {
++    use x509_cert::ext::pkix::name::GeneralName;
++    match n {
++        GeneralName::DnsName(d) => format!("DNS:{}", d.as_str()),
++        GeneralName::Rfc822Name(e) => format!("email:{}", e.as_str()),
++        GeneralName::UniformResourceIdentifier(u) => format!("URI:{}", u.as_str()),
++        GeneralName::IpAddress(ip) => {
++            let b = ip.as_bytes();
++            if b.len() == 4 {
++                format!("IP Address:{}.{}.{}.{}", b[0], b[1], b[2], b[3])
++            } else {
++                let groups: Vec<String> = b.chunks(2).map(|c| format!("{:X}", u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))).collect();
++                format!("IP Address:{}", groups.join(":"))
++            }
++        }
++        GeneralName::DirectoryName(d) => format!("DirName:{}", name_text(d).replace('\n', "/")),
++        _ => "othername:<unsupported>".to_string(),
++    }
++}
++
++/// Whether `der` (a certificate) is signed by the key `issuer_spki`.
++fn x509_verify(der: &[u8], issuer_spki: &[u8]) -> Option<bool> {
++    use der::{Decode, Encode};
++    let cert = x509_cert::Certificate::from_der(der).ok()?;
++    let tbs = cert.tbs_certificate().to_der().ok()?;
++    let sig = cert.signature().raw_bytes();
++    let k = Key::public(issuer_spki.to_vec())?;
++    let (alg, p1363) = match cert.signature_algorithm().oid.to_string().as_str() {
++        "1.2.840.113549.1.1.5" => ("sha1", false),
++        "1.2.840.113549.1.1.11" => ("sha256", false),
++        "1.2.840.113549.1.1.12" => ("sha384", false),
++        "1.2.840.113549.1.1.13" => ("sha512", false),
++        "1.2.840.10045.4.3.2" => ("sha256", false),
++        "1.2.840.10045.4.3.3" => ("sha384", false),
++        "1.3.101.112" => ("", false),
++        _ => return Some(false),
++    };
++    verify(&k, if alg.is_empty() { None } else { Some(alg) }, &tbs, sig, 1, None, p1363).ok()
++}
++
++impl Vm {
++    /// `__crypto(op, ...args)`.
++    pub(crate) fn crypto_call(&mut self, args: &[Value]) -> Result<Value> {
++        let op = args.first().map(Value::to_js_string).unwrap_or_default();
++        let arg = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
++        let b = |i: usize| bytes_of(&arg(i)).unwrap_or_default();
++        let ob = |i: usize| bytes_of(&arg(i));
++        let st = |i: usize| match arg(i) {
++            Value::Undefined | Value::Null => String::new(),
++            v => v.to_js_string(),
++        };
++        let n = |i: usize| arg(i).to_number();
++        self.tracker.check_time(&self.limits)?;
++        let total: usize = args.iter().map(|a| bytes_of(a).map_or(0, |x| x.len())).sum();
++        self.tracker.check_alloc_request(total.saturating_mul(2), &self.limits)?;
++        let key_of = |i: usize, private: bool| -> Option<Key> { if private { Key::private(b(i)) } else { Key::public(b(i)) } };
++        Ok(match op.as_str() {
++            // AES: ECB and CBC on whole blocks (no padding: the host's),
++            // CTR and GCM's keystream from a byte offset, GCM's tag.
++            "aes_ecb" | "aes_cbc" => {
++                let Some(aes) = Aes::new(&b(0)) else { return Ok(fail("key")) };
++                let (iv, data, enc) = if op == "aes_cbc" { (b(1), b(2), arg(3).is_truthy()) } else { (vec![0; 16], b(1), arg(2).is_truthy()) };
++                if data.len() % 16 != 0 || iv.len() != 16 {
++                    return Ok(fail("length"));
++                }
++                let mut prev = block(&iv);
++                let mut out = Vec::with_capacity(data.len());
++                for c in data.chunks(16) {
++                    let mut x = block(c);
++                    if enc {
++                        if op == "aes_cbc" {
++                            for k in 0..16 {
++                                x[k] ^= prev[k];
++                            }
++                        }
++                        aes.enc(&mut x);
++                        prev = x;
++                    } else {
++                        aes.dec(&mut x);
++                        if op == "aes_cbc" {
++                            for k in 0..16 {
++                                x[k] ^= prev[k];
++                            }
++                        }
++                        prev = block(c);
++                    }
++                    out.extend_from_slice(&x);
++                }
++                u8a(out)
++            }
++            "aes_ctr" => {
++                let Some(aes) = Aes::new(&b(0)) else { return Ok(fail("key")) };
++                let iv = b(1);
++                if iv.len() != 16 {
++                    return Ok(fail("iv"));
++                }
++                u8a(ctr(&aes, block(&iv), 128, n(2) as usize, &b(3)))
++            }
++            "gcm_ctr" => {
++                let Some(aes) = Aes::new(&b(0)) else { return Ok(fail("key")) };
++                let (j0, _) = gcm_j0(&aes, &b(1));
++                u8a(ctr(&aes, inc32(j0), 32, n(2) as usize, &b(3)))
++            }
++            "gcm_tag" => {
++                let Some(aes) = Aes::new(&b(0)) else { return Ok(fail("key")) };
++                let (j0, h) = gcm_j0(&aes, &b(1));
++                let (aad, ct) = (b(2), b(3));
++                let mut lens = [0u8; 16];
++                lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
++                lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
++                let sh = ghash(h, &[&aad, &ct, &lens]);
++                let mut e = j0;
++                aes.enc(&mut e);
++                let tag = (u128::from_be_bytes(e) ^ sh).to_be_bytes();
++                let len = (n(4) as usize).clamp(1, 16);
++                u8a(tag[..len].to_vec())
++            }
++            // ChaCha20 (counter 1 on, a byte offset into it) and Poly1305's
++            // tag of the AEAD (encrypting: of the plaintext; decrypting:
++            // whether the tag holds).
++            "chacha_xor" => {
++                use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
++                let (key, nonce) = (b(0), b(1));
++                if key.len() != 32 || nonce.len() != 12 {
++                    return Ok(fail("key"));
++                }
++                let mut c = chacha20::ChaCha20::new_from_slices(&key, &nonce).map_err(|_| bad(&op, "key"))?;
++                c.seek(64u64 + n(2) as u64);
++                let mut data = b(3);
++                c.apply_keystream(&mut data);
++                u8a(data)
++            }
++            "chacha_seal" => {
++                use chacha20poly1305::aead::{AeadInOut, KeyInit as _};
++                let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&b(0)).map_err(|_| bad(&op, "key"))?;
++                let nonce = b(1);
++                if nonce.len() != 12 {
++                    return Ok(fail("iv"));
++                }
++                let mut data = b(3);
++                let tag = c.encrypt_inout_detached(nonce.as_slice().try_into().map_err(|_| bad(&op, "iv"))?, &b(2), data.as_mut_slice().into()).map_err(|_| bad(&op, "seal"))?;
++                u8a(tag.to_vec())
++            }
++            "chacha_open" => {
++                use chacha20poly1305::aead::{AeadInOut, KeyInit as _};
++                let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&b(0)).map_err(|_| bad(&op, "key"))?;
++                let nonce = b(1);
++                let tag = b(4);
++                if nonce.len() != 12 || tag.len() != 16 {
++                    return Ok(Value::Bool(false));
++                }
++                let mut data = b(3);
++                Value::Bool(c.decrypt_inout_detached(nonce.as_slice().try_into().map_err(|_| bad(&op, "iv"))?, &b(2), data.as_mut_slice().into(), tag.as_slice().try_into().map_err(|_| bad(&op, "tag"))?).is_ok())
++            }
++            // Keys: parsed (`{ asym, curve, private, der }`), exported,
++            // their JWK and details, made.
++            "key_parse" => match parse_key(st(0) == "private", &st(1), &st(2), &b(3), ob(4).as_deref()) {
++                Ok(k) => obj(vec![("asym", s(k.asym)), ("curve", k.curve.map_or(Value::Undefined, s)), ("private", Value::Bool(k.private)), ("der", u8a(k.der))]),
++                Err(e) => fail(e),
++            },
++            "key_public" => match key_of(0, true).and_then(|k| k.spki()) {
++                Some(d) => u8a(d),
++                None => fail("decode"),
++            },
++            "key_export" => match key_of(0, arg(1).is_truthy()).and_then(|k| export(&k, &st(2), &st(3), ob(4).map(|_| "").or(if st(4).is_empty() { None } else { Some("") }), ob(5).as_deref(), &b(6))) {
++                Some(v) => v,
++                None => fail("export"),
++            },
++            "key_jwk" => match key_of(0, arg(1).is_truthy()).and_then(|k| jwk_of(&k)) {
++                Some(j) => s(&j),
++                None => fail("jwk"),
++            },
++            "key_details" => match key_of(0, arg(1).is_truthy()) {
++                Some(k) => details(&k),
++                None => fail("decode"),
++            },
++            "key_raw" => match key_of(0, arg(1).is_truthy()) {
++                Some(k) => match (k.asym, k.curve) {
++                    ("ed25519" | "x25519", _) => match if k.private { k.okp_private() } else { k.okp_public() } {
++                        Some(r) => u8a(r.to_vec()),
++                        None => fail("decode"),
++                    },
++                    ("ec", Some(c)) => match ec_points(&k, c) {
++                        Some((_, pt, d)) => u8a(if k.private { d.unwrap_or_default() } else if arg(2).is_truthy() { ec_convert(c, &pt, true).unwrap_or_default() } else { pt }),
++                        None => fail("decode"),
++                    },
++                    _ => fail("type"),
++                },
++                None => fail("decode"),
++            },
++            "key_from_raw" => {
++                use pkcs8::{EncodePrivateKey, EncodePublicKey};
++                let (asym, curve, raw, private) = (st(0), st(1), b(2), arg(3).is_truthy());
++                let der = match (asym.as_str(), curve.as_str(), private) {
++                    ("ed25519", _, true) => Some(x_pkcs8(0x70, &raw)),
++                    ("ed25519", _, false) => Some(x_spki(0x70, &raw)),
++                    ("x25519", _, true) => Some(x_pkcs8(0x6e, &raw)),
++                    ("x25519", _, false) => Some(x_spki(0x6e, &raw)),
++                    ("ec", "prime256v1", true) => p256::SecretKey::from_slice(&raw).ok().and_then(|k| k.to_pkcs8_der().ok()).map(|d| d.as_bytes().to_vec()),
++                    ("ec", "prime256v1", false) => p256::PublicKey::from_sec1_bytes(&raw).ok().and_then(|k| k.to_public_key_der().ok()).map(|d| d.as_bytes().to_vec()),
++                    ("ec", "secp384r1", true) => p384::SecretKey::from_slice(&raw).ok().and_then(|k| k.to_pkcs8_der().ok()).map(|d| d.as_bytes().to_vec()),
++                    ("ec", "secp384r1", false) => p384::PublicKey::from_sec1_bytes(&raw).ok().and_then(|k| k.to_public_key_der().ok()).map(|d| d.as_bytes().to_vec()),
++                    _ => None,
++                };
++                match der {
++                    Some(d) => u8a(d),
++                    None => fail("decode"),
++                }
++            }
++            "keygen" => match keygen(&st(0), &arg(1), &b(2)) {
++                Some((private, public)) => Value::array(vec![u8a(private), u8a(public)]),
++                None => fail("keygen"),
++            },
++            // Signatures: `sign(der, digest, data, padding, saltLength,
++            // p1363, seed)` with a private key (PKCS#8), `verify(der,
++            // private?, digest, data, signature, padding, saltLength, p1363)`.
++            "sign" => {
++                let Some(k) = key_of(0, true) else { return Ok(fail("decode")) };
++                let alg = st(1);
++                let salt = match arg(4) {
++                    Value::Undefined | Value::Null => None,
++                    v => Some(v.to_number().max(0.0) as usize),
++                };
++                match sign(&k, if alg.is_empty() { None } else { Some(&alg) }, &b(2), n(3) as i64, salt, arg(5).is_truthy(), &b(6)) {
++                    Ok(sig) => u8a(sig),
++                    Err(e) => fail(e),
++                }
++            }
++            "verify" => {
++                let Some(k) = key_of(0, arg(1).is_truthy()) else { return Ok(fail("decode")) };
++                let alg = st(2);
++                let salt = match arg(6) {
++                    Value::Undefined | Value::Null => None,
++                    v => Some(v.to_number().max(0.0) as usize),
++                };
++                match verify(&k, if alg.is_empty() { None } else { Some(&alg) }, &b(3), &b(4), n(5) as i64, salt, arg(7).is_truthy()) {
++                    Ok(ok) => Value::Bool(ok),
++                    Err(e) => fail(e),
++                }
++            }
++            // RSA's encryption: `rsa(der, private?, encrypt?, data, padding,
++            // oaepHash, label, seed)`.
++            "rsa" => {
++                let private = arg(1).is_truthy();
++                let Some(k) = key_of(0, private).filter(|k| k.asym == "rsa") else { return Ok(fail("decode")) };
++                let oaep = st(5);
++                match rsa_crypt(&k, arg(2).is_truthy(), private, &b(3), n(4) as i64, if oaep.is_empty() { "sha1" } else { &oaep }, ob(6), &b(7)) {
++                    Ok(out) => u8a(out),
++                    Err(e) => fail(e),
++                }
++            }
++            // ECDH: a key pair of a curve's (private scalar, public point),
++            // a point of a scalar, the shared secret, a point converted.
++            "ecdh_gen" => {
++                let curve = st(0);
++                let mut rng = rng_of(&b(1));
++                let d = match curve.as_str() {
++                    "prime256v1" => <p256::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_bytes().to_vec(),
++                    "secp384r1" => <p384::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_bytes().to_vec(),
++                    _ => return Ok(fail("curve")),
++                };
++                let p = ec_public_point(&curve, &d, false).unwrap_or_default();
++                Value::array(vec![u8a(d), u8a(p)])
++            }
++            "ecdh_public" => match ec_public_point(&st(0), &b(1), arg(2).is_truthy()) {
++                Some(p) => u8a(p),
++                None => fail("private"),
++            },
++            "ecdh_secret" => match ec_secret(&st(0), &b(1), &b(2)) {
++                Ok(x) => u8a(x),
++                Err(e) => fail(e),
++            },
++            "ecdh_convert" => match ec_convert(&st(0), &b(1), arg(2).is_truthy()) {
++                Some(p) => u8a(p),
++                None => fail("public"),
++            },
++            // `diffieHellman({ privateKey, publicKey })` (EC, X25519).
++            "dh" => {
++                let (Some(sk), Some(pk)) = (key_of(0, true), key_of(1, false)) else { return Ok(fail("decode")) };
++                if sk.asym != pk.asym || sk.curve != pk.curve {
++                    return Ok(fail("mismatch"));
++                }
++                match (sk.asym, sk.curve) {
++                    ("x25519", _) => {
++                        let (Some(s), Some(p)) = (sk.okp_private(), pk.okp_public()) else { return Ok(fail("decode")) };
++                        u8a(x25519_dalek::StaticSecret::from(s).diffie_hellman(&x25519_dalek::PublicKey::from(p)).to_bytes().to_vec())
++                    }
++                    ("ec", Some(c)) => {
++                        let (Some((_, _, Some(d))), Some((_, pt, _))) = (ec_points(&sk, c), ec_points(&pk, c)) else { return Ok(fail("decode")) };
++                        match ec_secret(c, &d, &pt) {
++                            Ok(x) => u8a(x),
++                            Err(e) => fail(e),
++                        }
++                    }
++                    _ => fail("operation not supported for this keytype"),
++                }
++            }
++            // Key derivation: PBKDF2, HKDF, scrypt.
++            "pbkdf2" => {
++                let (alg, pass, salt, iter, len) = (st(0), b(1), b(2), n(3) as u32, n(4) as usize);
++                let mut out = vec![0u8; len];
++                let ok = by_digest!(alg.as_str(), D => pbkdf2::pbkdf2::<hmac::Hmac<D>>(&pass, &salt, iter.max(1), &mut out).is_ok(), false);
++                if ok { u8a(out) } else { fail("digest") }
++            }
++            "hkdf" => {
++                let (alg, ikm, salt, info, len) = (st(0), b(1), b(2), b(3), n(4) as usize);
++                let mut out = vec![0u8; len];
++                let ok = by_digest!(alg.as_str(), D => hkdf::Hkdf::<D>::new(Some(&salt), &ikm).expand(&info, &mut out).is_ok(), false);
++                if ok { u8a(out) } else { fail("length") }
++            }
++            "scrypt" => {
++                let (pass, salt, cost, r, p, len) = (b(0), b(1), n(2) as u64, n(3) as u32, n(4) as u32, n(5) as usize);
++                if cost < 2 || !cost.is_power_of_two() {
++                    return Ok(fail("param"));
++                }
++                let Ok(params) = scrypt::Params::new(cost.trailing_zeros() as u8, r, p) else { return Ok(fail("param")) };
++                let mut out = vec![0u8; len];
++                match scrypt::scrypt(&pass, &salt, &params, &mut out) {
++                    Ok(()) => u8a(out),
++                    Err(_) => fail("param"),
++                }
++            }
++            "hmac" => match hmac(&st(0), &b(1), &b(2)) {
++                Some(m) => u8a(m),
++                None => fail("digest"),
++            },
++            // Certificates: parsed (DER, or PEM text), verified.
++            "x509" => {
++                let raw = b(0);
++                let der = if raw.starts_with(b"-----BEGIN") { std::str::from_utf8(&raw).ok().and_then(pem_rfc7468_decode).map(|(_, d)| d).unwrap_or_default() } else { raw };
++                match x509(&der) {
++                    Some(Value::Object(o)) => {
++                        o.borrow_mut().insert(Arc::from("raw"), u8a(der));
++                        Value::Object(o)
++                    }
++                    _ => fail("decode"),
++                }
++            }
++            "x509_verify" => Value::Bool(x509_verify(&b(0), &b(1)).unwrap_or(false)),
++            "pem" => s(&pem(&st(0), &b(1))),
++            _ => return Err(bad(&op, "no such operation")),
++        })
++    }
++}
+diff --git a/crates/zapcode-core/src/vm/ext.rs b/crates/zapcode-core/src/vm/ext.rs
+index 9b5dc6c..3bbed2f 100644
+--- a/crates/zapcode-core/src/vm/ext.rs
++++ b/crates/zapcode-core/src/vm/ext.rs
+@@ -401,7 +401,14 @@ impl Vm {
+         let ext = o.borrow().ext().cloned();
+         Ok(match ext {
+             Some(Ext::RegExp(_)) => Some(self.construct_regexp(&[Value::Object(o.clone())])?),
+-            Some(Ext::Buffer(b)) => Some(super::binary::buffer(b)),
++            Some(Ext::Buffer(b)) => {
++                // (0033) A resizable one's clone is resizable as it is.
++                let out = super::binary::buffer(b);
++                if let (Some(m), Value::Object(r)) = (o.borrow().symbol(crate::value::RESIZABLE).cloned(), &out) {
++                    r.borrow_mut().set_symbol(Arc::from(crate::value::RESIZABLE), m);
++                }
++                Some(out)
++            }
+             Some(Ext::View { kind, buffer, offset, len }) => {
+                 let bytes = match &buffer {
+                     Value::Object(b) => match b.borrow().ext() {
+@@ -486,24 +493,35 @@ impl Vm {
+                 }
+             }
+             Ext::Buffer(b) => match name {
+-                "byteLength" | "maxByteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
+-                "resizable" => Ok(Some(super::Got::Value(Value::Bool(false)))),
++                "byteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
++                // (0033) A resizable one's.
++                "maxByteLength" => Ok(Some(super::Got::Value(Value::Int(match o.borrow().symbol(crate::value::RESIZABLE) {
++                    Some(Value::Int(m)) if o.borrow().symbol(crate::value::DETACHED).is_none() => *m,
++                    _ => b.len() as i64,
++                })))),
++                "resizable" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::RESIZABLE).is_some())))),
+                 // (0032) Whether it was transferred.
+                 "detached" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::DETACHED).is_some())))),
+                 "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method(name))),
+                 "constructor" => ctor("ArrayBuffer"),
+                 _ => Ok(None),
+             },
+-            Ext::View { kind, buffer, offset, len } => {
++            Ext::View { kind, buffer, .. } => {
+                 let dv = kind.as_ref() == "DataView";
+                 let n = if dv { 1 } else { super::binary::elem_size(kind) };
+                 // (0032) Of a detached buffer: of nothing (a `DataView`'s
+-                // sizes V8's `TypeError`s).
+-                let gone = super::binary::is_detached(buffer);
++                // sizes V8's `TypeError`s). (0033) Out of its (resized)
++                // buffer's bounds too; a length-tracking one's what it has.
++                let me = Value::Object(o.clone());
++                let gone = super::binary::view_out_of_bounds(&me);
+                 if gone && dv && matches!(name, "byteLength" | "byteOffset") {
+                     return Err(super::binary::detached_error(&format!("get DataView.prototype.{name}")));
+                 }
+-                let (offset, len) = if gone { (&0, &0) } else { (offset, len) };
++                let (offset, len) = match super::binary::view_of(&me) {
++                    Some((_, _, off, len)) if !gone => (off, len),
++                    _ => (0, 0),
++                };
++                let (offset, len) = (&offset, &len);
+                 match name {
+                     "length" if !dv => Ok(Some(super::Got::Value(Value::Int(*len as i64)))),
+                     "byteLength" => Ok(Some(super::Got::Value(Value::Int((*len * n) as i64)))),
+@@ -599,8 +617,17 @@ impl Vm {
+             },
+             Ext::WeakRef(t) => Called::Existing(t),
+             Ext::Registry(_) => Called::Value(Value::Undefined),
++            // (0033) A resizable one's `resize(n)`.
++            Ext::Buffer(_) if method == "resize" && o.borrow().symbol(crate::value::RESIZABLE).is_some() => {
++                if super::binary::is_detached(&this) {
++                    return Err(super::binary::detached_error("ArrayBuffer.prototype.resize"));
++                }
++                self.tracker.check_alloc_request(arg(0).to_number().max(0.0) as usize, &self.limits)?;
++                super::binary::resize(&this, &arg(0))?;
++                Called::Value(Value::Undefined)
++            }
+             // (0031) A buffer that can't grow (no `maxByteLength` here).
+-            Ext::Buffer(_) if method == "resize" => return Err(ZapcodeError::TypeError(format!("Method ArrayBuffer.prototype.resize called on incompatible receiver {}", self.object_tag(o)))),
++            Ext::Buffer(_) if method == "resize" => return Err(ZapcodeError::TypeError("Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>".to_string())),
+             // (0031) `transfer(n)`: its bytes (cut or padded to `n`) in a new
+             // buffer, this one left empty.
+             // (0032) A `SharedArrayBuffer`'s `grow(n)` (not past its
+@@ -646,11 +673,23 @@ impl Vm {
+                         n as usize
+                     }
+                 };
++                // (0033) A resizable one's `transfer` is resizable as it was.
++                let max = match o.borrow().symbol(crate::value::RESIZABLE) {
++                    Some(Value::Int(m)) if method == "transfer" => Some(*m),
++                    _ => None,
++                };
++                if max.is_some_and(|m| n as i64 > m) {
++                    return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
++                }
+                 self.tracker.check_alloc_request(n, &self.limits)?;
+                 b.resize(n, 0);
+                 // (0032) This one detached.
+                 super::binary::detach(&this);
+-                Called::Value(super::binary::buffer(b))
++                let out = super::binary::buffer(b);
++                if let (Some(m), Value::Object(r)) = (max, &out) {
++                    r.borrow_mut().set_symbol(Arc::from(crate::value::RESIZABLE), Value::Int(m));
++                }
++                Called::Value(out)
+             }
+             Ext::Buffer(b) => {
+                 let len = b.len();
+@@ -667,7 +706,12 @@ impl Vm {
+             }
+             Ext::View { kind, .. } if kind.as_ref() == "DataView" => Called::Value(super::binary::dataview_call(&this, method, &args)?.unwrap_or_default()),
+             // (0032) A typed array of a detached buffer: V8's `TypeError`.
+-            Ext::View { buffer, .. } if super::binary::is_detached(&buffer) => {
++            // (0033) Or one out of its resized buffer's bounds.
++            Ext::View { .. } if super::binary::view_out_of_bounds(&this) => {
++                // (0033) A comparator that is no function first, as V8's.
++                if matches!(method, "sort" | "toSorted") && !matches!(arg(0), Value::Undefined) && !super::is_callable(&arg(0)) {
++                    return Err(ZapcodeError::TypeError(format!("The comparison function must be either a function or undefined: {}", arg(0).to_js_string())));
++                }
+                 return Err(super::binary::detached_error(&match method {
+                     "subarray" => "Construct".to_string(),
+                     "toString" => "%TypedArray%.prototype.join".to_string(),
+@@ -675,7 +719,11 @@ impl Vm {
+                     m => format!("%TypedArray%.prototype.{m}"),
+                 }))
+             }
+-            Ext::View { kind, buffer, offset, len } => return self.typed_call(&this, &kind, &buffer, offset, len, method, args),
++            Ext::View { kind, buffer, .. } => {
++                // (0033) As long as it is now (a length-tracking one's).
++                let (offset, len) = super::binary::view_of(&this).map_or((0, 0), |v| (v.2, v.3));
++                return self.typed_call(&this, &kind, &buffer, offset, len, method, args);
++            }
+             Ext::Encoder => match method {
+                 "encode" => Called::Value(super::binary::encode_utf8(&match arg(0) {
+                     Value::Undefined => String::new(),
+@@ -801,7 +849,9 @@ impl Vm {
+         Ok(match method {
+             "subarray" => {
+                 let (a, z) = (rel(arg(0), 0), rel(arg(1), len));
+-                Called::Value(super::binary::view(kind, buffer.clone(), offset + a * n, z.saturating_sub(a)))
++                // (0033) Of a length-tracking one to its end: tracking too.
++                let count = if super::binary::view_tracks(this) && matches!(arg(1), Value::Undefined) { super::binary::TRACK } else { z.saturating_sub(a) };
++                Called::Value(super::binary::view(kind, buffer.clone(), offset + a * n, count))
+             }
+             "slice" => {
+                 let (a, z) = (rel(arg(0), 0), rel(arg(1), len));
+@@ -1055,6 +1105,17 @@ impl Vm {
+                             }
+                             return Ok(None);
+                         }
++                        // (0033) A built-in prototype's getter (`buffer`,
++                        // `byteLength`, `size`, …): the receiver's.
++                        if let (Some(name), Value::String(k)) = (super::builtins::builtin_name(&arg(0)).filter(|n| n.ends_with(".prototype")), &key) {
++                            let typed = super::binary::is_typed(name.trim_end_matches(".prototype"));
++                            if (super::reflect::member_getter(&name, k) || (typed && super::reflect::member_getter("TypedArray.prototype", k))) && matches!(r, Value::Object(_) | Value::Map(_) | Value::Array(_)) {
++                                self.push(r.clone())?;
++                                self.push(key.clone())?;
++                                self.op_get_index()?;
++                                return Ok(None);
++                            }
++                        }
+                     }
+                 }
+                 self.push(arg(0))?;
+@@ -1193,6 +1254,23 @@ impl Vm {
+                     v @ (Value::Object(_) | Value::Function(_)) => super::array_like(&v),
+                     v => v.iterable_items().ok_or_else(|| ZapcodeError::TypeError("CreateListFromArrayLike called on non-object".to_string()))?,
+                 };
++                // (0033) A `newTarget` other than a plain function target:
++                // an object of its `prototype`, the function called on it
++                // (what it gives unless that is an object of its own).
++                let nt = arg(2);
++                if let (Value::Function(f), true) = (arg(0), args.len() > 2 && !nt.strict_eq(&arg(0)) && matches!(nt, Value::Function(_) | Value::Object(_))) {
++                    let func = &self.program.functions[f.func_id().0];
++                    if !func.is_arrow && !func.is_method && !func.is_async && !func.is_generator {
++                        let proto = self.read_property(&nt, "prototype")?;
++                        let obj = ObjectRef::from(IndexMap::new());
++                        if matches!(proto, Value::Object(_) | Value::Null) {
++                            super::builtins::set_proto(&obj, &proto)?;
++                        }
++                        let this = Value::Object(obj);
++                        self.drive_task(super::Task::call(super::tasks::Pending::new(arg(0), this.clone(), list), vec![this]), None)?;
++                        return Ok(None);
++                    }
++                }
+                 let n = list.len();
+                 self.push(arg(0))?;
+                 for v in list {
+@@ -1225,6 +1303,11 @@ impl Vm {
+                 Err(_) => Value::Null,
+             },
+             ("ArrayBuffer", "isView") => Value::Bool(super::binary::view_of(&arg(0)).is_some()),
++            // (0033) The run's own waiters.
++            ("Atomics", m @ ("wait" | "waitAsync" | "notify")) => match self.atomics_wait(m, &args)? {
++                Some(v) => v,
++                None => return Ok(None),
++            },
+             ("Atomics", m) => super::binary::atomics(m, &args)?,
+             (k, "of") => super::binary::typed_of(k, &args)?,
+             (k, "from") if super::binary::is_typed(k) => {
+diff --git a/crates/zapcode-core/src/vm/global.rs b/crates/zapcode-core/src/vm/global.rs
+index 93f87dd..493d257 100644
+--- a/crates/zapcode-core/src/vm/global.rs
++++ b/crates/zapcode-core/src/vm/global.rs
+@@ -59,6 +59,11 @@ impl Vm {
+ 
+     /// `globalThis[name] = v`: the global (a `var`'s slot, or one of its own).
+     pub(crate) fn global_set(&mut self, obj: &ObjectRef, name: &str, v: Value) -> crate::error::Result<()> {
++        // (0033) A lazy global made (or assigned): a data property where it is.
++        if self.lazy_pending(name) {
++            self.lazy_settle(name, v);
++            return Ok(());
++        }
+         if obj.borrow().has_own(name) && !obj.borrow().is_writable(name, false) {
+             return Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'")));
+         }
+@@ -157,6 +162,50 @@ impl Vm {
+         v
+     }
+ 
++    /// (0033) The global object's own getter of `name` (and the object),
++    /// if it has one and no global of that name is there.
++    pub(crate) fn global_getter(&self, name: &str) -> Option<(Value, Value)> {
++        if self.globals.contains_key(name) || self.var_slot(name).is_some() {
++            return None;
++        }
++        let g = self.globals.get("globalThis")?.clone();
++        let Value::Object(o) = &g else { return None };
++        let f = o.borrow().accessor(name).and_then(|a| a.get.clone())?;
++        Some((f, g))
++    }
++
++    /// (0033) Whether `name` is a lazy global not yet made (`__lazyGlobal`).
++    pub(crate) fn lazy_pending(&self, name: &str) -> bool {
++        let Some(Value::Object(o)) = self.globals.get("globalThis") else { return false };
++        let d = o.borrow();
++        matches!(d.accessor(name).and_then(|a| a.set.as_ref()), Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == super::LAZY_SET)
++    }
++
++    /// (0033) The lazy globals not yet made that `Object.<method>(globalThis,
++    /// key)` reflects (`getOwnPropertyDescriptor`: the key's, if it is one;
++    /// `getOwnPropertyDescriptors`: all).
++    pub(crate) fn lazies_of(&self, method: &str, args: &[Value]) -> Vec<String> {
++        let Some(Value::Object(o)) = self.globals.get("globalThis") else { return Vec::new() };
++        let keys: Vec<String> = match method {
++            "getOwnPropertyDescriptor" => match args.get(1) {
++                Some(Value::String(k)) => vec![k.to_string()],
++                _ => Vec::new(),
++            },
++            _ => o.borrow().keys().map(|k| k.to_string()).collect(),
++        };
++        keys.into_iter().filter(|k| self.lazy_pending(k)).collect()
++    }
++
++    /// (0033) A lazy global made (or assigned): a data property of `v`
++    /// (writable, configurable, not enumerable, as node's).
++    pub(crate) fn lazy_settle(&mut self, name: &str, v: Value) {
++        if let Some(Value::Object(o)) = self.globals.get("globalThis").cloned() {
++            if self.lazy_pending(name) {
++                o.borrow_mut().settle_accessor(name, v);
++            }
++        }
++    }
++
+     /// A global the script defined on the global object itself
+     /// (`Object.defineProperty(globalThis, …)`), read as a plain name.
+     pub(crate) fn global_own(&self, name: &str) -> Option<Value> {
+@@ -173,6 +222,11 @@ impl Vm {
+         if !o.borrow().has_own(name) {
+             return None;
+         }
++        // (0033) A lazy global assigned before it was made.
++        if self.lazy_pending(name) {
++            self.lazy_settle(name, v.clone());
++            return Some(Ok(()));
++        }
+         if !o.borrow().is_writable(name, false) {
+             return Some(Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'"))));
+         }
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 3b355f3..57315f0 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -37,6 +37,8 @@ mod webapi;
+ mod subclass;
+ mod reflect;
+ pub mod hostmod;
++mod timsort;
++mod crypto;
+ 
+ pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
+ use tasks::{Pending, Task};
+@@ -493,7 +495,7 @@ impl Vm {
+           "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__formatWith", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
+           "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+           "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics", "Iterator", "performance", "crypto",
+-          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf"];
++          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__lazyGlobal", "__crypto"];
+ 
+     /// Restore a VM from snapshot state and continue execution.
+     /// Builtins are re-registered after restoring user globals.
+@@ -2832,15 +2834,18 @@ impl Vm {
+         let gen_id = self.alloc_generator_id();
+         // (0032) What it inherits from: its function's `prototype`.
+         let proto = self.function_prototype(closure).ok();
++        let is_async = self.program.functions.get(closure.func_id().0).is_some_and(|f| f.is_async);
++        // (0033) An async generator has an object of its own properties.
++        let props = is_async.then(|| ObjectRef::from(IndexMap::new()));
+         let gen_obj = GeneratorObject {
+             id: gen_id,
+             func_id: closure.func_id(),
+             captured: closure.borrow().captured.clone(),
+             args,
+-            this: (this.is_some() || proto.is_some()).then(|| Box::new(value::GenLinks { this, proto })),
++            this: (this.is_some() || proto.is_some() || props.is_some()).then(|| Box::new(value::GenLinks { this, proto, props })),
+             suspended: None,
+             done: false,
+-            is_async: self.program.functions.get(closure.func_id().0).is_some_and(|f| f.is_async),
++            is_async,
+         };
+         // Store in globals registry so we can look it up by ID later
+         self.globals.insert(format!("__gen_{}", gen_id), Value::Generator(gen_obj.clone()));
+@@ -2950,6 +2955,12 @@ impl Vm {
+                 // (subnet patch) A name declared nowhere is a ReferenceError.
+                 let val = match self.globals.get(&name) {
+                     Some(v) => v.clone(),
++                    // (0033) An accessor of the global object (a lazy
++                    // global's, made now): its getter run.
++                    None if self.global_getter(&name).is_some() => {
++                        let (f, g) = self.global_getter(&name).expect("a getter");
++                        return self.call_getter(f, g).map(|_| None);
++                    }
+                     // (0026) One the script defined on `globalThis` itself.
+                     None => match self.global_own(&name) {
+                         Some(v) => v,
+@@ -3879,8 +3890,18 @@ impl Vm {
+ 
+             // (subnet patch) `typeof name` of a name declared nowhere.
+             Instruction::TypeOfGlobal(name) => {
+-                // (0027) `typeof null` is "object".
+-                let t = self.globals.get(&name).map_or("undefined", |v| if matches!(v, Value::Null) { "object" } else { v.type_name() });
++                // (0033) A lazy global: made (its getter defines it), then
++                // this again.
++                if !self.globals.contains_key(&name) && self.lazy_pending(&name) {
++                    let (f, g) = self.global_getter(&name).expect("a getter");
++                    self.current_frame_mut().ip -= 1;
++                    self.drive_task(Task::call(Pending::new(f, g, Vec::new()), Vec::new()), None)?;
++                    return Ok(None);
++                }
++                // (0027) `typeof null` is "object". (0033) One the script
++                // defined on `globalThis` itself too.
++                let own = if self.globals.contains_key(&name) { None } else { self.global_own(&name) };
++                let t = self.globals.get(&name).or(own.as_ref()).map_or("undefined", |v| if matches!(v, Value::Null) { "object" } else { v.type_name() });
+                 self.push(Value::String(Arc::from(t)))?;
+             }
+             // Typeof
+@@ -4182,6 +4203,15 @@ impl Vm {
+                         return Ok(None);
+                     }
+                 }
++                // (0033) The global object described: its lazy globals
++                // (those asked for) made first, as node's are there.
++                if matches!(object_name.as_ref(), "Object" | "Reflect") && matches!(method_name.as_ref(), "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors") && args.first().is_some_and(global::is_global) && !self.lazies_of(&method_name, &args).is_empty() {
++                    let names = self.lazies_of(&method_name, &args);
++                    let calls: Vec<Pending> = names.iter().filter_map(|n| self.global_getter(n)).map(|(f, g)| Pending::new(f, g, Vec::new())).collect();
++                    let last = Pending::new(Value::BuiltinMethod { object_name: object_name.clone(), method_name: method_name.clone() }, Value::Undefined, args);
++                    self.drive_task(Task::Redo { calls, next: 0, last: Some(Box::new(last)) }, None)?;
++                    return Ok(None);
++                }
+                 // (0026) A proxy's other traps (`ownKeys` & co.).
+                 if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") && self.proxy_method(&object_name, &method_name, receiver.as_ref(), &args)? {
+                     return Ok(None);
+@@ -5059,6 +5089,11 @@ impl Vm {
+                     }
+                     // (0029) The global object's accessors (`get performance`).
+                     "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
++                    // (0033) A lazy global assigned: now a data property.
++                    "__lazyset__" => {
++                        self.lazy_settle(&method_name, args.into_iter().next().unwrap_or_default());
++                        Some(Value::Undefined)
++                    }
+                     "__globalset__" => {
+                         self.globals.insert(method_name.trim_start_matches("set ").to_string(), args.into_iter().next().unwrap_or_default());
+                         Some(Value::Undefined)
+@@ -5763,7 +5798,7 @@ impl Vm {
+     }
+ 
+     /// (subnet patch) A property's value at once, a getter run nested.
+-    fn read_property(&mut self, obj: &Value, name: &str) -> Result<Value> {
++    pub(crate) fn read_property(&mut self, obj: &Value, name: &str) -> Result<Value> {
+         match self.get_property(obj, name)? {
+             Got::Value(v) => Ok(v),
+             Got::Getter(g) => self.call_method_internal(&g, Some(obj.clone()), Vec::new()),
+@@ -5963,6 +5998,13 @@ impl Vm {
+                     Some(call) => self.drive_task(Task::call(call, vec![then]), None),
+                 }
+             }
++            // (0033) An async generator's own property.
++            Value::Generator(g) if g.props().is_some() => {
++                let p = g.props().cloned().expect("its object");
++                let old = p.borrow_mut().insert(Arc::from(name), value);
++                drop(old);
++                self.push(Value::Generator(g))
++            }
+             other => Err(set_on_primitive(&other, name)),
+         }
+     }
+@@ -7512,6 +7554,8 @@ impl Vm {
+                 // (0027) `performance`'s and `crypto`'s members.
+                 match builtins::builtin_name(obj).as_deref() {
+                     Some("performance") => return Ok(webapi::performance_member(name).unwrap_or(Got::Value(Value::Undefined))),
++                    // (0033) A host's `crypto.subtle` (`__subtle()`, its getter).
++                    Some("crypto") if name == "subtle" && self.hook("__subtle").is_some() => return Ok(Got::Getter(self.hook("__subtle").expect("the hook"))),
+                     Some(o @ ("crypto" | "crypto.subtle")) => return Ok(webapi::crypto_member(o, name).unwrap_or(Got::Value(Value::Undefined))),
+                     _ => {}
+                 }
+@@ -7589,6 +7633,8 @@ impl Vm {
+                 },
+                 _ => inherited(name),
+             },
++            // (0033) An async generator's own property.
++            Value::Generator(g) if g.props().is_some_and(|p| p.borrow().has_own(name)) => g.props().and_then(|p| p.borrow().get(name).cloned()).unwrap_or_default(),
+             Value::Generator(g) => match name {
+                 "next" | "return" | "throw" => Value::BuiltinMethod {
+                     object_name: Arc::from("__generator__"),
+@@ -7680,6 +7726,11 @@ impl Vm {
+                     },
+                     // (0025) Up to the first default or rest.
+                     "length" => Value::Int(func.params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count() as i64),
++                    // (0033) What its prototype set has (a function's statics).
++                    _ if closure.props().is_some_and(|p| matches!(p.borrow().symbol(value::FN_PROTO), Some(Value::Function(_) | Value::Object(_)))) => {
++                        let parent = closure.props().and_then(|p| p.borrow().symbol(value::FN_PROTO).cloned()).unwrap_or_default();
++                        return self.get_property(&parent, name);
++                    }
+                     _ => inherited(name),
+                 }
+             }
+@@ -8338,7 +8389,45 @@ fn method_key(r: &Value, func: usize, own: Option<&str>) -> Option<(String, Opti
+         };
+         cur = next;
+     }
+-    found
++    if found.is_some() {
++        return found;
++    }
++    // (0033) A method no enumerable key holds: a class's (its keys not
++    // enumerable), one under a symbol (named `[s]`, `get [s]` by its
++    // closure, as V8 names it).
++    let mut cur = match r {
++        Value::Object(o) => Some(o.clone()),
++        Value::Array(a) => a.props(),
++        Value::Function(f) => f.props(),
++        _ => None,
++    };
++    for _ in 0..16 {
++        let Some(o) = cur else { break };
++        let next = {
++            let d = o.borrow();
++            let keys: Vec<Arc<str>> = d.keys().take(1000).cloned().collect();
++            for k in keys.iter().filter(|k| !k.bytes().all(|b| b.is_ascii_digit())) {
++                if let Some((n, acc)) = holds(&d, k) {
++                    return Some((k.to_string(), n, acc));
++                }
++            }
++            for sym in d.own_symbols() {
++                let hit_sym = match d.symbol_accessor(&sym) {
++                    Some(a) => a.get.as_ref().and_then(hit).or_else(|| a.set.as_ref().and_then(hit)).map(|n| (n, true)),
++                    None => d.symbol(&sym).and_then(hit).map(|n| (n, false)),
++                };
++                if let Some((Some(n), acc)) = hit_sym {
++                    return Some((n.clone(), Some(n), acc));
++                }
++            }
++            match d.proto_of() {
++                value::Proto::Object(p) => Some(p),
++                _ => None,
++            }
++        };
++        cur = next;
++    }
++    None
+ }
+ 
+ /// (0032) The running function's own name (its closure's, else its
+@@ -9133,6 +9222,17 @@ fn builtin_length(object: &str, method: &str) -> i64 {
+         "__string_static__" => match method { "fromCharCode" => 1, "fromCodePoint" => 1, "raw" => 1, _ => 0 },
+         "Object.prototype" => match method { "__defineGetter__" => 2, "__defineSetter__" => 2, "hasOwnProperty" => 1, "__lookupGetter__" => 1, "__lookupSetter__" => 1, "isPrototypeOf" => 1, "propertyIsEnumerable" => 1, _ => 0 },
+         "Date" => match method { "parse" => 1, "UTC" => 7, _ => 0 },
++        // (0033) The newer kinds' methods (`ArrayBuffer`'s, `%TypedArray%`'s,
++        // `DataView`'s, `URLSearchParams`'s, …), as V8 declares them.
++        "__ext__" => match method {
++            "slice" | "subarray" | "copyWithin" | "with" | "append" | "register" | "encodeInto" => 2,
++            m if m.starts_with("set") && m.len() > 3 => 2,
++            "resize" | "grow" | "at" | "every" | "fill" | "filter" | "find" | "findIndex" | "findLast" | "findLastIndex" | "forEach" | "includes" | "indexOf" | "join" | "lastIndexOf" | "map" | "reduce" | "reduceRight" | "set" | "some" | "sort" | "toSorted" | "get" | "getAll" | "has" | "delete" | "unregister" => 1,
++            m if m.starts_with("get") && m.len() > 3 => 1,
++            _ => 0,
++        },
++        // (0033)
++        "Atomics" => match method { "add" | "and" | "exchange" | "notify" | "or" | "store" | "sub" | "xor" => 3, "compareExchange" | "wait" | "waitAsync" => 4, "isLockFree" => 1, "load" => 2, _ => 0 },
+         "Symbol" => match method { "for" => 1, "keyFor" => 1, _ => 0 },
+         "BigInt" => match method { "asUintN" => 2, "asIntN" => 2, _ => 0 },
+         "Intl" => match method { "getCanonicalLocales" => 1, "supportedValuesOf" => 1, "Locale" => 1, "DisplayNames" => 2, _ => 0 },
+@@ -9141,6 +9241,10 @@ fn builtin_length(object: &str, method: &str) -> i64 {
+     }
+ }
+ 
++/// (0033) The setter of a global made when first used (`__lazyGlobal`):
++/// assigning it makes it a data property of that value.
++pub(crate) const LAZY_SET: &str = "__lazyset__";
++
+ /// (0029) `__format`'s conversions' mark (as a console's method).
+ const FORMAT_MARK: &str = "\u{1}format";
+ 
+diff --git a/crates/zapcode-core/src/vm/reflect.rs b/crates/zapcode-core/src/vm/reflect.rs
+index 7f06341..4c92063 100644
+--- a/crates/zapcode-core/src/vm/reflect.rs
++++ b/crates/zapcode-core/src/vm/reflect.rs
+@@ -86,6 +86,14 @@ pub(crate) fn member_function(name: &str, key: &str) -> bool {
+     rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, f)| k == key && f.contains('f')))
+ }
+ 
++/// (0033) Whether `key` is a getter of the built-in `name` (node's table:
++/// `get buffer` of `TypedArray.prototype`, `get size` of `Map.prototype`).
++pub(crate) fn member_getter(name: &str, key: &str) -> bool {
++    let Some(line) = MEMBERS.lines().find(|l| l.split_once('|').is_some_and(|(n, _)| n == name)) else { return false };
++    let Some((_, rows)) = line.split_once('|') else { return false };
++    rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, f)| k == key && f.contains('g')))
++}
++
+ /// What a built-in subject is: its name in the table, and whether it is
+ /// one that can't be changed.
+ fn builtin_subject(v: &Value) -> Option<(String, bool)> {
+@@ -150,6 +158,10 @@ impl Vm {
+     fn builtin_own(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
+         let mut out: Vec<Own> = Vec::new();
+         let table = members(name).unwrap_or_else(|| {
++            // (0033) The global object is no function: none.
++            if name == "globalThis" {
++                return Vec::new();
++            }
+             // A built-in function of none of node's tables: its `length` and `name`.
+             ["length", "name"].iter().map(|k| Member { key: Value::String(Arc::from(*k)), writable: false, enumerable: false, configurable: true, getter: false, setter: false }).collect()
+         });
+diff --git a/crates/zapcode-core/src/vm/show.rs b/crates/zapcode-core/src/vm/show.rs
+index 30569ed..e8f2db1 100644
+--- a/crates/zapcode-core/src/vm/show.rs
++++ b/crates/zapcode-core/src/vm/show.rs
+@@ -937,8 +937,10 @@ impl Vm {
+                 let buf = self.child(buffer, level, shallow, b);
+                 // (0032) Of a detached buffer: as node shows one (its
+                 // `byteOffset` getter's throw leaving the rest indented on).
+-                let detached = super::binary::is_detached(buffer);
+-                let (len, offset) = if detached { (&0, None) } else { (len, Some(*offset)) };
++                let detached = super::binary::view_out_of_bounds(&Value::Object(o.clone()));
++                let _ = (len, offset);
++                let (off, n) = super::binary::view_of(&Value::Object(o.clone())).map_or((0, 0), |v| (v.2, v.3));
++                let (len, offset) = if detached { (&0, None) } else { (&n, Some(off)) };
+                 mk("DataView", Some("DataView"), Kind::DataView { byte_length: *len, byte_offset: offset, buffer: buf }, props)
+             }
+             Ext::View { kind, .. } => {
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index cedc28b..d4b1754 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -134,6 +134,10 @@ pub(crate) enum Task {
+     /// (0026) Calls made in turn (what they give dropped), then `result`
+     /// pushed.
+     Seq { calls: Vec<Pending>, next: usize, result: Value },
++    /// (0033) Calls made in turn (what they give dropped), then `last`,
++    /// whose result is pushed (a built-in run again once the lazy globals
++    /// it reflects are made).
++    Redo { calls: Vec<Pending>, next: usize, last: Option<Box<Pending>> },
+     /// (0026) A proxy's `set` or `deleteProperty` trap: what it gives must
+     /// be truthy (else this `TypeError`, as strict mode has it); then `then`
+     /// pushed (`true` without it).
+@@ -441,6 +445,16 @@ impl Task {
+                 let Value::Object(o) = &*err else { return Ok(Step::Done(vec![Value::Undefined])) };
+                 Ok(Step::Done(vec![o.stack_with_header(&line)]))
+             }
++            Task::Redo { calls, next, last } => match calls.get(*next).cloned() {
++                Some(c) => {
++                    *next += 1;
++                    Ok(Step::Call(c))
++                }
++                None => match last.take() {
++                    Some(l) => Ok(Step::Call(*l)),
++                    None => Ok(Step::Done(vec![input.unwrap_or_default()])),
++                },
++            },
+             Task::Seq { calls, next, result } => match calls.get(*next).cloned() {
+                 Some(c) => {
+                     *next += 1;
+@@ -601,6 +615,14 @@ impl Task {
+                 out.push(err.clone());
+                 out.extend(parts.iter().cloned());
+             }
++            Task::Redo { calls, last, .. } => {
++                for c in calls {
++                    c.collect(out);
++                }
++                if let Some(l) = last {
++                    l.collect(out);
++                }
++            }
+             Task::Seq { calls, result, .. } => {
+                 for c in calls {
+                     c.collect(out);
+@@ -631,6 +653,9 @@ impl Task {
+                 out.extend(t.keys.iter().cloned());
+                 out.extend(t.out.iter().cloned());
+                 out.extend(t.acc.iter().cloned());
++                if let Some(m) = &t.merge {
++                    m.collect(out);
++                }
+             }
+         }
+     }
+@@ -2175,19 +2200,12 @@ pub(crate) struct Each {
+     pub(crate) constructing: bool,
+ }
+ 
+-/// (0025) Where a bottom-up merge sort is: merging `items[lo..mid]` with
+-/// `items[mid..hi]` (cursors `a`, `b`) into `buf`, runs `width` long;
+-/// `undefined`s and holes set aside, put last when it is done.
++/// (0025) A sort with a comparator under way: (0033) V8's (`timsort`:
++/// TimSort, or the typed arrays' merge sort), the comparisons its calls of
++/// the loop; `undefined`s and holes set aside, put last when it is done.
+ #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+ pub(crate) struct Merge {
+-    width: usize,
+-    lo: usize,
+-    mid: usize,
+-    hi: usize,
+-    a: usize,
+-    b: usize,
+-    buf: Vec<Value>,
+-    active: bool,
++    sorter: Option<super::timsort::Sorter>,
+     undefineds: usize,
+     holes: usize,
+     /// `toSorted`: holes become `undefined`.
+@@ -2197,7 +2215,7 @@ pub(crate) struct Merge {
+ impl Merge {
+     /// The items to sort (without `undefined`s and holes) and the state.
+     pub(crate) fn start(items: Vec<Value>, copy: bool) -> (Vec<Value>, Box<Merge>) {
+-        let mut m = Merge { width: 1, copy, ..Merge::default() };
++        let mut m = Merge { copy, ..Merge::default() };
+         let mut keep = Vec::with_capacity(items.len());
+         for v in items {
+             match v {
+@@ -2210,45 +2228,16 @@ impl Merge {
+     }
+ 
+     /// Take a comparison's result, then: the next pair to compare, or
+-    /// `None` when sorted.
+-    fn next(&mut self, items: &mut Vec<Value>, result: Option<f64>) -> Option<(Value, Value)> {
+-        let n = items.len();
+-        if let Some(r) = result {
+-            if r > 0.0 {
+-                self.buf.push(items[self.b].clone());
+-                self.b += 1;
+-            } else {
+-                self.buf.push(items[self.a].clone());
+-                self.a += 1;
+-            }
+-        }
+-        loop {
+-            if self.active {
+-                if self.a < self.mid && self.b < self.hi {
+-                    return Some((items[self.a].clone(), items[self.b].clone()));
+-                }
+-                self.buf.extend_from_slice(&items[self.a..self.mid]);
+-                self.buf.extend_from_slice(&items[self.b..self.hi]);
+-                let merged = std::mem::take(&mut self.buf);
+-                for (k, v) in merged.into_iter().enumerate() {
+-                    items[self.lo + k] = v;
+-                }
+-                self.lo = self.hi;
+-                self.active = false;
+-            }
+-            if self.width >= n {
+-                return None;
+-            }
+-            if self.lo + self.width >= n {
+-                self.width *= 2;
+-                self.lo = 0;
+-                continue;
+-            }
+-            self.mid = self.lo + self.width;
+-            self.hi = (self.lo + 2 * self.width).min(n);
+-            self.a = self.lo;
+-            self.b = self.mid;
+-            self.active = true;
++    /// `None` when sorted (`typed`: the typed arrays' sort).
++    fn next(&mut self, items: &mut [Value], result: Option<f64>, typed: bool) -> Option<(Value, Value)> {
++        let sorter = self.sorter.get_or_insert_with(|| super::timsort::Sorter::new(items, typed));
++        sorter.next(items, result)
++    }
++
++    /// (0033) The values it holds (for the memory audit).
++    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
++        if let Some(s) = &self.sorter {
++            s.collect(out);
+         }
+     }
+ 
+@@ -2284,7 +2273,8 @@ impl Each {
+             self.items = items;
+             m
+         });
+-        if let Some((x, y)) = merge.next(&mut self.items, result) {
++        let typed = self.typed.is_some();
++        if let Some((x, y)) = merge.next(&mut self.items, result, typed) {
+             self.merge = Some(merge);
+             self.waiting = true;
+             return Ok(Step::Call(Pending::new(self.callback.clone(), Value::Undefined, vec![x, y])));
+diff --git a/crates/zapcode-core/src/vm/timers.rs b/crates/zapcode-core/src/vm/timers.rs
+index bd06d08..bcb1df5 100644
+--- a/crates/zapcode-core/src/vm/timers.rs
++++ b/crates/zapcode-core/src/vm/timers.rs
+@@ -130,6 +130,37 @@ pub(crate) struct Timers {
+     /// (0030) The event loop has run (a timer's turn): `nodeTiming.loopStart`.
+     #[serde(default)]
+     pub(crate) loop_started: bool,
++    /// (0033) `Atomics.waitAsync`'s waiters, in the order they wait: woken
++    /// by `Atomics.notify` (`"ok"`), or at their deadline (`"timed-out"`)
++    /// if the run is still going then (they keep none going, as V8's).
++    #[serde(default)]
++    pub(crate) atomic_waits: Vec<AtomicWait>,
++    /// (0033) The promises of the waiters a `notify` woke: fulfilled one a
++    /// turn (V8 posts a task for each), keeping the run going till then.
++    #[serde(default)]
++    pub(crate) atomic_woken: VecDeque<Value>,
++    /// (0033) node's poll phase: a host's callbacks of what arrived
++    /// (`__poll(f, ...args)`: a `MessagePort`'s messages), run one a turn
++    /// after the timers that are due and before the immediates.
++    #[serde(default)]
++    pub(crate) poll: VecDeque<(Value, Vec<Value>)>,
++    /// (0033) A host's handles that keep the run going (`__handles(n)`: a
++    /// started `MessagePort`'s); with nothing else, the run waits for ever
++    /// (a sleep of node's longest timer at a time), as node's process.
++    #[serde(default)]
++    pub(crate) handles: i64,
++}
++
++/// (0033) An `Atomics.waitAsync` waiting: on a shared buffer's byte, its
++/// promise, its deadline (none for an infinite one).
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++pub(crate) struct AtomicWait {
++    pub(crate) buffer: Value,
++    pub(crate) index: usize,
++    pub(crate) promise: Value,
++    pub(crate) delay: f64,
++    pub(crate) at: Option<f64>,
++    pub(crate) seq: u64,
+ }
+ 
+ /// (0027) A timer no longer pending, as its object shows it.
+@@ -176,6 +207,15 @@ impl Timers {
+         }
+         out.push(self.ran.clone());
+         out.extend(self.waiters.iter().cloned());
++        for w in &self.atomic_waits {
++            out.push(w.buffer.clone());
++            out.push(w.promise.clone());
++        }
++        out.extend(self.atomic_woken.iter().cloned());
++        for (f, args) in &self.poll {
++            out.push(f.clone());
++            out.extend(args.iter().cloned());
++        }
+         for (f, args) in &self.ticks {
+             out.push(f.clone());
+             out.extend(args.iter().cloned());
+@@ -191,7 +231,7 @@ impl Timers {
+     }
+ 
+     fn keeps_alive(&self) -> bool {
+-        self.list.iter().chain(&self.immediates).chain(&self.running).any(|t| t.refed)
++        self.list.iter().chain(&self.immediates).chain(&self.running).any(|t| t.refed) || !self.atomic_woken.is_empty() || !self.poll.is_empty() || self.handles > 0
+     }
+ 
+     /// (0027) The clock's origin, from its first reading.
+@@ -249,7 +289,7 @@ impl Timers {
+ }
+ 
+ /// The timer functions (globals).
+-pub(crate) const FUNCTIONS: [&str; 17] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__loadModule"];
++pub(crate) const FUNCTIONS: [&str; 22] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__loadModule", "__lazyGlobal", "__crypto", "__poll", "__handles", "__promiseState"];
+ 
+ /// Where a `Task::Clock` is.
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -264,6 +304,13 @@ pub(crate) enum Clock {
+     /// (0027) `__random()` read for a caller (`crypto`): then `then` is
+     /// called with it (the VM's own sequence without the hook).
+     Random { then: Box<Pending>, waiting: bool, called: bool },
++    /// (0033) `Atomics.wait` blocking the run `ms` (durably: a sleep), then
++    /// `"timed-out"` pushed; an infinite one blocks for ever, as node's main
++    /// thread does (a sleep of node's longest timer at a time).
++    Block { ms: f64, until: Option<f64>, waiting: bool },
++    /// (0033) An `Atomics.waitAsync` with a deadline: the clock read, then
++    /// it waits; `then` (its result object) pushed.
++    ArmWait { wait: Box<AtomicWait>, then: Value, waiting: bool },
+ }
+ 
+ impl Clock {
+@@ -274,8 +321,9 @@ impl Clock {
+                 out.extend(timer.args.iter().cloned());
+                 out.push(timer.obj.clone());
+             }
+-            Clock::Wait { .. } => {}
++            Clock::Wait { .. } | Clock::Block { .. } => {}
+             Clock::Read { then, .. } | Clock::Random { then, .. } => then.collect(out),
++            Clock::ArmWait { wait, then, .. } => out.extend([wait.buffer.clone(), wait.promise.clone(), then.clone()]),
+         }
+     }
+ 
+@@ -323,6 +371,69 @@ impl Clock {
+                 vm.timers.clock = Some(if t >= *until { t } else { *until });
+                 Ok(Step::Done(Vec::new()))
+             }
++            Clock::Block { ms, until, waiting } => {
++                if until.is_none() {
++                    // The clock first (when the wait began).
++                    let now = if *waiting {
++                        *waiting = false;
++                        reading(input.clone())
++                    } else if let Some(c) = vm.timers.clock {
++                        c
++                    } else if let Some(f) = vm.hook("__now") {
++                        *waiting = true;
++                        return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
++                    } else {
++                        vm.timers.virt
++                    };
++                    vm.timers.clock = Some(now);
++                    vm.timers.note_origin();
++                    *until = Some(now + ms.min(TIMEOUT_MAX));
++                } else if *waiting {
++                    // It woke.
++                    *waiting = false;
++                    vm.timers.in_wait = false;
++                    let u = until.unwrap_or_default();
++                    let t = reading(input);
++                    let now = if t >= u { t } else { u };
++                    vm.timers.clock = Some(now);
++                    if ms.is_finite() {
++                        return Ok(Step::Done(vec![Value::String(Arc::from("timed-out"))]));
++                    }
++                    *until = Some(now + TIMEOUT_MAX);
++                }
++                let u = until.unwrap_or_default();
++                if let Some(f) = vm.hook("__wait") {
++                    *waiting = true;
++                    vm.timers.in_wait = true;
++                    return Ok(Step::Call(Pending::new(f, Value::Undefined, vec![number(u)])));
++                }
++                if !ms.is_finite() {
++                    // No clock to wait on: no one can wake it.
++                    return Err(ZapcodeError::RuntimeError("Atomics.wait: blocked for ever (no other thread can notify it)".to_string()));
++                }
++                vm.timers.virt = vm.timers.virt.max(u);
++                vm.timers.clock = Some(vm.timers.virt);
++                Ok(Step::Done(vec![Value::String(Arc::from("timed-out"))]))
++            }
++            Clock::ArmWait { wait, then, waiting } => {
++                let now = if *waiting {
++                    reading(input)
++                } else if let Some(c) = vm.timers.clock {
++                    c
++                } else if let Some(f) = vm.hook("__now") {
++                    *waiting = true;
++                    return Ok(Step::Call(Pending::new(f, Value::Undefined, Vec::new())));
++                } else {
++                    vm.timers.virt
++                };
++                vm.timers.clock = Some(now);
++                vm.timers.note_origin();
++                let mut w = (**wait).clone();
++                w.at = Some(now + w.delay);
++                w.seq = vm.timers.next_seq();
++                vm.timers.atomic_waits.push(w);
++                Ok(Step::Done(vec![then.clone()]))
++            }
+             Clock::Random { then, waiting, called } => {
+                 if *called {
+                     return Ok(Step::Done(vec![input.unwrap_or_default()]));
+@@ -529,6 +640,31 @@ impl Vm {
+                 self.timers.ticks.push_back((f, args.collect()));
+                 Ok(Some(Value::Undefined))
+             }
++            // (0033) A callback of node's poll phase (see `Timers::poll`).
++            "__poll" => {
++                let f = args.next().unwrap_or_default();
++                if !is_callable(&f) {
++                    return Err(not_a_function(&f));
++                }
++                self.tracker.track_allocation(&self.limits)?;
++                self.timers.poll.push_back((f, args.collect()));
++                Ok(Some(Value::Undefined))
++            }
++            // (0033) `__handles(n)`: `n` more (or fewer) handles keep the run going.
++            "__handles" => {
++                let n = args.next().unwrap_or_default().to_number();
++                if n.is_finite() {
++                    self.timers.handles = (self.timers.handles + n as i64).max(0);
++                }
++                Ok(Some(Value::Int(self.timers.handles)))
++            }
++            // (0033) A promise's state (`"pending"`, `"fulfilled"`, `"rejected"`).
++            "__promiseState" => Ok(Some(match super::builtins::promise_state(&args.next().unwrap_or_default()) {
++                Some(super::builtins::PromiseState::Pending) => Value::String(Arc::from("pending")),
++                Some(super::builtins::PromiseState::Resolved(_)) => Value::String(Arc::from("fulfilled")),
++                Some(super::builtins::PromiseState::Rejected(..)) => Value::String(Arc::from("rejected")),
++                None => Value::Undefined,
++            })),
+             // (0030) Whether a timer (`ref()`ed) keeps the run going.
+             "__pending" => Ok(Some(Value::Bool(self.timers.keeps_alive()))),
+             "__loopStarted" => Ok(Some(Value::Bool(self.timers.loop_started))),
+@@ -622,6 +758,28 @@ impl Vm {
+                     None => Value::Undefined,
+                 }))
+             }
++            // (0033) `__lazyGlobal(name, get)`: a global made when first
++            // used (a host's, whose code is loaded then): the global
++            // object's accessor until then (`get` defines it, as a data
++            // property, and gives it), read as a plain name too, a data
++            // property for what reflects it, assigning it its value.
++            "__lazyGlobal" => {
++                let name = args.next().unwrap_or_default().to_js_string();
++                let get = args.next().unwrap_or_default();
++                if let Some(Value::Object(g)) = self.globals.get("globalThis").cloned() {
++                    let k: Arc<str> = Arc::from(name.as_str());
++                    let mut d = g.borrow_mut();
++                    d.define_accessor(k.clone(), get, false);
++                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from(super::LAZY_SET), method_name: k.clone() }, true);
++                    d.hide(k);
++                }
++                Ok(Some(Value::Undefined))
++            }
++            // (0033) node's crypto's primitives (see `crypto`).
++            "__crypto" => {
++                let rest: Vec<Value> = args.collect();
++                Ok(Some(self.crypto_call(&rest)?))
++            }
+             // (0032) A host's module (see `hostmod`).
+             "__loadModule" => {
+                 let name = args.next().unwrap_or_default().to_js_string();
+@@ -684,6 +842,71 @@ impl Vm {
+         }))
+     }
+ 
++    /// (0033) `Atomics.wait`, `waitAsync` and `notify`: the run's own
++    /// waiters (no other thread can wake one). A `wait` that would block
++    /// blocks the run until its timeout (a durable sleep), for ever without
++    /// one (as node's main thread); a `waitAsync`'s promise is fulfilled by
++    /// a `notify` (`"ok"`) or at its deadline (`"timed-out"`) if the run is
++    /// still going then.
++    pub(crate) fn atomics_wait(&mut self, method: &str, args: &[Value]) -> Result<Option<Value>> {
++        let r = super::binary::atomics(method, args)?;
++        let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
++        let (buffer, index) = match super::binary::view_of(&arg(0)) {
++            Some((kind, b, off, _)) => (b, off + (arg(1).to_number().max(0.0) as usize) * super::binary::elem_size(&kind)),
++            None => (Value::Undefined, 0),
++        };
++        let same = |a: &Value, b: &Value| matches!((a, b), (Value::Object(x), Value::Object(y)) if x.ptr_eq(y));
++        if method == "notify" {
++            let c = arg(2);
++            let count = if matches!(c, Value::Undefined) {
++                f64::INFINITY
++            } else {
++                let n = c.to_number();
++                if n.is_nan() { 0.0 } else { n.trunc().max(0.0) }
++            };
++            let mut woken = 0usize;
++            let mut i = 0;
++            while i < self.timers.atomic_waits.len() && (woken as f64) < count {
++                let w = &self.timers.atomic_waits[i];
++                if w.index == index && same(&w.buffer, &buffer) {
++                    let w = self.timers.atomic_waits.remove(i);
++                    self.timers.atomic_woken.push_back(w.promise);
++                    woken += 1;
++                } else {
++                    i += 1;
++                }
++            }
++            return Ok(Some(Value::Int(woken as i64)));
++        }
++        let t = match arg(3) {
++            Value::Undefined => f64::INFINITY,
++            v => {
++                let n = v.to_number();
++                if n.is_nan() { f64::INFINITY } else { n.max(0.0) }
++            }
++        };
++        let blocks = matches!(&r, Value::String(s) if s.as_ref() == "timed-out") || matches!(&r, Value::Object(o) if matches!(o.borrow().get("value"), Some(Value::String(s)) if s.as_ref() == "timed-out"));
++        if !blocks || t == 0.0 {
++            return Ok(Some(r));
++        }
++        if method == "wait" {
++            self.drive_task(Task::Clock(Box::new(Clock::Block { ms: t, until: None, waiting: false })), None)?;
++            return Ok(None);
++        }
++        let p = self.new_pending()?;
++        let mut m = IndexMap::new();
++        m.insert(Arc::from("async"), Value::Bool(true));
++        m.insert(Arc::from("value"), p.clone());
++        let result = Value::object(m);
++        let wait = AtomicWait { buffer, index, promise: p, delay: t, at: None, seq: 0 };
++        if t.is_finite() {
++            self.drive_task(Task::Clock(Box::new(Clock::ArmWait { wait: Box::new(wait), then: result, waiting: false })), None)?;
++            return Ok(None);
++        }
++        self.timers.atomic_waits.push(wait);
++        Ok(Some(result))
++    }
++
+     /// `f(…args, now)` with the clock read first (a task: `f`'s result is
+     /// pushed).
+     pub(crate) fn with_clock(&mut self, then: Pending) -> Result<()> {
+@@ -741,8 +964,26 @@ impl Vm {
+         if let Some(t) = self.timers.running.pop_front() {
+             return self.fire(t);
+         }
++        // (0033) A waiter `Atomics.notify` woke.
++        if let Some(p) = self.timers.atomic_woken.pop_front() {
++            return match self.resolve_promise(&p, Value::String(Arc::from("ok"))) {
++                Ok(()) => Some(None),
++                Err(e) => Some(Some(Err(e))),
++            };
++        }
+         let now = self.timers.clock.or_else(|| self.hook("__now").is_none().then_some(self.timers.virt));
+         let earliest = self.timers.list.iter().enumerate().min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at).then(a.seq.cmp(&b.seq))).map(|(i, t)| (i, t.at));
++        // (0033) An `Atomics.waitAsync` at its deadline (before a timer due no earlier).
++        let wait_due = self.timers.atomic_waits.iter().enumerate().filter_map(|(i, w)| w.at.map(|a| (i, a, w.seq))).min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)));
++        if let (Some(now), Some((i, at, _))) = (now, wait_due) {
++            if at <= now && earliest.is_none_or(|(_, t)| at <= t) {
++                let w = self.timers.atomic_waits.remove(i);
++                return match self.resolve_promise(&w.promise, Value::String(Arc::from("timed-out"))) {
++                    Ok(()) => Some(None),
++                    Err(e) => Some(Some(Err(e))),
++                };
++            }
++        }
+         if let (Some(now), Some((i, at))) = (now, earliest) {
+             if at <= now {
+                 let mut t = self.timers.list.remove(i);
+@@ -757,12 +998,49 @@ impl Vm {
+                 return self.fire(t);
+             }
+         }
++        // (0033) node's poll phase: what arrived (after the due timers, a
++        // timer due within the millisecond among them, as node's).
++        if !self.timers.poll.is_empty() {
++            if let (Some(now), Some((_, at))) = (now, earliest) {
++                if at <= now + 1.0 {
++                    self.timers.clock = Some(now.max(at));
++                    if self.hook("__now").is_none() {
++                        self.timers.virt = self.timers.virt.max(at);
++                    }
++                    return Some(None);
++                }
++            }
++        }
++        if let Some((f, args)) = self.timers.poll.pop_front() {
++            self.timers.ticking = true;
++            self.timers.loop_started = true;
++            return match self.drive_task(Task::call(Pending::new(f, Value::Undefined, args), Vec::new()), None) {
++                Ok(()) => Some(None),
++                Err(e) => match self.try_handle_error(&e, self.idle_floor()) {
++                    Ok(true) => Some(None),
++                    Ok(false) => match self.fatal_hook(&e, None) {
++                        Ok(true) => Some(None),
++                        Ok(false) => Some(Some(Err(e))),
++                        Err(e) => Some(Some(Err(e))),
++                    },
++                    Err(e) => Some(Some(Err(e))),
++                },
++            };
++        }
+         if !self.timers.immediates.is_empty() {
+             self.timers.running = std::mem::take(&mut self.timers.immediates);
+             let t = self.timers.running.pop_front().expect("an immediate");
+             return self.fire(t);
+         }
+-        let (_, at) = earliest?;
++        // (0033) No timer: an `Atomics.waitAsync`'s deadline, or for ever
++        // (a host's handle keeps the run going).
++        let at = match (earliest, wait_due) {
++            (Some((_, t)), Some((_, w, _))) => t.min(w),
++            (Some((_, t)), None) => t,
++            (None, Some((_, w, _))) => w,
++            (None, None) if self.timers.handles > 0 => now.unwrap_or(self.timers.virt) + TIMEOUT_MAX,
++            (None, None) => return None,
++        };
+         // Due within the millisecond node's timers take at least: no wait.
+         if let Some(now) = now {
+             if at <= now + 1.0 {
+diff --git a/crates/zapcode-core/src/vm/timsort.rs b/crates/zapcode-core/src/vm/timsort.rs
+new file mode 100644
+index 0000000..cb8cfed
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/timsort.rs
+@@ -0,0 +1,824 @@
++//! (0033) V8's sorts with a comparator, as resumable machines: each
++//! comparison is a call of the loop (the comparator may call tools), made
++//! in the order V8 makes it, with the arguments it gives (a comparator that
++//! logs, or calls tools, sees what node's sees).
++//!
++//! `Array.prototype.sort`/`toSorted` is V8's TimSort
++//! (`third_party/v8/builtins/array-sort.tq`: runs, binary insertion,
++//! galloping merges); `%TypedArray%.prototype.sort`/`toSorted` V8's
++//! top-down merge sort (`src/builtins/typed-array-sort.tq`). Each procedure
++//! of theirs is a frame here, its locals its fields and `pc` where it goes
++//! on: a comparison stops the machine with its pair, and the comparator's
++//! result goes on with it.
++
++use crate::value::Value;
++
++/// V8's `kMinGallopWins`.
++const MIN_GALLOP: usize = 7;
++
++/// A sort under way.
++#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
++pub(crate) struct Sorter {
++    stack: Vec<Frame>,
++    /// TimSort's temporary array (a merge's shorter run), or the typed
++    /// merge sort's second work array.
++    tmp: Vec<Value>,
++    /// TimSort's pending runs (base, length).
++    runs: Vec<(usize, usize)>,
++    min_gallop: usize,
++    /// What the last frame to end gave its caller.
++    ret: isize,
++    /// The comparator's last result (`NaN` as 0).
++    order: f64,
++    /// The typed arrays' merge sort (not TimSort).
++    typed: bool,
++}
++
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++enum Frame {
++    /// `ArrayTimSortImpl`.
++    Main { low: usize, remaining: usize, min_run: usize, cur: usize, pc: u8 },
++    /// `CountAndMakeRun(lowArg, high)`.
++    Count { low_arg: usize, high: usize, idx: usize, run_len: usize, desc: bool, prev: Value, pc: u8 },
++    /// `BinaryInsertionSort(low, startArg, high)`.
++    Insert { low: usize, start: usize, high: usize, left: usize, right: usize, mid: usize, pivot: Value, pc: u8 },
++    /// `MergeCollapse`, `MergeForceCollapse`.
++    Collapse { force: bool },
++    /// `MergeAt(i)`.
++    MergeAt { i: usize, base_a: usize, len_a: usize, base_b: usize, len_b: usize, pc: u8 },
++    /// `GallopLeft`/`GallopRight(array, key, base, length, hint)` (the
++    /// array the temporary one or the work array).
++    Gallop { right: bool, on_tmp: bool, key: Value, base: isize, length: isize, hint: isize, last: isize, offset: isize, max: isize, m: isize, pc: u8 },
++    /// `MergeLow`/`MergeHigh`.
++    Merge { high: bool, base_a: isize, len_a: isize, base_b: isize, len_b: isize, dest: isize, ct: isize, cur: isize, mg: usize, wins_a: isize, wins_b: isize, first: bool, pc: u8 },
++    /// `TypedArrayMergeSort(source, from, to, target)` (`source` the work
++    /// array, or the temporary one), its `TypedArrayMerge` too.
++    Typed { src_tmp: bool, from: usize, to: usize, middle: usize, left: usize, right: usize, t: usize, pc: u8 },
++}
++
++/// What a frame does next.
++enum Act {
++    Compare(Value, Value),
++    Call(Frame),
++    Return(isize),
++}
++
++fn min_run(mut n: usize) -> usize {
++    let mut r = 0;
++    while n >= 64 {
++        r |= n & 1;
++        n >>= 1;
++    }
++    n + r
++}
++
++/// `Copy(source, srcPos, target, dstPos, length)` within one array.
++fn copy_within(a: &mut [Value], src: usize, dst: usize, n: usize) {
++    if src < dst {
++        for k in (0..n).rev() {
++            a[dst + k] = a[src + k].clone();
++        }
++    } else {
++        for k in 0..n {
++            a[dst + k] = a[src + k].clone();
++        }
++    }
++}
++
++impl Sorter {
++    /// A sort of `items` (TimSort's; `typed`: the typed arrays' merge sort).
++    pub(crate) fn new(items: &[Value], typed: bool) -> Sorter {
++        let mut s = Sorter { min_gallop: MIN_GALLOP, typed, ..Sorter::default() };
++        let n = items.len();
++        if n < 2 {
++            return s;
++        }
++        if typed {
++            // `work1` (the items, the result) and `work2` (a copy).
++            s.tmp = items.to_vec();
++            s.stack.push(Frame::Typed { src_tmp: true, from: 0, to: n, middle: 0, left: 0, right: 0, t: 0, pc: 0 });
++        } else {
++            s.stack.push(Frame::Main { low: 0, remaining: n, min_run: min_run(n), cur: 0, pc: 0 });
++        }
++        s
++    }
++
++    /// The comparator's result for the pair asked for last (if any), then:
++    /// the next pair to compare (`comparefn(x, y)`), or `None` when `w` is
++    /// sorted.
++    pub(crate) fn next(&mut self, w: &mut [Value], result: Option<f64>) -> Option<(Value, Value)> {
++        if let Some(r) = result {
++            self.order = if r.is_nan() { 0.0 } else { r };
++        }
++        loop {
++            let mut f = self.stack.pop()?;
++            match self.exec(&mut f, w) {
++                Act::Compare(x, y) => {
++                    self.stack.push(f);
++                    return Some((x, y));
++                }
++                Act::Call(g) => {
++                    self.stack.push(f);
++                    self.stack.push(g);
++                }
++                Act::Return(v) => self.ret = v,
++            }
++        }
++    }
++
++    /// The values the machine holds (for the memory audit).
++    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
++        out.extend(self.tmp.iter().cloned());
++        for f in &self.stack {
++            match f {
++                Frame::Count { prev, .. } => out.push(prev.clone()),
++                Frame::Insert { pivot, .. } => out.push(pivot.clone()),
++                Frame::Gallop { key, .. } => out.push(key.clone()),
++                _ => {}
++            }
++        }
++    }
++
++    fn exec(&mut self, f: &mut Frame, w: &mut [Value]) -> Act {
++        let lt = self.order < 0.0;
++        match f {
++            Frame::Main { low, remaining, min_run, cur, pc } => loop {
++                match *pc {
++                    0 => {
++                        if *remaining == 0 {
++                            *pc = 4;
++                            continue;
++                        }
++                        *pc = 1;
++                        return Act::Call(Frame::Count { low_arg: *low, high: *low + *remaining, idx: 0, run_len: 0, desc: false, prev: Value::Undefined, pc: 0 });
++                    }
++                    1 => {
++                        *cur = self.ret as usize;
++                        *pc = 2;
++                        if *cur < *min_run {
++                            let forced = (*min_run).min(*remaining);
++                            let start = *low + *cur;
++                            *cur = forced;
++                            return Act::Call(Frame::Insert { low: *low, start, high: *low + forced, left: 0, right: 0, mid: 0, pivot: Value::Undefined, pc: 0 });
++                        }
++                    }
++                    2 => {
++                        self.runs.push((*low, *cur));
++                        *pc = 3;
++                        return Act::Call(Frame::Collapse { force: false });
++                    }
++                    3 => {
++                        *low += *cur;
++                        *remaining -= *cur;
++                        *pc = 0;
++                    }
++                    4 => {
++                        *pc = 5;
++                        return Act::Call(Frame::Collapse { force: true });
++                    }
++                    _ => return Act::Return(0),
++                }
++            },
++            Frame::Count { low_arg, high, idx, run_len, desc, prev, pc } => loop {
++                let low = *low_arg + 1;
++                match *pc {
++                    0 => {
++                        if low == *high {
++                            return Act::Return(1);
++                        }
++                        *run_len = 2;
++                        *pc = 1;
++                        return Act::Compare(w[low].clone(), w[low - 1].clone());
++                    }
++                    1 => {
++                        *desc = lt;
++                        *prev = w[low].clone();
++                        *idx = low + 1;
++                        *pc = 2;
++                    }
++                    2 => {
++                        if *idx >= *high {
++                            *pc = 4;
++                            continue;
++                        }
++                        *pc = 3;
++                        return Act::Compare(w[*idx].clone(), prev.clone());
++                    }
++                    3 => {
++                        let order = self.order;
++                        if (*desc && order >= 0.0) || (!*desc && order < 0.0) {
++                            *pc = 4;
++                            continue;
++                        }
++                        *prev = w[*idx].clone();
++                        *run_len += 1;
++                        *idx += 1;
++                        *pc = 2;
++                    }
++                    _ => {
++                        if *desc {
++                            w[*low_arg..*low_arg + *run_len].reverse();
++                        }
++                        return Act::Return(*run_len as isize);
++                    }
++                }
++            },
++            Frame::Insert { low, start, high, left, right, mid, pivot, pc } => loop {
++                match *pc {
++                    0 => {
++                        if *low == *start {
++                            *start += 1;
++                        }
++                        *pc = 1;
++                    }
++                    1 => {
++                        if *start >= *high {
++                            return Act::Return(0);
++                        }
++                        *left = *low;
++                        *right = *start;
++                        *pivot = w[*right].clone();
++                        *pc = 2;
++                    }
++                    2 => {
++                        if *left < *right {
++                            *mid = *left + ((*right - *left) >> 1);
++                            *pc = 3;
++                            return Act::Compare(pivot.clone(), w[*mid].clone());
++                        }
++                        let mut p = *start;
++                        while p > *left {
++                            w[p] = w[p - 1].clone();
++                            p -= 1;
++                        }
++                        w[*left] = pivot.clone();
++                        *start += 1;
++                        *pc = 1;
++                    }
++                    _ => {
++                        if self.order < 0.0 {
++                            *right = *mid;
++                        } else {
++                            *left = *mid + 1;
++                        }
++                        *pc = 2;
++                    }
++                }
++            },
++            Frame::Collapse { force } => {
++                let runs = &self.runs;
++                if runs.len() <= 1 {
++                    return Act::Return(0);
++                }
++                let len = |i: usize| runs[i].1;
++                let mut n = runs.len() - 2;
++                let inv = |n: usize| n < 2 || len(n - 2) > len(n - 1) + len(n);
++                if *force {
++                    if n > 0 && len(n - 1) < len(n + 1) {
++                        n -= 1;
++                    }
++                } else if !inv(n + 1) || !inv(n) {
++                    if len(n - 1) < len(n + 1) {
++                        n -= 1;
++                    }
++                } else if len(n) > len(n + 1) {
++                    return Act::Return(0);
++                }
++                Act::Call(Frame::MergeAt { i: n, base_a: 0, len_a: 0, base_b: 0, len_b: 0, pc: 0 })
++            }
++            Frame::MergeAt { i, base_a, len_a, base_b, len_b, pc } => match *pc {
++                0 => {
++                    let size = self.runs.len();
++                    (*base_a, *len_a) = self.runs[*i];
++                    (*base_b, *len_b) = self.runs[*i + 1];
++                    self.runs[*i].1 = *len_a + *len_b;
++                    if *i + 3 == size {
++                        self.runs[*i + 1] = self.runs[*i + 2];
++                    }
++                    self.runs.pop();
++                    *pc = 1;
++                    Act::Call(gallop(true, false, w[*base_b].clone(), *base_a as isize, *len_a as isize, 0))
++                }
++                1 => {
++                    let k = self.ret as usize;
++                    *base_a += k;
++                    *len_a -= k;
++                    if *len_a == 0 {
++                        return Act::Return(0);
++                    }
++                    *pc = 2;
++                    Act::Call(gallop(false, false, w[*base_a + *len_a - 1].clone(), *base_b as isize, *len_b as isize, *len_b as isize - 1))
++                }
++                2 => {
++                    *len_b = self.ret as usize;
++                    if *len_b == 0 {
++                        return Act::Return(0);
++                    }
++                    *pc = 3;
++                    let (a, la, b, lb) = (*base_a as isize, *len_a as isize, *base_b as isize, *len_b as isize);
++                    Act::Call(Frame::Merge { high: la > lb, base_a: a, len_a: la, base_b: b, len_b: lb, dest: 0, ct: 0, cur: 0, mg: 0, wins_a: 0, wins_b: 0, first: false, pc: 0 })
++                }
++                _ => Act::Return(0),
++            },
++            Frame::Gallop { right, on_tmp, key, base, length, hint, last, offset, max, m, pc } => loop {
++                let at = |k: isize, w: &[Value], tmp: &[Value]| -> Value { if *on_tmp { tmp[k as usize].clone() } else { w[k as usize].clone() } };
++                let pair = |x: Value, key: &Value| if *right { (key.clone(), x) } else { (x, key.clone()) };
++                // Whether the comparison says "further right" (GallopLeft:
++                // `a[i] < key`; GallopRight: `key >= a[i]`).
++                let g = (self.order < 0.0) != *right;
++                match *pc {
++                    0 => {
++                        *last = 0;
++                        *offset = 1;
++                        *pc = 1;
++                        let (x, y) = pair(at(*base + *hint, w, &self.tmp), key);
++                        return Act::Compare(x, y);
++                    }
++                    1 => {
++                        if g {
++                            *max = *length - *hint;
++                            *pc = 2;
++                        } else {
++                            *max = *hint + 1;
++                            *pc = 4;
++                        }
++                    }
++                    // Forwards from the hint.
++                    2 => {
++                        if *offset < *max {
++                            *pc = 3;
++                            let (x, y) = pair(at(*base + *hint + *offset, w, &self.tmp), key);
++                            return Act::Compare(x, y);
++                        }
++                        *pc = 6;
++                    }
++                    3 => {
++                        if !g {
++                            *pc = 6;
++                            continue;
++                        }
++                        *last = *offset;
++                        *offset = (*offset << 1) + 1;
++                        if *offset <= 0 {
++                            *offset = *max;
++                        }
++                        *pc = 2;
++                    }
++                    6 => {
++                        if *offset > *max {
++                            *offset = *max;
++                        }
++                        *last += *hint;
++                        *offset += *hint;
++                        *pc = 8;
++                    }
++                    // Backwards from the hint.
++                    4 => {
++                        if *offset < *max {
++                            *pc = 5;
++                            let (x, y) = pair(at(*base + *hint - *offset, w, &self.tmp), key);
++                            return Act::Compare(x, y);
++                        }
++                        *pc = 7;
++                    }
++                    5 => {
++                        if g {
++                            *pc = 7;
++                            continue;
++                        }
++                        *last = *offset;
++                        *offset = (*offset << 1) + 1;
++                        if *offset <= 0 {
++                            *offset = *max;
++                        }
++                        *pc = 4;
++                    }
++                    7 => {
++                        if *offset > *max {
++                            *offset = *max;
++                        }
++                        let t = *last;
++                        *last = *hint - *offset;
++                        *offset = *hint - t;
++                        *pc = 8;
++                    }
++                    8 => {
++                        *last += 1;
++                        *pc = 9;
++                    }
++                    9 => {
++                        if *last < *offset {
++                            *m = *last + ((*offset - *last) >> 1);
++                            *pc = 10;
++                            let (x, y) = pair(at(*base + *m, w, &self.tmp), key);
++                            return Act::Compare(x, y);
++                        }
++                        return Act::Return(*offset);
++                    }
++                    _ => {
++                        if g {
++                            *last = *m + 1;
++                        } else {
++                            *offset = *m;
++                        }
++                        *pc = 9;
++                    }
++                }
++            },
++            Frame::Merge { high, base_a, len_a, base_b, len_b, dest, ct, cur, mg, wins_a, wins_b, first, pc } => {
++                const SUCCEED: u8 = 20;
++                const COPY: u8 = 21;
++                loop {
++                    let tmp = &mut self.tmp;
++                    if !*high {
++                        // `MergeLow`: A in the temporary array, merged from the left.
++                        match *pc {
++                            0 => {
++                                *tmp = w[*base_a as usize..(*base_a + *len_a) as usize].to_vec();
++                                *dest = *base_a;
++                                *ct = 0;
++                                *cur = *base_b;
++                                w[*dest as usize] = w[*cur as usize].clone();
++                                *dest += 1;
++                                *cur += 1;
++                                *len_b -= 1;
++                                if *len_b == 0 {
++                                    *pc = SUCCEED;
++                                    continue;
++                                }
++                                if *len_a == 1 {
++                                    *pc = COPY;
++                                    continue;
++                                }
++                                *mg = self.min_gallop;
++                                *pc = 1;
++                            }
++                            1 => {
++                                *wins_a = 0;
++                                *wins_b = 0;
++                                *pc = 2;
++                            }
++                            2 => {
++                                *pc = 3;
++                                return Act::Compare(w[*cur as usize].clone(), tmp[*ct as usize].clone());
++                            }
++                            3 => {
++                                if self.order < 0.0 {
++                                    w[*dest as usize] = w[*cur as usize].clone();
++                                    *dest += 1;
++                                    *cur += 1;
++                                    *wins_b += 1;
++                                    *len_b -= 1;
++                                    *wins_a = 0;
++                                    if *len_b == 0 {
++                                        *pc = SUCCEED;
++                                        continue;
++                                    }
++                                    *pc = if *wins_b as usize >= *mg { 4 } else { 2 };
++                                } else {
++                                    w[*dest as usize] = tmp[*ct as usize].clone();
++                                    *dest += 1;
++                                    *ct += 1;
++                                    *wins_a += 1;
++                                    *len_a -= 1;
++                                    *wins_b = 0;
++                                    if *len_a == 1 {
++                                        *pc = COPY;
++                                        continue;
++                                    }
++                                    *pc = if *wins_a as usize >= *mg { 4 } else { 2 };
++                                }
++                            }
++                            4 => {
++                                *mg += 1;
++                                *first = true;
++                                *pc = 5;
++                            }
++                            5 => {
++                                if *wins_a as usize >= MIN_GALLOP || *wins_b as usize >= MIN_GALLOP || *first {
++                                    *first = false;
++                                    *mg = (*mg - 1).max(1);
++                                    self.min_gallop = *mg;
++                                    *pc = 6;
++                                    return Act::Call(gallop(true, true, w[*cur as usize].clone(), *ct, *len_a, 0));
++                                }
++                                *mg += 1;
++                                self.min_gallop = *mg;
++                                *pc = 1;
++                            }
++                            6 => {
++                                *wins_a = self.ret;
++                                if *wins_a > 0 {
++                                    for k in 0..*wins_a {
++                                        w[(*dest + k) as usize] = tmp[(*ct + k) as usize].clone();
++                                    }
++                                    *dest += *wins_a;
++                                    *ct += *wins_a;
++                                    *len_a -= *wins_a;
++                                    if *len_a == 1 {
++                                        *pc = COPY;
++                                        continue;
++                                    }
++                                    if *len_a == 0 {
++                                        *pc = SUCCEED;
++                                        continue;
++                                    }
++                                }
++                                w[*dest as usize] = w[*cur as usize].clone();
++                                *dest += 1;
++                                *cur += 1;
++                                *len_b -= 1;
++                                if *len_b == 0 {
++                                    *pc = SUCCEED;
++                                    continue;
++                                }
++                                *pc = 7;
++                                return Act::Call(gallop(false, false, tmp[*ct as usize].clone(), *cur, *len_b, 0));
++                            }
++                            7 => {
++                                *wins_b = self.ret;
++                                if *wins_b > 0 {
++                                    copy_within(w, *cur as usize, *dest as usize, *wins_b as usize);
++                                    *dest += *wins_b;
++                                    *cur += *wins_b;
++                                    *len_b -= *wins_b;
++                                    if *len_b == 0 {
++                                        *pc = SUCCEED;
++                                        continue;
++                                    }
++                                }
++                                w[*dest as usize] = tmp[*ct as usize].clone();
++                                *dest += 1;
++                                *ct += 1;
++                                *len_a -= 1;
++                                if *len_a == 1 {
++                                    *pc = COPY;
++                                    continue;
++                                }
++                                *pc = 5;
++                            }
++                            SUCCEED => {
++                                for k in 0..(*len_a).max(0) {
++                                    w[(*dest + k) as usize] = tmp[(*ct + k) as usize].clone();
++                                }
++                                return Act::Return(0);
++                            }
++                            _ => {
++                                copy_within(w, *cur as usize, *dest as usize, *len_b as usize);
++                                w[(*dest + *len_b) as usize] = tmp[*ct as usize].clone();
++                                return Act::Return(0);
++                            }
++                        }
++                    } else {
++                        // `MergeHigh`: B in the temporary array, merged from the right.
++                        match *pc {
++                            0 => {
++                                *tmp = w[*base_b as usize..(*base_b + *len_b) as usize].to_vec();
++                                *dest = *base_b + *len_b - 1;
++                                *ct = *len_b - 1;
++                                *cur = *base_a + *len_a - 1;
++                                w[*dest as usize] = w[*cur as usize].clone();
++                                *dest -= 1;
++                                *cur -= 1;
++                                *len_a -= 1;
++                                if *len_a == 0 {
++                                    *pc = SUCCEED;
++                                    continue;
++                                }
++                                if *len_b == 1 {
++                                    *pc = COPY;
++                                    continue;
++                                }
++                                *mg = self.min_gallop;
++                                *pc = 1;
++                            }
++                            1 => {
++                                *wins_a = 0;
++                                *wins_b = 0;
++                                *pc = 2;
++                            }
++                            2 => {
++                                *pc = 3;
++                                return Act::Compare(tmp[*ct as usize].clone(), w[*cur as usize].clone());
++                            }
++                            3 => {
++                                if self.order < 0.0 {
++                                    w[*dest as usize] = w[*cur as usize].clone();
++                                    *dest -= 1;
++                                    *cur -= 1;
++                                    *wins_a += 1;
++                                    *len_a -= 1;
++                                    *wins_b = 0;
++                                    if *len_a == 0 {
++                                        *pc = SUCCEED;
++                                        continue;
++                                    }
++                                    *pc = if *wins_a as usize >= *mg { 4 } else { 2 };
++                                } else {
++                                    w[*dest as usize] = tmp[*ct as usize].clone();
++                                    *dest -= 1;
++                                    *ct -= 1;
++                                    *wins_b += 1;
++                                    *len_b -= 1;
++                                    *wins_a = 0;
++                                    if *len_b == 1 {
++                                        *pc = COPY;
++                                        continue;
++                                    }
++                                    *pc = if *wins_b as usize >= *mg { 4 } else { 2 };
++                                }
++                            }
++                            4 => {
++                                *mg += 1;
++                                *first = true;
++                                *pc = 5;
++                            }
++                            5 => {
++                                if *wins_a as usize >= MIN_GALLOP || *wins_b as usize >= MIN_GALLOP || *first {
++                                    *first = false;
++                                    *mg = (*mg - 1).max(1);
++                                    self.min_gallop = *mg;
++                                    *pc = 6;
++                                    return Act::Call(gallop(true, false, tmp[*ct as usize].clone(), *base_a, *len_a, *len_a - 1));
++                                }
++                                *mg += 1;
++                                self.min_gallop = *mg;
++                                *pc = 1;
++                            }
++                            6 => {
++                                *wins_a = *len_a - self.ret;
++                                if *wins_a > 0 {
++                                    *dest -= *wins_a;
++                                    *cur -= *wins_a;
++                                    copy_within(w, (*cur + 1) as usize, (*dest + 1) as usize, *wins_a as usize);
++                                    *len_a -= *wins_a;
++                                    if *len_a == 0 {
++                                        *pc = SUCCEED;
++                                        continue;
++                                    }
++                                }
++                                w[*dest as usize] = tmp[*ct as usize].clone();
++                                *dest -= 1;
++                                *ct -= 1;
++                                *len_b -= 1;
++                                if *len_b == 1 {
++                                    *pc = COPY;
++                                    continue;
++                                }
++                                *pc = 7;
++                                return Act::Call(gallop(false, true, w[*cur as usize].clone(), 0, *len_b, *len_b - 1));
++                            }
++                            7 => {
++                                *wins_b = *len_b - self.ret;
++                                if *wins_b > 0 {
++                                    *dest -= *wins_b;
++                                    *ct -= *wins_b;
++                                    for k in 0..*wins_b {
++                                        w[(*dest + 1 + k) as usize] = tmp[(*ct + 1 + k) as usize].clone();
++                                    }
++                                    *len_b -= *wins_b;
++                                    if *len_b == 1 {
++                                        *pc = COPY;
++                                        continue;
++                                    }
++                                    if *len_b == 0 {
++                                        *pc = SUCCEED;
++                                        continue;
++                                    }
++                                }
++                                w[*dest as usize] = w[*cur as usize].clone();
++                                *dest -= 1;
++                                *cur -= 1;
++                                *len_a -= 1;
++                                if *len_a == 0 {
++                                    *pc = SUCCEED;
++                                    continue;
++                                }
++                                *pc = 5;
++                            }
++                            SUCCEED => {
++                                if *len_b > 0 {
++                                    for k in 0..*len_b {
++                                        w[(*dest - (*len_b - 1) + k) as usize] = tmp[k as usize].clone();
++                                    }
++                                }
++                                return Act::Return(0);
++                            }
++                            _ => {
++                                *dest -= *len_a;
++                                *cur -= *len_a;
++                                copy_within(w, (*cur + 1) as usize, (*dest + 1) as usize, *len_a as usize);
++                                w[*dest as usize] = tmp[*ct as usize].clone();
++                                return Act::Return(0);
++                            }
++                        }
++                    }
++                }
++            }
++            Frame::Typed { src_tmp, from, to, middle, left, right, t, pc } => loop {
++                match *pc {
++                    0 => {
++                        *middle = *from + ((*to - *from) >> 1);
++                        *pc = 1;
++                        if *middle - *from > 1 {
++                            return Act::Call(Frame::Typed { src_tmp: !*src_tmp, from: *from, to: *middle, middle: 0, left: 0, right: 0, t: 0, pc: 0 });
++                        }
++                    }
++                    1 => {
++                        *pc = 2;
++                        if *to - *middle > 1 {
++                            return Act::Call(Frame::Typed { src_tmp: !*src_tmp, from: *middle, to: *to, middle: 0, left: 0, right: 0, t: 0, pc: 0 });
++                        }
++                    }
++                    2 => {
++                        *left = *from;
++                        *right = *middle;
++                        *t = *from;
++                        *pc = 3;
++                    }
++                    3 => {
++                        if *t >= *to {
++                            return Act::Return(0);
++                        }
++                        let src = |k: usize, w: &[Value], tmp: &[Value]| if *src_tmp { tmp[k].clone() } else { w[k].clone() };
++                        if *left < *middle && *right >= *to {
++                            let v = src(*left, w, &self.tmp);
++                            *left += 1;
++                            put(w, &mut self.tmp, *src_tmp, *t, v);
++                            *t += 1;
++                        } else if *left < *middle {
++                            *pc = 4;
++                            return Act::Compare(src(*left, w, &self.tmp), src(*right, w, &self.tmp));
++                        } else {
++                            let v = src(*right, w, &self.tmp);
++                            *right += 1;
++                            put(w, &mut self.tmp, *src_tmp, *t, v);
++                            *t += 1;
++                        }
++                    }
++                    _ => {
++                        let src = |k: usize, w: &[Value], tmp: &[Value]| if *src_tmp { tmp[k].clone() } else { w[k].clone() };
++                        let v = if self.order <= 0.0 {
++                            *left += 1;
++                            src(*left - 1, w, &self.tmp)
++                        } else {
++                            *right += 1;
++                            src(*right - 1, w, &self.tmp)
++                        };
++                        put(w, &mut self.tmp, *src_tmp, *t, v);
++                        *t += 1;
++                        *pc = 3;
++                    }
++                }
++            },
++        }
++    }
++}
++
++/// The typed merge sort's write into the target (the array that is not
++/// the source).
++fn put(w: &mut [Value], tmp: &mut [Value], src_tmp: bool, k: usize, v: Value) {
++    if src_tmp {
++        w[k] = v;
++    } else {
++        tmp[k] = v;
++    }
++}
++
++fn gallop(right: bool, on_tmp: bool, key: Value, base: isize, length: isize, hint: isize) -> Frame {
++    Frame::Gallop { right, on_tmp, key, base, length, hint, last: 0, offset: 1, max: 0, m: 0, pc: 0 }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sort(xs: &[i64], typed: bool) -> (Vec<i64>, usize) {
++        let mut w: Vec<Value> = xs.iter().map(|x| Value::Int(*x)).collect();
++        let mut s = Sorter::new(&w, typed);
++        let mut r = None;
++        let mut n = 0;
++        while let Some((a, b)) = s.next(&mut w, r) {
++            n += 1;
++            r = Some((a.to_number() - b.to_number()).signum());
++        }
++        (w.iter().map(|v| v.to_number() as i64).collect(), n)
++    }
++
++    #[test]
++    fn sorts_as_a_sort_does() {
++        let mut seed = 12345u64;
++        for len in [0usize, 1, 2, 3, 10, 31, 64, 65, 200, 1000, 3000] {
++            let xs: Vec<i64> = (0..len)
++                .map(|_| {
++                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
++                    ((seed >> 33) % 100) as i64
++                })
++                .collect();
++            let mut want = xs.clone();
++            want.sort();
++            assert_eq!(sort(&xs, false).0, want, "{len}");
++            assert_eq!(sort(&xs, true).0, want, "{len}");
++        }
++    }
++}
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 7ce4f74..250c060 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -1645,7 +1645,8 @@ fn plain_callbacks_may_suspend() {
+         JSON.stringify([m, f, r, s, e, fd, fi, fm, seen, sorted, got])";
+     let (v, calls) = run_ext(code);
+     assert_eq!(v, Value::String(r#"[[10,20,30],[2,3],60,true,true,3,1,[1,10,2,20,3,30],[10,20,30],[1,2,3],[10,20]]"#.into()));
+-    assert_eq!(calls, 3 + 3 + 3 + 2 + 3 + 3 + 2 + 3 + 3 + 6 + 2);
++    // (0033) The sort compares as V8's TimSort does: four comparisons of two calls.
++    assert_eq!(calls, 3 + 3 + 3 + 2 + 3 + 3 + 2 + 3 + 3 + 8 + 2);
+     // Getters and setters that call tools, in a callback; nested callbacks;
+     // a throw in a callback caught outside it.
+     let code = "const o = { get v() { return ext(4); }, set w(x) { this.got = ext(x); } }; \
+@@ -6847,3 +6848,198 @@ fn web_prototypes_and_params_iterators_inspect_as_nodes() {
+         "Object [TextEncoder] {\n  encoding: [Getter],\n  encode: [Function: encode],\n  encodeInto: [Function: encodeInto]\n}\nSymbol(nodejs.util.inspect.custom),Symbol(Symbol.toStringTag)\n[nodejs.util.inspect.custom]\nURLSearchParams Iterator { [ 'a', '1' ], [ 'b', '2' ] }\n[object URLSearchParams Iterator]"
+     );
+ }
++
++// ── 0033: the global object no function, Atomics' waits, resizable buffers, V8's sort order, lazy globals, web crypto's and node crypto's primitives ──
++
++#[test]
++fn the_global_object_has_no_length_or_name() {
++    // (0033) The global object is no function: no own `length` or `name`
++    // (node 22's).
++    assert_eq!(text("[Object.getOwnPropertyDescriptor(globalThis, 'length'), Object.getOwnPropertyDescriptor(globalThis, 'name'), Object.getOwnPropertyNames(globalThis).includes('length')].join()"), ",,false");
++}
++
++#[test]
++fn atomics_wait_blocks_the_run_durably_through_bytes() {
++    // (0033) `Atomics.wait` that would block blocks the run until its
++    // timeout (a durable wait on the host's clock, timers not firing
++    // meanwhile), `"timed-out"`; `waitAsync`'s promise is fulfilled by
++    // `notify` (`"ok"`, in the order they waited, `notify` counting them)
++    // or at its deadline while the run goes on (it keeps none going, as
++    // V8's). (node 22's results.)
++    let (v, calls) = run_clock(
++        r#"
++const ia = new Int32Array(new SharedArrayBuffer(16));
++const log = [];
++const t0 = __now();
++setTimeout(() => log.push('timer'), 1);
++log.push(Atomics.wait(ia, 0, 1), Atomics.wait(ia, 0, 0, 0), Atomics.wait(ia, 0, 0, -5));
++log.push(Atomics.wait(ia, 0, 0, 300), __now() - t0);
++Atomics.waitAsync(ia, 0, 0, 10).value.then((v) => log.push('a ' + v));
++Atomics.waitAsync(ia, 0, 0, 30).value.then((v) => log.push('b ' + v));
++const c = Atomics.waitAsync(ia, 0, 0);
++c.value.then((v) => log.push('c ' + v));
++Atomics.waitAsync(ia, 1, 0, 50).value.then((v) => log.push('never ' + v));
++log.push(JSON.stringify(Atomics.waitAsync(ia, 0, 5)), c.async, Atomics.waitAsync.length);
++await new Promise((r) => setTimeout(() => { log.push('notify ' + Atomics.notify(ia, 0) + ' ' + Atomics.notify(ia, 0)); r(); }, 20));
++log.join('|')"#,
++    );
++    assert_eq!(v.to_js_string(), "not-equal|timed-out|timed-out|timed-out|300|{\"async\":false,\"value\":\"not-equal\"}|true|4|timer|a timed-out|notify 2 0");
++    assert_eq!(calls, ["now", "now", "wait 1300", "now", "now", "wait 1310", "wait 1320"]);
++}
++
++#[test]
++fn resizable_buffers_and_length_tracking_views() {
++    // (0033) `new ArrayBuffer(n, { maxByteLength })`: `resizable`,
++    // `resize`, views without a length tracking it (`subarray` to the end
++    // too), fixed ones out of bounds when it shrinks (length 0, their
++    // operations V8's detached `TypeError`s), `transfer` keeping it
++    // resizable, `transferToFixedLength` not, `structuredClone` keeping it.
++    // (node 22's output.)
++    let code = r#"const rab = new ArrayBuffer(4, { maxByteLength: 16 });
++const out = [rab.resizable, rab.maxByteLength, new ArrayBuffer(4).resizable];
++const track = new Uint8Array(rab), fixed = new Uint8Array(rab, 0, 2), off = new Uint16Array(rab, 2), sub = track.subarray(1);
++rab.resize(10); track.fill(7);
++out.push(track.length, fixed.length, off.length, sub.length, off[0]);
++rab.resize(1);
++out.push(track.length, fixed.length, off.byteOffset, track[0]);
++try { fixed.fill(1); } catch (e) { out.push(e.message); }
++try { rab.resize(17); } catch (e) { out.push(e.message); }
++try { new ArrayBuffer(8, { maxByteLength: 4 }); } catch (e) { out.push(e.message); }
++try { new ArrayBuffer(4).resize(2); } catch (e) { out.push(e.message); }
++const dv = new DataView(rab); rab.resize(8); out.push(dv.byteLength);
++out.push(structuredClone(rab).maxByteLength);
++const t = rab.transfer(); out.push(t.resizable, t.maxByteLength, rab.detached, track.length, t.transferToFixedLength().resizable);
++out.join('|')"#;
++    assert_eq!(text(code), "true|16|false|10|2|4|9|1799|1|0|0|7|Cannot perform %TypedArray%.prototype.fill on a detached ArrayBuffer|ArrayBuffer.prototype.resize: Invalid length parameter|Invalid array buffer max length|Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>|8|16|true|16|true|0|false");
++}
++
++#[test]
++fn sorts_compare_in_v8s_order_through_bytes() {
++    // (0033) A comparator is called as V8 calls it: TimSort's runs, binary
++    // insertion and galloping merges for arrays, the top-down merge sort
++    // for typed arrays (node 22's sequences); each comparison may suspend.
++    let code = r#"const log = [], tlog = [];
++[5, 1, 4, 2, 3, 9, 8, 7, 6, 0].sort((a, b) => { log.push(a + '' + b); return a - b; });
++new Int8Array([5, 1, 4, 2, 3, 9, 8, 7, 6, 0]).sort((a, b) => { tlog.push(a + '' + b); return a - b; });
++const big = Array.from({ length: 100 }, (_, i) => (i * 37) % 101);
++let n = 0;
++const sorted = big.toSorted((a, b) => { n++; return ext(a) - ext(b); });
++[log.join(' '), tlog.join(' '), n, sorted.slice(0, 5).join()].join('\n')"#;
++    let (v, calls) = run_origin(code, 1).unwrap();
++    assert_eq!(v.to_js_string(), "15 41 45 41 24 21 34 32 93 95 84 89 85 74 78 75 65 68 67 05 03 02 01\n51 23 42 43 12 52 53 54 98 60 70 76 80 86 87 10 16 26 36 46 56\n531\n0,1,2,3,4");
++    assert_eq!(calls, 2 * 531);
++}
++
++#[test]
++fn lazy_globals_are_made_when_first_used() {
++    // (0033) `__lazyGlobal(name, get)`: a global made when first used —
++    // read by name, `typeof`, through `globalThis`, described — its getter
++    // making it (assigning it, which makes it a data property where it is);
++    // listed before (not enumerable), assigned before it is made: that value.
++    let code = r#"const log = [];
++function lazy(name, make) { __lazyGlobal(name, function () { log.push('make ' + name); const v = make(); globalThis[name] = v; return v; }); }
++lazy('Lz', () => class Lz {});
++lazy('Ld', () => ({ d: 1 }));
++lazy('La', () => 5);
++lazy('Lt', () => 'never');
++const before = Object.getOwnPropertyNames(globalThis).filter((k) => k[0] === 'L').join();
++const out = [before, Object.keys(globalThis).includes('Lz'), typeof Lz, typeof Lz, Lz.name, new Lz() instanceof Lz];
++const d = Object.getOwnPropertyDescriptor(globalThis, 'Ld');
++out.push(JSON.stringify(d), globalThis.Ld === d.value);
++La = 7;
++out.push(La, Object.getOwnPropertyNames(globalThis).filter((k) => k[0] === 'L').join(), typeof Lt);
++out.push(log.join(','));
++out.join('|')"#;
++    assert_eq!(text(code), "Lz,Ld,La,Lt|false|function|function|Lz|true|{\"value\":{\"d\":1},\"writable\":true,\"enumerable\":false,\"configurable\":true}|true|7|Lz,Ld,La,Lt|string|make Lz,make Ld,make Lt");
++    // Through a suspension (and the snapshot's bytes), before and inside the making.
++    let code = "function lazy(name, make) { __lazyGlobal(name, function () { const v = make(); globalThis[name] = v; return v; }); }\nlazy('Lz', () => ext(4));\nconst a = ext(1);\n[a, Lz, Lz, typeof Lt].join()";
++    let (v, calls) = run_origin(code, 1).unwrap();
++    assert_eq!((v.to_js_string(), calls), ("10,40,40,undefined".to_string(), 2));
++}
++
++#[test]
++fn functions_inherit_from_functions_and_construct_for_a_new_target() {
++    // (0033) `Object.setPrototypeOf(F, G)`: `F` has what `G` has (node's
++    // streams' statics); an async generator has properties of its own
++    // (`iter.stream`, as node's `Readable` sets); `Reflect.construct(f, args,
++    // C)` makes an object of `C.prototype`; `Reflect.get` of a built-in
++    // prototype's getter reads the receiver's (`size`, `byteLength`).
++    // (node 22's output.)
++    let code = r#"function G() {} G.stat = 5; G.hi = function () { return 'hi ' + this.name; };
++function F() {} Object.setPrototypeOf(F, G);
++async function* ag() { yield 1; } const it = ag(); it.stream = 'S';
++class A { get x() { return 1; } }
++const o = Reflect.construct(function () { this.y = 2; }, [], A);
++const m = new Map([[1, 2]]);
++[F.stat, F.hi(), Object.getPrototypeOf(F) === G, it.stream, o.x, o.y, o instanceof A, Reflect.get(Map.prototype, 'size', m), Reflect.get(Uint8Array.prototype, 'byteLength', new Uint8Array(3))].join()"#;
++    assert_eq!(text(code), "5,hi F,true,S,1,2,true,1,3");
++}
++
++#[test]
++fn methods_under_symbols_and_class_keys_are_named_as_v8_names_them() {
++    // (0033) A frame of a method found under a symbol (`at [s]`, `at get
++    // [Symbol.iterator]`) or a class's computed key (`at C.m2`), by its
++    // closure's name. (node 22's output.)
++    let code = r#"const sym = Symbol('s'); const so = { [sym]() { return new Error().stack.split('\n')[1].trim(); }, ['k' + 1]() { return new Error().stack.split('\n')[1].trim(); } };
++const out = [so[sym](), so.k1()];
++class C { get [Symbol.iterator]() { return new Error().stack.split('\n')[1].trim(); } static [Symbol.for('q')]() { return new Error().stack.split('\n')[1].trim(); } ['m' + 2]() { return new Error().stack.split('\n')[1].trim(); } }
++out.push(new C()[Symbol.iterator], C[Symbol.for('q')](), new C().m2());
++out.join('|')"#;
++    let (v, _) = run_origin(code, 1).unwrap();
++    assert_eq!(v.to_js_string(), "at [s] (script:1:56)|at Object.k1 (script:1:121)|at get [Symbol.iterator] (script:3:44)|at [q] (script:3:123)|at C.m2 (script:3:187)");
++}
++
++#[test]
++fn the_poll_phase_comes_between_the_timers_and_the_immediates_through_bytes() {
++    // (0033) A host's `__poll(f, ...args)` runs in node's poll phase: after
++    // the timers that are due (one due within the millisecond too), before
++    // the immediates, one a turn (microtasks between); `__handles(n)` keeps
++    // the run going (a wait at a time) until they are let go;
++    // `__promiseState(p)`.
++    let (v, calls) = run_clock(
++        r#"
++const log = [];
++setImmediate(() => log.push('immediate'));
++setTimeout(() => log.push('timeout'), 0);
++__poll((x) => { log.push('poll ' + x); Promise.resolve().then(() => log.push('micro')); }, 1);
++__poll((x) => log.push('poll ' + x), 2);
++const p = new Promise(() => {});
++log.push(__promiseState(p), __promiseState(Promise.resolve(1)), __promiseState(5));
++__handles(1);
++setTimeout(() => { log.push('later'); __handles(-1); }, 100);
++await new Promise((r) => setTimeout(r, 50));
++log.join('|')"#,
++    );
++    assert_eq!(v.to_js_string(), "pending|fulfilled||timeout|poll 1|micro|poll 2|immediate");
++    assert_eq!(calls, ["now", "wait 1050", "wait 1100"]);
++}
++
++#[test]
++fn a_hosts_deep_module_compiles_on_a_small_stack() {
++    // (0033) A host's module is compiled on a thread of its own (room for
++    // node's deepest expressions, whatever stack the run's thread has: here
++    // 1 MiB, less than a debug build's lowering of these 50 levels takes).
++    let deep = format!("module.exports = {};", (0..50).map(|i| format!("'{i}'")).collect::<Vec<_>>().join(" + "));
++    zapcode_core::register_host_module("t33/deep", "", "exports, require, module", &deep);
++    let code = "const module = { exports: {} }; __loadModule('t33/deep')(module.exports, undefined, module); module.exports.length";
++    let v = std::thread::Builder::new().stack_size(1 << 20).spawn(move || eval_ts(code).unwrap().to_js_string()).unwrap().join().unwrap();
++    assert_eq!(v, (0..50).map(|i| i.to_string()).collect::<String>().len().to_string());
++}
++
++#[test]
++fn crypto_primitives_are_deterministic_from_their_seed() {
++    // (0033) `__crypto`: AES-CBC (a known answer: NIST SP 800-38A F.2.1),
++    // GCM's keystream and tag (McGrew–Viega test case 2), a key pair made
++    // from a seed (the same twice), its signature verifying.
++    let code = r#"const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
++const un = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
++const key = un('2b7e151628aed2a6abf7158809cf4f3c'), iv = un('000102030405060708090a0b0c0d0e0f');
++const cbc = hex(__crypto('aes_cbc', key, iv, un('6bc1bee22e409f96e93d7e117393172a'), true));
++const z = new Uint8Array(16), n = new Uint8Array(12);
++const ct = __crypto('gcm_ctr', z, n, 0, z), tag = hex(__crypto('gcm_tag', z, n, new Uint8Array(0), ct, 16));
++const seed = new Uint8Array(32).fill(7);
++const a = __crypto('keygen', 'ec', { namedCurve: 'prime256v1' }, seed), b = __crypto('keygen', 'ec', { namedCurve: 'prime256v1' }, seed);
++const sig = __crypto('sign', a[0], 'sha256', un('01'), 1, undefined, true, seed);
++[cbc, hex(ct), tag, hex(a[1]) === hex(b[1]), sig.length, __crypto('verify', a[1], false, 'sha256', un('01'), sig, 1, undefined, true), __crypto('verify', a[1], false, 'sha256', un('02'), sig, 1, undefined, true)].join('|')"#;
++    assert_eq!(text(code), "7649abac8119b246cee98e9b12e9197d|0388dace60b6a392f328c2b971b2fe78|ab6e47d42cec13bdf53a67b21257bddf|true|64|true|false");
++}

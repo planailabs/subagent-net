@@ -1645,7 +1645,8 @@ fn plain_callbacks_may_suspend() {
         JSON.stringify([m, f, r, s, e, fd, fi, fm, seen, sorted, got])";
     let (v, calls) = run_ext(code);
     assert_eq!(v, Value::String(r#"[[10,20,30],[2,3],60,true,true,3,1,[1,10,2,20,3,30],[10,20,30],[1,2,3],[10,20]]"#.into()));
-    assert_eq!(calls, 3 + 3 + 3 + 2 + 3 + 3 + 2 + 3 + 3 + 6 + 2);
+    // (0033) The sort compares as V8's TimSort does: four comparisons of two calls.
+    assert_eq!(calls, 3 + 3 + 3 + 2 + 3 + 3 + 2 + 3 + 3 + 8 + 2);
     // Getters and setters that call tools, in a callback; nested callbacks;
     // a throw in a callback caught outside it.
     let code = "const o = { get v() { return ext(4); }, set w(x) { this.got = ext(x); } }; \
@@ -6846,4 +6847,199 @@ fn web_prototypes_and_params_iterators_inspect_as_nodes() {
         text(r#"[__inspect(TextEncoder.prototype, 2, {}), Reflect.ownKeys(URL.prototype).filter((k) => typeof k === 'symbol').map(String).join(), URL.prototype[Symbol.for('nodejs.util.inspect.custom')].name, __inspect(new URLSearchParams('a=1&b=2').entries(), 2, {}), Object.prototype.toString.call(new URLSearchParams('').keys())].join('\n')"#),
         "Object [TextEncoder] {\n  encoding: [Getter],\n  encode: [Function: encode],\n  encodeInto: [Function: encodeInto]\n}\nSymbol(nodejs.util.inspect.custom),Symbol(Symbol.toStringTag)\n[nodejs.util.inspect.custom]\nURLSearchParams Iterator { [ 'a', '1' ], [ 'b', '2' ] }\n[object URLSearchParams Iterator]"
     );
+}
+
+// ── 0033: the global object no function, Atomics' waits, resizable buffers, V8's sort order, lazy globals, web crypto's and node crypto's primitives ──
+
+#[test]
+fn the_global_object_has_no_length_or_name() {
+    // (0033) The global object is no function: no own `length` or `name`
+    // (node 22's).
+    assert_eq!(text("[Object.getOwnPropertyDescriptor(globalThis, 'length'), Object.getOwnPropertyDescriptor(globalThis, 'name'), Object.getOwnPropertyNames(globalThis).includes('length')].join()"), ",,false");
+}
+
+#[test]
+fn atomics_wait_blocks_the_run_durably_through_bytes() {
+    // (0033) `Atomics.wait` that would block blocks the run until its
+    // timeout (a durable wait on the host's clock, timers not firing
+    // meanwhile), `"timed-out"`; `waitAsync`'s promise is fulfilled by
+    // `notify` (`"ok"`, in the order they waited, `notify` counting them)
+    // or at its deadline while the run goes on (it keeps none going, as
+    // V8's). (node 22's results.)
+    let (v, calls) = run_clock(
+        r#"
+const ia = new Int32Array(new SharedArrayBuffer(16));
+const log = [];
+const t0 = __now();
+setTimeout(() => log.push('timer'), 1);
+log.push(Atomics.wait(ia, 0, 1), Atomics.wait(ia, 0, 0, 0), Atomics.wait(ia, 0, 0, -5));
+log.push(Atomics.wait(ia, 0, 0, 300), __now() - t0);
+Atomics.waitAsync(ia, 0, 0, 10).value.then((v) => log.push('a ' + v));
+Atomics.waitAsync(ia, 0, 0, 30).value.then((v) => log.push('b ' + v));
+const c = Atomics.waitAsync(ia, 0, 0);
+c.value.then((v) => log.push('c ' + v));
+Atomics.waitAsync(ia, 1, 0, 50).value.then((v) => log.push('never ' + v));
+log.push(JSON.stringify(Atomics.waitAsync(ia, 0, 5)), c.async, Atomics.waitAsync.length);
+await new Promise((r) => setTimeout(() => { log.push('notify ' + Atomics.notify(ia, 0) + ' ' + Atomics.notify(ia, 0)); r(); }, 20));
+log.join('|')"#,
+    );
+    assert_eq!(v.to_js_string(), "not-equal|timed-out|timed-out|timed-out|300|{\"async\":false,\"value\":\"not-equal\"}|true|4|timer|a timed-out|notify 2 0");
+    assert_eq!(calls, ["now", "now", "wait 1300", "now", "now", "wait 1310", "wait 1320"]);
+}
+
+#[test]
+fn resizable_buffers_and_length_tracking_views() {
+    // (0033) `new ArrayBuffer(n, { maxByteLength })`: `resizable`,
+    // `resize`, views without a length tracking it (`subarray` to the end
+    // too), fixed ones out of bounds when it shrinks (length 0, their
+    // operations V8's detached `TypeError`s), `transfer` keeping it
+    // resizable, `transferToFixedLength` not, `structuredClone` keeping it.
+    // (node 22's output.)
+    let code = r#"const rab = new ArrayBuffer(4, { maxByteLength: 16 });
+const out = [rab.resizable, rab.maxByteLength, new ArrayBuffer(4).resizable];
+const track = new Uint8Array(rab), fixed = new Uint8Array(rab, 0, 2), off = new Uint16Array(rab, 2), sub = track.subarray(1);
+rab.resize(10); track.fill(7);
+out.push(track.length, fixed.length, off.length, sub.length, off[0]);
+rab.resize(1);
+out.push(track.length, fixed.length, off.byteOffset, track[0]);
+try { fixed.fill(1); } catch (e) { out.push(e.message); }
+try { rab.resize(17); } catch (e) { out.push(e.message); }
+try { new ArrayBuffer(8, { maxByteLength: 4 }); } catch (e) { out.push(e.message); }
+try { new ArrayBuffer(4).resize(2); } catch (e) { out.push(e.message); }
+const dv = new DataView(rab); rab.resize(8); out.push(dv.byteLength);
+out.push(structuredClone(rab).maxByteLength);
+const t = rab.transfer(); out.push(t.resizable, t.maxByteLength, rab.detached, track.length, t.transferToFixedLength().resizable);
+out.join('|')"#;
+    assert_eq!(text(code), "true|16|false|10|2|4|9|1799|1|0|0|7|Cannot perform %TypedArray%.prototype.fill on a detached ArrayBuffer|ArrayBuffer.prototype.resize: Invalid length parameter|Invalid array buffer max length|Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>|8|16|true|16|true|0|false");
+}
+
+#[test]
+fn sorts_compare_in_v8s_order_through_bytes() {
+    // (0033) A comparator is called as V8 calls it: TimSort's runs, binary
+    // insertion and galloping merges for arrays, the top-down merge sort
+    // for typed arrays (node 22's sequences); each comparison may suspend.
+    let code = r#"const log = [], tlog = [];
+[5, 1, 4, 2, 3, 9, 8, 7, 6, 0].sort((a, b) => { log.push(a + '' + b); return a - b; });
+new Int8Array([5, 1, 4, 2, 3, 9, 8, 7, 6, 0]).sort((a, b) => { tlog.push(a + '' + b); return a - b; });
+const big = Array.from({ length: 100 }, (_, i) => (i * 37) % 101);
+let n = 0;
+const sorted = big.toSorted((a, b) => { n++; return ext(a) - ext(b); });
+[log.join(' '), tlog.join(' '), n, sorted.slice(0, 5).join()].join('\n')"#;
+    let (v, calls) = run_origin(code, 1).unwrap();
+    assert_eq!(v.to_js_string(), "15 41 45 41 24 21 34 32 93 95 84 89 85 74 78 75 65 68 67 05 03 02 01\n51 23 42 43 12 52 53 54 98 60 70 76 80 86 87 10 16 26 36 46 56\n531\n0,1,2,3,4");
+    assert_eq!(calls, 2 * 531);
+}
+
+#[test]
+fn lazy_globals_are_made_when_first_used() {
+    // (0033) `__lazyGlobal(name, get)`: a global made when first used —
+    // read by name, `typeof`, through `globalThis`, described — its getter
+    // making it (assigning it, which makes it a data property where it is);
+    // listed before (not enumerable), assigned before it is made: that value.
+    let code = r#"const log = [];
+function lazy(name, make) { __lazyGlobal(name, function () { log.push('make ' + name); const v = make(); globalThis[name] = v; return v; }); }
+lazy('Lz', () => class Lz {});
+lazy('Ld', () => ({ d: 1 }));
+lazy('La', () => 5);
+lazy('Lt', () => 'never');
+const before = Object.getOwnPropertyNames(globalThis).filter((k) => k[0] === 'L').join();
+const out = [before, Object.keys(globalThis).includes('Lz'), typeof Lz, typeof Lz, Lz.name, new Lz() instanceof Lz];
+const d = Object.getOwnPropertyDescriptor(globalThis, 'Ld');
+out.push(JSON.stringify(d), globalThis.Ld === d.value);
+La = 7;
+out.push(La, Object.getOwnPropertyNames(globalThis).filter((k) => k[0] === 'L').join(), typeof Lt);
+out.push(log.join(','));
+out.join('|')"#;
+    assert_eq!(text(code), "Lz,Ld,La,Lt|false|function|function|Lz|true|{\"value\":{\"d\":1},\"writable\":true,\"enumerable\":false,\"configurable\":true}|true|7|Lz,Ld,La,Lt|string|make Lz,make Ld,make Lt");
+    // Through a suspension (and the snapshot's bytes), before and inside the making.
+    let code = "function lazy(name, make) { __lazyGlobal(name, function () { const v = make(); globalThis[name] = v; return v; }); }\nlazy('Lz', () => ext(4));\nconst a = ext(1);\n[a, Lz, Lz, typeof Lt].join()";
+    let (v, calls) = run_origin(code, 1).unwrap();
+    assert_eq!((v.to_js_string(), calls), ("10,40,40,undefined".to_string(), 2));
+}
+
+#[test]
+fn functions_inherit_from_functions_and_construct_for_a_new_target() {
+    // (0033) `Object.setPrototypeOf(F, G)`: `F` has what `G` has (node's
+    // streams' statics); an async generator has properties of its own
+    // (`iter.stream`, as node's `Readable` sets); `Reflect.construct(f, args,
+    // C)` makes an object of `C.prototype`; `Reflect.get` of a built-in
+    // prototype's getter reads the receiver's (`size`, `byteLength`).
+    // (node 22's output.)
+    let code = r#"function G() {} G.stat = 5; G.hi = function () { return 'hi ' + this.name; };
+function F() {} Object.setPrototypeOf(F, G);
+async function* ag() { yield 1; } const it = ag(); it.stream = 'S';
+class A { get x() { return 1; } }
+const o = Reflect.construct(function () { this.y = 2; }, [], A);
+const m = new Map([[1, 2]]);
+[F.stat, F.hi(), Object.getPrototypeOf(F) === G, it.stream, o.x, o.y, o instanceof A, Reflect.get(Map.prototype, 'size', m), Reflect.get(Uint8Array.prototype, 'byteLength', new Uint8Array(3))].join()"#;
+    assert_eq!(text(code), "5,hi F,true,S,1,2,true,1,3");
+}
+
+#[test]
+fn methods_under_symbols_and_class_keys_are_named_as_v8_names_them() {
+    // (0033) A frame of a method found under a symbol (`at [s]`, `at get
+    // [Symbol.iterator]`) or a class's computed key (`at C.m2`), by its
+    // closure's name. (node 22's output.)
+    let code = r#"const sym = Symbol('s'); const so = { [sym]() { return new Error().stack.split('\n')[1].trim(); }, ['k' + 1]() { return new Error().stack.split('\n')[1].trim(); } };
+const out = [so[sym](), so.k1()];
+class C { get [Symbol.iterator]() { return new Error().stack.split('\n')[1].trim(); } static [Symbol.for('q')]() { return new Error().stack.split('\n')[1].trim(); } ['m' + 2]() { return new Error().stack.split('\n')[1].trim(); } }
+out.push(new C()[Symbol.iterator], C[Symbol.for('q')](), new C().m2());
+out.join('|')"#;
+    let (v, _) = run_origin(code, 1).unwrap();
+    assert_eq!(v.to_js_string(), "at [s] (script:1:56)|at Object.k1 (script:1:121)|at get [Symbol.iterator] (script:3:44)|at [q] (script:3:123)|at C.m2 (script:3:187)");
+}
+
+#[test]
+fn the_poll_phase_comes_between_the_timers_and_the_immediates_through_bytes() {
+    // (0033) A host's `__poll(f, ...args)` runs in node's poll phase: after
+    // the timers that are due (one due within the millisecond too), before
+    // the immediates, one a turn (microtasks between); `__handles(n)` keeps
+    // the run going (a wait at a time) until they are let go;
+    // `__promiseState(p)`.
+    let (v, calls) = run_clock(
+        r#"
+const log = [];
+setImmediate(() => log.push('immediate'));
+setTimeout(() => log.push('timeout'), 0);
+__poll((x) => { log.push('poll ' + x); Promise.resolve().then(() => log.push('micro')); }, 1);
+__poll((x) => log.push('poll ' + x), 2);
+const p = new Promise(() => {});
+log.push(__promiseState(p), __promiseState(Promise.resolve(1)), __promiseState(5));
+__handles(1);
+setTimeout(() => { log.push('later'); __handles(-1); }, 100);
+await new Promise((r) => setTimeout(r, 50));
+log.join('|')"#,
+    );
+    assert_eq!(v.to_js_string(), "pending|fulfilled||timeout|poll 1|micro|poll 2|immediate");
+    assert_eq!(calls, ["now", "wait 1050", "wait 1100"]);
+}
+
+#[test]
+fn a_hosts_deep_module_compiles_on_a_small_stack() {
+    // (0033) A host's module is compiled on a thread of its own (room for
+    // node's deepest expressions, whatever stack the run's thread has: here
+    // 1 MiB, less than a debug build's lowering of these 50 levels takes).
+    let deep = format!("module.exports = {};", (0..50).map(|i| format!("'{i}'")).collect::<Vec<_>>().join(" + "));
+    zapcode_core::register_host_module("t33/deep", "", "exports, require, module", &deep);
+    let code = "const module = { exports: {} }; __loadModule('t33/deep')(module.exports, undefined, module); module.exports.length";
+    let v = std::thread::Builder::new().stack_size(1 << 20).spawn(move || eval_ts(code).unwrap().to_js_string()).unwrap().join().unwrap();
+    assert_eq!(v, (0..50).map(|i| i.to_string()).collect::<String>().len().to_string());
+}
+
+#[test]
+fn crypto_primitives_are_deterministic_from_their_seed() {
+    // (0033) `__crypto`: AES-CBC (a known answer: NIST SP 800-38A F.2.1),
+    // GCM's keystream and tag (McGrew–Viega test case 2), a key pair made
+    // from a seed (the same twice), its signature verifying.
+    let code = r#"const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const un = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
+const key = un('2b7e151628aed2a6abf7158809cf4f3c'), iv = un('000102030405060708090a0b0c0d0e0f');
+const cbc = hex(__crypto('aes_cbc', key, iv, un('6bc1bee22e409f96e93d7e117393172a'), true));
+const z = new Uint8Array(16), n = new Uint8Array(12);
+const ct = __crypto('gcm_ctr', z, n, 0, z), tag = hex(__crypto('gcm_tag', z, n, new Uint8Array(0), ct, 16));
+const seed = new Uint8Array(32).fill(7);
+const a = __crypto('keygen', 'ec', { namedCurve: 'prime256v1' }, seed), b = __crypto('keygen', 'ec', { namedCurve: 'prime256v1' }, seed);
+const sig = __crypto('sign', a[0], 'sha256', un('01'), 1, undefined, true, seed);
+[cbc, hex(ct), tag, hex(a[1]) === hex(b[1]), sig.length, __crypto('verify', a[1], false, 'sha256', un('01'), sig, 1, undefined, true), __crypto('verify', a[1], false, 'sha256', un('02'), sig, 1, undefined, true)].join('|')"#;
+    assert_eq!(text(code), "7649abac8119b246cee98e9b12e9197d|0388dace60b6a392f328c2b971b2fe78|ab6e47d42cec13bdf53a67b21257bddf|true|64|true|false");
 }

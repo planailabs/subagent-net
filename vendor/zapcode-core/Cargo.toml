@@ -36,10 +36,33 @@ jiff = { version = "=0.2.31", default-features = false, features = ["std", "allo
 jiff-tzdb = "=0.1.6"
 writeable = "0.6"
 # (0027) crypto.subtle.digest, and the bytes crypto draws from the logged randomness.
-sha1 = "0.10"
-sha2 = "0.10"
+# (0033) The 0.11 generation, as the crates below.
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
 # (0031) node's `crypto.createHash("md5")` (`__digest`).
-md-5 = "0.10"
+md-5 = "0.11"
+# (0033) node's crypto (ciphers, signatures, key pairs, key encodings, key
+# agreement, certificates) and crypto.subtle: RustCrypto's pure-Rust crates;
+# their randomness a ChaCha20 stream seeded from the run's logged one.
+aes = "0.9"
+chacha20 = { version = "0.10", features = ["rng"] }
+chacha20poly1305 = "0.11"
+rand_core = "0.10"
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "pkcs5", "hazmat"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+pkcs8 = { version = "0.11", features = ["pem", "encryption"] }
+spki = { version = "0.8", features = ["pem"] }
+der = { version = "0.8", features = ["pem", "oid"] }
+x509-cert = "0.3"
+hmac = "0.13"
+hkdf = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+scrypt = { version = "0.12", default-features = false }
+pkcs1 = "0.8"
+signature = "3"
 # (0027) The search collations' baked data (src/intl/data/collation_search.rs.data).
 zerovec = "0.11"
 potential_utf = "0.1"

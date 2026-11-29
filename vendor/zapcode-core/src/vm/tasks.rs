@@ -134,6 +134,10 @@ pub(crate) enum Task {
     /// (0026) Calls made in turn (what they give dropped), then `result`
     /// pushed.
     Seq { calls: Vec<Pending>, next: usize, result: Value },
+    /// (0033) Calls made in turn (what they give dropped), then `last`,
+    /// whose result is pushed (a built-in run again once the lazy globals
+    /// it reflects are made).
+    Redo { calls: Vec<Pending>, next: usize, last: Option<Box<Pending>> },
     /// (0026) A proxy's `set` or `deleteProperty` trap: what it gives must
     /// be truthy (else this `TypeError`, as strict mode has it); then `then`
     /// pushed (`true` without it).
@@ -441,6 +445,16 @@ impl Task {
                 let Value::Object(o) = &*err else { return Ok(Step::Done(vec![Value::Undefined])) };
                 Ok(Step::Done(vec![o.stack_with_header(&line)]))
             }
+            Task::Redo { calls, next, last } => match calls.get(*next).cloned() {
+                Some(c) => {
+                    *next += 1;
+                    Ok(Step::Call(c))
+                }
+                None => match last.take() {
+                    Some(l) => Ok(Step::Call(*l)),
+                    None => Ok(Step::Done(vec![input.unwrap_or_default()])),
+                },
+            },
             Task::Seq { calls, next, result } => match calls.get(*next).cloned() {
                 Some(c) => {
                     *next += 1;
@@ -601,6 +615,14 @@ impl Task {
                 out.push(err.clone());
                 out.extend(parts.iter().cloned());
             }
+            Task::Redo { calls, last, .. } => {
+                for c in calls {
+                    c.collect(out);
+                }
+                if let Some(l) = last {
+                    l.collect(out);
+                }
+            }
             Task::Seq { calls, result, .. } => {
                 for c in calls {
                     c.collect(out);
@@ -631,6 +653,9 @@ impl Task {
                 out.extend(t.keys.iter().cloned());
                 out.extend(t.out.iter().cloned());
                 out.extend(t.acc.iter().cloned());
+                if let Some(m) = &t.merge {
+                    m.collect(out);
+                }
             }
         }
     }
@@ -2175,19 +2200,12 @@ pub(crate) struct Each {
     pub(crate) constructing: bool,
 }
 
-/// (0025) Where a bottom-up merge sort is: merging `items[lo..mid]` with
-/// `items[mid..hi]` (cursors `a`, `b`) into `buf`, runs `width` long;
-/// `undefined`s and holes set aside, put last when it is done.
+/// (0025) A sort with a comparator under way: (0033) V8's (`timsort`:
+/// TimSort, or the typed arrays' merge sort), the comparisons its calls of
+/// the loop; `undefined`s and holes set aside, put last when it is done.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Merge {
-    width: usize,
-    lo: usize,
-    mid: usize,
-    hi: usize,
-    a: usize,
-    b: usize,
-    buf: Vec<Value>,
-    active: bool,
+    sorter: Option<super::timsort::Sorter>,
     undefineds: usize,
     holes: usize,
     /// `toSorted`: holes become `undefined`.
@@ -2197,7 +2215,7 @@ pub(crate) struct Merge {
 impl Merge {
     /// The items to sort (without `undefined`s and holes) and the state.
     pub(crate) fn start(items: Vec<Value>, copy: bool) -> (Vec<Value>, Box<Merge>) {
-        let mut m = Merge { width: 1, copy, ..Merge::default() };
+        let mut m = Merge { copy, ..Merge::default() };
         let mut keep = Vec::with_capacity(items.len());
         for v in items {
             match v {
@@ -2210,45 +2228,16 @@ impl Merge {
     }
 
     /// Take a comparison's result, then: the next pair to compare, or
-    /// `None` when sorted.
-    fn next(&mut self, items: &mut Vec<Value>, result: Option<f64>) -> Option<(Value, Value)> {
-        let n = items.len();
-        if let Some(r) = result {
-            if r > 0.0 {
-                self.buf.push(items[self.b].clone());
-                self.b += 1;
-            } else {
-                self.buf.push(items[self.a].clone());
-                self.a += 1;
-            }
-        }
-        loop {
-            if self.active {
-                if self.a < self.mid && self.b < self.hi {
-                    return Some((items[self.a].clone(), items[self.b].clone()));
-                }
-                self.buf.extend_from_slice(&items[self.a..self.mid]);
-                self.buf.extend_from_slice(&items[self.b..self.hi]);
-                let merged = std::mem::take(&mut self.buf);
-                for (k, v) in merged.into_iter().enumerate() {
-                    items[self.lo + k] = v;
-                }
-                self.lo = self.hi;
-                self.active = false;
-            }
-            if self.width >= n {
-                return None;
-            }
-            if self.lo + self.width >= n {
-                self.width *= 2;
-                self.lo = 0;
-                continue;
-            }
-            self.mid = self.lo + self.width;
-            self.hi = (self.lo + 2 * self.width).min(n);
-            self.a = self.lo;
-            self.b = self.mid;
-            self.active = true;
+    /// `None` when sorted (`typed`: the typed arrays' sort).
+    fn next(&mut self, items: &mut [Value], result: Option<f64>, typed: bool) -> Option<(Value, Value)> {
+        let sorter = self.sorter.get_or_insert_with(|| super::timsort::Sorter::new(items, typed));
+        sorter.next(items, result)
+    }
+
+    /// (0033) The values it holds (for the memory audit).
+    pub(crate) fn collect(&self, out: &mut Vec<Value>) {
+        if let Some(s) = &self.sorter {
+            s.collect(out);
         }
     }
 
@@ -2284,7 +2273,8 @@ impl Each {
             self.items = items;
             m
         });
-        if let Some((x, y)) = merge.next(&mut self.items, result) {
+        let typed = self.typed.is_some();
+        if let Some((x, y)) = merge.next(&mut self.items, result, typed) {
             self.merge = Some(merge);
             self.waiting = true;
             return Ok(Step::Call(Pending::new(self.callback.clone(), Value::Undefined, vec![x, y])));

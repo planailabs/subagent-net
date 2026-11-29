@@ -86,6 +86,14 @@ pub(crate) fn member_function(name: &str, key: &str) -> bool {
     rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, f)| k == key && f.contains('f')))
 }
 
+/// (0033) Whether `key` is a getter of the built-in `name` (node's table:
+/// `get buffer` of `TypedArray.prototype`, `get size` of `Map.prototype`).
+pub(crate) fn member_getter(name: &str, key: &str) -> bool {
+    let Some(line) = MEMBERS.lines().find(|l| l.split_once('|').is_some_and(|(n, _)| n == name)) else { return false };
+    let Some((_, rows)) = line.split_once('|') else { return false };
+    rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, f)| k == key && f.contains('g')))
+}
+
 /// What a built-in subject is: its name in the table, and whether it is
 /// one that can't be changed.
 fn builtin_subject(v: &Value) -> Option<(String, bool)> {
@@ -150,6 +158,10 @@ impl Vm {
     fn builtin_own(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
         let mut out: Vec<Own> = Vec::new();
         let table = members(name).unwrap_or_else(|| {
+            // (0033) The global object is no function: none.
+            if name == "globalThis" {
+                return Vec::new();
+            }
             // A built-in function of none of node's tables: its `length` and `name`.
             ["length", "name"].iter().map(|k| Member { key: Value::String(Arc::from(*k)), writable: false, enumerable: false, configurable: true, getter: false, setter: false }).collect()
         });
