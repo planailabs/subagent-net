@@ -1583,6 +1583,11 @@ fn function_base(ob: &Obj, ctor: Option<&str>, tag: &str) -> String {
 
 fn get_prefix(ctor: Option<&str>, tag: &str, fallback: &str, size: &str) -> String {
     let Some(c) = ctor else {
+        // (0031) A module's namespace (null-prototype, tagged `Module`), as
+        // node's `isModuleNamespaceObject` shows it.
+        if tag == "Module" && fallback == "Object" {
+            return format!("[Module{size}: null prototype] ");
+        }
         if !tag.is_empty() && fallback != tag {
             return format!("[{}{}: null prototype] [{}] ", fallback, size, tag);
         }

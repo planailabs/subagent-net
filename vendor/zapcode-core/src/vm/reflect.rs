@@ -64,6 +64,14 @@ pub(crate) fn has_member(name: &str, key: &str) -> Option<bool> {
     Some(rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, _)| k == key)))
 }
 
+/// (0031) Whether node's built-in `name` has a function `key` of its own
+/// (a method, not an accessor).
+pub(crate) fn member_function(name: &str, key: &str) -> bool {
+    let Some(line) = MEMBERS.lines().find(|l| l.split_once('|').is_some_and(|(n, _)| n == name)) else { return false };
+    let Some((_, rows)) = line.split_once('|') else { return false };
+    rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, f)| k == key && f.contains('f')))
+}
+
 /// What a built-in subject is: its name in the table, and whether it is
 /// one that can't be changed.
 fn builtin_subject(v: &Value) -> Option<(String, bool)> {

@@ -239,6 +239,8 @@ pub(crate) fn dom_exception(name: &str, message: &str, code: i64) -> ZapcodeErro
         b.hide(Arc::from("name"));
         b.insert(Arc::from("code"), Value::Int(code));
         b.hide(Arc::from("code"));
+        // (0031) The host's `DOMException`, as node throws.
+        b.set_symbol(Arc::from(crate::value::DOM_MARK), Value::Bool(true));
     }
     ZapcodeError::Thrown(e)
 }

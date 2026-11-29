@@ -4,7 +4,7 @@ use ir::*;
 use oxc_allocator::Allocator;
 use oxc_ast::ast;
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::{MAX_SOURCE_BYTES, MAX_SYNTAX_DEPTH};
@@ -37,6 +37,10 @@ pub fn parse(source: &str) -> Result<Program> {
         ast::Statement::FunctionDeclaration(f) => f.id.as_ref().is_some_and(|id| id.name == "process"),
         _ => false,
     });
+    // (0031) Modules (`import`, `import()`, `export`) are a program's that
+    // declares `__import(specifier, names)` at its top level: a host's
+    // modules (a bare engine still refuses them).
+    lowerer.modules = ret.program.body.iter().any(|st| matches!(st, ast::Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|id| id.name == IMPORT)));
     lowerer.lower_program(&ret.program)?;
 
     Ok(Program {
@@ -577,7 +581,17 @@ struct AstLowerer<'a> {
     depth: usize,
     /// (0030) The program declares `process` (see `parse`).
     process: bool,
+    /// (0031) The program declares `__import` (see `parse`).
+    modules: bool,
+    /// (0031) The statement being lowered is one of the program's own
+    /// (where `import` and `export` may be).
+    top_level: bool,
 }
+
+/// (0031) The function a program with modules declares: `__import(s, names)`
+/// gives the namespace of the module `s` (checking it has `names`), and
+/// `__import(s)` (`import(s)`) a promise of it.
+pub const IMPORT: &str = "__import";
 
 impl<'a> AstLowerer<'a> {
     fn new(source: &'a str) -> Self {
@@ -590,6 +604,8 @@ impl<'a> AstLowerer<'a> {
             template_sites: 0,
             depth: 0,
             process: false,
+            modules: false,
+            top_level: false,
         }
     }
 
@@ -630,6 +646,7 @@ impl<'a> AstLowerer<'a> {
             self.body.push(Statement::Expression { expr, span });
         }
         for stmt in &program.body {
+            self.top_level = true;
             let s = self.lower_statement(stmt)?;
             self.body.push(s);
         }
@@ -660,6 +677,25 @@ impl<'a> AstLowerer<'a> {
     }
 
     fn lower_statement_inner(&mut self, stmt: &ast::Statement<'_>) -> Result<Statement> {
+        let top = std::mem::take(&mut self.top_level);
+        // (0031) `import`/`export` elsewhere than at the top level, as V8
+        // reads them there.
+        if self.modules && !top {
+            match stmt {
+                ast::Statement::ImportDeclaration(s) => {
+                    return Err(ZapcodeError::ParseError(match s.specifiers.as_ref().and_then(|v| v.first()) {
+                        None => "SyntaxError: Unexpected string".to_string(),
+                        Some(ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d)) => format!("SyntaxError: Unexpected identifier '{}'", d.local.name),
+                        Some(ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(_)) => "SyntaxError: Unexpected token '*'".to_string(),
+                        Some(ast::ImportDeclarationSpecifier::ImportSpecifier(_)) => "SyntaxError: Unexpected token '{'".to_string(),
+                    }));
+                }
+                ast::Statement::ExportNamedDeclaration(_) | ast::Statement::ExportDefaultDeclaration(_) | ast::Statement::ExportAllDeclaration(_) => {
+                    return Err(ZapcodeError::ParseError("SyntaxError: Unexpected token 'export'".to_string()));
+                }
+                _ => {}
+            }
+        }
         match stmt {
             ast::Statement::VariableDeclaration(decl) => self.lower_var_decl(decl),
             ast::Statement::ExpressionStatement(expr_stmt) => {
@@ -740,6 +776,25 @@ impl<'a> AstLowerer<'a> {
                 span: self.span(s.span),
             }),
             ast::Statement::TSEnumDeclaration(s) => self.lower_enum(s),
+            ast::Statement::ImportDeclaration(s) if self.modules => Ok(self.lower_import(s)),
+            // (0031) A declaration exported is the declaration (no module
+            // imports a script's); `export default x` evaluates `x`.
+            ast::Statement::ExportNamedDeclaration(s) if self.modules => match &s.declaration {
+                Some(d) => self.lower_declaration(d),
+                None => Ok(Statement::Expression { expr: Expr::UndefinedLit, span: self.span(s.span) }),
+            },
+            ast::Statement::ExportDefaultDeclaration(s) if self.modules => match &s.declaration {
+                ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => self.lower_func_decl(f),
+                ast::ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => self.lower_class_decl(c),
+                ast::ExportDefaultDeclarationKind::FunctionDeclaration(_) | ast::ExportDefaultDeclarationKind::ClassDeclaration(_) | ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {
+                    Ok(Statement::Expression { expr: Expr::UndefinedLit, span: self.span(s.span) })
+                }
+                d => {
+                    let Some(e) = d.as_expression() else { return Ok(Statement::Expression { expr: Expr::UndefinedLit, span: self.span(s.span) }) };
+                    let expr = self.lower_expr(e)?;
+                    Ok(Statement::Expression { expr, span: self.span(s.span) })
+                }
+            },
             ast::Statement::ImportDeclaration(s) => Err(ZapcodeError::SandboxViolation(format!(
                 "import declarations are forbidden in the sandbox (at {}..{})",
                 s.span.start, s.span.end
@@ -786,6 +841,65 @@ impl<'a> AstLowerer<'a> {
         }
     }
 
+    /// (0031) `import d, { a as b } from "m"` as
+    /// `const { default: d, a: b } = __import("m", ["default", "a"])`,
+    /// `import * as ns from "m"` as `const ns = __import("m", [])`; type-only
+    /// imports are nothing.
+    fn lower_import(&mut self, s: &ast::ImportDeclaration<'_>) -> Statement {
+        let span = self.span(s.span);
+        if s.import_kind.is_type() {
+            return Statement::Expression { expr: Expr::UndefinedLit, span };
+        }
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        let mut namespace = Vec::new();
+        for sp in s.specifiers.iter().flatten() {
+            match sp {
+                ast::ImportDeclarationSpecifier::ImportSpecifier(x) if x.import_kind.is_type() => {}
+                ast::ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                    let key = x.imported.name().to_string();
+                    names.push(Some(Expr::StringLit(key.clone())));
+                    fields.push(DestructureField { key, alias: Some(x.local.name.to_string()), default: None, pattern: None, rest: false, key_expr: None });
+                }
+                ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
+                    names.push(Some(Expr::StringLit("default".to_string())));
+                    fields.push(DestructureField { key: "default".to_string(), alias: Some(x.local.name.to_string()), default: None, pattern: None, rest: false, key_expr: None });
+                }
+                ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => namespace.push(x.local.name.to_string()),
+            }
+        }
+        let call = Expr::Call {
+            callee: Box::new(Expr::Ident(IMPORT.to_string())),
+            args: vec![Expr::StringLit(s.source.value.to_string()), Expr::Array(names)],
+            optional: false,
+            pos: s.source.span.start,
+        };
+        let mut declarations = Vec::new();
+        match namespace.pop() {
+            Some(ns) => {
+                declarations.push(VarDeclarator { pattern: AssignTarget::Ident(ns.clone()), init: Some(call) });
+                if !fields.is_empty() {
+                    declarations.push(VarDeclarator { pattern: AssignTarget::ObjectDestructure(fields), init: Some(Expr::Ident(ns)) });
+                }
+            }
+            None if fields.is_empty() => return Statement::Expression { expr: call, span },
+            None => declarations.push(VarDeclarator { pattern: AssignTarget::ObjectDestructure(fields), init: Some(call) }),
+        }
+        Statement::VariableDecl { kind: VarKind::Const, declarations, span }
+    }
+
+    /// (0031) An exported declaration.
+    fn lower_declaration(&mut self, d: &ast::Declaration<'_>) -> Result<Statement> {
+        let span = self.span(d.span());
+        match d {
+            ast::Declaration::VariableDeclaration(v) => self.lower_var_decl(v),
+            ast::Declaration::FunctionDeclaration(f) => self.lower_func_decl(f),
+            ast::Declaration::ClassDeclaration(c) => self.lower_class_decl(c),
+            ast::Declaration::TSEnumDeclaration(e) => self.lower_enum(e),
+            _ => Ok(Statement::Expression { expr: Expr::UndefinedLit, span }),
+        }
+    }
+
     fn lower_statements(&mut self, stmts: &[ast::Statement<'_>]) -> Result<Vec<Statement>> {
         stmts.iter().map(|s| self.lower_statement(s)).collect()
     }
@@ -803,8 +917,17 @@ impl<'a> AstLowerer<'a> {
             ast::VariableDeclarationKind::Const => VarKind::Const,
             ast::VariableDeclarationKind::Let => VarKind::Let,
             ast::VariableDeclarationKind::Var => VarKind::Var,
+            // (0031) node 22 doesn't have them: V8 reads `using x` as two
+            // identifiers.
             ast::VariableDeclarationKind::Using | ast::VariableDeclarationKind::AwaitUsing => {
-                return Err(self.unsupported(decl.span, "using declarations are not supported"));
+                let name = decl.declarations.first().and_then(|d| match &d.id {
+                    ast::BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                    _ => None,
+                });
+                return Err(ZapcodeError::ParseError(match name {
+                    Some(n) => format!("SyntaxError: Unexpected identifier '{n}'"),
+                    None => "SyntaxError: Unexpected token".to_string(),
+                }));
             }
         };
         let mut declarations = Vec::new();
@@ -1683,7 +1806,9 @@ impl<'a> AstLowerer<'a> {
                     "process" if !self.process => Err(ZapcodeError::SandboxViolation(
                         "process is forbidden in the sandbox".to_string(),
                     )),
-                    "require" => Err(ZapcodeError::SandboxViolation(
+                    // (0031) A program with modules is node's ES module:
+                    // `require` is a name like any other (not defined).
+                    "require" if !self.modules => Err(ZapcodeError::SandboxViolation(
                         "require is forbidden in the sandbox".to_string(),
                     )),
                     _ => Ok(Expr::Ident(name)),
@@ -2035,6 +2160,11 @@ impl<'a> AstLowerer<'a> {
             ast::Expression::MetaProperty(s) if s.meta.name == "new" && s.property.name == "target" => Ok(Expr::NewTarget),
             ast::Expression::MetaProperty(s) => {
                 Err(self.unsupported(s.span, "meta properties are not supported"))
+            }
+            // (0031) `import(s)`: the host's `__import(s)`, a promise.
+            ast::Expression::ImportExpression(s) if self.modules => {
+                let source = self.lower_expr(&s.source)?;
+                Ok(Expr::Call { callee: Box::new(Expr::Ident(IMPORT.to_string())), args: vec![source], optional: false, pos: s.span.start })
             }
             ast::Expression::ImportExpression(s) => Err(ZapcodeError::SandboxViolation(format!(
                 "dynamic import() is forbidden in the sandbox (at {}..{})",

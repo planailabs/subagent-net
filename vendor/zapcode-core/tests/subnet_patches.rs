@@ -6295,3 +6295,218 @@ fn process_is_a_name_only_a_program_declaring_it_has() {
     assert!(matches!(eval_ts("process.exit(1)"), Err(zapcode_core::ZapcodeError::SandboxViolation(_))));
     assert_eq!(eval_ts_text("var process = { platform: 'linux' }; process.platform"), "linux");
 }
+
+// ── 0031: node's modules, members that exist, the fatal hook, node's frames ──
+
+#[test]
+fn the_members_node_lists_exist() {
+    // (0031) Annex B's string HTML methods; the regexps' `[Symbol.split]`
+    // & co., `Function.prototype[Symbol.hasInstance]`,
+    // `Symbol.prototype[Symbol.toPrimitive]`, node 22's `Symbol.dispose`
+    // (`Symbol.for("nodejs.dispose")`); `BYTES_PER_ELEMENT` on the typed
+    // arrays' prototypes; the newer kinds' prototypes' methods (for
+    // `.call`); `%TypedArray%`; `ArrayBuffer`'s `transfer` and `resize`;
+    // `for … in` over a typed array's elements. (node 22's output.)
+    assert_eq!(eval_ts_text(r#"const out = [];
+out.push("x".anchor('a"b'), "x".big(), "x".blink(), "x".bold(), "x".fixed(), "x".fontcolor("red"), "x".fontsize(7), "x".italics(), "x".link("u"), "x".small(), "x".strike(), "x".sub(), "x".sup());
+out.push(typeof RegExp.prototype[Symbol.split], RegExp.prototype[Symbol.split].call(/,/, "a,b").join("|"), /b/[Symbol.replace]("abc", "X"), /c/[Symbol.search]("abc"), /a./g[Symbol.match]("abac").join(), [.../a(\d)/g[Symbol.matchAll]("a1a2")].map((m) => m[1]).join());
+out.push(typeof Function.prototype[Symbol.hasInstance], Function.prototype[Symbol.hasInstance].call(Array, []), Function.prototype[Symbol.hasInstance].call(Map, []));
+out.push(typeof Symbol.prototype[Symbol.toPrimitive], String(Symbol.dispose), String(Symbol.asyncDispose), Symbol.keyFor(Symbol.dispose));
+out.push(Uint8Array.prototype.BYTES_PER_ELEMENT, Float64Array.prototype.BYTES_PER_ELEMENT, typeof RegExp.prototype.compile, Int16Array.BYTES_PER_ELEMENT);
+out.push(Uint8Array.prototype.fill.call(new Uint8Array(2), 7).join(), DataView.prototype.getInt8.call(new DataView(new Uint8Array([200]).buffer), 0), ArrayBuffer.prototype.slice.call(new ArrayBuffer(4), 1).byteLength);
+const TA = Object.getPrototypeOf(Int8Array);
+out.push(TA.name, Object.getPrototypeOf(Uint8Array.prototype) === TA.prototype, new Uint8Array(1) instanceof TA, TA.prototype[Symbol.iterator] === TA.prototype.values);
+try { new TA(); } catch (e) { out.push(e.message); }
+const ab = new ArrayBuffer(3); new Uint8Array(ab)[0] = 5; const t = ab.transfer(5); out.push(t.byteLength, new Uint8Array(t)[0], ab.byteLength);
+try { ab.resize(1); } catch (e) { out.push(e.constructor.name); }
+const keys = []; for (const k in new Uint8Array(3)) keys.push(k); out.push(keys.join());
+out.join("\n")"#), "<a name=\"a&quot;b\">x</a>\n<big>x</big>\n<blink>x</blink>\n<b>x</b>\n<tt>x</tt>\n<font color=\"red\">x</font>\n<font size=\"7\">x</font>\n<i>x</i>\n<a href=\"u\">x</a>\n<small>x</small>\n<strike>x</strike>\n<sub>x</sub>\n<sup>x</sup>\nfunction\na|b\naXc\n2\nab,ac\n1,2\nfunction\ntrue\nfalse\nfunction\nSymbol(nodejs.dispose)\nSymbol(nodejs.asyncDispose)\nnodejs.dispose\n1\n8\nfunction\n2\n7,7\n-56\n3\nTypedArray\ntrue\ntrue\ntrue\nAbstract class TypedArray not directly constructable\n5\n5\n0\nTypeError\n0,1,2");
+}
+
+#[test]
+fn patterns_symbol_methods_and_has_instance_are_called_through_bytes() {
+    // (0031) A string method given an object with its own `[Symbol.split]`
+    // (`[Symbol.replace]`, `match`, `search`) calls it; `instanceof` calls
+    // a class's static `[Symbol.hasInstance]`; both calls of the loop.
+    // V8's `TypeError`s for what is no function or object on the right.
+    let (v, calls) = run_ext(r#"const sp = { [Symbol.split](s, l) { return [ext(1), s, l]; } };
+class Even { static [Symbol.hasInstance](n) { return n % 2 === 0 && ext(2) > 0; } }
+const r = { [Symbol.replace](s, x) { return s + x + ext(3); } };
+const m = { [Symbol.match](s) { return [s, ext(4)]; }, [Symbol.search](s) { return ext(5); } };
+const out = ["a,b".split(sp, 2).join("|"), 4 instanceof Even, 3 instanceof Even, "q".replace(r, "!"), "q".replaceAll(r, "?"), "z".match(m).join(), "z".search(m)];
+try { 1 instanceof {}; } catch (e) { out.push(e.message); }
+try { 1 instanceof 5; } catch (e) { out.push(e.message); }
+try { ({}) instanceof { [Symbol.hasInstance]: 1 }; } catch (e) { out.push(e.message); }
+out.join("\n")"#);
+    assert_eq!(v.to_js_string(), "10|a,b|2\ntrue\nfalse\nq!30\nq?30\nz,40\n50\nRight-hand side of 'instanceof' is not callable\nRight-hand side of 'instanceof' is not an object\nnumber 1 is not a function");
+    assert_eq!(calls, 6);
+}
+
+#[test]
+fn frames_name_arrows_by_receiver_and_show_nodes_own() {
+    // (0031) An arrow called as a method is named as V8 names it
+    // (`Object.m`); node's frames below a `queueMicrotask` callback; a
+    // `.then` callback's async callers (what awaits its promise); node's
+    // frames above the host errors (`atob`, `btoa`, `TextDecoder`,
+    // `crypto.getRandomValues`, `URL`, `encodeInto`) and their codes.
+    let v = run_reported(r#"const lines = [];
+const o = { m: () => new Error("e").stack.split("\n")[1].trim() };
+class K { f = () => new Error("e").stack.split("\n")[1].trim(); }
+lines.push(o.m(), new K().f());
+await new Promise((r) => queueMicrotask(() => { lines.push(new Error("q").stack.split("\n").slice(1).map((l) => l.trim()).join("|")); r(); }));
+async function g() { await Promise.resolve().then(() => lines.push(new Error("t").stack.split("\n").slice(1).map((l) => l.trim()).join("|"))); }
+await g();
+const t = (f) => { try { f(); } catch (e) { lines.push(e.stack.split("\n")[1].trim() + " " + e.code); } };
+t(() => atob("***"));
+t(() => btoa("Ā"));
+t(() => atob());
+t(() => new TextDecoder("nope"));
+t(() => new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([255])));
+t(() => new TextDecoder().decode(5));
+t(() => crypto.getRandomValues(new Float64Array(1)));
+t(() => crypto.getRandomValues(new Uint8Array(70000)));
+t(() => new URL("x"));
+t(() => new TextEncoder().encodeInto("a", 1));
+lines.join("\n")"#).unwrap();
+    assert_eq!(v.to_js_string(), "at Object.m (script:2:22)\nat K.f (script:3:21)\nat script:5:60|at node:internal/process/task_queues:149:7|at AsyncResource.runInAsyncScope (node:async_hooks:214:14)|at AsyncResource.runMicrotask (node:internal/process/task_queues:146:8)\nat script:6:68|at async g (script:6:22)|at async script:7:1\nat atob (node:buffer:1306:13) 5\nat btoa (node:buffer:1292:11) 5\nat atob (node:buffer:1299:11) ERR_MISSING_ARGS\nat new TextDecoder (node:internal/encoding:409:15) ERR_ENCODING_NOT_SUPPORTED\nat TextDecoder.decode (node:internal/encoding:449:16) ERR_ENCODING_INVALID_ENCODED_DATA\nat TextDecoder.decode (node:internal/encoding:449:16) ERR_INVALID_ARG_TYPE\nat Crypto.getRandomValues (node:internal/crypto/random:325:11) 17\nat Crypto.getRandomValues (node:internal/crypto/random:330:11) 22\nat new URL (node:internal/url:818:25) ERR_INVALID_URL\nat TextEncoder.encodeInto (node:internal/encoding:360:13) ERR_INVALID_ARG_TYPE");
+}
+
+#[test]
+fn an_errors_name_getter_is_called_as_node_calls_it_through_bytes() {
+    // (0031) Inspecting an error whose `stack` is still to be made reads
+    // its `name` getter twice (node's own read, V8's first line), once
+    // when its `stack` was read before.
+    let (v, calls) = run_ext(r#"let n = 0;
+class E extends Error { get name() { n++; return "Custom" + ext(1); } }
+const e = new E("m");
+const shown = __format(e).split("\n")[0];
+const calls = n;
+const e2 = new E("again"); e2.stack; n = 0;
+const shown2 = __format(e2).split("\n")[0];
+[shown, calls, shown2, n].join("|")"#);
+    assert_eq!(v.to_js_string(), "Custom10: m|2|Custom10: again|1");
+    assert_eq!(calls, 4);
+}
+
+#[test]
+fn the_fatal_hook_gets_what_the_loop_left_uncaught_through_bytes() {
+    // (0031) A program's `__fatal(error, origin, promise)` gets an error no
+    // handler caught in a callback of the loop (a microtask's, a timer's)
+    // and a rejection nothing handled, and the run goes on (the top level's
+    // `try` around its `await` doesn't get them); the hook may make a call.
+    let (v, calls) = run_ext(r#"const log = [];
+function __fatal(err, origin, p) { log.push(origin + ":" + (err instanceof Error ? err.message : String(err)) + ":" + ext(1) + ":" + (p === undefined ? "-" : "p")); }
+setTimeout(() => { throw new Error("t"); }, 1);
+queueMicrotask(() => { throw new Error("q"); });
+Promise.reject(7);
+try { await new Promise((r) => setTimeout(r, 5)); } catch (e) { log.push("wrongly caught " + e.message); }
+log.push("end");
+log.join("\n")"#);
+    assert_eq!(v.to_js_string(), "uncaughtException:q:10:-\nunhandledRejection:7:10:p\nuncaughtException:t:10:-\nend");
+    assert_eq!(calls, 3);
+    // A throw out of it (which unset itself) ends the run.
+    let r = run_reported(r#"const log = [];
+var __fatal = function (err, origin) { __fatal = undefined; log.push("first " + err.message); throw new Error("again"); };
+setTimeout(() => { throw new Error("t"); }, 1);
+await new Promise((r) => setTimeout(r, 5));
+log.join("\n")"#);
+    match r {
+        Err(zapcode_core::ZapcodeError::Uncaught { report, .. }) => assert!(report.starts_with("Error: again"), "{report}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn modules_are_a_program_declaring_import() {
+    // (0031) A program declaring `__import` has modules: `import` as
+    // `__import(specifier, names)` (default, named, renamed, namespace, bare,
+    // type-only ones nothing), `export` declarations as the declarations,
+    // `import(s)` as `__import(s)`, `require` a name like any other; `import`
+    // and `export` elsewhere than at the top level, and `using`, V8's
+    // `SyntaxError`s. A bare engine still refuses `import` and `require`.
+    let (v, _) = run_ext(r#"function __import(s, names) {
+  const mods = { "node:m": { default: "D", a: 1, b: 2 } };
+  const ns = mods[s];
+  if (names === undefined) return ns ? Promise.resolve(ns) : Promise.reject(new Error("no " + s));
+  if (!ns) throw new Error("no " + s);
+  for (const n of names) if (!(n in ns)) throw new SyntaxError(`missing ${n}`);
+  return ns;
+}
+import d, { a, b as bee } from "node:m";
+import * as ns from "node:m";
+import "node:m";
+import type { T } from "node:m";
+export function f() { return a + bee; }
+export const c = 3;
+export default 5;
+const dyn = await import("node:m");
+const miss = await import("nope").catch((e) => e.message);
+let req; try { require("x"); } catch (e) { req = e.message; }
+[d, a, bee, ns.b, f(), c, dyn.a, miss, req, typeof require].join("|")"#);
+    assert_eq!(v.to_js_string(), "D|1|2|2|3|3|1|no nope|require is not defined|undefined");
+    let err = |code: &str| match eval_ts(code) {
+        Err(e) => e.to_string(),
+        Ok(v) => panic!("{v:?}"),
+    };
+    assert_eq!(err("function __import() {}\nfunction g() { import x from 'y'; }\n1"), "parse error: SyntaxError: Unexpected identifier 'x'");
+    assert_eq!(err("function __import() {}\nfunction g() { export const z = 1; }\n1"), "parse error: SyntaxError: Unexpected token 'export'");
+    assert!(err("import x from 'y';\n1").starts_with("sandbox violation: import declarations are forbidden"));
+    assert!(err("require('x')").starts_with("sandbox violation: require is forbidden"));
+    assert_eq!(err("{ using x = null; }"), "parse error: SyntaxError: Unexpected identifier 'x'");
+}
+
+#[test]
+fn hashes_source_lines_and_shallow_inspections() {
+    // (0031) `__digest(alg, bytes)` (md5, sha1, sha2: a host's node
+    // `crypto.createHash`), `__sourceLine(n)` (the script's own lines, for
+    // node's `assert.ok` message), an inspection at a depth below 0 as
+    // node's (`[Emitter]`), a function's `name` and `length` defined (not
+    // listed), `maxArrayLength: Infinity`. (node 22's digests.)
+    let v = run_reported(r#"const hex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join("");
+const bytes = new TextEncoder().encode("abc");
+const out = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512_224", "sha512_256"].map((a) => hex(__digest(a, bytes)).slice(0, 16));
+out.push(__sourceLine(1).slice(0, 11), __sourceLine(99), __sourceLine(0));
+class Emitter { constructor() { this.n = 1; } }
+out.push(__inspect(new Emitter(), -1), __inspect([1, [2]], -1), __inspect({ a: 1 }, -1), __inspect(5, -1));
+const f = function () {}; Object.defineProperty(f, "name", { value: "renamed" }); Object.defineProperty(f, "length", { value: 3 });
+out.push(__inspect(f), f.name, f.length, Object.keys(f).length);
+out.push(__inspect(Array.from({ length: 3 }, (_, i) => i), 2, { maxArrayLength: Infinity }));
+out.join("\n")"#).unwrap();
+    assert_eq!(
+        v.to_js_string(),
+        "900150983cd24fb0\na9993e364706816a\n23097d223405d822\nba7816bf8f01cfea\ncb00753f45a35e8b\nddaf35a193617aba\n4634270f707b6a54\n53048e2681941ef9\nconst hex =\n\n\n[Emitter]\n[Array]\n[Object]\n5\n[Function: renamed]\nrenamed\n3\n0\n[ 0, 1, 2 ]"
+    );
+}
+
+#[test]
+fn bytes_in_nodes_encodings() {
+    // (0031) `__bytesOf(s, enc)` and `__textOf(bytes, enc, start, end)`: a
+    // host's node `Buffer`'s encodings (utf8, latin1, ascii, utf16le, hex
+    // up to the first pair that isn't, forgiving base64 and base64url).
+    // (node 22's `Buffer.from` and `toString`.)
+    assert_eq!(eval_ts_text(r#"const hex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join(" ");
+const out = [["aGk=x", "base64"], ["a G k", "base64"], ["ab-_", "base64"], ["a", "base64"], ["zz11", "hex"], ["11zz", "hex"], ["abc", "hex"], ["€", "latin1"], ["é", "ascii"], ["hi", "utf16le"], ["\ud800x", "utf8"], ["héllo", "utf8"]].map(([s, e]) => hex(__bytesOf(s, e)));
+const b = new Uint8Array([0xff, 0xc3, 0x68, 0x69, 0x21]);
+out.push(...["ascii", "latin1", "hex", "base64", "base64url", "utf16le", "utf8"].map((e) => JSON.stringify(__textOf(b, e))), __textOf(b, "hex", 1, 3), __textOf(new Uint8Array([0xef, 0xbb, 0xbf, 0x61]), "utf8").length);
+out.join("\n")"#), r#"68 69
+68 69
+69 bf bf
+
+
+11
+ab
+ac
+e9
+68 00 69 00
+ef bf bd 78
+68 c3 a9 6c 6c 6f
+"Chi!"
+"ÿÃhi!"
+"ffc3686921"
+"/8NoaSE="
+"_8NoaSE"
+"쏿楨"
+"��hi!"
+c368
+2"#);
+}

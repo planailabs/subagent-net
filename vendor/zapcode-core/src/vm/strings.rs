@@ -119,6 +119,31 @@ pub(crate) fn method(st: &Arc<str>, method: &str, args: &[Value], tracker: &Reso
     let text: &str = st;
     Ok(Some(match method {
         "toString" | "valueOf" => Value::String(st.clone()),
+        // (0031) Annex B's HTML methods: `"x".bold()` is `<b>x</b>`, an
+        // attribute's value with its `"` as `&quot;`.
+        "anchor" | "big" | "blink" | "bold" | "fixed" | "fontcolor" | "fontsize" | "italics" | "link" | "small" | "strike" | "sub" | "sup" => {
+            let (tag, attr) = match method {
+                "anchor" => ("a", Some("name")),
+                "big" => ("big", None),
+                "blink" => ("blink", None),
+                "bold" => ("b", None),
+                "fixed" => ("tt", None),
+                "fontcolor" => ("font", Some("color")),
+                "fontsize" => ("font", Some("size")),
+                "italics" => ("i", None),
+                "link" => ("a", Some("href")),
+                "small" => ("small", None),
+                "strike" => ("strike", None),
+                "sub" => ("sub", None),
+                _ => ("sup", None),
+            };
+            let open = match attr {
+                Some(a) => format!("<{tag} {a}=\"{}\">", args.first().map_or_else(|| "undefined".to_string(), |v| v.to_js_string()).replace('"', "&quot;")),
+                None => format!("<{tag}>"),
+            };
+            tracker.check_alloc_request(open.len() + text.len() + tag.len() + 3, limits)?;
+            s(format!("{open}{text}</{tag}>"))
+        }
         "at" => {
             let len = utf16::len(text);
             let i = int_arg(args, 0, 0.0);

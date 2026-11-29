@@ -232,6 +232,13 @@ pub(crate) fn define_property(target: &Value, key: &Value, desc: &Value) -> Resu
         }
         Value::Function(f) => {
             if let (Key::Str(k), Some(v)) = (&key, d.value) {
+                // (0031) Its `name` is the one it shows (`[Function: x]`).
+                if k.as_ref() == "name" {
+                    if let Value::String(n) = &v {
+                        f.borrow_mut().name = Some(n.clone());
+                        return Ok(());
+                    }
+                }
                 let old = f.insert(k.clone(), v);
                 drop(old);
             }

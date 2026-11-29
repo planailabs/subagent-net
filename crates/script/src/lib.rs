@@ -27,6 +27,13 @@ const CODE: &str = "//# script\n";
 /// The line after it.
 const END: &str = "//# end\n";
 
+/// The program's own code run (its end awaited): what it throws is node's
+/// uncaught error of a module (`uncaughtException` listeners get it, with
+/// `unhandledRejection` as origin; else `exit` and the run fails with it).
+const RUN: &str = "let __out;\ntry { __out = await ";
+/// Then the loop, `beforeExit`/`exit`, and the result.
+const AFTER: &str = " } catch (__e) { if (typeof __fatal !== \"function\") { throw __e; } __fatal(__e, \"unhandledRejection\", undefined); }\nawait __idle();\nawait __atExit();\nJSON.stringify({ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") })\n";
+
 /// The lines a program's own code is on, first and last.
 fn code_lines(source: &str) -> (u32, u32) {
     let line_after = |mark: &str| source.find(mark).map(|i| source[..i + mark.len()].matches('\n').count() as u32 + 1);
@@ -61,7 +68,7 @@ pub struct Waiting {
 /// body of an async function.
 pub fn program(prelude: &str, code: &str) -> String {
     format!(
-        "{prelude}\nasync function __main() {{\n{CODE}{code}\n{END}}}\nconst __out = await __main();\nawait __idle();\nawait __atExit();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
+        "{prelude}\nasync function __main() {{\n{CODE}{code}\n{END}}}\n{RUN}__main();{AFTER}"
     )
 }
 
@@ -70,7 +77,7 @@ pub fn program(prelude: &str, code: &str) -> String {
 pub fn agent_program(prelude: &str, file: &str, msg: &Value) -> String {
     let msg = serde_json::to_string(&msg.to_string()).unwrap();
     format!(
-        "{prelude}\n{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\nconst __out = await main(JSON.parse({msg}), __ctx);\nawait __idle();\nawait __atExit();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
+        "{prelude}\n{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\n{RUN}main(JSON.parse({msg}), __ctx);{AFTER}"
     )
 }
 

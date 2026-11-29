@@ -485,7 +485,7 @@ impl Vm {
                 let items: Vec<(usize, Value)> = if shallow {
                     Vec::new()
                 } else {
-                    let want = b.max + 1 + props.len();
+                    let want = b.max.saturating_add(1).saturating_add(props.len());
                     a.borrow().iter().enumerate().filter(|(_, x)| !matches!(x, Value::Hole)).take(want).map(|(i, x)| (i, x.clone())).collect()
                 };
                 let items = items.into_iter().map(|(i, x)| (i, self.node(&x, level + 1, b))).collect();
@@ -535,7 +535,7 @@ impl Vm {
                     (true, false) => "AsyncFunction",
                     _ => "Function",
                 };
-                let props: Vec<(Arc<str>, Value)> = f.borrow().properties.iter().filter(|(k, _)| k.as_ref() != "prototype").map(|(k, v)| (k.clone(), v.clone())).collect();
+                let props: Vec<(Arc<str>, Value)> = f.borrow().properties.iter().filter(|(k, _)| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|(k, v)| (k.clone(), v.clone())).collect();
                 let mut props: Vec<Prop> = props.into_iter().map(|(k, x)| Prop { key: Key::Str(k.to_string()), value: PropValue::Value(self.child(&x, level, shallow, b)) }).collect();
                 // (0026) `%o`: its `length` and `name` (and a plain
                 // function's `prototype`, its `constructor` the function).
@@ -691,12 +691,13 @@ impl Vm {
                     _ => None,
                 };
                 let named_by_getter = getter.is_some();
-                let name = match getter {
-                    Some(g) => match b.take(Pending::new(g, Value::Object(o.clone()), Vec::new())) {
-                        Some(Value::String(n)) => n.to_string(),
-                        Some(Value::Undefined | Value::Null) | None => "Error".to_string(),
-                        Some(v) => v.to_js_string(),
-                    },
+                let got = |r: Option<Value>| match r {
+                    Some(Value::String(n)) => n.to_string(),
+                    Some(Value::Undefined | Value::Null) | None => "Error".to_string(),
+                    Some(v) => v.to_js_string(),
+                };
+                let name = match &getter {
+                    Some(g) => got(b.take(Pending::new(g.clone(), Value::Object(o.clone()), Vec::new()))),
                     None => text("name").unwrap_or_else(|| "Error".to_string()),
                 };                // (0029) Its `stack` accessor's (or what replaced it).
                 let ours = |a: &value::Accessor| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__stackget__");
@@ -704,7 +705,14 @@ impl Vm {
                 // (0029) Its first line not made yet and its `name` a getter's:
                 // made with what that gave (as V8 makes it when first read).
                 let fresh = o.borrow().symbol(value::ERR_STACK).is_none() && o.borrow().symbol(value::ERR_FRAMES).is_some();
+                // (0031) node reads `name` itself, then the `stack` accessor,
+                // whose first line V8 makes with the getter called again.
+                let header_name = match &getter {
+                    Some(g) if fresh && acc.as_ref().is_some_and(|a| ours(a)) => got(b.take(Pending::new(g.clone(), Value::Object(o.clone()), Vec::new()))),
+                    _ => name.clone(),
+                };
                 if fresh && named_by_getter && acc.as_ref().is_some_and(|a| ours(a)) && b.need.is_none() {
+                    let name = header_name.clone();
                     let message = text("message").unwrap_or_default();
                     let head = match (name.is_empty(), message.is_empty()) {
                         (true, _) => message.clone(),
@@ -782,7 +790,7 @@ impl Vm {
                 mk("DataView", Some("DataView"), Kind::DataView { byte_length: *len, byte_offset: *offset, buffer: buf }, props)
             }
             Ext::View { kind, len, .. } => {
-                let items = if shallow { Vec::new() } else { super::binary::typed_items(&Value::Object(o.clone())).unwrap_or_default().iter().take(b.max + 1 + props.len()).map(|v| self.node(v, level + 1, b)).collect() };
+                let items = if shallow { Vec::new() } else { super::binary::typed_items(&Value::Object(o.clone())).unwrap_or_default().iter().take(b.max.saturating_add(1).saturating_add(props.len())).map(|v| self.node(v, level + 1, b)).collect() };
                 // (0027) A subclass's instance by its class (`Bytes(4) [Uint8Array] […]`).
                 let ctor = match o.proto_of() {
                     Proto::Object(p) if p.builtin_identity().is_none() => self.ctor_of_proto(&p).unwrap_or_else(|| kind.to_string()),

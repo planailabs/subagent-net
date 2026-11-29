@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Sun, 29 Nov 2026 02:47:51 +0100
-Subject: [PATCH 28/30] v-flag strings, array methods through proxies' traps,
+Subject: [PATCH 28/31] v-flag strings, array methods through proxies' traps,
  string wrappers' characters, timer fields, helpers closing on a throw, typed
  array species, functions' own properties, host frames out of stacks
 MIME-Version: 1.0

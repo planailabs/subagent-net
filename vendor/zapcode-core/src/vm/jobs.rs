@@ -445,6 +445,49 @@ impl Vm {
         }
     }
 
+    /// (0031) The frames whose handlers a throw may reach: while the top
+    /// level waits (or has ended), a callback of the loop's throw is no
+    /// throw of the top level's (its `try` around the `await` doesn't get it).
+    pub(crate) fn idle_floor(&self) -> usize {
+        usize::from(self.idle.is_some())
+    }
+
+    /// (0031) An error nothing caught in a callback of the loop (a timer's,
+    /// an immediate's, a tick's, a microtask's), or a rejection nothing
+    /// handled (`rejected`: its promise): given to the host's
+    /// `__fatal(error, origin, promise)` (node's `process._fatalException`:
+    /// `uncaughtException` and `unhandledRejection` listeners), the loop
+    /// going on, if the program has one (`true`). The callback's frames are
+    /// gone. A throw out of `__fatal` (it unsets itself) ends the run.
+    pub(crate) fn fatal_hook(&mut self, err: &ZapcodeError, rejected: Option<Value>) -> Result<bool> {
+        let catchable = matches!(err, ZapcodeError::Thrown(_) | ZapcodeError::TypeError(_) | ZapcodeError::ReferenceError(_) | ZapcodeError::SyntaxError(_) | ZapcodeError::RangeError(_));
+        if self.idle.is_none() || (rejected.is_none() && !catchable) {
+            return Ok(false);
+        }
+        let Some(hook) = self.hook("__fatal") else { return Ok(false) };
+        let (value, origin, promise) = match rejected {
+            Some(p) => {
+                self.handle_promise(&p);
+                let reason = match promise_state(&p) {
+                    Some(PromiseState::Rejected(r, _)) => r,
+                    _ => Value::Undefined,
+                };
+                (reason, "unhandledRejection", p)
+            }
+            None => (self.thrown_value(err)?, "uncaughtException", Value::Undefined),
+        };
+        let base = self.idle.as_ref().map_or(0, Idle::base);
+        self.frames.truncate(1);
+        self.continuations.retain(|c| c.frames().0 < 1);
+        self.try_stack.retain(|t| t.frame_depth <= 1);
+        self.stack.truncate(base);
+        self.last_receiver = None;
+        self.last_receiver_source = None;
+        self.failed_unhandled = origin == "unhandledRejection";
+        self.drive_task(Task::call(Pending::new(hook, Value::Undefined, vec![value, Value::String(std::sync::Arc::from(origin)), promise]), Vec::new()), None)?;
+        Ok(true)
+    }
+
     /// The top level ended with `v`: microtasks run, then the run ends.
     pub(crate) fn begin_end(&mut self, v: Value) {
         self.idle = Some(Idle::Ending { value: v, base: self.stack.len() });
@@ -470,9 +513,13 @@ impl Vm {
                 }
                 return match r {
                     Ok(()) => None,
-                    Err(e) => match self.try_handle_error(&e, 0) {
+                    Err(e) => match self.try_handle_error(&e, self.idle_floor()) {
                         Ok(true) => None,
-                        Ok(false) => Some(Err(e)),
+                        Ok(false) => match self.fatal_hook(&e, None) {
+                            Ok(true) => None,
+                            Ok(false) => Some(Err(e)),
+                            Err(e) => Some(Err(e)),
+                        },
                         Err(e) => Some(Err(e)),
                     },
                 };
@@ -482,9 +529,13 @@ impl Vm {
         if let Some(job) = self.jobs.pop_front() {
             return match self.run_job(job) {
                 Ok(()) => None,
-                Err(e) => match self.try_handle_error(&e, 0) {
+                Err(e) => match self.try_handle_error(&e, self.idle_floor()) {
                     Ok(true) => None,
-                    Ok(false) => Some(Err(e)),
+                    Ok(false) => match self.fatal_hook(&e, None) {
+                        Ok(true) => None,
+                        Ok(false) => Some(Err(e)),
+                        Err(e) => Some(Err(e)),
+                    },
                     Err(e) => Some(Err(e)),
                 },
             };
@@ -494,6 +545,20 @@ impl Vm {
             return r;
         }
         match self.idle.take() {
+            // (0031) A rejection nothing handled, for the host's `__fatal`.
+            Some(Idle::Ending { value, base }) if !self.unhandled.is_empty() && self.hook("__fatal").is_some() => {
+                self.idle = Some(Idle::Ending { value, base });
+                let p = self.unhandled[0].clone();
+                let e = ZapcodeError::RuntimeError(String::new());
+                match self.fatal_hook(&e, Some(p)) {
+                    Ok(true) => None,
+                    Ok(false) => match self.idle.take() {
+                        Some(Idle::Ending { value, .. }) => Some(self.complete(value)),
+                        _ => None,
+                    },
+                    Err(e) => Some(Err(e)),
+                }
+            }
             Some(Idle::Ending { value, .. }) => Some(self.complete(value)),
             Some(Idle::Waiting { .. }) => Some(Err(deadlock())),
             None => None,
@@ -521,7 +586,23 @@ impl Vm {
                 if !is_callable(&handler) {
                     return self.settle_with(&derived, state);
                 }
-                self.drive_task(Task::then(Pending::new(handler, Value::Undefined, vec![arg]), derived), None)
+                let microtask = matches!(&handler, Value::Object(o) if o.borrow().symbol(crate::value::MICROTASK_MARK).is_some());
+                let depth = self.frames.len();
+                // (0031) A `queueMicrotask` callback's throw is an uncaught
+                // error (node's), not a rejection.
+                let r = if microtask {
+                    self.settle_with(&derived, PromiseState::Resolved(Value::Undefined))?;
+                    self.drive_task(Task::call(Pending::new(handler, Value::Undefined, Vec::new()), Vec::new()), None)
+                } else {
+                    self.drive_task(Task::then(Pending::new(handler, Value::Undefined, vec![arg]), derived), None)
+                };
+                // (0031) node's frames below a `queueMicrotask` callback.
+                if microtask {
+                    if let Some(fr) = self.frames.get_mut(depth) {
+                        fr.node_below = 7;
+                    }
+                }
+                r
             }
             Reaction::Finally { f, derived } => {
                 if !is_callable(&f) {
@@ -826,6 +907,7 @@ impl Vm {
         fn frame(f: &AsyncFrame, out: &mut Vec<Value>) {
             out.extend(f.frame.locals.iter().cloned());
             out.extend(f.frame.this_value.iter().cloned());
+            out.extend(f.frame.arrow_receiver.iter().cloned());
             out.extend(f.frame.home.iter().cloned());
             out.extend(f.frame.async_promise.iter().cloned());
             out.extend(f.frame.generator.iter().map(|g| Value::Generator((**g).clone())));
@@ -870,9 +952,15 @@ impl Vm {
     /// (its promise), then for that one's, and so on, as lines of a
     /// `stack` (`async f (script:1:2)`, `async Promise.all (index 0)`).
     pub(crate) fn async_callers(&self, frame: &CallFrame) -> Vec<String> {
-        let mut out = Vec::new();
         let is_async = frame.func_index.is_some_and(|i| self.program.functions.get(i).is_some_and(|f| f.is_async && !f.is_generator));
-        let mut p = if is_async { frame.async_promise.clone() } else { None };
+        self.async_callers_of(if is_async { frame.async_promise.clone() } else { None })
+    }
+
+    /// (0031) What waits for the promise `p`, as `async_callers` says it
+    /// (a `.then` callback's: its derived promise's).
+    pub(crate) fn async_callers_of(&self, p: Option<Value>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut p = p;
         while let Some(pr) = p.take() {
             if out.len() >= 10 {
                 break;

@@ -101,13 +101,25 @@ fn ext_text(x: &Ext) -> String {
 /// (subnet patch) The built-in globals that are functions (constructors):
 /// `typeof` gives `"function"`, their `constructor` is `Function`.
 pub fn is_builtin_function(name: &str) -> bool {
-    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction" | "Iterator") || crate::vm::is_ext_constructor(name)
+    matches!(name, "Object" | "Array" | "Promise" | "Set" | "Map" | "Symbol" | "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction" | "Iterator" | "TypedArray") || crate::vm::is_ext_constructor(name)
 }
 
 /// (0025) The name a built-in method handle shows (`function max() …`).
 pub fn builtin_shown_name<'a>(object: &'a str, method: &'a str) -> &'a str {
     let _ = object;
-    method.strip_prefix("@@").map_or(method, |_| "[Symbol.iterator]")
+    // (0031) `@@x` is `[Symbol.x]`.
+    match method.strip_prefix("@@") {
+        None => method,
+        Some("asyncIterator") => "[Symbol.asyncIterator]",
+        Some("toPrimitive") => "[Symbol.toPrimitive]",
+        Some("hasInstance") => "[Symbol.hasInstance]",
+        Some("match") => "[Symbol.match]",
+        Some("matchAll") => "[Symbol.matchAll]",
+        Some("replace") => "[Symbol.replace]",
+        Some("search") => "[Symbol.search]",
+        Some("split") => "[Symbol.split]",
+        Some(_) => "[Symbol.iterator]",
+    }
 }
 
 /// (subnet patch) What marks a symbol `Symbol(…)` made (its key starts with
@@ -139,6 +151,13 @@ pub const ERR_STACK: &str = "\u{2}0\u{2}host\u{2}#stack";
 /// (`DataCloneError`, …): made one when it is thrown, if the host has the
 /// class.
 pub const DOM_MARK: &str = "\u{2}0\u{2}host\u{2}#dom";
+/// (0031) node's own frames above the script's in a host error's stack
+/// (`atob (node:buffer:1306:13)`, one per line), and the first line node
+/// writes of it (`RangeError [ERR_X]: …`), kept where no listing sees them.
+pub const NODE_ABOVE: &str = "\u{2}0\u{2}host\u{2}#above";
+pub const NODE_HEADER: &str = "\u{2}0\u{2}host\u{2}#header";
+/// (0031) A `queueMicrotask` callback's wrapper (node's frames below it).
+pub const MICROTASK_MARK: &str = "\u{2}0\u{2}host\u{2}#microtask";
 
 /// (0024) What marks a class's private name (`#x`): a symbol key of its
 /// own, which no listing of keys shows.

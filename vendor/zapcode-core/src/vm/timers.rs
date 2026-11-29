@@ -249,7 +249,7 @@ impl Timers {
 }
 
 /// The timer functions (globals).
-pub(crate) const FUNCTIONS: [&str; 12] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native"];
+pub(crate) const FUNCTIONS: [&str; 16] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf"];
 
 /// Where a `Task::Clock` is.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -560,6 +560,68 @@ impl Vm {
                 }
                 Ok(Some(f))
             }
+            // (0031) `__digest(alg, bytes)`: the hash (`md5`, `sha1`,
+            // `sha224`, `sha256`, `sha384`, `sha512`, `sha512_224`,
+            // `sha512_256`) of a typed array's bytes, a `Uint8Array` (a
+            // host's node `crypto.createHash`).
+            "__digest" => {
+                let alg = args.next().unwrap_or_default().to_js_string();
+                let data = args.next().unwrap_or_default();
+                let bytes = super::binary::view_bytes(&data).or_else(|| super::binary::buffer_bytes(&data)).ok_or_else(|| ZapcodeError::TypeError("__digest: the data is no typed array".to_string()))?;
+                self.tracker.check_time(&self.limits)?;
+                let out = super::webapi::hash(&alg, &bytes).ok_or_else(|| ZapcodeError::TypeError(format!("__digest: no hash {alg}")))?;
+                self.tracker.track_allocations(&self.limits, out.len() / 8 + 2)?;
+                let n = out.len();
+                Ok(Some(super::binary::view("Uint8Array", super::binary::buffer(out), 0, n)))
+            }
+            // (0031) `__bytesOf(s, enc)`: a string's bytes (a `Uint8Array`) in
+            // one of node's encodings (`utf8`, `latin1`, `ascii`, `utf16le`,
+            // `hex`, `base64`, `base64url`), as node's `Buffer.from` makes
+            // them; `__textOf(bytes, enc, start, end)` the string of bytes.
+            "__bytesOf" => {
+                let s = args.next().unwrap_or_default().to_js_string();
+                let enc = args.next().unwrap_or_default().to_js_string();
+                self.tracker.check_alloc_request(s.len().saturating_mul(2), &self.limits)?;
+                let bytes = super::binary::bytes_of(&s, &enc).ok_or_else(|| ZapcodeError::TypeError(format!("__bytesOf: no encoding {enc}")))?;
+                let n = bytes.len();
+                Ok(Some(super::binary::view("Uint8Array", super::binary::buffer(bytes), 0, n)))
+            }
+            "__textOf" => {
+                let v = args.next().unwrap_or_default();
+                let enc = args.next().unwrap_or_default().to_js_string();
+                let bytes = super::binary::view_bytes(&v).or_else(|| super::binary::buffer_bytes(&v)).ok_or_else(|| ZapcodeError::TypeError("__textOf: no typed array".to_string()))?;
+                let at = |x: Option<Value>, d: usize| match x {
+                    Some(Value::Undefined) | None => d,
+                    Some(x) => (x.to_number().max(0.0) as usize).min(bytes.len()),
+                };
+                let (a, b) = (at(args.next(), 0), at(args.next(), bytes.len()));
+                let part = bytes.get(a..b.max(a)).unwrap_or(&[]);
+                self.tracker.check_alloc_request(part.len().saturating_mul(4), &self.limits)?;
+                let t = super::binary::text_of(part, &enc).ok_or_else(|| ZapcodeError::TypeError(format!("__textOf: no encoding {enc}")))?;
+                Ok(Some(Value::String(Arc::from(t.as_str()))))
+            }
+            // (0031) `__sourceLine(n)`: line `n` of the script's own code
+            // (see `CompiledProgram::origin`; `undefined` past it): what
+            // node's `assert.ok` shows of its call.
+            "__sourceLine" => {
+                let n = args.next().unwrap_or_default().to_number();
+                let Some((_, first, last)) = self.program.origin.clone() else { return Ok(Some(Value::Undefined)) };
+                if !(n >= 1.0 && n.fract() == 0.0) {
+                    return Ok(Some(Value::Undefined));
+                }
+                let line = first as u64 + n as u64 - 1;
+                if line > last as u64 {
+                    return Ok(Some(Value::Undefined));
+                }
+                let text = self.program.source.split('\n').nth(line as usize - 1).map(|l| l.to_string());
+                Ok(Some(match text {
+                    Some(t) => {
+                        self.tracker.track_allocations(&self.limits, t.len() / 8 + 1)?;
+                        Value::String(Arc::from(t.as_str()))
+                    }
+                    None => Value::Undefined,
+                }))
+            }
             // (0030) `process.exit(code)`: the run ends here.
             "__exit" => {
                 let code = args.next().unwrap_or_default().to_number();
@@ -647,6 +709,19 @@ impl Vm {
             }
             self.timers.sync();
         }
+        // As node: a rejection nothing handled by the time the microtasks
+        // ran ends the run, timers or not. (0031) Before the waiters of
+        // `__idle()` are woken: it ends the run there, as node's.
+        if let Some(p) = self.unhandled.first().cloned() {
+            // (0031) The host's `__fatal` first.
+            match self.fatal_hook(&ZapcodeError::RuntimeError(String::new()), Some(p.clone())) {
+                Ok(true) => return Some(None),
+                Ok(false) => {}
+                Err(e) => return Some(Some(Err(e))),
+            }
+            self.failed_unhandled = true;
+            return Some(Some(Err(self.rejection(&p))));
+        }
         if !self.timers.keeps_alive() {
             if self.timers.waiters.is_empty() {
                 return None;
@@ -657,12 +732,6 @@ impl Vm {
                 }
             }
             return Some(None);
-        }
-        // As node: a rejection nothing handled by the time the microtasks
-        // ran ends the run, timers or not.
-        if let Some(p) = self.unhandled.first().cloned() {
-            self.failed_unhandled = true;
-            return Some(Some(Err(self.rejection(&p))));
         }
         if let Some(t) = self.timers.running.pop_front() {
             return self.fire(t);
@@ -763,9 +832,13 @@ impl Vm {
         }
         match r {
             Ok(()) => Some(None),
-            Err(e) => match self.try_handle_error(&e, 0) {
+            Err(e) => match self.try_handle_error(&e, self.idle_floor()) {
                 Ok(true) => Some(None),
-                Ok(false) => Some(Some(Err(e))),
+                Ok(false) => match self.fatal_hook(&e, None) {
+                    Ok(true) => Some(None),
+                    Ok(false) => Some(Some(Err(e))),
+                    Err(e) => Some(Some(Err(e))),
+                },
                 Err(e) => Some(Some(Err(e))),
             },
         }

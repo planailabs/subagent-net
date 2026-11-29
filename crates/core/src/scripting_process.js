@@ -6,8 +6,7 @@
 // EventEmitter (`on`, `once`, `off`, `emit`, …) with `beforeExit` and `exit`
 // emitted at the run's end, and `exit(code)` ending the run (`__exit`).
 // Nothing of the host's: no signals, no other processes, no file system.
-const __kCapture = Symbol("kCapture"), __kShapeMode = Symbol("shapeMode"), __kRejection = Symbol.for("nodejs.rejection");
-let __defaultMaxListeners = 10;
+const __kCapture = Symbol("kCapture"), __kShapeMode = Symbol("shapeMode"), __kRejection = Symbol.for("nodejs.rejection"), __kErrorMonitor = Symbol("events.errorMonitor");
 function __checkListener(listener) {
   if (typeof listener !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "listener" argument must be of type function. Received ' + __argType(listener)); }
 }
@@ -74,9 +73,14 @@ var __EventEmitter = function EventEmitter(opts) {
   if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
     this._events = { __proto__: null };
     this._eventsCount = 0;
+    this[__kShapeMode] = false;
+  } else {
+    this[__kShapeMode] = true;
   }
   this._maxListeners = this._maxListeners || undefined;
+  this[__kCapture] = opts?.captureRejections ? Boolean(opts.captureRejections) : __EventEmitter.prototype[__kCapture];
 };
+__EventEmitter.defaultMaxListeners = 10;
 __EventEmitter.prototype._events = undefined;
 __EventEmitter.prototype._eventsCount = 0;
 __EventEmitter.prototype._maxListeners = undefined;
@@ -86,9 +90,10 @@ Object.assign(__EventEmitter.prototype, {
     this._maxListeners = n;
     return this;
   },
-  getMaxListeners() { return this._maxListeners === undefined ? __defaultMaxListeners : this._maxListeners; },
+  getMaxListeners() { return this._maxListeners === undefined ? __EventEmitter.defaultMaxListeners : this._maxListeners; },
   emit(type, ...args) {
     const events = this._events;
+    if (type === "error" && events !== undefined && events[__kErrorMonitor] !== undefined) { this.emit(__kErrorMonitor, ...args); }
     if (type === "error" && (events === undefined || events.error === undefined)) {
       const er = args[0];
       if (er instanceof Error) { throw er; }
@@ -164,7 +169,14 @@ __EventEmitter.prototype[__kCapture] = false;
 for (const k of Reflect.ownKeys(__EventEmitter.prototype)) { if (k !== "constructor") { Object.defineProperty(__EventEmitter.prototype, k, { enumerable: false }); } }
 // The streams the console writes to: `write` adds to the run's console.
 var __WriteStream = class Socket extends __EventEmitter {
-  constructor(fd) { super(); this.fd = fd; }
+  constructor(fd) { super(); this.fd = fd; this._type = "pipe"; this.writable = true; this.readable = false; }
+  cork() {}
+  uncork() {}
+  setDefaultEncoding(encoding) { return this; }
+  get writableLength() { return 0; }
+  get writableEnded() { return false; }
+  get writableHighWaterMark() { return 16384; }
+  destroy() { return this; }
   write(chunk, encoding, cb) {
     if (typeof chunk !== "string" && !(chunk instanceof Uint8Array)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + __argType(chunk)); }
     __write(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
@@ -173,6 +185,29 @@ var __WriteStream = class Socket extends __EventEmitter {
     return true;
   }
   end(chunk, encoding, cb) { if (chunk !== undefined && chunk !== null && typeof chunk !== "function") { this.write(chunk, encoding); } return this; }
+};
+// `process.stdin` as node has it for a pipe with nothing in it: a stream
+// that ends (`end`, then `close`) once read, giving nothing.
+var __ReadStream = class Socket extends __EventEmitter {
+  constructor() { super(); this.fd = 0; this._type = "pipe"; this.readable = true; this.writable = false; this.readableEnded = false; this.readableFlowing = null; this.readableEncoding = null; this.__ending = false; }
+  __end() {
+    if (this.__ending) { return; }
+    this.__ending = true;
+    setTimeout(() => { this.readable = false; this.readableEnded = true; this.emit("end"); setImmediate(() => this.emit("close")); }, 0);
+  }
+  on(type, listener) { super.on(type, listener); if (type === "data") { this.readableFlowing = true; this.__end(); } else if (type === "readable" || type === "end") { this.__end(); } return this; }
+  addListener(type, listener) { return this.on(type, listener); }
+  once(type, listener) { super.once(type, listener); if (type === "data" || type === "readable" || type === "end") { this.__end(); } return this; }
+  read(size) { this.__end(); return null; }
+  setEncoding(encoding) { this.readableEncoding = encoding; return this; }
+  pause() { this.readableFlowing = false; return this; }
+  resume() { this.readableFlowing = true; this.__end(); return this; }
+  isPaused() { return this.readableFlowing === false; }
+  unref() { return this; }
+  ref() { return this; }
+  destroy() { this.readable = false; return this; }
+  pipe(destination) { this.__end(); return destination; }
+  async *[Symbol.asyncIterator]() { if (!this.readableEnded) { await new Promise((resolve) => { __EventEmitter.prototype.once.call(this, "end", resolve); this.__end(); }); } }
 };
 let __warnedHelper = false;
 const __onWarning = function onWarning(warning) {
@@ -285,6 +320,7 @@ Object.defineProperty(Object.getPrototypeOf(process).constructor, "prototype", {
   process.memoryUsage.rss = function rss() { return 0; };
   const streams = [["stdout", 1], ["stderr", 2]];
   for (const [k, fd] of streams) { const s = new __WriteStream(fd); Object.defineProperty(process, k, { get() { return s; }, enumerable: true, configurable: true }); }
+  { let stdin; Object.defineProperty(process, "stdin", { get() { if (stdin === undefined) { stdin = new __ReadStream(); } return stdin; }, enumerable: true, configurable: true }); }
   process.env = {};
   process.title = "node";
   process.argv = ["node", "script"];
@@ -303,6 +339,52 @@ Object.defineProperty(Object.getPrototypeOf(process).constructor, "prototype", {
   process.on("removeListener", function stopListeningIfSignal(type) {});
   process.on("warning", __onWarning);
 }
+// node's `process._fatalException`: an error nothing caught in a callback
+// of the loop, or a rejection nothing handled (the interpreter calls
+// `__fatal`, and goes on): `unhandledRejection`'s listeners, else
+// `uncaughtExceptionMonitor`'s and `uncaughtException`'s (a rejection's
+// reason that is no error as node's `UnhandledPromiseRejection`); with none,
+// `exit` is emitted with 1 and the error ends the run (thrown again here,
+// `__fatal` unset, so a throw out of a listener ends it too).
+var __UnhandledPromiseRejection = class UnhandledPromiseRejection extends Error {
+  constructor(reason) {
+    super("This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"" + __noSideEffectsText(reason) + "\".");
+    this.code = "ERR_UNHANDLED_REJECTION";
+  }
+};
+Object.defineProperty(__UnhandledPromiseRejection.prototype, "name", { value: "UnhandledPromiseRejection", writable: true, enumerable: false, configurable: true });
+function __noSideEffectsText(v) {
+  if (typeof v === "symbol") { return v.toString(); }
+  if (v === null || (typeof v !== "object" && typeof v !== "function")) { return String(v); }
+  if (v instanceof Error) { const n = v.name, m = v.message; return m ? (n ? n + ": " + m : m) : n; }
+  if (typeof v === "function") { return Function.prototype.toString.call(v); }
+  const c = v.constructor;
+  if (v.toString === Object.prototype.toString && typeof c === "function" && c.name && c !== Object) { return "#<" + c.name + ">"; }
+  return Object.prototype.toString.call(v);
+}
+var __fatal = function (err, origin, promise) {
+  const hook = __fatal;
+  __fatal = undefined;
+  if (origin === "unhandledRejection" && promise !== undefined && process.listenerCount("unhandledRejection") > 0) {
+    process.emit("unhandledRejection", err, promise);
+    __fatal = hook;
+    return;
+  }
+  const error = origin === "unhandledRejection" && !(typeof err === "object" && err !== null && Object.hasOwn(err, "stack")) ? new __UnhandledPromiseRejection(err) : err;
+  if (process.listenerCount("uncaughtException") > 0) {
+    process.emit("uncaughtExceptionMonitor", error, origin);
+    process.emit("uncaughtException", error, origin);
+    __fatal = hook;
+    return;
+  }
+  process.emit("uncaughtExceptionMonitor", error, origin);
+  if (!process._exiting) {
+    process._exiting = true;
+    process.exitCode = 1;
+    process.emit("exit", 1);
+  }
+  throw err;
+};
 // The run's end, as node's process's: `beforeExit` while it schedules more,
 // then `exit`; an exit code that isn't 0 fails the run.
 async function __atExit() {

@@ -15,6 +15,8 @@ fn invalid_url(input: &str) -> ZapcodeError {
         let mut b = o.borrow_mut();
         b.insert(Arc::from("code"), Value::String(Arc::from("ERR_INVALID_URL")));
         b.insert(Arc::from("input"), Value::String(Arc::from(input)));
+        // (0031) node's frame.
+        b.set_symbol(Arc::from(crate::value::NODE_ABOVE), Value::String(Arc::from("new URL (node:internal/url:818:25)")));
     }
     ZapcodeError::Thrown(e)
 }

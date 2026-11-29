@@ -476,7 +476,7 @@ impl Vm {
             Ext::Buffer(b) => match name {
                 "byteLength" | "maxByteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
                 "resizable" | "detached" => Ok(Some(super::Got::Value(Value::Bool(false)))),
-                "slice" => Ok(Some(ext_method(name))),
+                "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method(name))),
                 "constructor" => ctor("ArrayBuffer"),
                 _ => Ok(None),
             },
@@ -578,6 +578,28 @@ impl Vm {
             },
             Ext::WeakRef(t) => Called::Existing(t),
             Ext::Registry(_) => Called::Value(Value::Undefined),
+            // (0031) A buffer that can't grow (no `maxByteLength` here).
+            Ext::Buffer(_) if method == "resize" => return Err(ZapcodeError::TypeError(format!("Method ArrayBuffer.prototype.resize called on incompatible receiver {}", self.object_tag(o)))),
+            // (0031) `transfer(n)`: its bytes (cut or padded to `n`) in a new
+            // buffer, this one left empty.
+            Ext::Buffer(mut b) if matches!(method, "transfer" | "transferToFixedLength") => {
+                let n = match arg(0) {
+                    Value::Undefined => b.len(),
+                    v => {
+                        let n = v.to_number();
+                        if !(n >= 0.0 && n <= 9007199254740991.0) {
+                            return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
+                        }
+                        n as usize
+                    }
+                };
+                self.tracker.check_alloc_request(n, &self.limits)?;
+                b.resize(n, 0);
+                if let Some(Ext::Buffer(old)) = o.borrow_mut().ext_mut() {
+                    *old = Vec::new();
+                }
+                Called::Value(super::binary::buffer(b))
+            }
             Ext::Buffer(b) => {
                 let len = b.len();
                 let rel = |v: Value, d: usize| -> usize {
@@ -602,6 +624,10 @@ impl Vm {
                     // `encodeInto(s, bytes)`: as much as fits.
                     let src = arg(0).to_js_string();
                     let dst = arg(1);
+                    // (0031) Into a `Uint8Array` only, as node's.
+                    if !matches!(super::binary::view_of(&dst), Some((k, ..)) if k.as_ref() == "Uint8Array") {
+                        return Err(super::builtins::host_error("TypeError", &format!("The \"dest\" argument must be an instance of Uint8Array. Received {}", super::builtins::specific_type(&dst)), Some("ERR_INVALID_ARG_TYPE"), true, &["TextEncoder.encodeInto (node:internal/encoding:360:13)"]));
+                    }
                     let cap = super::binary::view_of(&dst).map_or(0, |v| v.3);
                     let mut read = 0;
                     let mut written = 0;
@@ -623,7 +649,11 @@ impl Vm {
                     Called::Value(Value::object(m))
                 }
             },
-            Ext::Decoder { fatal, ignore_bom } => Called::Value(s(super::binary::decode_utf8(&arg(0), fatal, ignore_bom)?)),
+            // (0031) Its errors as node's (code, frame).
+            Ext::Decoder { fatal, ignore_bom } => Called::Value(s(super::binary::decode_utf8(&arg(0), fatal, ignore_bom).map_err(|e| match e {
+                ZapcodeError::TypeError(m) => super::builtins::host_error("TypeError", &m, Some(if m.starts_with("The encoded") { "ERR_ENCODING_INVALID_ENCODED_DATA" } else { "ERR_INVALID_ARG_TYPE" }), false, &["TextDecoder.decode (node:internal/encoding:449:16)"]),
+                e => e,
+            })?)),
             Ext::Url { href, .. } => Called::Value(s(href)),
             Ext::Params { pairs, .. } if method == "forEach" => {
                 let f = arg(0);
@@ -879,7 +909,7 @@ impl Vm {
                     v => v.to_js_string().to_ascii_lowercase(),
                 };
                 if !matches!(label.trim(), "utf-8" | "utf8" | "unicode-1-1-utf-8") {
-                    return Err(ZapcodeError::RangeError(format!("The \"{label}\" encoding is not supported")));
+                    return Err(super::builtins::host_error("RangeError", &format!("The \"{label}\" encoding is not supported"), Some("ERR_ENCODING_NOT_SUPPORTED"), true, &["new TextDecoder (node:internal/encoding:409:15)"]));
                 }
                 let opt = |k: &str| match arg(1) {
                     Value::Object(o) => o.borrow().get(k).is_some_and(Value::is_truthy),

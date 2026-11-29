@@ -351,12 +351,100 @@ pub(crate) fn encode_utf8(s: &str) -> Value {
     view("Uint8Array", buffer(bytes), 0, n)
 }
 
+/// (0031) A string's bytes in one of node's encodings, as `Buffer.from`
+/// makes them: UTF-8 (a lone surrogate as U+FFFD), Latin-1 and ASCII (each
+/// unit's low byte), UTF-16LE, hex (up to the first pair that isn't),
+/// base64 and base64url (forgiving: other characters skipped, up to the
+/// first `=`).
+pub(crate) fn bytes_of(s: &str, enc: &str) -> Option<Vec<u8>> {
+    Some(match enc {
+        "utf8" => crate::utf16::display(s).as_bytes().to_vec(),
+        "latin1" | "ascii" => crate::utf16::units(s).into_iter().map(|u| u as u8).collect(),
+        "utf16le" => crate::utf16::units(s).into_iter().flat_map(|u| u.to_le_bytes()).collect(),
+        "hex" => {
+            let b = s.as_bytes();
+            let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+            let mut out = Vec::with_capacity(b.len() / 2);
+            for p in b.chunks_exact(2) {
+                match (digit(p[0]), digit(p[1])) {
+                    (Some(h), Some(l)) => out.push(h << 4 | l),
+                    _ => break,
+                }
+            }
+            out
+        }
+        "base64" | "base64url" => {
+            let mut sextets = Vec::with_capacity(s.len());
+            for c in s.bytes() {
+                let v = match c {
+                    b'A'..=b'Z' => c - b'A',
+                    b'a'..=b'z' => c - b'a' + 26,
+                    b'0'..=b'9' => c - b'0' + 52,
+                    b'+' | b'-' => 62,
+                    b'/' | b'_' => 63,
+                    b'=' => break,
+                    _ => continue,
+                };
+                sextets.push(v);
+            }
+            if sextets.len() % 4 == 1 {
+                sextets.pop();
+            }
+            let mut out = Vec::with_capacity(sextets.len() * 3 / 4);
+            for q in sextets.chunks(4) {
+                let n = q.iter().enumerate().fold(0u32, |n, (i, &v)| n | (u32::from(v) << (18 - 6 * i)));
+                let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+                out.extend_from_slice(&bytes[..q.len() - 1]);
+            }
+            out
+        }
+        _ => return None,
+    })
+}
+
+/// (0031) Bytes as a string in one of node's encodings, as a `Buffer`'s
+/// `toString(enc)`: UTF-8 (malformed sequences as U+FFFD, a BOM kept),
+/// Latin-1, ASCII (each byte's low 7 bits), UTF-16LE (an odd last byte
+/// left out), lowercase hex, base64 (padded) and base64url (not).
+pub(crate) fn text_of(b: &[u8], enc: &str) -> Option<String> {
+    Some(match enc {
+        "utf8" => crate::utf16::inward(&String::from_utf8_lossy(b)).into_owned(),
+        "latin1" => crate::utf16::from_units(&b.iter().map(|&x| u16::from(x)).collect::<Vec<_>>()),
+        "ascii" => crate::utf16::from_units(&b.iter().map(|&x| u16::from(x & 0x7f)).collect::<Vec<_>>()),
+        "utf16le" => crate::utf16::from_units(&b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>()),
+        "hex" => {
+            let mut out = String::with_capacity(b.len() * 2);
+            for x in b {
+                out.push_str(&format!("{x:02x}"));
+            }
+            out
+        }
+        "base64" | "base64url" => {
+            let url = enc == "base64url";
+            let alphabet: &[u8; 64] = if url { b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" } else { B64 };
+            let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+            for c in b.chunks(3) {
+                let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+                for i in 0..4 {
+                    if i <= c.len() {
+                        out.push(char::from(alphabet[((n >> (18 - 6 * i)) & 63) as usize]));
+                    } else if !url {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        }
+        _ => return None,
+    })
+}
+
 /// `TextDecoder.prototype.decode(bytes)`.
 pub(crate) fn decode_utf8(v: &Value, fatal: bool, ignore_bom: bool) -> Result<String> {
     let bytes = match v {
         Value::Undefined => Vec::new(),
         v => view_bytes(v).or_else(|| buffer_bytes(v)).ok_or_else(|| {
-            ZapcodeError::TypeError("The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView.".to_string())
+            ZapcodeError::TypeError("The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.".to_string())
         })?,
     };
     let b: &[u8] = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes };

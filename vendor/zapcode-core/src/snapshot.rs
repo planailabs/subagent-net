@@ -11,7 +11,9 @@ use crate::vm::{AsyncRequest, CallFrame, Continuation, Idle, Job, Reaction, Rece
 /// Internal serializable representation of VM state at a suspension point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct VmSnapshot {
-    program: CompiledProgram,
+    /// (0031) Not in a run's snapshot (it shares the run's, `ZapcodeSnapshot::program`).
+    #[serde(default)]
+    program: Option<CompiledProgram>,
     stack: Vec<Value>,
     frames: Vec<CallFrame>,
     /// User-defined globals only — builtins are re-registered on resume.
@@ -73,9 +75,21 @@ struct VmSnapshot {
 
 /// A snapshot of VM state at a suspension point.
 /// Can be serialized to bytes and resumed later in any process.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ZapcodeSnapshot {
     data: Vec<u8>,
+    /// (0031) The run's program, shared: encoded only when the snapshot is
+    /// (`dump`), so a suspension costs what the run's state does, not its
+    /// (host's) program's size.
+    program: std::sync::Arc<CompiledProgram>,
+}
+
+/// (0031) A snapshot as bytes: its state, and its program without the
+/// functions every program has.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    data: Vec<u8>,
+    program: Vec<u8>,
 }
 
 /// The payload decodes. What it built is freed again, cycles included.
@@ -100,7 +114,7 @@ impl ZapcodeSnapshot {
             .collect();
 
         let snapshot = VmSnapshot {
-            program: crate::compiler::without_builtin_functions(&vm.program),
+            program: None,
             stack: vm.stack.clone(),
             frames: vm.frames.clone(),
             globals: user_globals,
@@ -131,12 +145,14 @@ impl ZapcodeSnapshot {
         let data = crate::value::encode_graph(&snapshot)
             .map_err(|e| ZapcodeError::SnapshotError(format!("capture failed: {}", e)))?;
 
-        Ok(Self { data })
+        Ok(Self { data, program: vm.program.clone() })
     }
 
     /// Serialize the snapshot to bytes for storage / transport.
     pub fn dump(&self) -> Result<Vec<u8>> {
-        postcard::to_allocvec(self)
+        let program = crate::value::encode_graph(&crate::compiler::without_builtin_functions(&self.program))
+            .map_err(|e| ZapcodeError::SnapshotError(format!("dump failed: {}", e)))?;
+        postcard::to_allocvec(&Stored { data: self.data.clone(), program })
             .map_err(|e| ZapcodeError::SnapshotError(format!("dump failed: {}", e)))
     }
 
@@ -147,8 +163,13 @@ impl ZapcodeSnapshot {
     /// almost any byte string — including an empty one — and a caller that got
     /// `Ok` back would reasonably believe it held a resumable snapshot.
     pub fn load(bytes: &[u8]) -> Result<Self> {
-        let snapshot: Self = postcard::from_bytes(bytes)
+        let stored: Stored = postcard::from_bytes(bytes)
             .map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)))?;
+        let collector = Collector::start();
+        let program: Result<CompiledProgram> = crate::value::decode_graph(&stored.program).map_err(|e| ZapcodeError::SnapshotError(format!("load failed: {}", e)));
+        collector.finish(std::iter::empty());
+        let program = crate::compiler::with_builtin_functions(program?)?;
+        let snapshot = Self { data: stored.data, program: std::sync::Arc::new(program) };
         decoded_ok(&snapshot)?;
         Ok(snapshot)
     }
@@ -174,8 +195,12 @@ impl ZapcodeSnapshot {
         let user_globals: HashMap<String, Value> = vm_snap.globals.into_iter().collect();
         let ext_set: HashSet<String> = vm_snap.external_functions.into_iter().collect();
 
+        let program = match vm_snap.program {
+            Some(p) => std::sync::Arc::new(crate::compiler::with_builtin_functions(p)?),
+            None => self.program.clone(),
+        };
         let mut vm = Vm::from_snapshot(
-            crate::compiler::with_builtin_functions(vm_snap.program)?,
+            program,
             vm_snap.stack,
             vm_snap.frames,
             user_globals,

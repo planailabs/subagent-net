@@ -206,15 +206,20 @@ objects (`EventTarget`, `AbortSignal`, `Event`, `performance`, `Timeout`, …) c
 `at f (script:LINE:COL)`, lines of your code only (your top level unnamed, `at script:4:7`, as a module's in node; the \
 host's own frames are left out, as node's own would be), with the `async` functions waiting at `await` for it \
 (`at async g (script:…)`, `at async Promise.all (index 0)`) and the built-in a callback runs in (`at Array.map (<anonymous>)`, \
-`at Timeout._onTimeout (…)`, node's own frames below a timer's, an immediate's or a tick's callback), as V8's are, with V8's \
-names (`at Object.f`, `at withRetry.retries` for a function assigned there, `at Object.named [as m]`).
+`at Timeout._onTimeout (…)`, node's own frames below a timer's, an immediate's, a tick's or a `queueMicrotask` callback, and \
+above the script's for node's errors of `atob`, `TextDecoder`, `URL`, `crypto.getRandomValues`, `Buffer.from`), as V8's are, \
+with V8's names (`at Object.f`, an arrow called as `o.f()` too, `at withRetry.retries` for a function assigned there, \
+`at Object.named [as m]`) and the `async` callers of a `.then` callback (what awaits its promise).
 
 `process` is there, a fixed and safe one: `platform` `linux`, `arch` `x64`, node 22's `version`/`versions`/`release`, \
 `pid` 1, `argv` `['node', 'script']`, an empty `env` of the run's own, `cwd()` `/`, `hrtime()`/`hrtime.bigint()`/`uptime()` \
 on the logged clock, `nextTick` (in node's order: after the promise callbacks of the top level, first after a timer's \
 callback), `emitWarning` (printed as node prints it), `stdout.write`/`stderr.write` (into the console, without a line \
-break of their own), node's EventEmitter methods (`on`, `once`, `off`, `emit`, …; `beforeExit` and `exit` are emitted \
-at the end), `exitCode`, and `exit(code)`: it ends the run at once (no timer, no `finally` runs), with what was logged; \
+break of their own; `stdout`/`stderr` are pipes: `isTTY` and `columns` undefined, a write's callback called), `stdin` a pipe \
+with nothing in it (it ends at once: `for await (const c of process.stdin)` reads nothing), node's EventEmitter methods \
+(`on`, `once`, `off`, `emit`, …; `beforeExit` and `exit` are emitted at the end, `exit` with 1 on a failure), \
+`on('uncaughtException')`/`on('unhandledRejection')` (their listeners get what nothing caught, and the run goes on, as \
+node's), `exitCode`, and `exit(code)`: it ends the run at once (no timer, no `finally` runs), with what was logged; \
 `exit()`/`exit(0)` is a run that returned nothing, any other code (or an `exitCode` left at the end) fails the run. \
 There is nothing of the machine's behind it: `memoryUsage()` and `cpuUsage()` are zeros, `kill` finds no process, \
 `chdir` no directory, `abort()` is `exit(134)`.
@@ -227,8 +232,23 @@ The locale is always `en-US` and the time zone always `UTC` unless a script name
 (`userAgent` `Node.js/22`, `language` `en-US`, `platform` `Linux x86_64`, `hardwareConcurrency` 1): the machine a run is on \
 never shows (a run replays alike anywhere).
 
-Not there: `import`/`require`, `eval`/`new Function`, decorators, node's modules, `Buffer`, `process.stdin` and \
-`process.on('uncaughtException')`/`('unhandledRejection')` (a failure ends the run). `sleep(\"10m\")` pauses the whole run (timers fire after it); \
+`Buffer` is node's (`Buffer.from(s, 'base64')`, `hex`, `base64url`, `latin1`, `utf16le`, …; `alloc`, `concat`, \
+`compare`, `byteLength`, `toString(enc, start, end)`, `subarray`/`slice` sharing memory, every `read…`/`write…`, \
+`indexOf`, `fill`, `copy`, `swap16`, `<Buffer 68 69>`; each buffer has its own memory, where node's small ones share a pool). \
+node's modules are there: `import … from \"node:util\"` (or `\"util\"`) in a script agent's file, `await import(\"node:util\")` \
+anywhere (a static `import` in `scripting.run`'s code, a function's body, is a `SyntaxError`, as in node): `assert` and \
+`assert/strict` (node's own code and messages, diffs too), `buffer`, `console`, `crypto` (`createHash`/`createHmac`/`hash` \
+with md5, sha1, sha256, sha384, sha512; `randomUUID`, `randomBytes`, `randomInt`, `getRandomValues` on the logged \
+randomness; `timingSafeEqual`), `events` (`EventEmitter`, `once`, `on`, `errorMonitor`, …), `os` (fixed figures: \
+`linux`, one CPU, `homedir()` `/`, no memory figures), `path` and `path/posix` (`path.win32` too), `perf_hooks`, \
+`process`, `querystring`, `string_decoder`, `timers` and `timers/promises` (`setInterval`'s async iterator, `scheduler`), \
+`url` (`parse`, `format`, `resolve`, `fileURLToPath`, …), `util` (`inspect`, `format`, `promisify`, `callbackify`, \
+`types`, `isDeepStrictEqual`, `deprecate`, `inherits`, `parseArgs`, `styleText`, …) and `util/types`. A module that needs \
+a machine (`fs`, `child_process`, `net`, `http`, `worker_threads`, …) fails to import (`ERR_UNKNOWN_BUILTIN_MODULE`, saying \
+so), and so does a package or a file (`ERR_MODULE_NOT_FOUND`): there are none. `require`, `module`, `__dirname` are not \
+defined, as in an ES module. \
+Not there: `eval`/`new Function`, decorators, `using` declarations (node 22 has none: a `SyntaxError`), `fetch`, \
+`path.matchesGlob`, `assert.CallTracker`. `sleep(\"10m\")` pauses the whole run (timers fire after it); \
 `await new Promise((r) => setTimeout(r, ms))` lets other timers run meanwhile. \
 The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match`, `re.matchAll`, `re.replace` \
 (`$1` refers to a group), `re.split`. `Promise.all` works, but runs tool calls one after the other: use \
@@ -237,9 +257,10 @@ The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match
 a `replace` function, a `.then` callback, a getter, setter, `toString()` or `next()`, a proxy's trap, and a generator's body.\n\
 \
 Intended differences from node (by design): the built-in prototypes, error classes and functions are frozen \
-(`Array.prototype.x = …` is a `TypeError`; reflected, they list node's members but say so: \
+(`Array.prototype.x = …` is a `TypeError`, and so is `Error.stackTraceLimit = n`; reflected, they list node's members but say so: \
 `Object.isFrozen(Array.prototype)`, their members neither writable nor configurable); `process` is the fixed one above \
-(its `pid`, `argv`, `env`, `execPath` `node`, `cwd()` and figures are no machine's, its signal and file-system calls fail); \
+(its `pid`, `argv`, `env`, `execPath` `node`, `cwd()` and figures are no machine's, its signal and file-system calls fail; \
+`os` has the same fixed figures); node's modules are those above (no file system, network, processes or threads); \
 what stands in for node's built-ins written in JavaScript (`setTimeout`, `EventTarget`, `process.nextTick`, …) writes as \
 native code (`String(f)`), not as node's source; a failed run's error is what node prints of it without the source line \
 and caret above it and node's version below; the code runs in strict mode; there is no `fetch` (the network is reached \
@@ -492,10 +513,16 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js += EVENTS;
     js += CONSOLE;
     js += PROCESS;
+    js += BUFFER;
+    js += MODULES;
+    for m in NODE_MODULES {
+        js += m;
+    }
     // What stands in for node's built-ins writes as native code (`String(f)`).
     js += "function __nativeAll(x, mode) { if (typeof x === \"function\") { __native(x, mode); } for (const o of typeof x === \"function\" ? [x, x.prototype] : [x]) { if (o === undefined || o === null) { continue; } for (const k of Reflect.ownKeys(o)) { if (k === \"constructor\" || k === \"prototype\") { continue; } const d = Object.getOwnPropertyDescriptor(o, k); if (typeof d.value === \"function\") { __native(d.value); } if (d.get) { __native(d.get); } if (d.set) { __native(d.set); } } } }\n\
-           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, Navigator, __EventEmitter, __WriteStream]) { __nativeAll(C); }\n\
+           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, Navigator, __EventEmitter, __WriteStream, __ReadStream, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
            __nativeAll(Date, \"function\");\n\
+           __nativeAll(Buffer, \"function\");\n\
            __nativeAll(process);\n\
            for (const f of [process.hrtime.bigint, process.memoryUsage.rss]) { __native(f); }\n\
            for (const k of Object.keys(console)) { __native(console[k], \"\"); }\n";
@@ -517,6 +544,32 @@ const CONSOLE: &str = include_str!("scripting_console.js");
 
 /// `process`, a fixed and safe one, as node has it.
 const PROCESS: &str = include_str!("scripting_process.js");
+
+/// node's `Buffer`.
+const BUFFER: &str = include_str!("scripting_buffer.js");
+
+/// node's modules (`import … from "node:util"`): the registry, the
+/// internal modules node's own code runs on, the modules made here.
+const MODULES: &str = include_str!("scripting_modules.js");
+
+/// node 22's own JavaScript of its modules, made when first imported.
+const NODE_MODULES: [&str; 15] = [
+    include_str!("scripting_node/validators.js"),
+    include_str!("scripting_node/path.js"),
+    include_str!("scripting_node/querystring.js"),
+    include_str!("scripting_node/internal_querystring.js"),
+    include_str!("scripting_node/url.js"),
+    include_str!("scripting_node/assertion_error.js"),
+    include_str!("scripting_node/myers_diff.js"),
+    include_str!("scripting_node/comparisons.js"),
+    include_str!("scripting_node/assert_utils.js"),
+    include_str!("scripting_node/assert.js"),
+    include_str!("scripting_node/parse_args.js"),
+    include_str!("scripting_node/parse_args_utils.js"),
+    include_str!("scripting_node/timers_promises.js"),
+    include_str!("scripting_node/events.js"),
+    include_str!("scripting_node/util.js"),
+];
 
 /// Tools a script can call that match a query, best first (at most
 /// `max`): each word of it found in a tool's name counts 3, in its

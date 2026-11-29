@@ -153,6 +153,8 @@ pub(crate) fn builtin_proto(name: &str) -> Value {
     data.proto = match (name, error) {
         ("Object.prototype", _) => Some(Value::Null),
         (_, Some(n)) if n != "Error" => Some(builtin_proto("Error.prototype")),
+        // (0031) A typed array's prototype inherits `%TypedArray%.prototype`'s.
+        (n, _) if n.strip_suffix(".prototype").is_some_and(super::binary::is_typed) => Some(builtin_proto("TypedArray.prototype")),
         _ => None,
     };
     if error.is_some() {
@@ -160,6 +162,64 @@ pub(crate) fn builtin_proto(name: &str) -> Value {
         data.hide(Arc::from("message"));
     }
     Value::Object(ObjectRef::new(data))
+}
+
+/// (0031) An error of one of node's host functions, as node throws it: of
+/// `kind`, with its `code` (an own property; written in its first line too
+/// when `header`), its stack with node's own frames `above` the script's.
+pub(crate) fn host_error(kind: &str, message: &str, code: Option<&str>, header: bool, above: &[&str]) -> ZapcodeError {
+    let e = make_error(kind, message);
+    if let Value::Object(o) = &e {
+        let mut b = o.borrow_mut();
+        if let Some(c) = code {
+            b.insert(Arc::from("code"), Value::String(Arc::from(c)));
+            if header {
+                b.set_symbol(Arc::from(crate::value::NODE_HEADER), Value::String(Arc::from(format!("{kind} [{c}]: {message}").as_str())));
+            }
+        }
+        b.set_symbol(Arc::from(crate::value::NODE_ABOVE), Value::String(Arc::from(above.join("\n").as_str())));
+    }
+    ZapcodeError::Thrown(e)
+}
+
+/// (0031) node's `determineSpecificType`: what a "Received …" names.
+pub(crate) fn specific_type(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Undefined => "undefined".to_string(),
+        Value::BigInt(_) => format!("type bigint ({}n)", v.to_js_string()),
+        Value::Int(_) | Value::Float(_) => format!("type number ({})", if v.to_number() == 0.0 && v.to_number().is_sign_negative() { "-0".to_string() } else { v.to_js_string() }),
+        Value::Bool(b) => format!("type boolean ({b})"),
+        Value::Symbol(_) => format!("type symbol ({})", v.to_js_string()),
+        Value::String(s) => {
+            let t = if crate::utf16::len(s) > 28 { format!("{}...", crate::utf16::slice(s, 0, 25)) } else { s.to_string() };
+            if t.contains('\'') { format!("type string ({})", serde_json_like(&t)) } else { format!("type string ('{t}')") }
+        }
+        Value::Function(_) | Value::BuiltinMethod { .. } => format!("function {}", builtin_name(v).map(|n| n.to_string()).unwrap_or_default()),
+        _ => format!("an instance of {}", builtin_name(v).map_or_else(|| match v { Value::Array(_) => "Array".to_string(), Value::Map(m) if m.borrow().is_set => "Set".to_string(), Value::Map(_) => "Map".to_string(), _ => "Object".to_string() }, |n| n.to_string())),
+    }
+}
+
+fn serde_json_like(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// (0031) node's frames above the script's, added to an error object.
+pub(crate) fn with_above(e: ZapcodeError, above: &[&str]) -> ZapcodeError {
+    if let ZapcodeError::Thrown(Value::Object(o)) = &e {
+        o.borrow_mut().set_symbol(Arc::from(crate::value::NODE_ABOVE), Value::String(Arc::from(above.join("\n").as_str())));
+    }
+    e
 }
 
 /// (subnet patch) A built-in error class (`Error`, `TypeError`, …): a class
@@ -239,6 +299,8 @@ pub(crate) fn proto_value(v: &Value) -> Value {
     match v {
         // (subnet patch 0019) A class, a bound function and a built-in
         // constructor inherit from `Function.prototype`.
+        // (0031) A typed array constructor's is `%TypedArray%`.
+        Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Builtin(n) if super::binary::is_typed(n)) && matches!(o.proto_of(), Proto::Default) => builtin_constructor("TypedArray"),
         Value::Object(o) => match o.proto_of() {
             Proto::Default if is_function_object(o) => builtin_proto("Function.prototype"),
             Proto::Default => builtin_proto("Object.prototype"),
@@ -1433,8 +1495,12 @@ pub fn call_global(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         "escape" => Value::String(Arc::from(js_escape(&arg().to_js_string()).as_str())),
         // (0025) Base64 of Latin-1 text.
-        "btoa" => Value::String(Arc::from(super::binary::btoa(&arg().to_js_string())?.as_str())),
-        "atob" => Value::String(Arc::from(super::binary::atob(&arg().to_js_string())?.as_str())),
+        // (0031) With node's frames (`at atob (node:buffer:1306:13)`).
+        "btoa" | "atob" if args.is_empty() => {
+            return Err(host_error("TypeError", "The \"input\" argument must be specified", Some("ERR_MISSING_ARGS"), true, &[if name == "atob" { "atob (node:buffer:1299:11)" } else { "btoa (node:buffer:1288:11)" }]))
+        }
+        "btoa" => Value::String(Arc::from(super::binary::btoa(&arg().to_js_string()).map_err(|e| with_above(e, &["btoa (node:buffer:1292:11)"]))?.as_str())),
+        "atob" => Value::String(Arc::from(super::binary::atob(&arg().to_js_string()).map_err(|e| with_above(e, &["atob (node:buffer:1306:13)"]))?.as_str())),
         "unescape" => Value::String(Arc::from(js_unescape(&arg().to_js_string()).as_str())),
         _ => return Ok(call_global_function(name, args)),
     }))
@@ -1842,7 +1908,7 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
                 Value::Array(a) => Ok(Some(Value::array(a.own_keys().into_iter().map(Value::String).collect()))),
                 Value::String(st) => Ok(Some(Value::array((0..crate::utf16::len(st)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).collect()))),
                 // (0028) A function's own properties (not its `prototype`).
-                Value::Function(f) => Ok(Some(Value::array(f.borrow().properties.keys().filter(|k| k.as_ref() != "prototype").map(|k| Value::String(k.clone())).collect()))),
+                Value::Function(f) => Ok(Some(Value::array(f.borrow().properties.keys().filter(|k| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|k| Value::String(k.clone())).collect()))),
                 Value::Object(map) => {
                     let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
                     Ok(Some(Value::array(keys)))
@@ -2949,7 +3015,7 @@ pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
         Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
         // (0028) Not its `prototype` (not enumerable).
-        Value::Function(f) => f.borrow().properties.iter().filter(|(k, _)| k.as_ref() != "prototype").map(|(k, x)| (k.clone(), x.clone())).collect(),
+        Value::Function(f) => f.borrow().properties.iter().filter(|(k, _)| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|(k, x)| (k.clone(), x.clone())).collect(),
         // (0026) A Set's or Map's own properties (a subclass's fields).
         Value::Map(m) => m.borrow().props.as_ref().map(|p| p.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect()).unwrap_or_default(),
         _ => Vec::new(),

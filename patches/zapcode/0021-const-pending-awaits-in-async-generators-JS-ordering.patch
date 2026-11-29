@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 02:54:56 +0100
-Subject: [PATCH 21/30] const, pending awaits in async generators, JS ordering
+Subject: [PATCH 21/31] const, pending awaits in async generators, JS ordering
 
 Assigning a const is a TypeError when the assignment runs: plain,
 compound, update, destructuring and for-of targets, in closures too. The

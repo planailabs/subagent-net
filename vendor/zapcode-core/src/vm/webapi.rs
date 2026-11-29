@@ -73,7 +73,7 @@ impl Vm {
                 let ta = arg(0);
                 let kind = match binary::view_of(&ta) {
                     Some((k, ..)) if k.as_ref() != "DataView" && !k.starts_with("Float") => k,
-                    Some(_) => return Err(ZapcodeError::Thrown(named_error("TypeMismatchError", "The data argument must be an integer-type TypedArray"))),
+                    Some(_) => return Err(builtins::with_above(ZapcodeError::Thrown(named_error("TypeMismatchError", "The data argument must be an integer-type TypedArray")), &["Crypto.getRandomValues (node:internal/crypto/random:325:11)", "Crypto.getRandomValues (node:internal/crypto/webcrypto:981:10)"])),
                     None => {
                         return Err(ZapcodeError::TypeError(format!(
                             "The \"typedArray\" argument must be an instance of Int8Array, Int16Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, Uint8ClampedArray, BigInt64Array, or BigUint64Array. Received {}",
@@ -87,8 +87,8 @@ impl Vm {
                 };
                 let bytes = binary::view_bytes(&ta).map_or(0, |b| b.len());
                 if bytes > 65536 {
-                    let e = named_error("QuotaExceededError", &format!("The ArrayBufferView's byte length ({bytes}) exceeds the number of bytes of entropy available via this API (65536)"));
-                    return Err(ZapcodeError::Thrown(e));
+                    let e = named_error("QuotaExceededError", "The requested length exceeds 65,536 bytes");
+                    return Err(builtins::with_above(ZapcodeError::Thrown(e), &["Crypto.getRandomValues (node:internal/crypto/random:330:11)", "Crypto.getRandomValues (node:internal/crypto/webcrypto:981:10)"]));
                 }
                 let _ = kind;
                 self.with_random(Pending::new(builtin_method("__webapi__", "fill"), Value::Undefined, vec![ta]))
@@ -146,6 +146,21 @@ impl Vm {
     }
 }
 
+/// (0031) The hash `alg` of `bytes` (`__digest`).
+pub(crate) fn hash(alg: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    Some(match alg {
+        "md5" => md5::Md5::digest(bytes).to_vec(),
+        "sha1" => Sha1::digest(bytes).to_vec(),
+        "sha224" => sha2::Sha224::digest(bytes).to_vec(),
+        "sha256" => Sha256::digest(bytes).to_vec(),
+        "sha384" => Sha384::digest(bytes).to_vec(),
+        "sha512" => Sha512::digest(bytes).to_vec(),
+        "sha512_224" => sha2::Sha512_224::digest(bytes).to_vec(),
+        "sha512_256" => sha2::Sha512_256::digest(bytes).to_vec(),
+        _ => return None,
+    })
+}
+
 /// `crypto.subtle.digest(algorithm, data)`'s bytes, or the error it rejects with.
 fn digest(alg: &Value, data: &Value) -> std::result::Result<Vec<u8>, Value> {
     let name = match alg {
@@ -176,6 +191,15 @@ fn named_error(name: &str, message: &str) -> Value {
         let mut d = o.borrow_mut();
         d.insert(std::sync::Arc::from("name"), Value::String(std::sync::Arc::from(name)));
         d.hide(std::sync::Arc::from("name"));
+        // (0031) Its legacy code, as a `DOMException`'s.
+        let code = match name {
+            "NotSupportedError" => 9,
+            "TypeMismatchError" => 17,
+            "QuotaExceededError" => 22,
+            _ => 0,
+        };
+        d.insert(std::sync::Arc::from("code"), Value::Int(code));
+        d.hide(std::sync::Arc::from("code"));
         d.set_symbol(std::sync::Arc::from(crate::value::DOM_MARK), Value::Bool(true));
     }
     e

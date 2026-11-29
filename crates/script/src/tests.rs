@@ -747,3 +747,141 @@ fn a_failed_run_keeps_its_console_and_fails_as_node_prints_it() {
     let step = on_clock(&prog("console.log('f'); await null; while (true) {}"), &Limits { cpu_ms: 500, ..Default::default() });
     assert!(matches!(&step, Step::Failed { error, console } if error.contains("time limit") && console == "f"), "{step:?}");
 }
+
+fn done_console(step: &Step) -> &str {
+    match step {
+        Step::Done { console, .. } => console,
+        other => panic!("not done: {other:?}"),
+    }
+}
+
+#[test]
+fn buffer_is_nodes() {
+    // (0031) node's `Buffer` (a `Uint8Array` of `Buffer.prototype`): its
+    // encodings, reads and writes, `<Buffer …>` inspection, node's errors.
+    // (node 22's output.)
+    let step = on_clock(&prog(r#"const b = Buffer.from('héllo');
+console.log(b, b.length, b.toString('hex'), b.toString('base64'), b.toString('latin1'), Buffer.from('aGk', 'base64url').toString());
+const w = Buffer.alloc(12); w.writeUInt32BE(0xdeadbeef); w.writeInt16LE(-2, 4); w.writeDoubleLE(1.5, 4);
+console.log(w, w.readUInt32BE(0).toString(16), w.readDoubleLE(4), w.readBigUInt64LE(0));
+console.log(Buffer.concat([b, Buffer.from([0])]).subarray(-2), b.indexOf('l'), b.equals(Buffer.from(b)), Buffer.compare(b, Buffer.alloc(1)), Buffer.byteLength('€'), b.toJSON().data.length);
+console.log(Buffer.isBuffer(b), b instanceof Uint8Array, Object.getPrototypeOf(b) === Buffer.prototype, b.slice(1).buffer === b.buffer, JSON.stringify(Buffer.from('x')));
+try { w.readUInt32LE(10); } catch (e) { console.log(e.code, e.message); }
+try { Buffer.from('x', 'nope'); } catch (e) { console.log(e.code, e.message); }
+try { Buffer.alloc(1).writeUInt8(256); } catch (e) { console.log(e.code, e.message); }
+console.log(Buffer.alloc(60, 1));"#), &lim());
+    assert_eq!(done_console(&step), r#"<Buffer 68 c3 a9 6c 6c 6f> 6 68c3a96c6c6f aMOpbGxv hÃ©llo hi
+<Buffer de ad be ef 00 00 00 00 00 00 f8 3f> deadbeef 1.5 4022250974n
+<Buffer 6f 00> 3 true 1 3 6
+true true true true {"type":"Buffer","data":[120]}
+ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 10
+ERR_UNKNOWN_ENCODING Unknown encoding: nope
+ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 255. Received 256
+<Buffer 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 ... 10 more bytes>"#);
+}
+
+#[test]
+fn node_modules_import_as_node() {
+    // (0031) `await import("node:…")` (and the bare names) of the modules a
+    // script has: util, events, assert, path, crypto, querystring,
+    // string_decoder, timers/promises, as node's (their own code, node's
+    // messages); a module's namespace; one that needs a machine (`fs`) or
+    // a package isn't there; `require` isn't (an ES module's). (node 22's
+    // output, but for `fs`, which node has.)
+    let step = on_clock(&prog(r#"const util = await import('node:util');
+const { EventEmitter, once } = await import('events');
+const assert = (await import('node:assert/strict')).default;
+const path = await import('node:path');
+const { createHash, createHmac } = await import('node:crypto');
+const qs = await import('node:querystring');
+const { StringDecoder } = await import('node:string_decoder');
+const { setTimeout: sleep } = await import('node:timers/promises');
+const e = new EventEmitter();
+setTimeout(() => e.emit('ready', 1), 1);
+console.log(await once(e, 'ready'), await sleep(1, 'slept'));
+try { assert.deepEqual({ a: [1, 2] }, { a: [1, 3] }); } catch (err) { console.log(err.message); }
+try { assert.ok(1 > 2); } catch (err) { console.log(err.message); }
+console.log(util.inspect({ a: { b: { c: {} } } }, { depth: 0 }), util.format('%s=%d', 'n', 4), util.isDeepStrictEqual([1], [1]));
+console.log(path.join('/a', '../b', 'c.txt'), path.parse('/x/y.tar.gz').ext, qs.stringify({ q: 'a b', n: [1, 2] }));
+console.log(createHash('sha256').update('x').digest('hex').slice(0, 12), createHmac('md5', 'k').update('d').digest('base64'));
+const d = new StringDecoder('utf8'); console.log(d.write(Buffer.from([0xe2, 0x82])) + d.write(Buffer.from([0xac])));
+console.log(util.inspect(await import('node:string_decoder')));
+console.log(await import('node:fs').catch((err) => err.code), await import('left-pad').catch((err) => err.code), typeof require);"#), &lim());
+    assert_eq!(done_console(&step), r#"[ 1 ] slept
+Expected values to be strictly deep-equal:
++ actual - expected
+
+  {
+    a: [
+      1,
++     2
+-     3
+    ]
+  }
+
+The expression evaluated to a falsy value:
+
+  assert.ok(1 > 2)
+
+{ a: [Object] } n=4 true
+/b/c.txt .gz q=a%20b&n=1&n=2
+2d711642b726 fzMO2zqE8xf3ykM9YDj/mg==
+€
+[Module: null prototype] {
+  StringDecoder: [Function: StringDecoder],
+  default: { StringDecoder: [Function: StringDecoder] }
+}
+ERR_UNKNOWN_BUILTIN_MODULE ERR_MODULE_NOT_FOUND undefined"#);
+}
+
+#[test]
+fn an_agent_file_imports_node_modules() {
+    // (0031) A script agent's file is a module: static `import`s (default,
+    // named, renamed, namespace, type-only), `export`ed `main`.
+    let step = on_clock(&agent_program(&scripting::prelude(&tools(), &[]), r#"import util, { inspect, format as fmt } from 'node:util';
+import * as path from 'path';
+import { EventEmitter, once } from 'node:events';
+import assert from 'node:assert/strict';
+import type { Foo } from './types';
+export async function main(msg, ctx) {
+  const e = new EventEmitter();
+  setTimeout(() => e.emit('ready', 42), 1);
+  const [v] = await once(e, 'ready');
+  assert.equal(v, 42);
+  console.log(inspect({ a: 1 }), fmt('%s!', msg), path.join('a', 'b'), util === (await import('node:util')).default, typeof require);
+  return 'ok';
+}"#, &json!("hi")), &lim());
+    assert_eq!(step, Step::Done { value: json!("ok"), console: "{ a: 1 } hi! a/b true undefined".into() });
+    // `import` in `scripting.run`'s code (an async function's body) is V8's `SyntaxError`.
+    let step = on_clock(&prog("import util from 'node:util';"), &lim());
+    assert!(matches!(&step, Step::Failed { error, .. } if error.contains("SyntaxError: Unexpected identifier 'util'")), "{step:?}");
+}
+
+#[test]
+fn process_events_and_stdin_as_node() {
+    // (0031) `uncaughtException` and `unhandledRejection` listeners get what
+    // nothing caught and the run goes on; `process.stdin` a pipe with
+    // nothing in it; `process.stdout` a pipe. (node 22's output.)
+    let step = on_clock(&prog(r#"process.on('uncaughtException', (err, origin) => console.log('caught', err.message, origin));
+process.on('unhandledRejection', (reason) => console.log('unhandled', reason));
+process.on('exit', (code) => console.log('exit', code));
+setTimeout(() => { throw new Error('in a timer'); }, 1);
+Promise.reject(5);
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+console.log('stdin', JSON.stringify(input), process.stdin.isTTY, process.stdout.isTTY, process.stdout._type);
+await new Promise((r) => setTimeout(r, 5));
+console.log('after');"#), &lim());
+    assert_eq!(done_console(&step), r#"unhandled 5
+caught in a timer uncaughtException
+stdin "" undefined undefined pipe
+after
+exit 0"#);
+    // Without listeners, `exit` is emitted with 1 and the error fails the run.
+    let step = on_clock(&prog(r#"process.on('exit', (code) => console.log('exit', code, process.exitCode));
+console.log('before');
+setTimeout(() => Promise.reject(new TypeError('late')), 1);"#), &lim());
+    let Step::Failed { error, console } = &step else { panic!("{step:?}") };
+    assert!(error.starts_with("TypeError: late\n    at Timeout._onTimeout (script:3:33)"), "{error}");
+    assert_eq!(console, "before\nexit 1 1");
+}
