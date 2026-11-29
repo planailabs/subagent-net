@@ -249,7 +249,7 @@ impl Timers {
 }
 
 /// The timer functions (globals).
-pub(crate) const FUNCTIONS: [&str; 16] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf"];
+pub(crate) const FUNCTIONS: [&str; 17] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf", "__loadModule"];
 
 /// Where a `Task::Clock` is.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -621,6 +621,11 @@ impl Vm {
                     }
                     None => Value::Undefined,
                 }))
+            }
+            // (0032) A host's module (see `hostmod`).
+            "__loadModule" => {
+                let name = args.next().unwrap_or_default().to_js_string();
+                Ok(Some(self.load_host_module(&name)?))
             }
             // (0030) `process.exit(code)`: the run ends here.
             "__exit" => {

@@ -267,7 +267,7 @@ fn console_prints_what_json_has_no_text_for() {
     // own aren't the script's), and their own properties.
     assert_eq!(
         console,
-        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at script:1:12\nToolError: 404\n    at script:1:80 {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at script:1:145"
+        "failed: TypeError: Cannot read properties of null (reading 'x')\n    at script:1:12\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)\nToolError: 404\n    at script:1:80\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5) {\n  tool: 'web.fetch'\n}\nRangeError: r\n    at script:1:145\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)"
     );
 }
 
@@ -310,9 +310,23 @@ fn timers_wait_once_on_the_logged_clock_and_replay() {
 #[test]
 fn errors_say_where_in_the_code() {
     // Lines count from the code's first; the prelude's frames are left
-    // out, and the code's top level is unnamed (as a module's in node).
+    // out, and the code's top level is unnamed (as a module's in node),
+    // (0032) node's module loader below it in its first turn.
     let (step, _) = run_all(&prog("function f() {\n  return new Error('x');\n}\nreturn f().stack;"), |n, _| panic!("{n}"));
-    assert_eq!(done_value(&step).as_str().unwrap().lines().collect::<Vec<_>>(), ["Error: x", "    at f (script:2:10)", "    at script:4:8"]);
+    assert_eq!(
+        done_value(&step).as_str().unwrap().lines().collect::<Vec<_>>(),
+        [
+            "Error: x",
+            "    at f (script:2:10)",
+            "    at script:4:8",
+            "    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)",
+            "    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)",
+            "    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)"
+        ]
+    );
+    // After its first `await`, none.
+    let (step, _) = run_all(&prog("await null;\nreturn new Error('y').stack;"), |n, _| panic!("{n}"));
+    assert_eq!(done_value(&step).as_str().unwrap(), "Error: y\n    at script:2:8");
 }
 
 #[test]
@@ -735,7 +749,7 @@ fn a_failed_run_keeps_its_console_and_fails_as_node_prints_it() {
     // error is its inspection (stack, own properties), a rejection nothing
     // handled node's words, a deadlock and a limit their own.
     let step = on_clock(&prog("console.log('a');\nprocess.stdout.write('b');\nconst e = new Error('boom'); e.code = 'X';\nthrow e;"), &lim());
-    assert_eq!(step, Step::Failed { error: "Error: boom\n    at script:3:11 {\n  code: 'X'\n}".into(), console: "a\nb".into() });
+    assert_eq!(step, Step::Failed { error: "Error: boom\n    at script:3:11\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5) {\n  code: 'X'\n}".into(), console: "a\nb".into() });
     let step = on_clock(&prog("console.log('c'); Promise.reject('why'); await new Promise((r) => setTimeout(r, 10)); console.log('never');"), &lim());
     let Step::Failed { error, console } = &step else { panic!("{step:?}") };
     assert!(error.starts_with("UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"why\".\n    at throwUnhandledRejectionsMode (node:internal/process/promises:392:7)") && error.ends_with("{\n  code: 'ERR_UNHANDLED_REJECTION'\n}"), "{error}");
@@ -743,7 +757,7 @@ fn a_failed_run_keeps_its_console_and_fails_as_node_prints_it() {
     let step = on_clock(&prog("console.log('d'); await new Promise(() => {});"), &lim());
     assert!(matches!(&step, Step::Failed { error, console } if error.contains("deadlock") && console == "d"), "{step:?}");
     let step = on_clock(&prog("console.log('e'); null.x;"), &lim());
-    assert_eq!(step, Step::Failed { error: "TypeError: Cannot read properties of null (reading 'x')\n    at script:1:24".into(), console: "e".into() });
+    assert_eq!(step, Step::Failed { error: "TypeError: Cannot read properties of null (reading 'x')\n    at script:1:24\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)".into(), console: "e".into() });
     let step = on_clock(&prog("console.log('f'); await null; while (true) {}"), &Limits { cpu_ms: 500, ..Default::default() });
     assert!(matches!(&step, Step::Failed { error, console } if error.contains("time limit") && console == "f"), "{step:?}");
 }

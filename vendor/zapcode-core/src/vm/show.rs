@@ -82,6 +82,9 @@ pub(crate) use crate::value::HOST_VIEW;
 
 /// (0029) What is inspected: `console.log`'s arguments, or one value as
 /// `util.inspect(value, options)` has it (`__inspect`'s depth apart).
+/// (0032) What marks `__formatWith`'s first argument: the options.
+pub(crate) const FORMAT_OPTS: &str = "\u{2}0\u{2}host\u{2}#formatOpts";
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Req {
     Format(Vec<Value>),
@@ -138,6 +141,46 @@ impl Build {
     }
 }
 
+/// (0032) `util.inspect`'s options as the formatting has them: `compact`
+/// (`true`, `false`, a number), `sorted` (`true`, a comparator: its
+/// results are the caller's), `colors` (the styles the
+/// prelude resolved, `__styles`), `numericSeparator`.
+pub(crate) fn options_of(opts: &Value, depth: usize) -> inspect::Options {
+    let get = |k: &str| match opts {
+        Value::Object(o) => o.borrow().get(k).cloned(),
+        _ => None,
+    };
+    let d = inspect::Options::default();
+    let compact = match get("compact") {
+        Some(Value::Bool(false)) => 0,
+        Some(v @ (Value::Int(_) | Value::Float(_))) => v.to_number().max(0.0) as usize,
+        _ => d.compact,
+    };
+    let styles = match (get("colors"), get("__styles")) {
+        (Some(c), Some(Value::Object(st))) if c.is_truthy() => {
+            let st = st.borrow();
+            Some(std::sync::Arc::new(st.iter().filter_map(|(k, v)| match v {
+                Value::Array(a) => Some((k.to_string(), a.get(0).map(|x| x.to_js_string()).unwrap_or_default(), a.get(1).map(|x| x.to_js_string()).unwrap_or_default())),
+                _ => None,
+            }).collect::<Vec<_>>()))
+        }
+        _ => None,
+    };
+    let sorted = get("sorted");
+    inspect::Options {
+        depth,
+        break_length: limit(get("breakLength"), d.break_length),
+        compact,
+        max_array_length: limit(get("maxArrayLength"), d.max_array_length),
+        max_string_length: limit(get("maxStringLength"), d.max_string_length),
+        sorted: sorted.is_some_and(|v| v.is_truthy()),
+        compact_true: matches!(get("compact"), Some(Value::Bool(true))),
+        styles,
+        numeric_separator: get("numericSeparator").is_some_and(|v| v.is_truthy()),
+        comparator: None,
+    }
+}
+
 impl Vm {
     /// `v` as inspect's tree, cut past `depth`.
     pub(crate) fn to_node(&self, v: &Value, depth: usize) -> Node {
@@ -167,36 +210,44 @@ impl Vm {
                     Value::Object(o) => o.borrow().get(k).cloned(),
                     _ => None,
                 };
-                let d = inspect::Options::default();
                 let depth = match depth {
                     Some(v) => limit(Some(v.clone()), 2),
                     None => limit(get("depth"), 2),
                 };
-                let compact = match get("compact") {
-                    Some(Value::Bool(false)) => 0,
-                    Some(v @ (Value::Int(_) | Value::Float(_))) => v.to_number().max(0.0) as usize,
-                    _ => d.compact,
-                };
-                let o = inspect::Options {
-                    depth,
-                    break_length: limit(get("breakLength"), d.break_length),
-                    compact,
-                    max_array_length: limit(get("maxArrayLength"), d.max_array_length),
-                    max_string_length: limit(get("maxStringLength"), d.max_string_length),
-                    sorted: get("sorted").is_some_and(|v| v.is_truthy()),
-                };
+                let mut o = options_of(opts, depth);
                 let hidden = get("showHidden").is_some_and(|v| v.is_truthy());
                 let calls = custom;
                 let custom = custom && get("customInspect").is_none_or(|v| v.is_truthy());
                 let mut b = Build::new(depth, hidden, custom, o.clone(), opts.clone(), results.to_vec(), 0);
                 b.calls = calls;
                 let n = self.node(value, 0, &mut b);
-                match b.need {
-                    Some(p) => Err(p),
-                    None => Ok(inspect::inspect(&n, &o)),
+                if let Some(p) = b.need {
+                    return Err(p);
                 }
+                // (0032) A `sorted` comparator: its calls after the custom
+                // inspections' (each a call of the loop; made again with
+                // what they gave).
+                let comparator = get("sorted").filter(|f| super::is_callable(f) && calls);
+                if comparator.is_some() {
+                    o.comparator = Some(std::sync::Arc::new(inspect::Comparisons::new(results.iter().skip(b.next).map(Value::to_number).collect())));
+                }
+                let text = inspect::inspect(&n, &o);
+                if let (Some(f), Some(c)) = (comparator, o.comparator.as_ref()) {
+                    let missing = c.missing.lock().map(|m| m.clone()).unwrap_or(None);
+                    if let Some((a, z)) = missing {
+                        return Err(Pending::new(f, Value::Undefined, vec![Value::String(Arc::from(a.as_str())), Value::String(Arc::from(z.as_str()))]));
+                    }
+                }
+                Ok(text)
             }
-            Req::Format(args) => {
+            Req::Format(all) => {
+                // (0032) Options first, marked so (`__formatWith`).
+                let (user_opts, args) = match all.first() {
+                    Some(Value::Object(m)) if m.borrow().symbol(FORMAT_OPTS).is_some() => (m.borrow().symbol(FORMAT_OPTS).cloned(), &all[1..]),
+                    _ => (None, &all[..]),
+                };
+                let args: Vec<Value> = args.to_vec();
+                let args = &args;
                 // (0026) The arguments a `%o` takes (by their place), and
                 // (0029) those a `%s` takes (inspected at depth 0).
                 let mut with_o = Vec::new();
@@ -226,16 +277,31 @@ impl Vm {
                 }
                 let mut next = 0;
                 let mut nodes = Vec::new();
+                // (0032) `util.formatWithOptions`'s options (or
+                // `util.inspect.defaultOptions`, `console.log`'s), from the
+                // prelude's `__formatWith`.
+                let o = match &user_opts {
+                    Some(u) => {
+                        let get = |k: &str| match u {
+                            Value::Object(x) => x.borrow().get(k).cloned(),
+                            _ => None,
+                        };
+                        options_of(u, limit(get("depth"), 2))
+                    }
+                    None => inspect::Options::default(),
+                };
+                let user = user_opts.clone().unwrap_or_default();
                 for (i, a) in args.iter().enumerate() {
-                    let (depth, hidden) = if with_o.contains(&i) { (4, true) } else if with_s.contains(&i) { (0, false) } else { (2, false) };
-                    let mut b = Build::new(depth, hidden, custom, inspect::Options::default(), Value::Undefined, results.to_vec(), next);
+                    let hidden_default = matches!(&user, Value::Object(x) if x.borrow().get("showHidden").is_some_and(|v| v.is_truthy()));
+                    let (depth, hidden) = if with_o.contains(&i) { (4, true) } else if with_s.contains(&i) { (0, false) } else { (o.depth, hidden_default) };
+                    let mut b = Build::new(depth, hidden, custom, o.clone(), user.clone(), results.to_vec(), next);
                     nodes.push(self.node(a, 0, &mut b));
                     if let Some(p) = b.need {
                         return Err(p);
                     }
                     next = b.next;
                 }
-                Ok(inspect::format_log_with(&nodes, &inspect::Options::default(), &mut |i, how| match (how, args.get(i)) {
+                Ok(inspect::format_log_with(&nodes, &o, &mut |i, how| match (how, args.get(i)) {
                     // A function's `String()` is its source.
                     (inspect::Coerce::StringIfCustom, Some(f @ (Value::Function(_) | Value::BuiltinMethod { .. }))) => Some(Node::String(f.to_js_string())),
                     (inspect::Coerce::StringIfCustom, Some(Value::Object(o))) if o.borrow().class().is_some() => Some(Node::String(args[i].to_js_string())),
@@ -278,14 +344,14 @@ impl Vm {
             },
             Found::Missing => return None,
         };
-        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") {
+        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if (object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") || (object_name.as_ref() == "__ext__" && method_name.as_ref() == "@@inspect")) {
             return None;
         }
         // Not a prototype's own (`value.constructor.prototype === value`).
         if let Found::Data(c) = lookup(t, "constructor") {
             let proto = match &c {
                 Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
-                Value::Function(fr) => fr.borrow().properties.get("prototype").cloned(),
+                Value::Function(fr) => fr.get("prototype"),
                 _ => None,
             };
             if matches!(proto, Some(Value::Object(p)) if p.addr() == t.addr()) {
@@ -412,7 +478,20 @@ impl Vm {
         };
         let mut out = Vec::new();
         for (k, acc, v) in strings.into_iter().chain(symbols.into_iter().map(|(k, a, v)| (Key::Symbol(value::symbol_description(&k).map(str::to_string)), a, v))) {
+            // (0032) `getters`: `true`, `"get"` (a getter alone), `"set"`
+            // (a getter with a setter): the getter's value (a call of the loop).
+            let getters = match &b.user {
+                Value::Object(u) => u.borrow().get("getters").cloned().unwrap_or_default(),
+                _ => Value::Undefined,
+            };
             let value = match acc {
+                Some(a) if a.get.is_some() && b.calls && (matches!(getters, Value::Bool(true)) || matches!(&getters, Value::String(g) if (g.as_ref() == "get" && a.set.is_none()) || (g.as_ref() == "set" && a.set.is_some()))) => {
+                    let label = if a.set.is_some() { "Getter/Setter" } else { "Getter" };
+                    match b.take(Pending::new(a.get.clone().unwrap_or_default(), Value::Object(o.clone()), Vec::new())) {
+                        Some(x) => PropValue::Got(label, self.child(&x, level, shallow, b)),
+                        None => PropValue::Getter,
+                    }
+                }
                 Some(a) => match (a.get.is_some(), a.set.is_some()) {
                     (true, true) => PropValue::GetterSetter,
                     (true, false) => PropValue::Getter,
@@ -446,7 +525,7 @@ impl Vm {
         if let Some(c) = o.borrow().get("constructor").cloned().filter(|_| o.borrow().accessor("constructor").is_none()) {
             let proto = match &c {
                 Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
-                Value::Function(fr) => fr.borrow().properties.get("prototype").cloned(),
+                Value::Function(fr) => fr.get("prototype"),
                 _ => None,
             };
             if matches!(proto, Some(Value::Object(p)) if p.addr() == o.addr()) {
@@ -465,7 +544,33 @@ impl Vm {
         if matches!(o.borrow().proto_of(), Proto::Null) && !o.borrow().has_own("constructor") {
             return None;
         }
-        match lookup(o, "constructor") {
+        // (0032) As node's `getConstructorName`: past an accessor (node's
+        // errors' `constructor` getter) to the chain's next one.
+        let mut cur = o.clone();
+        for _ in 0..crate::sandbox::MAX_VALUE_DEPTH {
+            let next = {
+                let d = cur.borrow();
+                if d.has_own("constructor") || d.builtin_proto().is_some() {
+                    break;
+                }
+                match d.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => break,
+                }
+            };
+            cur = next;
+        }
+        // (0032) `Iterator.prototype`'s `constructor` is an accessor: past it.
+        if cur.builtin_identity().as_deref() == Some("Iterator.prototype") {
+            return Some("Object".to_string());
+        }
+        match lookup(&cur, "constructor") {
+            // (0032) A built-in prototype is no constructor (`Generator.prototype`'s
+            // `constructor`): the chain's next one.
+            Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Builtin(n) if n.ends_with(".prototype")) => match cur.proto_of() {
+                Proto::Object(p) => self.ctor_found(&p),
+                _ => Some("Object".to_string()),
+            },
             Found::Data(Value::Object(c)) => match c.borrow().kind() {
                 ObjectKind::Class(cd) => Some(cd.name.to_string()),
                 ObjectKind::Builtin(n) => Some(n.to_string()),
@@ -473,6 +578,10 @@ impl Vm {
             },
             Found::Data(Value::Function(f)) => self.program.functions.get(f.func_id().0).and_then(|f| f.name.clone()).filter(|n| !n.is_empty()).or(Some("Object".to_string())),
             Found::Data(Value::BuiltinMethod { method_name, .. }) => Some(method_name.to_string()),
+            Found::Accessor(_) => match cur.proto_of() {
+                Proto::Object(p) => self.ctor_found(&p),
+                _ => Some("Object".to_string()),
+            },
             _ => Some("Object".to_string()),
         }
     }
@@ -535,8 +644,11 @@ impl Vm {
                     (true, false) => "AsyncFunction",
                     _ => "Function",
                 };
-                let props: Vec<(Arc<str>, Value)> = f.borrow().properties.iter().filter(|(k, _)| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|(k, v)| (k.clone(), v.clone())).collect();
-                let mut props: Vec<Prop> = props.into_iter().map(|(k, x)| Prop { key: Key::Str(k.to_string()), value: PropValue::Value(self.child(&x, level, shallow, b)) }).collect();
+                // (0032) Its own object's (accessors, symbol keys).
+                let mut props: Vec<Prop> = match f.props() {
+                    Some(p) => self.props_of(&p, level, shallow, b, &["prototype", "length", "name"]),
+                    None => Vec::new(),
+                };
                 // (0026) `%o`: its `length` and `name` (and a plain
                 // function's `prototype`, its `constructor` the function).
                 if b.hidden {
@@ -546,7 +658,7 @@ impl Vm {
                     props.insert(1, Prop { key: Key::Hidden("name".into()), value: PropValue::Value(Node::String(name.clone())) });
                     let tag_key = || Key::Symbol(Some("Symbol.toStringTag".into()));
                     if func.as_ref().is_some_and(|f| !f.is_arrow && !f.is_method && !f.is_async || f.is_generator) && !shallow {
-                        let proto = match f.borrow().properties.get("prototype").cloned() {
+                        let proto = match f.get("prototype") {
                             Some(p) => self.child(&p, level, shallow, b),
                             None if generator => {
                                 let t = if is_async { "AsyncGenerator" } else { "Generator" };
@@ -636,7 +748,26 @@ impl Vm {
             }
             // (0029) The global object, as node shows it.
             ObjectKind::Builtin(n) if n.as_ref() == "globalThis" => mk(Some("Object".to_string()), Some("global".to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
-            ObjectKind::Builtin(n) => mk(Some("Object".to_string()), Some(n.trim_end_matches(".prototype").to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
+            // (0032) As node shows one: its constructor's name (a generator
+            // or async function's prototype is a `Function`'s), its tag if it
+            // has one, its enumerable members (`URL.prototype`'s).
+            ObjectKind::Builtin(n) => {
+                let ctor = if matches!(n.as_ref(), "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype") { "Function" } else { "Object" };
+                let tag = (super::reflect::has_member(&n, "@@toStringTag") != Some(false)).then(|| n.trim_end_matches(".prototype").to_string());
+                let mut props = self.props_of(o, level, shallow, b, &[]);
+                if !shallow {
+                    for (k, acc) in super::reflect::enumerable_members(&n) {
+                        let value = match acc {
+                            Some((true, true)) => PropValue::GetterSetter,
+                            Some((true, false)) => PropValue::Getter,
+                            Some((false, _)) => PropValue::Setter,
+                            None => PropValue::Value(self.child(&super::builtin_method(&n, &k), level, shallow, b)),
+                        };
+                        props.push(Prop { key: Key::Str(k), value });
+                    }
+                }
+                mk(Some(ctor.to_string()), tag, Kind::Plain, props)
+            }
             ObjectKind::Promise => {
                 let state = match promise_state(&Value::Object(o.clone())) {
                     Some(PromiseState::Resolved(v)) => inspect::PromiseState::Fulfilled(self.child(&v, level, shallow, b)),
@@ -671,7 +802,20 @@ impl Vm {
                             _ => items.push(self.node(&v, level + 1, b)),
                         }
                     }
-                    return mk(None, Some(tag.to_string()), Kind::Iterator { map: !is_set, entries, items, total }, Vec::new());
+                    // (0032) `showHidden`: its prototype's tag, as node lists it.
+                    let props = if b.hidden { vec![Prop { key: Key::Symbol(Some("Symbol.toStringTag".into())), value: PropValue::Value(Node::String(tag.to_string())) }] } else { Vec::new() };
+                    return mk(None, Some(tag.to_string()), Kind::Iterator { map: !is_set, entries, items, total }, props);
+                }
+                // (0032) A `URLSearchParams`'s: what it has left.
+                if tag == "URLSearchParams Iterator" {
+                    let total = it.remaining();
+                    let mut copy = (*it).clone();
+                    let mut items = Vec::new();
+                    while items.len() < b.max {
+                        let Some(v) = copy.next_item() else { break };
+                        items.push(self.node(&v, level + 1, b));
+                    }
+                    return mk(None, Some(tag.to_string()), Kind::Iterator { map: false, entries: false, items, total }, Vec::new());
                 }
                 mk(Some("Object".to_string()), Some(tag.to_string()), Kind::Plain, Vec::new())
             }
@@ -784,12 +928,21 @@ impl Vm {
                 mk("WeakRef", Some("WeakRef"), Kind::Plain, props)
             }
             Ext::Registry(_) => mk("FinalizationRegistry", Some("FinalizationRegistry"), Kind::Plain, props),
-            Ext::Buffer(bytes) => mk("ArrayBuffer", Some("ArrayBuffer"), Kind::ArrayBuffer { bytes: bytes.iter().take(b.max).copied().collect(), len: bytes.len(), shared: false }, props),
+            Ext::Buffer(bytes) => {
+                let shared = o.borrow().symbol(value::SHARED).is_some();
+                let name = if shared { "SharedArrayBuffer" } else { "ArrayBuffer" };
+                mk(name, Some(name), Kind::ArrayBuffer { bytes: bytes.iter().take(b.max).copied().collect(), len: bytes.len(), shared, detached: o.borrow().symbol(value::DETACHED).is_some() }, props)
+            }
             Ext::View { kind, buffer, offset, len } if kind.as_ref() == "DataView" => {
                 let buf = self.child(buffer, level, shallow, b);
-                mk("DataView", Some("DataView"), Kind::DataView { byte_length: *len, byte_offset: *offset, buffer: buf }, props)
+                // (0032) Of a detached buffer: as node shows one (its
+                // `byteOffset` getter's throw leaving the rest indented on).
+                let detached = super::binary::is_detached(buffer);
+                let (len, offset) = if detached { (&0, None) } else { (len, Some(*offset)) };
+                mk("DataView", Some("DataView"), Kind::DataView { byte_length: *len, byte_offset: offset, buffer: buf }, props)
             }
-            Ext::View { kind, len, .. } => {
+            Ext::View { kind, .. } => {
+                let len = &super::binary::view_of(&Value::Object(o.clone())).map_or(0, |v| v.3);
                 let items = if shallow { Vec::new() } else { super::binary::typed_items(&Value::Object(o.clone())).unwrap_or_default().iter().take(b.max.saturating_add(1).saturating_add(props.len())).map(|v| self.node(v, level + 1, b)).collect() };
                 // (0027) A subclass's instance by its class (`Bytes(4) [Uint8Array] […]`).
                 let ctor = match o.proto_of() {

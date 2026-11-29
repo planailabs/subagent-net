@@ -6510,3 +6510,340 @@ ef bf bd 78
 c368
 2"#);
 }
+
+// ── 0032: functions' properties, host modules (lazily compiled, node's frames), module scope and hoisted imports, iterator and generator prototypes, SharedArrayBuffer and Atomics, detached buffers, typed arrays in JSON, V8's forgotten names, inspect's options, node's errors ──
+
+#[test]
+fn functions_have_an_objects_properties_through_bytes() {
+    // (0032) A function's own properties are an object's: accessors (a
+    // getter, a setter: calls of the loop), symbol keys, attributes,
+    // freezing; its `length`, `name` and `prototype` its own until
+    // deleted, read-only ones refusing assignment as V8 words it; a class's
+    // statics too. (node 22's output.)
+    let (v, calls) = run_ext(r#"let n = 0;
+function f() {}
+Object.defineProperty(f, 'acc', { get() { return ext(1) + (++n); }, set(v) { n = v * 10; }, enumerable: true, configurable: true });
+const s = Symbol('s'); f[s] = 1; f[Symbol.for('x')] = 2;
+Object.defineProperty(f, 'hid', { value: 3, enumerable: false });
+const out = [f.acc, (f.acc = 5, n), Object.getOwnPropertyNames(f).join(), Object.getOwnPropertySymbols(f).length, Reflect.ownKeys(f).length, JSON.stringify(Object.getOwnPropertyDescriptor(f, 'hid')), Object.keys(f).join(), s in f, delete f[s], s in f];
+const a = () => 1; a.x = 1; Object.freeze(a);
+try { a.y = 2; } catch (e) { out.push(e.message); }
+try { a.x = 3; } catch (e) { out.push(e.message); }
+out.push(Object.isFrozen(a), JSON.stringify(Object.getOwnPropertyDescriptor(a, 'length')));
+function g() {} delete g.name; out.push(JSON.stringify(g.name), g.hasOwnProperty('name'), Object.getOwnPropertyNames(g).join());
+try { (function h() {}).name = 'z'; } catch (e) { out.push(e.message); }
+class C {} C[s] = 'cs'; Object.defineProperty(C, 'g', { get() { return 'G' + ext(2); } }); out.push(C[s], C.g);
+out.join('\n')"#);
+    assert_eq!(v.to_js_string(), r#"11
+50
+length,name,prototype,acc,hid
+2
+7
+{"value":3,"writable":false,"enumerable":false,"configurable":false}
+acc
+true
+true
+false
+Cannot add property y, object is not extensible
+Cannot assign to read only property 'x' of function '() => 1'
+true
+{"value":0,"writable":false,"enumerable":false,"configurable":false}
+""
+false
+length,prototype
+Cannot assign to read only property 'name' of function 'function h() {}'
+cs
+G20"#);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn iterator_and_generator_prototypes_are_nodes() {
+    // (0032) `%ArrayIteratorPrototype%` and its kin, `%IteratorPrototype%`,
+    // `%AsyncIteratorPrototype%`, the generator functions' prototypes and
+    // constructors: their tags, chains, `next` checking its receiver.
+    assert_eq!(eval_ts(r#"const AIP = Object.getPrototypeOf([][Symbol.iterator]()), IP = Object.getPrototypeOf(AIP);
+const out = [Object.prototype.toString.call(AIP), IP === Iterator.prototype, AIP[Symbol.toStringTag], Reflect.ownKeys(AIP).length, AIP.next === [].values().next];
+const MIP = Object.getPrototypeOf(new Map().entries()), SIP = Object.getPrototypeOf(new Set().values()), StrIP = Object.getPrototypeOf(''[Symbol.iterator]()), RIP = Object.getPrototypeOf('a'.matchAll(/a/g));
+out.push([MIP, SIP, StrIP, RIP].map((p) => p[Symbol.toStringTag] + ':' + (Object.getPrototypeOf(p) === IP)).join());
+try { MIP.next.call([].values()); } catch (e) { out.push(e.message); }
+try { AIP.next.call(5); } catch (e) { out.push(e.message); }
+const AsyncIP = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())));
+out.push(Reflect.ownKeys(AsyncIP).length, AsyncIP[Symbol.asyncIterator].name, AsyncIP[Symbol.asyncIterator].call(7));
+const gen = function* () {}; const GF = Object.getPrototypeOf(gen);
+out.push(GF.constructor.name, Object.getPrototypeOf(GF) === Function.prototype, GF.prototype[Symbol.toStringTag], Object.getPrototypeOf(gen.prototype) === GF.prototype, Object.getPrototypeOf(GF.prototype) === IP, GF.prototype.constructor === GF);
+out.push(Object.getPrototypeOf(gen()) === gen.prototype, gen() instanceof gen, Object.prototype.toString.call(GF));
+const AGF = Object.getPrototypeOf(async function* () {}); out.push(AGF.constructor.name, Object.getPrototypeOf(AGF.prototype) === AsyncIP, Object.getPrototypeOf(async () => {}).constructor.name);
+out.join('\n')"#).unwrap().to_js_string(), r#"[object Array Iterator]
+true
+Array Iterator
+2
+true
+Map Iterator:true,Set Iterator:true,String Iterator:true,RegExp String Iterator:true
+Method Map Iterator.prototype.next called on incompatible receiver [object Array Iterator]
+Method Array Iterator.prototype.next called on incompatible receiver 5
+1
+[Symbol.asyncIterator]
+7
+GeneratorFunction
+true
+Generator
+true
+true
+true
+true
+true
+[object GeneratorFunction]
+AsyncGeneratorFunction
+true
+AsyncFunction"#);
+}
+
+#[test]
+fn shared_array_buffers_and_atomics() {
+    // (0032) `SharedArrayBuffer` (growable) and `Atomics` on integer typed
+    // arrays, with V8's errors; no other thread: a wait that would block
+    // times out at once.
+    assert_eq!(eval_ts(r#"const sab = new SharedArrayBuffer(8, { maxByteLength: 16 }); const ia = new Int32Array(sab);
+const out = [Object.prototype.toString.call(sab), sab.growable, sab.maxByteLength, Atomics.add(ia, 0, 5), Atomics.load(ia, 0), Atomics.compareExchange(ia, 0, 5, 7), Atomics.exchange(ia, 1, 3), ia.join(), Atomics.store(ia, 1, 9.7), Atomics.sub(ia, 1, 2), Atomics.and(ia, 0, 3), Atomics.or(ia, 0, 8), Atomics.xor(ia, 0, 1), ia.join(), Atomics.isLockFree(4), Atomics.notify(ia, 0, 1), Atomics.wait(ia, 0, 0, 0), Atomics.wait(ia, 0, ia[0], 0), JSON.stringify(Atomics.waitAsync(ia, 0, 0, 0))];
+sab.grow(12); out.push(sab.byteLength, sab.slice(4).byteLength, sab.slice(0) instanceof SharedArrayBuffer);
+for (const f of [() => Atomics.add([], 0, 1), () => Atomics.add(new Float64Array(1), 0, 1), () => Atomics.wait(new Int16Array(4), 0, 0), () => Atomics.wait(new Int32Array(1), 0, 0), () => Atomics.load(ia, 9)]) { try { f(); } catch (e) { out.push(e.constructor.name + ': ' + e.message); } }
+out.join('\n')"#).unwrap().to_js_string(), r#"[object SharedArrayBuffer]
+true
+16
+0
+5
+5
+0
+7,3
+9
+9
+7
+3
+11
+10,7
+true
+0
+not-equal
+timed-out
+{"async":false,"value":"not-equal"}
+12
+8
+true
+TypeError: [object Array] is not an integer typed array.
+TypeError: [object Float64Array] is not an integer typed array.
+TypeError: [object Int16Array] is not an int32 or BigInt64 typed array.
+TypeError: [object Int32Array] is not a shared typed array.
+RangeError: Invalid atomic access index"#);
+}
+
+#[test]
+fn detached_buffers_and_typed_arrays_in_json() {
+    // (0032) A transferred `ArrayBuffer` is detached (`transfer()`,
+    // `structuredClone`'s `transfer`): its views of nothing, their methods,
+    // the `DataView`'s sizes and its constructors V8's `TypeError`s, a
+    // clone of it node's `DataCloneError`; `JSON.stringify` of a typed
+    // array its elements by index.
+    assert_eq!(eval_ts(r#"const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); const dv = new DataView(ab, 2); u[0] = 7;
+const t = ab.transfer();
+const out = [ab.detached, t.detached, ab.byteLength, u.length, u.byteLength, u.byteOffset, u[0], new Uint8Array(t)[0], dv.buffer === ab];
+for (const f of [() => dv.byteLength, () => dv.getInt8(0), () => ab.slice(0), () => new Uint8Array(ab), () => new DataView(ab), () => ab.transfer(), () => u.fill(1), () => u.subarray(0), () => [...u], () => u.join(), () => Array.from(u), () => structuredClone(ab), () => structuredClone(u)]) { try { out.push('ok ' + f()); } catch (e) { out.push(e.name + ': ' + e.message); } }
+const ab2 = new ArrayBuffer(4); const v2 = new Uint8Array(ab2); v2[1] = 9; const moved = structuredClone(ab2, { transfer: [ab2] }); out.push(ab2.detached, v2.length, new Uint8Array(moved)[1]);
+try { structuredClone(1, { transfer: [ab2] }); } catch (e) { out.push(e.name + ': ' + e.message); }
+out.push(JSON.stringify(new Uint8Array([1, 2])), JSON.stringify({ f: new Float64Array([1.5]), d: new DataView(new ArrayBuffer(1)), b: new ArrayBuffer(1) }), JSON.stringify(new Int8Array([-1]), (k, v) => typeof v === 'number' ? v * 2 : v));
+out.join('\n')"#).unwrap().to_js_string(), r#"true
+false
+0
+0
+0
+0
+
+7
+true
+TypeError: Cannot perform get DataView.prototype.byteLength on a detached ArrayBuffer
+TypeError: Cannot perform DataView.prototype.getInt8 on a detached ArrayBuffer
+TypeError: Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer
+TypeError: Cannot perform Construct on a detached ArrayBuffer
+TypeError: Cannot perform DataView constructor on a detached ArrayBuffer
+TypeError: Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer
+TypeError: Cannot perform %TypedArray%.prototype.fill on a detached ArrayBuffer
+TypeError: Cannot perform Construct on a detached ArrayBuffer
+TypeError: Cannot perform %TypedArray%.prototype.values on a detached ArrayBuffer
+TypeError: Cannot perform %TypedArray%.prototype.join on a detached ArrayBuffer
+TypeError: Cannot perform %TypedArray%.prototype.values on a detached ArrayBuffer
+DataCloneError: An ArrayBuffer is detached and could not be cloned.
+DataCloneError: An ArrayBuffer is detached and could not be cloned.
+true
+0
+9
+DataCloneError: Cannot transfer object of unsupported type.
+{"0":1,"1":2}
+{"f":{"0":1.5},"d":{},"b":{}}
+{"0":-2}"#);
+}
+
+#[test]
+fn v8_forgets_names_as_its_parser_does() {
+    // (0032) V8 names a function by where it is assigned only if no call is
+    // parsed after it in the same initializer before the name is given (an
+    // arrow's body is parsed then, a `function`'s later; a parenthesized
+    // one at once, and unnamed); an accessor's key after a name of its own
+    // (`Function.set [as acc]`).
+    assert_eq!(eval_ts(r#"const at = () => new Error().stack.split('\n')[2].trim().replace(/ \(.*\)/, '');
+const a1 = [() => at(), () => { return at(); }], a3 = [() => at(), Math.abs(1), () => at()], a5 = [() => at(), (function () { return at(); })];
+const a9 = [function () { return at(); }, () => at()], a11 = [() => at(), () => 1, () => at()], a15 = Math.min.call(null, 0) || [() => at(), () => at()];
+const c4 = [() => at(), 'after', () => at()], cases = [['atob', () => at()], [1, () => at()]];
+const o = { f() {} }; const E = function () {}; Object.defineProperty(E, 'acc', { get: function () { return at(); }, set: function (v) { E.v = at(); }, enumerable: true }); E.acc = 1;
+const z = { get g() { return at(); } };
+[a1[0](), a1[1](), a3[0](), a3[2](), a5[0](), a5[1](), a9[0](), a9[1](), a11[0](), a11[2](), c4[0](), c4[2](), cases[0][1](), cases[1][1](), E.acc, E.v, z.g].join('\n')"#).unwrap().to_js_string(), r#"at Array.<anonymous>
+at Array.a1
+at Array.<anonymous>
+at Array.a3
+at Array.<anonymous>
+at Array.<anonymous>
+at Array.<anonymous>
+at Array.a9
+at Array.a11
+at Array.a11
+at Array.<anonymous>
+at Array.c4
+at Array.<anonymous>
+at Array.cases
+at Function.get [as acc]
+at Function.set [as acc]
+at get g"#);
+}
+
+#[test]
+fn inspect_options_colors_compact_separators_comparators_getters_through_bytes() {
+    // (0032) `util.inspect`'s `colors` (the styles a host resolves, as
+    // `__styles`: node's ANSI codes), `compact: true` (node's older layout),
+    // `numericSeparator`, `sorted` a comparator and `getters` (calls of the
+    // loop, the inspection made again with what they gave), and
+    // `__formatWith(options, …)` (`util.formatWithOptions`). (node 22's.)
+    let (v, calls) = run_ext(r#"const st = { special: ["\x1b[36m", "\x1b[39m"], number: ["\x1b[33m", "\x1b[39m"], bigint: ["\x1b[33m", "\x1b[39m"], boolean: ["\x1b[33m", "\x1b[39m"], undefined: ["\x1b[90m", "\x1b[39m"], null: ["\x1b[1m", "\x1b[22m"], string: ["\x1b[32m", "\x1b[39m"], symbol: ["\x1b[32m", "\x1b[39m"], date: ["\x1b[35m", "\x1b[39m"], regexp: ["\x1b[31m", "\x1b[39m"], module: ["\x1b[4m", "\x1b[24m"] };
+const v = { a: 1, s: 'two', n: null, u: undefined, l: [1, 2n], f() {}, r: /x/g, sym: Symbol('q'), deep: { x: { y: { z: 1 } } } };
+const out = [__inspect(v, 2, { colors: true, __styles: st }), __inspect(v, 2, { compact: true, breakLength: 40 }), __inspect([1234567.891, -1234567n, 1e21], 2, { numericSeparator: true })];
+out.push(__inspect({ b: 1, a: 2, c: 3 }, 2, { sorted: (x, y) => (ext(1) > 0 ? (x < y ? 1 : -1) : 0) }));
+out.push(__inspect({ get g() { return ext(2); }, get o() { return { k: 1 }; }, set s(x) {} }, 2, { getters: true }));
+out.push(__formatWith({ colors: true, compact: false, __styles: st }, 'n=%d', 5, { a: [1] }));
+out.join('\n---\n')"#);
+    assert_eq!(v.to_js_string(), "{\n  a: \u{1b}[33m1\u{1b}[39m,\n  s: \u{1b}[32m'two'\u{1b}[39m,\n  n: \u{1b}[1mnull\u{1b}[22m,\n  u: \u{1b}[90mundefined\u{1b}[39m,\n  l: [ \u{1b}[33m1\u{1b}[39m, \u{1b}[33m2n\u{1b}[39m ],\n  f: \u{1b}[36m[Function: f]\u{1b}[39m,\n  r: \u{1b}[31m/x/g\u{1b}[39m,\n  sym: \u{1b}[32mSymbol(q)\u{1b}[39m,\n  deep: { x: { y: \u{1b}[36m[Object]\u{1b}[39m } }\n}\n---\n{ a: 1,\n  s: 'two',\n  n: null,\n  u: undefined,\n  l: [ 1, 2n ],\n  f: [Function: f],\n  r: /x/g,\n  sym: Symbol(q),\n  deep: { x: { y: [Object] } } }\n---\n[ 1_234_567.891, -1_234_567n, 1e+21 ]\n---\n{ c: 3, b: 1, a: 2 }\n---\n{ g: [Getter: 20], o: [Getter] { k: 1 }, s: [Setter] }\n---\nn=5 {\n  a: [\n    \u{1b}[33m1\u{1b}[39m\n  ]\n}");
+    assert!(calls >= 3, "{calls}");
+}
+
+/// (0032) Runs `code` with `ext(x)` (`x * 10`), its script's lines from
+/// `first` (a host's prelude before), every suspension through bytes.
+fn run_origin(code: &str, first: u32) -> Result<(Value, usize), zapcode_core::ZapcodeError> {
+    let runner = ZapcodeRun::new(code.to_string(), vec![], vec!["ext".into()], ResourceLimits::default())?.with_origin("script", first, u32::MAX).with_report("logs");
+    let mut state = runner.start(vec![])?;
+    let mut calls = 0;
+    loop {
+        match state {
+            VmState::Complete(v) => return Ok((v, calls)),
+            VmState::Suspended { args, snapshot, .. } => {
+                calls += 1;
+                let snapshot = ZapcodeSnapshot::load(&snapshot.dump()?)?;
+                let answer = match &args[0] {
+                    Value::Int(n) => Value::Int(n * 10),
+                    other => other.clone(),
+                };
+                state = snapshot.resume(answer)?;
+            }
+        }
+    }
+}
+
+#[test]
+fn host_modules_are_compiled_when_first_loaded_through_bytes() {
+    // (0032) A host's module (`register_host_module`) is compiled only
+    // when the program first loads it (`__loadModule(name)`: its wrapper,
+    // `undefined` for none), its code seeing the prelude's top level as a
+    // function written there would (`base`, `viaExt`), its frames its own
+    // file's (`node:t32/m:4:…`) and a file-less one's not shown; its code
+    // survives a suspension (and the snapshot's bytes) inside it and after.
+    zapcode_core::register_host_module("t32/m", "node:t32/m", "exports, require, module", "\nconst k = base * 2;\nmodule.exports = { k, call: (x) => viaExt(x) + k,\n  fail() { return new Error('m').stack.split('\\n').slice(0, 3).join('|'); } };\n");
+    zapcode_core::register_host_module("t32/hidden", "", "exports, require, module", "module.exports = { stack: () => new Error('h').stack.split('\\n').slice(0, 2).join('|') };");
+    let code = "const base = 5;\nfunction viaExt(x) { return ext(x); }\nfunction load(name) { const module = { exports: {} }; __loadModule(name)(module.exports, undefined, module); return module.exports; }\n\
+const m = load('t32/m');\nconst out = [m.k, m.call(2), m.fail(), load('t32/hidden').stack(), typeof __loadModule('nope'), m.call(3)];\nout.join('\\n')";
+    let (v, calls) = run_origin(code, 4).unwrap();
+    assert_eq!(v.to_js_string(), "10\n30\nError: m|    at Object.fail (node:t32/m:4:19)|    at script:2:32\nError: h|    at script:2:59\nundefined\n40");
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn imports_are_hoisted_and_a_module_has_its_own_scope() {
+    // (0032) A module's `import`s run before its body (as ESM links them),
+    // `import.meta` is the host's `__importMeta`, and the program's own code
+    // after `//# script` is a module of its own: its names (an import's, a
+    // `const`, a `var`) not the prelude's of the same name, which the
+    // prelude's own code still sees; a host module's free names the global
+    // object's (`LoadGlobalObject`), not the module's.
+    zapcode_core::register_host_module("t32/g", "", "exports, require, module", "module.exports = () => typeof performance + ':' + shared;");
+    let code = r#"const log = [];
+var shared = 'prelude';
+function seen() { return shared; }
+function __import(s, names) { log.push('import ' + s); return { a: 'A', default: 'D' }; }
+const __importMeta = { url: 'file:///script.mjs' };
+function g() { const module = { exports: {} }; __loadModule('t32/g')(module.exports, undefined, module); return module.exports(); }
+//# script
+log.push('body');
+import { a } from 'm';
+import d from 'n';
+const shared = 'mine';
+var performance = 'mine-perf';
+[log.join(','), a, d, import.meta.url, shared, seen(), g(), typeof globalThis.shared].join('|')"#;
+    let v = eval_ts(code).unwrap();
+    assert_eq!(v.to_js_string(), "import m,import n,body|A|D|file:///script.mjs|mine|prelude|object:prelude|string");
+}
+
+#[test]
+fn nodes_errors_have_its_first_line_and_hide_their_frames() {
+    // (0032) An error that has `Symbol.for("kIsNodeError")` (on its chain:
+    // node's error classes' getter) gets node's first line in its `stack`
+    // (`TypeError [ERR_X]: …`); `Error.captureStackTrace(e, f)` from a
+    // wrapper leaves out what is above `f` (node's `hideStackFrames`);
+    // inspected, an error whose `constructor` is a getter is named by the
+    // chain's next one (as node's `getConstructorName`).
+    let code = r#"class NodeError extends TypeError {
+  code = 'ERR_X';
+  constructor(m) { super(); Object.defineProperty(this, 'message', { value: m, enumerable: false, writable: true, configurable: true }); }
+  get ['constructor']() { return TypeError; }
+  get [Symbol.for('kIsNodeError')]() { return true; }
+}
+function hide(fn) { function wrapped(...a) { try { return fn(...a); } catch (e) { Error.captureStackTrace(e, wrapped); throw e; } } return wrapped; }
+const validate = hide((v) => { if (typeof v !== 'string') { throw new NodeError('not a string'); } });
+function api(v) { validate(v); }
+let e; try { api(1); } catch (x) { e = x; }
+[e.stack.split('\n').slice(0, 3).join('|'), Reflect.ownKeys(e).join(), __inspect(e, 0, {}).split('\n')[0]].join('\n')"#;
+    let (v, _) = run_origin(code, 1).unwrap();
+    assert_eq!(v.to_js_string(), "TypeError [ERR_X]: not a string|    at api (script:9:19)|    at script:10:14\nstack,code,message\nTypeError [ERR_X]: not a string");
+}
+
+#[test]
+fn a_modules_first_turn_has_nodes_loader_below_it() {
+    // (0032) As node's: an error made in a module's first turn (before its
+    // top level, or what runs the script's code as it, waits at an
+    // `await`) has node's module loader's frames below the top level's.
+    let code = "function __import(s) { return {}; }\nconst a = new Error('a').stack;\nawait null;\nconst b = new Error('b').stack;\n[a, b].join('\\n')";
+    let (v, _) = run_origin(code, 2).unwrap();
+    assert_eq!(v.to_js_string(), "Error: a\n    at script:1:11\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)\nError: b\n    at script:3:11");
+}
+
+#[test]
+fn halves_of_a_pair_joined_the_other_way_round_stay_halves() {
+    // (0032) A low surrogate then a high one is no pair (joining them
+    // overflowed: a panic). (node 22's output.)
+    assert_eq!(text(r#"const r = '🌍'.split('').reverse().join(''); [r.length, r.charCodeAt(0).toString(16), r.charCodeAt(1).toString(16), ('\ud83c' + '\udf0d') === '🌍', ('\udf0d' + '\ud83c').length].join()"#), "2,df0d,d83c,true,2");
+}
+
+#[test]
+fn web_prototypes_and_params_iterators_inspect_as_nodes() {
+    // (0032) `URL.prototype` & co. show their enumerable members and have
+    // node's `[util.inspect.custom]`; a `URLSearchParams`'s iterators are
+    // node's `URLSearchParams Iterator` (its entries left shown). (node 22's.)
+    assert_eq!(
+        text(r#"[__inspect(TextEncoder.prototype, 2, {}), Reflect.ownKeys(URL.prototype).filter((k) => typeof k === 'symbol').map(String).join(), URL.prototype[Symbol.for('nodejs.util.inspect.custom')].name, __inspect(new URLSearchParams('a=1&b=2').entries(), 2, {}), Object.prototype.toString.call(new URLSearchParams('').keys())].join('\n')"#),
+        "Object [TextEncoder] {\n  encoding: [Getter],\n  encode: [Function: encode],\n  encodeInto: [Function: encodeInto]\n}\nSymbol(nodejs.util.inspect.custom),Symbol(Symbol.toStringTag)\n[nodejs.util.inspect.custom]\nURLSearchParams Iterator { [ 'a', '1' ], [ 'b', '2' ] }\n[object URLSearchParams Iterator]"
+    );
+}

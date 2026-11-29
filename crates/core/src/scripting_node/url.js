@@ -1,5 +1,26 @@
-// node 22.23.3's lib/url.js (MIT, Node.js contributors), its comments left out.
-__defineModule("url", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/url.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const {
   ArrayPrototypeJoin,
   Boolean,
@@ -13,9 +34,11 @@ const {
   StringPrototypeSlice,
   decodeURIComponent,
 } = primordials;
+
 const toASCII = (h) => { try { return new URL('http://' + h).hostname; } catch { return ''; } };
 const { encodeStr, hexTable } = require('internal/querystring');
 const querystring = require('querystring');
+
 const {
   ERR_INVALID_ARG_TYPE,
   ERR_INVALID_URL,
@@ -24,7 +47,12 @@ const {
   validateString,
   validateObject,
 } = require('internal/validators');
+
+
+
 const { spliceOne } = require('internal/util');
+
+
 const {
   URL,
   URLSearchParams,
@@ -38,8 +66,13 @@ const {
   hostlessProtocol,
   slashedProtocol,
 } = require('internal/url');
+
+
 const bindingUrl = { format: (href, fragment, unicode, search, auth) => { const u = new URL(href); let out = u.protocol; if (u.host !== '' || u.protocol === 'file:') { out += '//'; } if (auth && (u.username || u.password)) { out += u.username + (u.password ? ':' + u.password : '') + '@'; } out += unicode ? domainToUnicode(u.hostname) + (u.port ? ':' + u.port : '') : u.host; out += u.pathname; if (search) { out += u.search; } if (fragment) { out += u.hash; } return out; } };
 const { getOptionValue } = require('internal/options');
+
+
+
 function Url() {
   this.protocol = null;
   this.slashes = null;
@@ -54,10 +87,18 @@ function Url() {
   this.path = null;
   this.href = null;
 }
+
+
+
+
+
 const protocolPattern = /^[a-z0-9.+-]+:/i;
 const portPattern = /:[0-9]*$/;
 const hostPattern = /^\/\/[^@/]+@[^@/]+/;
+
+
 const simplePathPattern = /^(\/\/?(?!\/)[^?\s]*)(\?[^\s]*)?$/;
+
 const hostnameMaxLen = 255;
 const {
   CHAR_SPACE,
@@ -86,7 +127,9 @@ const {
   CHAR_AT,
   CHAR_COLON,
 } = require('internal/constants');
+
 let urlParseWarned = false;
+
 function urlParse(url, parseQueryString, slashesDenoteHost) {
   if (!urlParseWarned && getOptionValue('--pending-deprecation')) {
     urlParseWarned = true;
@@ -98,11 +141,14 @@ function urlParse(url, parseQueryString, slashesDenoteHost) {
       'DEP0169',
     );
   }
+
   if (url instanceof Url) return url;
+
   const urlObject = new Url();
   urlObject.parse(url, parseQueryString, slashesDenoteHost);
   return urlObject;
 }
+
 function isIpv6Hostname(hostname) {
   return (
     StringPrototypeCharCodeAt(hostname, 0) === CHAR_LEFT_SQUARE_BRACKET &&
@@ -110,10 +156,29 @@ function isIpv6Hostname(hostname) {
     CHAR_RIGHT_SQUARE_BRACKET
   );
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
 const forbiddenHostChars = /[\0\t\n\r #%/:<>?@[\\\]^|]/;
+
 const forbiddenHostCharsIpv6 = /[\0\t\n\r #%/<>?@\\^|]/;
+
 Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
   validateString(url, 'url');
+
+
+
+
   let hasHash = false;
   let hasAt = false;
   let start = -1;
@@ -122,6 +187,8 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
   let lastPos = 0;
   for (let i = 0, inWs = false, split = false; i < url.length; ++i) {
     const code = url.charCodeAt(i);
+
+
     const isWs = code < 33 ||
                  code === CHAR_NO_BREAK_SPACE ||
                  code === CHAR_ZERO_WIDTH_NOBREAK_SPACE;
@@ -138,6 +205,8 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       end = i;
       inWs = true;
     }
+
+
     if (!split) {
       switch (code) {
         case CHAR_AT:
@@ -145,6 +214,7 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
           break;
         case CHAR_HASH:
           hasHash = true;
+
         case CHAR_QUESTION_MARK:
           split = true;
           break;
@@ -159,8 +229,12 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       hasHash = true;
     }
   }
+
+
   if (start !== -1) {
     if (lastPos === start) {
+
+
       if (end === -1) {
         if (start === 0)
           rest = url;
@@ -170,12 +244,16 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
         rest = url.slice(start, end);
       }
     } else if (end === -1 && lastPos < url.length) {
+
       rest += url.slice(lastPos);
     } else if (end !== -1 && lastPos < end) {
+
       rest += url.slice(lastPos, end);
     }
   }
+
   if (!slashesDenoteHost && !hasHash && !hasAt) {
+
     const simplePath = simplePathPattern.exec(rest);
     if (simplePath) {
       this.path = rest;
@@ -195,6 +273,7 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       return this;
     }
   }
+
   let proto = protocolPattern.exec(rest);
   let lowerProto;
   if (proto) {
@@ -203,6 +282,11 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
     this.protocol = lowerProto;
     rest = rest.slice(proto.length);
   }
+
+
+
+
+
   let slashes;
   if (slashesDenoteHost || proto || hostPattern.test(rest)) {
     slashes = rest.charCodeAt(0) === CHAR_FORWARD_SLASH &&
@@ -212,8 +296,22 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       this.slashes = true;
     }
   }
+
   if (!hostlessProtocol.has(lowerProto) &&
       (slashes || (proto && !slashedProtocol.has(proto)))) {
+
+
+
+
+
+
+
+
+
+
+
+
+
     let hostEnd = -1;
     let atSign = -1;
     let nonHost = -1;
@@ -222,6 +320,7 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
         case CHAR_TAB:
         case CHAR_LINE_FEED:
         case CHAR_CARRIAGE_RETURN:
+
           rest = rest.slice(0, i) + rest.slice(i + 1);
           i -= 1;
           break;
@@ -238,17 +337,21 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
         case CHAR_LEFT_CURLY_BRACKET:
         case CHAR_VERTICAL_LINE:
         case CHAR_RIGHT_CURLY_BRACKET:
+
           if (nonHost === -1)
             nonHost = i;
           break;
         case CHAR_HASH:
         case CHAR_FORWARD_SLASH:
         case CHAR_QUESTION_MARK:
+
           if (nonHost === -1)
             nonHost = i;
           hostEnd = i;
           break;
         case CHAR_AT:
+
+
           atSign = i;
           nonHost = -1;
           break;
@@ -268,34 +371,66 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       this.host = rest.slice(start, nonHost);
       rest = rest.slice(nonHost);
     }
+
+
     this.parseHost();
+
+
+
     if (typeof this.hostname !== 'string')
       this.hostname = '';
+
     const hostname = this.hostname;
+
+
+
     const ipv6Hostname = isIpv6Hostname(hostname);
+
+
     if (!ipv6Hostname) {
       rest = getHostname(this, rest, hostname, url);
     }
+
     if (this.hostname.length > hostnameMaxLen) {
       this.hostname = '';
     } else {
+
       this.hostname = this.hostname.toLowerCase();
     }
+
     if (this.hostname !== '') {
       if (ipv6Hostname) {
         if (forbiddenHostCharsIpv6.test(this.hostname)) {
           throw new ERR_INVALID_URL(url);
         }
       } else {
+
+
+
+
         this.hostname = toASCII(this.hostname);
+
+
+
+
+
+
+
+
+
+
         if (this.hostname === '' || forbiddenHostChars.test(this.hostname)) {
           throw new ERR_INVALID_URL(url);
         }
       }
     }
+
     const p = this.port ? ':' + this.port : '';
     const h = this.hostname || '';
     this.host = h + p;
+
+
+
     if (ipv6Hostname) {
       this.hostname = this.hostname.slice(1, -1);
       if (rest[0] !== '/') {
@@ -303,9 +438,16 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       }
     }
   }
+
+
+
   if (!unsafeProtocol.has(lowerProto)) {
+
+
+
     rest = autoEscapeStr(rest);
   }
+
   let questionIdx = -1;
   let hashIdx = -1;
   for (let i = 0; i < rest.length; ++i) {
@@ -318,6 +460,7 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       questionIdx = i;
     }
   }
+
   if (questionIdx !== -1) {
     if (hashIdx === -1) {
       this.search = rest.slice(questionIdx);
@@ -330,9 +473,11 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       this.query = querystring.parse(this.query);
     }
   } else if (parseQueryString) {
+
     this.search = null;
     this.query = { __proto__: null };
   }
+
   const useQuestionIdx =
     questionIdx !== -1 && (hashIdx === -1 || questionIdx < hashIdx);
   const firstIdx = useQuestionIdx ? questionIdx : hashIdx;
@@ -346,14 +491,19 @@ Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) {
       this.hostname && !this.pathname) {
     this.pathname = '/';
   }
+
+
   if (this.pathname || this.search) {
     const p = this.pathname || '';
     const s = this.search || '';
     this.path = p + s;
   }
+
+
   this.href = this.format();
   return this;
 };
+
 let warnInvalidPort = true;
 function getHostname(self, rest, hostname, url) {
   for (let i = 0; i < hostname.length; ++i) {
@@ -363,7 +513,11 @@ function getHostname(self, rest, hostname, url) {
                      code !== CHAR_HASH &&
                      code !== CHAR_QUESTION_MARK &&
                      code !== CHAR_COLON);
+
     if (!isValid) {
+
+
+
       if (warnInvalidPort && code === CHAR_COLON) {
         const detail = `The URL ${url} is invalid. Future versions of Node.js will throw an error.`;
         process.emitWarning(detail, 'DeprecationWarning', 'DEP0170');
@@ -375,14 +529,36 @@ function getHostname(self, rest, hostname, url) {
   }
   return rest;
 }
+
+
+
 const escapedCodes = [
+
+
+
+
+
+
+
+
+
+
+
+
+
 ];
+
+
+
+
 function autoEscapeStr(rest) {
   let escaped = '';
   let lastEscapedPos = 0;
   for (let i = 0; i < rest.length; ++i) {
+
     const escapedChar = escapedCodes[rest.charCodeAt(i)];
     if (escapedChar) {
+
       if (i > lastEscapedPos)
         escaped += rest.slice(lastEscapedPos, i);
       escaped += escapedChar;
@@ -391,11 +567,20 @@ function autoEscapeStr(rest) {
   }
   if (lastEscapedPos === 0)  // Nothing has been escaped.
     return rest;
+
+
   if (lastEscapedPos < rest.length)
     escaped += rest.slice(lastEscapedPos);
+
   return escaped;
 }
+
+
 function urlFormat(urlObject, options) {
+
+
+
+
   if (typeof urlObject === 'string') {
     urlObject = urlParse(urlObject);
   } else if (typeof urlObject !== 'object' || urlObject === null) {
@@ -406,25 +591,39 @@ function urlFormat(urlObject, options) {
     let unicode = false;
     let search = true;
     let auth = true;
+
     if (options) {
       validateObject(options, 'options');
+
       if (options.fragment != null) {
         fragment = Boolean(options.fragment);
       }
+
       if (options.unicode != null) {
         unicode = Boolean(options.unicode);
       }
+
       if (options.search != null) {
         search = Boolean(options.search);
       }
+
       if (options.auth != null) {
         auth = Boolean(options.auth);
       }
     }
+
     return bindingUrl.format(urlObject.href, fragment, unicode, search, auth);
   }
+
   return Url.prototype.format.call(urlObject);
 }
+
+
+
+
+
+
+
 const noEscapeAuth = new Int8Array([
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00 - 0x0F
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10 - 0x1F
@@ -435,20 +634,24 @@ const noEscapeAuth = new Int8Array([
   0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x60 - 0x6F
   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, // 0x70 - 0x7F
 ]);
+
 Url.prototype.format = function format() {
   let auth = this.auth || '';
   if (auth) {
     auth = encodeStr(auth, noEscapeAuth, hexTable);
     auth += '@';
   }
+
   let protocol = this.protocol || '';
   if (protocol && StringPrototypeCharCodeAt(protocol, protocol.length - 1) !== 58 /* : */) {
     protocol += ':';
   }
+
   let pathname = this.pathname || '';
   let hash = this.hash || '';
   let host = '';
   let query = '';
+
   if (this.host) {
     host = auth + this.host;
   } else if (this.hostname) {
@@ -461,10 +664,12 @@ Url.prototype.format = function format() {
       host += ':' + this.port;
     }
   }
+
   if (this.query !== null && typeof this.query === 'object') {
     query = querystring.stringify(this.query);
   }
   let search = this.search || (query && ('?' + query)) || '';
+
   if (StringPrototypeIndexOf(pathname, '#') !== -1 || StringPrototypeIndexOf(pathname, '?') !== -1) {
     let newPathname = '';
     let lastPos = 0;
@@ -484,6 +689,9 @@ Url.prototype.format = function format() {
     }
     pathname = newPathname;
   }
+
+
+
   if (this.slashes || slashedProtocol.has(protocol)) {
     if (this.slashes || host) {
       if (pathname && StringPrototypeCharCodeAt(pathname, 0) !== CHAR_FORWARD_SLASH)
@@ -497,41 +705,58 @@ Url.prototype.format = function format() {
       host = '//';
     }
   }
+
+
   if (StringPrototypeIndexOf(search, '#') !== -1) {
     search = StringPrototypeReplaceAll(search, '#', '%23');
   }
+
   if (hash && StringPrototypeCharCodeAt(hash, 0) !== CHAR_HASH) {
     hash = '#' + hash;
   }
   if (search && StringPrototypeCharCodeAt(search, 0) !== CHAR_QUESTION_MARK) {
     search = '?' + search;
   }
+
   return protocol + host + pathname + search + hash;
 };
+
 function urlResolve(source, relative) {
   return urlParse(source, false, true).resolve(relative);
 }
+
 Url.prototype.resolve = function resolve(relative) {
   return this.resolveObject(urlParse(relative, false, true)).format();
 };
+
 function urlResolveObject(source, relative) {
   if (!source) return relative;
   return urlParse(source, false, true).resolveObject(relative);
 }
+
 Url.prototype.resolveObject = function resolveObject(relative) {
   if (typeof relative === 'string') {
     const rel = new Url();
     rel.parse(relative, false, true);
     relative = rel;
   }
+
   const result = new Url();
   ObjectAssign(result, this);
+
+
+
   result.hash = relative.hash;
+
+
   if (relative.href === '') {
     result.href = result.format();
     return result;
   }
+
+
   if (relative.slashes && !relative.protocol) {
+
     const relativeWithoutProtocol = ObjectKeys(relative).reduce((acc, key) => {
       if (key !== 'protocol') {
         acc[key] = relative[key];
@@ -539,19 +764,32 @@ Url.prototype.resolveObject = function resolveObject(relative) {
       return acc;
     }, {});
     ObjectAssign(result, relativeWithoutProtocol);
+
+
     if (slashedProtocol.has(result.protocol) &&
         result.hostname && !result.pathname) {
       result.path = result.pathname = '/';
     }
+
     result.href = result.format();
     return result;
   }
+
   if (relative.protocol && relative.protocol !== result.protocol) {
+
+
+
+
+
+
+
+
     if (!slashedProtocol.has(relative.protocol)) {
       ObjectAssign(result, relative);
       result.href = result.format();
       return result;
     }
+
     result.protocol = relative.protocol;
     if (!relative.host &&
         !/^file:?$/.test(relative.protocol) &&
@@ -572,6 +810,7 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     result.auth = relative.auth;
     result.hostname = relative.hostname || relative.host;
     result.port = relative.port;
+
     if (result.pathname || result.search) {
       const p = result.pathname || '';
       const s = result.search || '';
@@ -581,6 +820,7 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     result.href = result.format();
     return result;
   }
+
   const isSourceAbs = (result.pathname && result.pathname.charAt(0) === '/');
   const isRelAbs = (
     relative.host || (relative.pathname && relative.pathname.charAt(0) === '/')
@@ -592,6 +832,12 @@ Url.prototype.resolveObject = function resolveObject(relative) {
   const relPath = (relative.pathname && relative.pathname.split('/')) || [];
   const noLeadingSlashes = result.protocol &&
       !slashedProtocol.has(result.protocol);
+
+
+
+
+
+
   if (noLeadingSlashes) {
     result.hostname = '';
     result.port = null;
@@ -612,7 +858,9 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     }
     mustEndAbs &&= (relPath[0] === '' || srcPath[0] === '');
   }
+
   if (isRelAbs) {
+
     if (relative.host || relative.host === '') {
       if (result.host !== relative.host) result.auth = null;
       result.host = relative.host;
@@ -625,15 +873,24 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     result.search = relative.search;
     result.query = relative.query;
     srcPath = relPath;
+
   } else if (relPath.length) {
+
+
     srcPath ||= [];
     srcPath.pop();
     srcPath = srcPath.concat(relPath);
     result.search = relative.search;
     result.query = relative.query;
   } else if (relative.search !== null && relative.search !== undefined) {
+
+
+
     if (noLeadingSlashes) {
       result.hostname = result.host = srcPath.shift();
+
+
+
       const authInHost =
         result.host && result.host.indexOf('@') > 0 && result.host.split('@');
       if (authInHost) {
@@ -643,6 +900,7 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     }
     result.search = relative.search;
     result.query = relative.query;
+
     if (result.pathname !== null || result.search !== null) {
       result.path = (result.pathname ? result.pathname : '') +
                     (result.search ? result.search : '');
@@ -650,8 +908,11 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     result.href = result.format();
     return result;
   }
+
   if (!srcPath.length) {
+
     result.pathname = null;
+
     if (result.search) {
       result.path = '/' + result.search;
     } else {
@@ -660,10 +921,17 @@ Url.prototype.resolveObject = function resolveObject(relative) {
     result.href = result.format();
     return result;
   }
+
+
+
+
   let last = srcPath[srcPath.length - 1];
   const hasTrailingSlash = (
     ((result.host || relative.host || srcPath.length > 1) &&
     (last === '.' || last === '..')) || last === '');
+
+
+
   let up = 0;
   for (let i = srcPath.length - 1; i >= 0; i--) {
     last = srcPath[i];
@@ -677,23 +945,33 @@ Url.prototype.resolveObject = function resolveObject(relative) {
       up--;
     }
   }
+
+
   if (!mustEndAbs && !removeAllDots) {
     while (up--) {
       srcPath.unshift('..');
     }
   }
+
   if (mustEndAbs && srcPath[0] !== '' &&
       (!srcPath[0] || srcPath[0].charAt(0) !== '/')) {
     srcPath.unshift('');
   }
+
   if (hasTrailingSlash && StringPrototypeAt(ArrayPrototypeJoin(srcPath, '/'), -1) !== '/') {
     srcPath.push('');
   }
+
   const isAbsolute = srcPath[0] === '' ||
       (srcPath[0] && srcPath[0].charAt(0) === '/');
+
+
   if (noLeadingSlashes) {
     result.hostname =
       result.host = isAbsolute ? '' : srcPath.length ? srcPath.shift() : '';
+
+
+
     const authInHost = result.host && result.host.indexOf('@') > 0 ?
       result.host.split('@') : false;
     if (authInHost) {
@@ -701,16 +979,21 @@ Url.prototype.resolveObject = function resolveObject(relative) {
       result.host = result.hostname = authInHost.shift();
     }
   }
+
   mustEndAbs ||= (result.host && srcPath.length);
+
   if (mustEndAbs && !isAbsolute) {
     srcPath.unshift('');
   }
+
   if (!srcPath.length) {
     result.pathname = null;
     result.path = null;
   } else {
     result.pathname = srcPath.join('/');
   }
+
+
   if (result.pathname !== null || result.search !== null) {
     result.path = (result.pathname ? result.pathname : '') +
                   (result.search ? result.search : '');
@@ -720,6 +1003,7 @@ Url.prototype.resolveObject = function resolveObject(relative) {
   result.href = result.format();
   return result;
 };
+
 Url.prototype.parseHost = function parseHost() {
   let host = this.host;
   let port = portPattern.exec(host);
@@ -732,23 +1016,33 @@ Url.prototype.parseHost = function parseHost() {
   }
   if (host) this.hostname = host;
 };
+
+
+
+
 function pathToFileURL(path, options) {
   validateString(path, 'path');
+
   return _pathToFileURL(path, options);
 }
+
 module.exports = {
+
   Url,
   parse: urlParse,
   resolve: urlResolve,
   resolveObject: urlResolveObject,
   format: urlFormat,
+
+
   URL,
   URLSearchParams,
   domainToASCII,
   domainToUnicode,
+
+
   pathToFileURL,
   fileURLToPath,
   fileURLToPathBuffer,
   urlToHttpOptions,
 };
-});

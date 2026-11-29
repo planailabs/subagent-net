@@ -15,6 +15,9 @@ pub enum Instruction {
     StoreLocal(usize),
     LoadGlobal(String),
     StoreGlobal(String),
+    /// (0032) A host module's free name: the global object's property (a
+    /// module's own bindings of the same name are not it).
+    LoadGlobalObject(String),
     DeclareLocal(String),
     /// (subnet patch) Read the closure's captured variable `n` (an index
     /// into its function's `captures`).

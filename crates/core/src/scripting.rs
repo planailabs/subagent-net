@@ -234,16 +234,22 @@ never shows (a run replays alike anywhere).
 
 `Buffer` is node's (`Buffer.from(s, 'base64')`, `hex`, `base64url`, `latin1`, `utf16le`, …; `alloc`, `concat`, \
 `compare`, `byteLength`, `toString(enc, start, end)`, `subarray`/`slice` sharing memory, every `read…`/`write…`, \
-`indexOf`, `fill`, `copy`, `swap16`, `<Buffer 68 69>`; each buffer has its own memory, where node's small ones share a pool). \
+`indexOf`, `fill`, `copy`, `swap16`, `<Buffer 68 69>`; small ones share node's 8 KiB pool, `byteOffset`s as node's), \
+`Blob`/`File`, `SharedArrayBuffer` and `Atomics` (one thread: a wait that would block times out), `ArrayBuffer`'s \
+`transfer()` and `structuredClone`'s `transfer` (what they move is detached, as V8's). \
 node's modules are there: `import … from \"node:util\"` (or `\"util\"`) in a script agent's file, `await import(\"node:util\")` \
 anywhere (a static `import` in `scripting.run`'s code, a function's body, is a `SyntaxError`, as in node): `assert` and \
 `assert/strict` (node's own code and messages, diffs too), `buffer`, `console`, `crypto` (`createHash`/`createHmac`/`hash` \
 with md5, sha1, sha256, sha384, sha512; `randomUUID`, `randomBytes`, `randomInt`, `getRandomValues` on the logged \
-randomness; `timingSafeEqual`), `events` (`EventEmitter`, `once`, `on`, `errorMonitor`, …), `os` (fixed figures: \
+randomness; `timingSafeEqual`, `pbkdf2`, `hkdf`, `scrypt`, `createSecretKey`, `generatePrime`; no ciphers, signatures or key \
+pairs: those throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`), `events` (`EventEmitter`, `once`, `on`, `errorMonitor`, …), `os` (fixed figures: \
 `linux`, one CPU, `homedir()` `/`, no memory figures), `path` and `path/posix` (`path.win32` too), `perf_hooks`, \
 `process`, `querystring`, `string_decoder`, `timers` and `timers/promises` (`setInterval`'s async iterator, `scheduler`), \
 `url` (`parse`, `format`, `resolve`, `fileURLToPath`, …), `util` (`inspect`, `format`, `promisify`, `callbackify`, \
-`types`, `isDeepStrictEqual`, `deprecate`, `inherits`, `parseArgs`, `styleText`, …) and `util/types`. A module that needs \
+`types`, `isDeepStrictEqual`, `deprecate`, `inherits`, `parseArgs`, `styleText`, `parseEnv`, `getCallSites`, \
+`formatWithOptions`, `inspect`'s `colors`/`compact`/`sorted`/`getters`/`numericSeparator` and `inspect.defaultOptions`, which \
+`console.log` follows, …) and `util/types`. A module's `import`s run before its body; `import.meta` is that of \
+`/script.mjs` (`url` `file:///script.mjs`, `dirname` `/`, `resolve`). A module that needs \
 a machine (`fs`, `child_process`, `net`, `http`, `worker_threads`, …) fails to import (`ERR_UNKNOWN_BUILTIN_MODULE`, saying \
 so), and so does a package or a file (`ERR_MODULE_NOT_FOUND`): there are none. `require`, `module`, `__dirname` are not \
 defined, as in an ES module. \
@@ -441,22 +447,30 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          function __write(s) { if (s === \"\") { return; } const parts = s.split(\"\\n\"); if (!__open) { __logs.push(\"\"); } __logs[__logs.length - 1] += parts[0]; for (let i = 1; i < parts.length; i++) { __logs.push(parts[i]); } __open = parts[parts.length - 1] !== \"\"; if (!__open) { __logs.pop(); } }\n\
          function __log(text) { __write((__indent === \"\" ? text : text.split(\"\\n\").map((l) => __indent + l).join(\"\\n\")) + \"\\n\"); }\n\
          var console = {\n\
-         \x20 log: (...xs) => __log(__format(...xs)), info: (...xs) => __log(__format(...xs)), debug: (...xs) => __log(__format(...xs)),\n\
-         \x20 warn: (...xs) => __log(__format(...xs)), error: (...xs) => __log(__format(...xs)), trace: (...xs) => __log(\"Trace: \" + __format(...xs)),\n\
-         \x20 table: (x, props) => __log(__table(x, props)),\n\
+         \x20 log: (...xs) => __log(__consoleFormat(...xs)), info: (...xs) => __log(__consoleFormat(...xs)), debug: (...xs) => __log(__consoleFormat(...xs)),\n\
+         \x20 warn: (...xs) => __log(__consoleFormat(...xs)), error: (...xs) => __log(__consoleFormat(...xs)),\n\
          \x20 dir: (x, o) => __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2, { customInspect: false, ...o })),\n\
-         \x20 assert: (ok, ...xs) => { if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __format(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __format(\"Assertion failed:\", ...xs)); } },\n\
-         \x20 group: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
-         \x20 groupCollapsed: (...xs) => { if (xs.length > 0) { __log(__format(...xs)); } __indent += \"  \"; },\n\
-         \x20 groupEnd: () => { __indent = __indent.slice(2); },\n\
-         \x20 count: (label) => { const l = label === undefined ? \"default\" : String(label); const n = (__counts.get(l) || 0) + 1; __counts.set(l, n); __log(l + \": \" + n); },\n\
-         \x20 countReset: (label) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
-         \x20 dirxml: (...xs) => __log(__format(...xs)),\n\
          \x20 time: (label) => { const l = label === undefined ? \"default\" : String(label); if (!__timers.has(l)) { __timers.set(l, performance.now()); } },\n\
          \x20 timeEnd: (label) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(l + \": \" + __elapsed(performance.now() - __timers.get(l))); __timers.delete(l); } },\n\
-         \x20 timeLog: (label, ...xs) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(__format(l + \": \" + __elapsed(performance.now() - __timers.get(l)), ...xs)); } },\n\
-         \x20 clear: () => {}, profile: () => {}, profileEnd: () => {}, timeStamp: () => {},\n\
+         \x20 timeLog: (label, ...xs) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(__consoleFormat(l + \": \" + __elapsed(performance.now() - __timers.get(l)), ...xs)); } },\n\
+         \x20 trace: (...xs) => __log(\"Trace: \" + __consoleFormat(...xs)),\n\
+         \x20 assert: (ok, ...xs) => { if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __consoleFormat(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __consoleFormat(\"Assertion failed:\", ...xs)); } },\n\
+         \x20 clear: () => {},\n\
+         \x20 count: (label) => { const l = label === undefined ? \"default\" : String(label); const n = (__counts.get(l) || 0) + 1; __counts.set(l, n); __log(l + \": \" + n); },\n\
+         \x20 countReset: (label) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
+         \x20 group: (...xs) => { if (xs.length > 0) { __log(__consoleFormat(...xs)); } __indent += \"  \"; },\n\
+         \x20 groupEnd: () => { __indent = __indent.slice(2); },\n\
+         \x20 table: (x, props) => __log(__table(x, props)),\n\
+         \x20 dirxml: (...xs) => __log(__consoleFormat(...xs)),\n\
+         \x20 groupCollapsed: (...xs) => { if (xs.length > 0) { __log(__consoleFormat(...xs)); } __indent += \"  \"; },\n\
+         \x20 _stdoutErrorHandler: undefined, _stderrErrorHandler: undefined, _ignoreErrors: true, _times: undefined,\n\
+         \x20 Console: undefined,\n\
+         \x20 profile: () => {}, profileEnd: () => {}, timeStamp: () => {},\n\
+         \x20 context: (name) => ({ dir: console.dir, dirXml: console.dirxml, table: console.table, groupEnd: console.groupEnd, clear: console.clear, count: console.count, countReset: console.countReset, profile: console.profile, profileEnd: console.profileEnd, timeLog: console.timeLog, debug: console.debug, error: console.error, info: console.info, log: console.log, warn: console.warn, trace: console.trace, group: console.group, groupCollapsed: console.groupCollapsed, assert: console.assert, time: console.time, timeEnd: console.timeEnd, timeStamp: console.timeStamp }),\n\
+         \x20 createTask: (name) => ({ run: (f) => f() }),\n\
+         \x20 _stdout: undefined, _stderr: undefined,\n\
          };\n\
+         for (const k of [\"_stdoutErrorHandler\", \"_stderrErrorHandler\", \"_ignoreErrors\", \"_times\", \"_stdout\", \"_stderr\"]) { Object.defineProperty(console, k, { enumerable: false }); }\n\
          Object.defineProperty(console, Symbol.toStringTag, { value: \"console\", writable: false, enumerable: false, configurable: true });\n\
          const __timers = new Map();\n\
          function __elapsed(ms) { const pad = (n) => String(n).padStart(2, \"0\"); let h = 0, m = 0, sec = 0; if (ms >= 1000) { if (ms >= 60000) { if (ms >= 3600000) { h = Math.floor(ms / 3600000); ms = ms % 3600000; } m = Math.floor(ms / 60000); ms = ms % 60000; } sec = ms / 1000; } if (h !== 0 || m !== 0) { const [s0, ms0] = sec.toFixed(3).split(\".\"); return (h !== 0 ? h + \":\" + pad(m) : m) + \":\" + pad(s0) + \".\" + ms0 + \" (\" + (h !== 0 ? \"h:m\" : \"\") + \"m:ss.mmm)\"; } if (sec !== 0) { return sec.toFixed(3) + \"s\"; } return Number(ms.toFixed(3)) + \"ms\"; }\n",
@@ -515,12 +529,9 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js += PROCESS;
     js += BUFFER;
     js += MODULES;
-    for m in NODE_MODULES {
-        js += m;
-    }
     // What stands in for node's built-ins writes as native code (`String(f)`).
     js += "function __nativeAll(x, mode) { if (typeof x === \"function\") { __native(x, mode); } for (const o of typeof x === \"function\" ? [x, x.prototype] : [x]) { if (o === undefined || o === null) { continue; } for (const k of Reflect.ownKeys(o)) { if (k === \"constructor\" || k === \"prototype\") { continue; } const d = Object.getOwnPropertyDescriptor(o, k); if (typeof d.value === \"function\") { __native(d.value); } if (d.get) { __native(d.get); } if (d.set) { __native(d.set); } } } }\n\
-           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, Navigator, __EventEmitter, __WriteStream, __ReadStream, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
+           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, PerformanceObserver, PerformanceObserverEntryList, PerformanceResourceTiming, Blob, File, Navigator, __EventEmitter, __WriteStream, __ReadStream, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
            __nativeAll(Date, \"function\");\n\
            __nativeAll(Buffer, \"function\");\n\
            __nativeAll(process);\n\
@@ -552,24 +563,48 @@ const BUFFER: &str = include_str!("scripting_buffer.js");
 /// internal modules node's own code runs on, the modules made here.
 const MODULES: &str = include_str!("scripting_modules.js");
 
-/// node 22's own JavaScript of its modules, made when first imported.
-const NODE_MODULES: [&str; 15] = [
-    include_str!("scripting_node/validators.js"),
-    include_str!("scripting_node/path.js"),
-    include_str!("scripting_node/querystring.js"),
-    include_str!("scripting_node/internal_querystring.js"),
-    include_str!("scripting_node/url.js"),
-    include_str!("scripting_node/assertion_error.js"),
-    include_str!("scripting_node/myers_diff.js"),
-    include_str!("scripting_node/comparisons.js"),
-    include_str!("scripting_node/assert_utils.js"),
-    include_str!("scripting_node/assert.js"),
-    include_str!("scripting_node/parse_args.js"),
-    include_str!("scripting_node/parse_args_utils.js"),
-    include_str!("scripting_node/timers_promises.js"),
-    include_str!("scripting_node/events.js"),
-    include_str!("scripting_node/util.js"),
+/// node 22.23.3's own JavaScript of its modules (`scripting_node/`), not
+/// in the prelude: the engine compiles one when a script first needs it
+/// (`__loadModule(id)`, registered by the driver as the module `id`, its
+/// frames' file `node:<id>`). Each is the module's body, its code on node's
+/// own lines and columns, so its frames read as node's
+/// (`at Object.join (node:path:1354:7)`).
+pub const NODE_MODULES: [(&str, &str); 17] = [
+    ("internal/validators", include_str!("scripting_node/validators.js")),
+    ("path", include_str!("scripting_node/path.js")),
+    ("internal/deps/minimatch/index", include_str!("scripting_node/minimatch.js")),
+    ("querystring", include_str!("scripting_node/querystring.js")),
+    ("internal/querystring", include_str!("scripting_node/internal_querystring.js")),
+    ("url", include_str!("scripting_node/url.js")),
+    ("internal/assert/assertion_error", include_str!("scripting_node/assertion_error.js")),
+    ("internal/assert/myers_diff", include_str!("scripting_node/myers_diff.js")),
+    ("internal/util/comparisons", include_str!("scripting_node/comparisons.js")),
+    ("internal/assert/utils", include_str!("scripting_node/assert_utils.js")),
+    ("assert", include_str!("scripting_node/assert.js")),
+    ("internal/util/parse_args/parse_args", include_str!("scripting_node/parse_args.js")),
+    ("internal/util/parse_args/utils", include_str!("scripting_node/parse_args_utils.js")),
+    ("timers/promises", include_str!("scripting_node/timers_promises.js")),
+    ("events", include_str!("scripting_node/events.js")),
+    ("internal/events/abort_listener", include_str!("scripting_node/abort_listener.js")),
+    ("util", include_str!("scripting_node/util.js")),
 ];
+
+/// The prelude's own modules (`scripting_lib/`: `crypto`, `os`, `buffer`'s
+/// namespace, …), compiled as [`NODE_MODULES`] are, when first required;
+/// their frames are the prelude's (not shown).
+pub const SCRIPT_MODULES: [(&str, &str); 7] = [
+    ("crypto", include_str!("scripting_lib/crypto.js")),
+    ("os", include_str!("scripting_lib/os.js")),
+    ("perf_hooks", include_str!("scripting_lib/perf_hooks.js")),
+    ("buffer", include_str!("scripting_lib/buffer.js")),
+    ("string_decoder", include_str!("scripting_lib/string_decoder.js")),
+    ("internal/url", include_str!("scripting_lib/internal_url.js")),
+    ("internal/errors/error_source", include_str!("scripting_lib/error_source.js")),
+];
+
+/// The parameters each of [`NODE_MODULES`] is the body of a function of
+/// (node's own wrapper's).
+pub const NODE_MODULE_PARAMS: &str = "exports, require, module, process, internalBinding, primordials";
 
 /// Tools a script can call that match a query, best first (at most
 /// `max`): each word of it found in a tool's name counts 3, in its

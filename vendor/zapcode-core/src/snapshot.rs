@@ -45,6 +45,9 @@ struct VmSnapshot {
     unhandled: Vec<Value>,
     #[serde(default)]
     next_symbol_id: u64,
+    /// (0032) See `Vm::top_awaited`.
+    #[serde(default)]
+    top_awaited: bool,
     /// (subnet patch) The microtask queue, what waits for pending promises
     /// (`async` functions' frames among them), and whether the top level
     /// waits or has ended.
@@ -130,6 +133,7 @@ impl ZapcodeSnapshot {
             generator_try_handlers: vm.generator_try_handlers.iter().map(|(k, v)| (*k, v.clone())).collect(),
             unhandled: vm.unhandled.clone(),
             next_symbol_id: vm.next_symbol_id,
+            top_awaited: vm.top_awaited,
             jobs: vm.jobs.iter().cloned().collect(),
             reactions: vm.reactions.clone(),
             idle: vm.idle.clone(),
@@ -217,6 +221,7 @@ impl ZapcodeSnapshot {
         vm.generator_try_handlers = vm_snap.generator_try_handlers.into_iter().collect();
         vm.unhandled = vm_snap.unhandled;
         vm.next_symbol_id = vm_snap.next_symbol_id;
+        vm.top_awaited = vm_snap.top_awaited;
         vm.jobs = vm_snap.jobs.into_iter().collect();
         vm.reactions = vm_snap.reactions;
         vm.idle = vm_snap.idle;

@@ -237,9 +237,10 @@ pub(crate) fn params_call(o: &ObjectRef, method: &str, args: &[Value]) -> Option
             Value::Undefined
         }
         "toString" => s(params_text(&pairs)),
-        "keys" => Value::iterator(Value::array(pairs.iter().map(|(k, _)| s(k)).collect()), crate::value::IterKind::Values),
-        "values" => Value::iterator(Value::array(pairs.iter().map(|(_, v)| s(v)).collect()), crate::value::IterKind::Values),
-        "entries" | "@@iterator" => Value::iterator(Value::array(pairs.iter().map(|(k, v)| Value::array(vec![s(k), s(v)])).collect()), crate::value::IterKind::Values),
+        // (0032) node's own kind of iterator (`URLSearchParams Iterator`).
+        "keys" => Value::iterator_tagged(Value::array(pairs.iter().map(|(k, _)| s(k)).collect()), "URLSearchParams Iterator"),
+        "values" => Value::iterator_tagged(Value::array(pairs.iter().map(|(_, v)| s(v)).collect()), "URLSearchParams Iterator"),
+        "entries" | "@@iterator" => Value::iterator_tagged(Value::array(pairs.iter().map(|(k, v)| Value::array(vec![s(k), s(v)])).collect()), "URLSearchParams Iterator"),
         _ => return None,
     };
     if changed {

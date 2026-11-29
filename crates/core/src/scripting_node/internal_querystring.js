@@ -1,5 +1,5 @@
-// node 22.23.3's lib/internal/querystring.js (MIT, Node.js contributors), its comments left out.
-__defineModule("internal/querystring", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/internal/querystring.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
 const {
   Array,
   Int8Array,
@@ -8,12 +8,15 @@ const {
   StringPrototypeSlice,
   StringPrototypeToUpperCase,
 } = primordials;
+
 const { ERR_INVALID_URI } = require('internal/errors').codes;
+
 const hexTable = new Array(256);
 for (let i = 0; i < 256; ++i)
   hexTable[i] = '%' +
                 StringPrototypeToUpperCase((i < 16 ? '0' : '') +
                                            NumberPrototypeToString(i, 16));
+
 const isHexTable = new Int8Array([
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0 - 15
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 16 - 31
@@ -32,16 +35,27 @@ const isHexTable = new Int8Array([
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // ... 256
 ]);
+
+
+
+
+
+
+
 function encodeStr(str, noEscapeTable, hexTable) {
   const len = str.length;
   if (len === 0)
     return '';
+
   let out = '';
   let lastPos = 0;
   let i = 0;
+
   outer:
   for (; i < len; i++) {
     let c = StringPrototypeCharCodeAt(str, i);
+
+
     while (c < 0x80) {
       if (noEscapeTable[c] !== 1) {
         if (lastPos < i)
@@ -49,12 +63,17 @@ function encodeStr(str, noEscapeTable, hexTable) {
         lastPos = i + 1;
         out += hexTable[c];
       }
+
       if (++i === len)
         break outer;
+
       c = StringPrototypeCharCodeAt(str, i);
     }
+
     if (lastPos < i)
       out += StringPrototypeSlice(str, lastPos, i);
+
+
     if (c < 0x800) {
       lastPos = i + 1;
       out += hexTable[0xC0 | (c >> 6)] +
@@ -68,10 +87,17 @@ function encodeStr(str, noEscapeTable, hexTable) {
              hexTable[0x80 | (c & 0x3F)];
       continue;
     }
+
     ++i;
+
+
+
+
     if (i >= len)
       throw new ERR_INVALID_URI();
+
     const c2 = StringPrototypeCharCodeAt(str, i) & 0x3FF;
+
     lastPos = i + 1;
     c = 0x10000 + (((c & 0x3FF) << 10) | c2);
     out += hexTable[0xF0 | (c >> 18)] +
@@ -85,9 +111,9 @@ function encodeStr(str, noEscapeTable, hexTable) {
     return out + StringPrototypeSlice(str, lastPos);
   return out;
 }
+
 module.exports = {
   encodeStr,
   hexTable,
   isHexTable,
 };
-});

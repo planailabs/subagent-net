@@ -1,5 +1,25 @@
-// node 22.23.3's lib/assert.js (MIT, Node.js contributors), its comments left out.
-__defineModule("assert", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/assert.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const {
   ArrayPrototypeForEach,
   ArrayPrototypeIndexOf,
@@ -21,6 +41,7 @@ const {
   StringPrototypeSplit,
   Symbol,
 } = primordials;
+
 const {
   codes: {
     ERR_AMBIGUOUS_ARGUMENT,
@@ -39,33 +60,61 @@ const {
 } = require('internal/util/types');
 const { isError, deprecate, setOwnProperty } = require('internal/util');
 const { innerOk } = require('internal/assert/utils');
+
 const CallTracker = require('internal/assert/calltracker');
 const {
   validateFunction,
   validateOneOf,
 } = require('internal/validators');
+
 const kOptions = Symbol('options');
+
 let isDeepEqual;
 let isDeepStrictEqual;
 let isPartialStrictEqual;
+
 function lazyLoadComparison() {
   const comparison = require('internal/util/comparisons');
   isDeepEqual = comparison.isDeepEqual;
   isDeepStrictEqual = comparison.isDeepStrictEqual;
   isPartialStrictEqual = comparison.isPartialStrictEqual;
 }
+
 let warned = false;
+
+
+
+
+
 const assert = module.exports = ok;
+
 const NO_EXCEPTION_SENTINEL = {};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 function Assert(options) {
   if (!new.target) {
     throw new ERR_CONSTRUCT_CALL_REQUIRED('Assert');
   }
+
   options = ObjectAssign({ __proto__: null, strict: true }, options);
+
   const allowedDiffs = ['simple', 'full'];
   if (options.diff !== undefined) {
     validateOneOf(options.diff, 'options.diff', allowedDiffs);
   }
+
   this.AssertionError = AssertionError;
   ObjectDefineProperty(this, kOptions, {
     __proto__: null,
@@ -74,6 +123,7 @@ function Assert(options) {
     configurable: false,
     writable: false,
   });
+
   if (options.strict) {
     this.equal = this.strictEqual;
     this.deepEqual = this.deepStrictEqual;
@@ -81,12 +131,35 @@ function Assert(options) {
     this.notDeepEqual = this.notDeepStrictEqual;
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
 function innerFail(obj) {
   if (obj.message instanceof Error) throw obj.message;
+
   throw new AssertionError(obj);
 }
+
+
+
+
+
+
+
+
 Assert.prototype.fail = function fail(actual, expected, message, operator, stackStartFn) {
   const argsLen = arguments.length;
+
   let internalMessage = false;
   if (actual == null && argsLen <= 1) {
     internalMessage = true;
@@ -107,7 +180,13 @@ Assert.prototype.fail = function fail(actual, expected, message, operator, stack
     if (argsLen === 2)
       operator = '!=';
   }
+
   if (message instanceof Error) throw message;
+
+
+
+
+
   const errArgs = {
     actual,
     expected,
@@ -122,17 +201,43 @@ Assert.prototype.fail = function fail(actual, expected, message, operator, stack
   }
   throw err;
 };
+
+
 assert.AssertionError = AssertionError;
+
+
+
+
+
+
+
 function ok(...args) {
   innerOk(ok, args.length, ...args);
 }
+
+
+
+
+
+
+
+
 Assert.prototype.ok = function ok(...args) {
   innerOk(ok, args.length, ...args);
 };
+
+
+
+
+
+
+
+
 Assert.prototype.equal = function equal(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
   }
+
   if (actual != expected && (!NumberIsNaN(actual) || !NumberIsNaN(expected))) {
     innerFail({
       actual,
@@ -144,10 +249,20 @@ Assert.prototype.equal = function equal(actual, expected, message) {
     });
   }
 };
+
+
+
+
+
+
+
+
+
 Assert.prototype.notEqual = function notEqual(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
   }
+
   if (actual == expected || (NumberIsNaN(actual) && NumberIsNaN(expected))) {
     innerFail({
       actual,
@@ -159,6 +274,14 @@ Assert.prototype.notEqual = function notEqual(actual, expected, message) {
     });
   }
 };
+
+
+
+
+
+
+
+
 Assert.prototype.deepEqual = function deepEqual(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
@@ -175,6 +298,14 @@ Assert.prototype.deepEqual = function deepEqual(actual, expected, message) {
     });
   }
 };
+
+
+
+
+
+
+
+
 Assert.prototype.notDeepEqual = function notDeepEqual(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
@@ -191,6 +322,15 @@ Assert.prototype.notDeepEqual = function notDeepEqual(actual, expected, message)
     });
   }
 };
+
+
+
+
+
+
+
+
+
 Assert.prototype.deepStrictEqual = function deepStrictEqual(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
@@ -207,6 +347,15 @@ Assert.prototype.deepStrictEqual = function deepStrictEqual(actual, expected, me
     });
   }
 };
+
+
+
+
+
+
+
+
+
 Assert.prototype.notDeepStrictEqual = notDeepStrictEqual;
 function notDeepStrictEqual(actual, expected, message) {
   if (arguments.length < 2) {
@@ -224,6 +373,14 @@ function notDeepStrictEqual(actual, expected, message) {
     });
   }
 }
+
+
+
+
+
+
+
+
 Assert.prototype.strictEqual = function strictEqual(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
@@ -239,6 +396,14 @@ Assert.prototype.strictEqual = function strictEqual(actual, expected, message) {
     });
   }
 };
+
+
+
+
+
+
+
+
 Assert.prototype.notStrictEqual = function notStrictEqual(actual, expected, message) {
   if (arguments.length < 2) {
     throw new ERR_MISSING_ARGS('actual', 'expected');
@@ -254,6 +419,14 @@ Assert.prototype.notStrictEqual = function notStrictEqual(actual, expected, mess
     });
   }
 };
+
+
+
+
+
+
+
+
 Assert.prototype.partialDeepStrictEqual = function partialDeepStrictEqual(
   actual,
   expected,
@@ -274,6 +447,7 @@ Assert.prototype.partialDeepStrictEqual = function partialDeepStrictEqual(
     });
   }
 };
+
 class Comparison {
   constructor(obj, keys, actual) {
     for (const key of keys) {
@@ -290,11 +464,14 @@ class Comparison {
     }
   }
 }
+
 function compareExceptionKey(actual, expected, key, message, keys, fn) {
   if (!(key in actual) || !isDeepStrictEqual(actual[key], expected[key])) {
     if (!message) {
+
       const a = new Comparison(actual, keys);
       const b = new Comparison(expected, keys, actual);
+
       const err = new AssertionError({
         actual: a,
         expected: b,
@@ -317,20 +494,25 @@ function compareExceptionKey(actual, expected, key, message, keys, fn) {
     });
   }
 }
+
 function expectedException(actual, expected, message, fn) {
   let generatedMessage = false;
   let throwError = false;
+
   if (typeof expected !== 'function') {
+
     if (isRegExp(expected)) {
       const str = String(actual);
       if (RegExpPrototypeExec(expected, str) !== null)
         return;
+
       if (!message) {
         generatedMessage = true;
         message = 'The input did not match the regular expression ' +
                   `${inspect(expected)}. Input:\n\n${inspect(str)}\n`;
       }
       throwError = true;
+
     } else if (typeof actual !== 'object' || actual === null) {
       const err = new AssertionError({
         actual,
@@ -343,7 +525,10 @@ function expectedException(actual, expected, message, fn) {
       err.operator = fn.name;
       throw err;
     } else {
+
       const keys = ObjectKeys(expected);
+
+
       if (expected instanceof Error) {
         ArrayPrototypePush(keys, 'name', 'message');
       } else if (keys.length === 0) {
@@ -361,6 +546,8 @@ function expectedException(actual, expected, message, fn) {
       }
       return;
     }
+
+
   } else if (expected.prototype !== undefined && actual instanceof expected) {
     return;
   } else if (ObjectPrototypeIsPrototypeOf(Error, expected)) {
@@ -385,6 +572,7 @@ function expectedException(actual, expected, message, fn) {
     }
     throwError = true;
   } else {
+
     const res = ReflectApply(expected, {}, [actual]);
     if (res !== true) {
       if (!message) {
@@ -392,6 +580,7 @@ function expectedException(actual, expected, message, fn) {
         const name = expected.name ? `"${expected.name}" ` : '';
         message = `The ${name}validation function is expected to return` +
           ` "true". Received ${inspect(res)}`;
+
         if (isError(actual)) {
           message += `\n\nCaught error:\n\n${actual}`;
         }
@@ -399,6 +588,7 @@ function expectedException(actual, expected, message, fn) {
       throwError = true;
     }
   }
+
   if (throwError) {
     const err = new AssertionError({
       actual,
@@ -412,6 +602,7 @@ function expectedException(actual, expected, message, fn) {
     throw err;
   }
 }
+
 function getActual(fn) {
   validateFunction(fn, 'fn');
   try {
@@ -421,16 +612,23 @@ function getActual(fn) {
   }
   return NO_EXCEPTION_SENTINEL;
 }
+
 function checkIsPromise(obj) {
+
+
+
   return isPromise(obj) ||
     (obj !== null && typeof obj === 'object' &&
     typeof obj.then === 'function' &&
     typeof obj.catch === 'function');
 }
+
 async function waitForActual(promiseFn) {
   let resultPromise;
   if (typeof promiseFn === 'function') {
+
     resultPromise = promiseFn();
+
     if (!checkIsPromise(resultPromise)) {
       throw new ERR_INVALID_RETURN_VALUE('instance of Promise',
                                          'promiseFn', resultPromise);
@@ -441,6 +639,7 @@ async function waitForActual(promiseFn) {
     throw new ERR_INVALID_ARG_TYPE(
       'promiseFn', ['Function', 'Promise'], promiseFn);
   }
+
   try {
     await resultPromise;
   } catch (e) {
@@ -448,6 +647,7 @@ async function waitForActual(promiseFn) {
   }
   return NO_EXCEPTION_SENTINEL;
 }
+
 function expectsError(stackStartFn, actual, error, message) {
   if (typeof error === 'string') {
     if (arguments.length === 4) {
@@ -477,6 +677,7 @@ function expectsError(stackStartFn, actual, error, message) {
                                    ['Object', 'Error', 'Function', 'RegExp'],
                                    error);
   }
+
   if (actual === NO_EXCEPTION_SENTINEL) {
     let details = '';
     if (error?.name) {
@@ -493,10 +694,13 @@ function expectsError(stackStartFn, actual, error, message) {
       diff: this?.[kOptions]?.diff,
     });
   }
+
   if (!error)
     return;
+
   expectedException.call(this, actual, error, message, stackStartFn);
 }
+
 function hasMatchingError(actual, expected) {
   if (typeof expected !== 'function') {
     if (isRegExp(expected)) {
@@ -507,6 +711,7 @@ function hasMatchingError(actual, expected) {
       'expected', ['Function', 'RegExp'], expected,
     );
   }
+
   if (expected.prototype !== undefined && actual instanceof expected) {
     return true;
   }
@@ -515,13 +720,16 @@ function hasMatchingError(actual, expected) {
   }
   return ReflectApply(expected, {}, [actual]) === true;
 }
+
 function expectsNoError(stackStartFn, actual, error, message) {
   if (actual === NO_EXCEPTION_SENTINEL)
     return;
+
   if (typeof error === 'string') {
     message = error;
     error = undefined;
   }
+
   if (!error || hasMatchingError(actual, error)) {
     const details = message ? `: ${message}` : '.';
     const fnType = stackStartFn === Assert.prototype.doesNotReject ?
@@ -538,18 +746,52 @@ function expectsNoError(stackStartFn, actual, error, message) {
   }
   throw actual;
 }
+
+
+
+
+
+
+
 Assert.prototype.throws = function throws(promiseFn, ...args) {
   expectsError(throws, getActual(promiseFn), ...args);
 };
+
+
+
+
+
+
+
 Assert.prototype.rejects = async function rejects(promiseFn, ...args) {
   expectsError(rejects, await waitForActual(promiseFn), ...args);
 };
+
+
+
+
+
+
+
 Assert.prototype.doesNotThrow = function doesNotThrow(fn, ...args) {
   expectsNoError(doesNotThrow, getActual(fn), ...args);
 };
+
+
+
+
+
+
+
 Assert.prototype.doesNotReject = async function doesNotReject(fn, ...args) {
   expectsNoError(doesNotReject, await waitForActual(fn), ...args);
 };
+
+
+
+
+
+
 Assert.prototype.ifError = function ifError(err) {
   if (err !== null && err !== undefined) {
     let message = 'ifError got unwanted exception: ';
@@ -562,6 +804,7 @@ Assert.prototype.ifError = function ifError(err) {
     } else {
       message += inspect(err);
     }
+
     const newErr = new AssertionError({
       actual: err,
       expected: null,
@@ -570,18 +813,27 @@ Assert.prototype.ifError = function ifError(err) {
       stackStartFn: ifError,
       diff: this?.[kOptions]?.diff,
     });
+
+
     const origStack = err.stack;
+
     if (typeof origStack === 'string') {
+
+
+
       const origStackStart = StringPrototypeIndexOf(origStack, '\n    at');
       if (origStackStart !== -1) {
         const originalFrames = StringPrototypeSplit(
           StringPrototypeSlice(origStack, origStackStart + 1),
           '\n',
         );
+
         let newFrames = StringPrototypeSplit(newErr.stack, '\n');
         for (const errFrame of originalFrames) {
+
           const pos = ArrayPrototypeIndexOf(newFrames, errFrame);
           if (pos !== -1) {
+
             newFrames = ArrayPrototypeSlice(newFrames, 0, pos);
             break;
           }
@@ -591,9 +843,11 @@ Assert.prototype.ifError = function ifError(err) {
         newErr.stack = `${stackStart}\n${stackEnd}`;
       }
     }
+
     throw newErr;
   }
 };
+
 function internalMatch(string, regexp, message, fn) {
   if (!isRegExp(regexp)) {
     throw new ERR_INVALID_ARG_TYPE(
@@ -606,7 +860,10 @@ function internalMatch(string, regexp, message, fn) {
     if (message instanceof Error) {
       throw message;
     }
+
     const generatedMessage = !message;
+
+
     message ||= (typeof string !== 'string' ?
       'The "string" argument must be of type string. Received type ' +
         `${typeof string} (${inspect(string)})` :
@@ -626,16 +883,41 @@ function internalMatch(string, regexp, message, fn) {
     throw err;
   }
 }
+
+
+
+
+
+
+
+
 Assert.prototype.match = function match(string, regexp, message) {
   internalMatch(string, regexp, message, match);
 };
+
+
+
+
+
+
+
+
 Assert.prototype.doesNotMatch = function doesNotMatch(string, regexp, message) {
   internalMatch(string, regexp, message, doesNotMatch);
 };
+
 assert.CallTracker = deprecate(CallTracker, 'assert.CallTracker is deprecated.', 'DEP0173');
+
+
+
+
+
+
 function strict(...args) {
   innerOk(strict, args.length, ...args);
 }
+
+
 assert.ok = assert;
 ArrayPrototypeForEach([
   'fail', 'equal', 'notEqual', 'deepEqual', 'notDeepEqual',
@@ -645,13 +927,15 @@ ArrayPrototypeForEach([
 ], (name) => {
   setOwnProperty(assert, name, Assert.prototype[name]);
 });
+
 assert.strict = ObjectAssign(strict, assert, {
   equal: assert.strictEqual,
   deepEqual: assert.deepStrictEqual,
   notEqual: assert.notStrictEqual,
   notDeepEqual: assert.notDeepStrictEqual,
 });
+
 assert.strict.Assert = Assert;
 assert.strict.strict = assert.strict;
+
 assert.Assert = Assert;
-});

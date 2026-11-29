@@ -71,14 +71,65 @@ pub(crate) fn buffer_bytes(b: &Value) -> Option<Vec<u8>> {
 }
 
 /// A view's (kind, buffer, byte offset, length), if `v` is one.
+/// (0032) Of a detached buffer (or one now too short for it): of nothing.
 pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
     match v {
         Value::Object(o) => match o.borrow().ext() {
-            Some(Ext::View { kind, buffer, offset, len }) => Some((kind.clone(), buffer.clone(), *offset, *len)),
+            Some(Ext::View { kind, buffer, offset, len }) => {
+                let n = if kind.as_ref() == "DataView" { 1 } else { elem_size(kind) };
+                let fits = buffer_len(buffer).is_some_and(|total| offset + len * n <= total);
+                if is_detached(buffer) || !fits {
+                    return Some((kind.clone(), buffer.clone(), 0, 0));
+                }
+                Some((kind.clone(), buffer.clone(), *offset, *len))
+            }
             _ => None,
         },
         _ => None,
     }
+}
+
+/// (0032) A buffer's length in bytes.
+fn buffer_len(b: &Value) -> Option<usize> {
+    match b {
+        Value::Object(o) => match o.borrow().ext() {
+            Some(Ext::Buffer(bytes)) => Some(bytes.len()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// (0032) Whether `b` is a buffer that was transferred.
+pub(crate) fn is_detached(b: &Value) -> bool {
+    matches!(b, Value::Object(o) if o.borrow().symbol(crate::value::DETACHED).is_some())
+}
+
+/// (0032) Whether `v` is a view of a detached buffer.
+pub(crate) fn view_detached(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => match o.borrow().ext() {
+            Some(Ext::View { buffer, .. }) => is_detached(buffer),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// (0032) Detaches a buffer: its bytes gone, marked so.
+pub(crate) fn detach(b: &Value) {
+    if let Value::Object(o) = b {
+        let mut d = o.borrow_mut();
+        if let Some(Ext::Buffer(bytes)) = d.ext_mut() {
+            *bytes = Vec::new();
+        }
+        d.set_symbol(std::sync::Arc::from(crate::value::DETACHED), Value::Bool(true));
+    }
+}
+
+/// (0032) V8's `TypeError` for an operation on a detached buffer.
+pub(crate) fn detached_error(what: &str) -> ZapcodeError {
+    ZapcodeError::TypeError(format!("Cannot perform {what} on a detached ArrayBuffer"))
 }
 
 /// The bytes a view sees (a copy).
@@ -234,6 +285,8 @@ pub(crate) fn construct_typed(kind: &str, args: &[Value]) -> Result<Value> {
             }
             Ok(view(kind, buffer(vec![0; len as usize * n]), 0, len as usize))
         }
+        Some(b) if is_detached(b) => Err(detached_error("Construct")),
+        Some(v) if view_detached(v) => Err(detached_error("Construct")),
         Some(b) if buffer_bytes(b).is_some() => {
             let total = buffer_bytes(b).map_or(0, |x| x.len());
             let off = args.get(1).map_or(0.0, |v| if matches!(v, Value::Undefined) { 0.0 } else { v.to_number() });
@@ -283,12 +336,159 @@ pub(crate) fn construct_buffer(args: &[Value]) -> Result<Value> {
     Ok(buffer(vec![0; n as usize]))
 }
 
+/// (0032) A `SharedArrayBuffer` of `bytes` (growable up to `max`).
+pub(crate) fn shared(bytes: Vec<u8>, max: Option<usize>) -> Value {
+    let b = buffer(bytes);
+    if let Value::Object(o) = &b {
+        o.borrow_mut().set_symbol(Arc::from(crate::value::SHARED), max.map_or(Value::Bool(true), |m| Value::Int(m as i64)));
+    }
+    b
+}
+
+/// (0032) `new SharedArrayBuffer(n, { maxByteLength })`.
+pub(crate) fn construct_shared(args: &[Value]) -> Result<Value> {
+    let n = args.first().map_or(0.0, |v| if matches!(v, Value::Undefined) { 0.0 } else { v.to_number() });
+    if !(n >= 0.0 && n <= 1e9) || n.is_nan() {
+        return Err(ZapcodeError::RangeError("Invalid array buffer length".to_string()));
+    }
+    let max = match args.get(1) {
+        Some(Value::Object(o)) => match o.borrow().get("maxByteLength").cloned() {
+            None | Some(Value::Undefined) => None,
+            Some(m) => {
+                let m = m.to_number();
+                if !(m >= 0.0 && m <= 1e9) || m < n {
+                    return Err(ZapcodeError::RangeError("Invalid array buffer max length".to_string()));
+                }
+                Some(m as usize)
+            }
+        },
+        _ => None,
+    };
+    Ok(shared(vec![0; n as usize], max))
+}
+
+/// (0032) `Atomics.add(ta, i, v)` and the others: on an integer typed array
+/// (`wait`, `notify` an `Int32Array` or `BigInt64Array`), with V8's errors.
+/// There are no other threads: a `wait` that would block times out at once,
+/// a `notify` wakes none.
+pub(crate) fn atomics(method: &str, args: &[Value]) -> Result<Value> {
+    let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+    if method == "isLockFree" {
+        return Ok(Value::Bool(matches!(arg(0).to_number() as i64, 1 | 2 | 4 | 8)));
+    }
+    let ta = arg(0);
+    let tag = || match &ta {
+        Value::Object(o) => match o.borrow().ext() {
+            Some(Ext::View { kind, .. }) => format!("[object {kind}]"),
+            _ => "[object Object]".to_string(),
+        },
+        Value::Array(_) => "[object Array]".to_string(),
+        v => v.to_js_string(),
+    };
+    let waitable = matches!(method, "wait" | "waitAsync" | "notify");
+    let Some((kind, b, off, len)) = view_of(&ta).filter(|(k, ..)| k.as_ref() != "DataView") else {
+        return Err(ZapcodeError::TypeError(format!("{} is not an {}typed array.", tag(), if waitable { "int32 or BigInt64 " } else { "integer " })));
+    };
+    let ok_kind = if waitable { matches!(kind.as_ref(), "Int32Array" | "BigInt64Array") } else { matches!(kind.as_ref(), "Int8Array" | "Uint8Array" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "BigInt64Array" | "BigUint64Array") };
+    if !ok_kind {
+        return Err(ZapcodeError::TypeError(format!("{} is not an {}typed array.", tag(), if waitable { "int32 or BigInt64 " } else { "integer " })));
+    }
+    let shared_buf = matches!(&b, Value::Object(o) if o.borrow().symbol(crate::value::SHARED).is_some());
+    let i = arg(1).to_number();
+    let i = if i.is_nan() { 0.0 } else { i.trunc() };
+    if !(i >= 0.0) || i as usize >= len {
+        return Err(ZapcodeError::RangeError("Invalid atomic access index".to_string()));
+    }
+    let i = i as usize;
+    let n = elem_size(&kind);
+    let read = || -> Value { get_elem(&ta, i).unwrap_or_default() };
+    let write = |x: &Value| -> Result<()> { set_elem(&ta, i, x) };
+    let _ = (off, n);
+    let big = is_big(&kind);
+    let num = |v: &Value| -> Result<Value> {
+        if big {
+            return Ok(v.clone());
+        }
+        let x = v.to_number();
+        let x = if x.is_nan() { 0.0 } else { x.trunc() };
+        Ok(if x.abs() < 9e15 { Value::Int(x as i64) } else { Value::Float(x) })
+    };
+    let op = |a: &Value, b: &Value, f: fn(i128, i128) -> i128| -> Value {
+        let to = |v: &Value| -> i128 {
+            match v {
+                Value::BigInt(x) => num_traits::ToPrimitive::to_i128(x.as_ref()).unwrap_or(0),
+                other => {
+                    let x = other.to_number();
+                    if x.is_finite() { (x.trunc() % 18446744073709551616.0) as i128 } else { 0 }
+                }
+            }
+        };
+        let r = f(to(a), to(b));
+        if big { Value::BigInt(Arc::new(num_bigint::BigInt::from(r))) } else { Value::Float(r as f64) }
+    };
+    Ok(match method {
+        "load" => read(),
+        "store" => {
+            let v = num(&arg(2))?;
+            write(&v)?;
+            v
+        }
+        "add" | "sub" | "and" | "or" | "xor" | "exchange" => {
+            let old = read();
+            let f: fn(i128, i128) -> i128 = match method {
+                "add" => |a, b| a.wrapping_add(b),
+                "sub" => |a, b| a.wrapping_sub(b),
+                "and" => |a, b| a & b,
+                "or" => |a, b| a | b,
+                "xor" => |a, b| a ^ b,
+                _ => |_, b| b,
+            };
+            write(&op(&old, &arg(2), f))?;
+            old
+        }
+        "compareExchange" => {
+            let old = read();
+            let mut expected = arg(2);
+            // The expected value as the array keeps it.
+            let tmp = typed_of(&kind, std::slice::from_ref(&expected))?;
+            expected = get_elem(&tmp, 0).unwrap_or_default();
+            if old.strict_eq(&expected) || (matches!((&old, &expected), (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_))) && old.to_number() == expected.to_number()) {
+                write(&arg(3))?;
+            }
+            old
+        }
+        "notify" => Value::Int(0),
+        "wait" | "waitAsync" => {
+            if !shared_buf {
+                return Err(ZapcodeError::TypeError(format!("{} is not a shared typed array.", tag())));
+            }
+            let tmp = typed_of(&kind, std::slice::from_ref(&arg(2)))?;
+            let expected = get_elem(&tmp, 0).unwrap_or_default();
+            let cur = read();
+            let same = cur.strict_eq(&expected) || cur.to_number() == expected.to_number();
+            let result = Value::String(Arc::from(if same { "timed-out" } else { "not-equal" }));
+            if method == "wait" {
+                result
+            } else {
+                let mut m = IndexMap::new();
+                m.insert(Arc::from("async"), Value::Bool(false));
+                m.insert(Arc::from("value"), result);
+                Value::object(m)
+            }
+        }
+        _ => return Err(ZapcodeError::TypeError(format!("Atomics.{method} is not a function"))),
+    })
+}
+
 /// `new DataView(buffer, offset, length)`.
 pub(crate) fn construct_dataview(args: &[Value]) -> Result<Value> {
     let b = args.first().cloned().unwrap_or_default();
     let Some(bytes) = buffer_bytes(&b) else {
         return Err(ZapcodeError::TypeError("First argument to DataView constructor must be an ArrayBuffer".to_string()));
     };
+    if is_detached(&b) {
+        return Err(detached_error("DataView constructor"));
+    }
     let off = args.get(1).map_or(0, |v| v.to_number().max(0.0) as usize);
     if off > bytes.len() {
         return Err(ZapcodeError::RangeError(format!("Start offset {off} is outside the bounds of the buffer")));
@@ -306,6 +506,9 @@ pub(crate) fn construct_dataview(args: &[Value]) -> Result<Value> {
 /// A `DataView`'s `getInt8(o)`, `setFloat64(o, v, le)` and the others.
 pub(crate) fn dataview_call(v: &Value, method: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((_, b, off, len)) = view_of(v) else { return Ok(None) };
+    if is_detached(&b) && (method.starts_with("get") || method.starts_with("set")) {
+        return Err(detached_error(&format!("DataView.prototype.{method}")));
+    }
     let (get, ty) = match (method.strip_prefix("get"), method.strip_prefix("set")) {
         (Some(t), _) => (true, t),
         (_, Some(t)) => (false, t),
@@ -326,7 +529,8 @@ pub(crate) fn dataview_call(v: &Value, method: &str, args: &[Value]) -> Result<O
     if get {
         let d = bo.borrow();
         let Some(Ext::Buffer(bytes)) = d.ext() else { return Ok(None) };
-        let mut c = bytes[at..at + n].to_vec();
+        let Some(c) = bytes.get(at..at + n) else { return Err(ZapcodeError::RangeError("Offset is outside the bounds of the DataView".to_string())) };
+        let mut c = c.to_vec();
         if !little {
             c.reverse();
         }

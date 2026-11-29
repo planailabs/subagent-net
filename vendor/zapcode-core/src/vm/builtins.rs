@@ -29,7 +29,7 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     // (subnet patch) The built-in global functions, as values
     // (`xs.map(Number)`, `xs.filter(Boolean)`); a call of one by name is
     // compiled to `CallBuiltin`.
-    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
+    for name in GLOBAL_FUNCTIONS.iter().chain(&["__format", "__formatWith", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "structuredClone"]).chain(super::timers::FUNCTIONS.iter()) {
         globals.insert(name.to_string(), Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(*name) });
     }
     // (subnet patch) The built-in error classes.
@@ -126,8 +126,8 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
 }
 
 /// (0025) The newer built-in constructors and namespaces (globals).
-pub(crate) const EXT_GLOBALS: [&str; 26] = [
-    "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+pub(crate) const EXT_GLOBALS: [&str; 27] = [
+    "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
     "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics",
 ];
 
@@ -142,6 +142,10 @@ pub(crate) const ERRORS: [&str; 8] = ["Error", "TypeError", "ReferenceError", "S
 /// its name (`ObjectRef::builtin_identity`), whichever copy it is, so `===`
 /// holds between copies, and it cannot be changed. What it has (`hasOwnProperty`,
 /// the array methods, an error's `toString`) the VM finds by that name.
+/// (0032) The built-in iterators' prototypes (`%ArrayIteratorPrototype%`
+/// and its kin), by their tags.
+pub(crate) const ITERATOR_PROTOS: [&str; 7] = ["Array Iterator.prototype", "Map Iterator.prototype", "Set Iterator.prototype", "String Iterator.prototype", "RegExp String Iterator.prototype", "URLSearchParams Iterator.prototype", "Iterator Helper.prototype"];
+
 pub(crate) fn builtin_proto(name: &str) -> Value {
     let error = name.strip_suffix(".prototype").filter(|n| ERRORS.contains(n));
     let mut props = IndexMap::new();
@@ -155,6 +159,11 @@ pub(crate) fn builtin_proto(name: &str) -> Value {
         (_, Some(n)) if n != "Error" => Some(builtin_proto("Error.prototype")),
         // (0031) A typed array's prototype inherits `%TypedArray%.prototype`'s.
         (n, _) if n.strip_suffix(".prototype").is_some_and(super::binary::is_typed) => Some(builtin_proto("TypedArray.prototype")),
+        // (0032) The iterators' and generators' prototypes, and the
+        // generator and async functions'.
+        (n, _) if ITERATOR_PROTOS.contains(&n) || n == "Generator.prototype" => Some(builtin_proto("Iterator.prototype")),
+        ("AsyncGenerator.prototype", _) => Some(builtin_proto("AsyncIterator.prototype")),
+        ("GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype", _) => Some(builtin_proto("Function.prototype")),
         _ => None,
     };
     if error.is_some() {
@@ -301,6 +310,11 @@ pub(crate) fn proto_value(v: &Value) -> Value {
         // constructor inherit from `Function.prototype`.
         // (0031) A typed array constructor's is `%TypedArray%`.
         Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Builtin(n) if super::binary::is_typed(n)) && matches!(o.proto_of(), Proto::Default) => builtin_constructor("TypedArray"),
+        // (0032) A built-in iterator's: its kind's prototype.
+        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && o.borrow().is_iterator() && o.borrow().iterator().is_some_and(|it| it.tag_name() != "Object") => {
+            builtin_proto(&format!("{}.prototype", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()))
+        }
+        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().ext(), Some(crate::value::Ext::Helper(_))) => builtin_proto("Iterator Helper.prototype"),
         Value::Object(o) => match o.proto_of() {
             Proto::Default if is_function_object(o) => builtin_proto("Function.prototype"),
             Proto::Default => builtin_proto("Object.prototype"),
@@ -310,7 +324,19 @@ pub(crate) fn proto_value(v: &Value) -> Value {
         // (0026) A subclass's instance: its class's prototype.
         Value::Array(_) | Value::Map(_) if super::subclass::custom_proto(v).is_some() => Value::Object(super::subclass::custom_proto(v).expect("a prototype")),
         Value::Array(_) => builtin_proto("Array.prototype"),
-        Value::Function(_) | Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
+        // (0032) A generator: its function's `prototype`.
+        Value::Generator(g) => match g.proto() {
+            Some(p @ Value::Object(_)) => p.clone(),
+            _ => builtin_proto(if g.is_async { "AsyncGenerator.prototype" } else { "Generator.prototype" }),
+        },
+        Value::BuiltinMethod { .. } => builtin_proto("Function.prototype"),
+        // (0032) A generator function's, an `async` one's: their own kinds'.
+        Value::Function(f) => builtin_proto(match crate::value::function_kind(f.func_id().0) {
+            3 => "AsyncGeneratorFunction.prototype",
+            2 => "GeneratorFunction.prototype",
+            1 => "AsyncFunction.prototype",
+            _ => "Function.prototype",
+        }),
         Value::Null | Value::Undefined => Value::Null,
         _ => builtin_proto("Object.prototype"),
     }
@@ -338,7 +364,9 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                 }
                 (Value::Array(a), _) => a.has_own(&key) && !(enumerable && key == "length"),
                 (Value::String(s), _) => (crate::value::is_index_key(&key) && key.parse::<usize>().is_ok_and(|i| i < crate::utf16::len(s))) || (!enumerable && key == "length"),
-                (Value::Function(f), _) => f.get(&key).is_some(),
+                // (0032) Its own object's (a symbol key too).
+                (Value::Function(f), Some(Value::Symbol(s))) => f.props().is_some_and(|p| { let b = p.borrow(); if enumerable { b.is_symbol_enumerable(s) } else { b.symbol(s).is_some() && !crate::value::is_private_name(s) } }),
+                (Value::Function(f), _) => f.props().is_some_and(|p| { let b = p.borrow(); b.has_own(&key) && (!enumerable || b.is_enumerable(&key)) }),
                 _ => false,
             })
         }
@@ -377,6 +405,12 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                 return Some(Value::String(Arc::from(format!("[object {}]", crate::value::to_string_tag(o).unwrap_or_default()).as_str())));
             }
             Value::Object(o) if o.is_error() => "[object Error]",
+            // (0032) A built-in prototype by its own tag (`[object Array Iterator]`,
+            // `[object GeneratorFunction]`).
+            Value::Object(o) if o.borrow().builtin_proto().is_some_and(|p| super::reflect::has_member(p, "@@toStringTag") == Some(true) && p != "TypedArray.prototype") => {
+                let p = o.borrow().builtin_proto().unwrap_or_default().to_string();
+                return Some(Value::String(Arc::from(format!("[object {}]", p.trim_end_matches(".prototype")).as_str())));
+            }
             Value::Object(o) if is_function_object(o) => "[object Function]",
             // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
             Value::Symbol(_) => "[object Symbol]",
@@ -392,6 +426,7 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                 let tag = match o.borrow().ext() {
                     Some(crate::value::Ext::RegExp(_)) => "RegExp".to_string(),
                     Some(crate::value::Ext::View { kind, .. }) => kind.to_string(),
+                    Some(crate::value::Ext::Buffer(_)) if o.borrow().symbol(crate::value::SHARED).is_some() => "SharedArrayBuffer".to_string(),
                     Some(crate::value::Ext::Buffer(_)) => "ArrayBuffer".to_string(),
                     Some(crate::value::Ext::Url { .. }) => "URL".to_string(),
                     Some(crate::value::Ext::Params { .. }) => "URLSearchParams".to_string(),
@@ -1908,7 +1943,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
                 Value::Array(a) => Ok(Some(Value::array(a.own_keys().into_iter().map(Value::String).collect()))),
                 Value::String(st) => Ok(Some(Value::array((0..crate::utf16::len(st)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).collect()))),
                 // (0028) A function's own properties (not its `prototype`).
-                Value::Function(f) => Ok(Some(Value::array(f.borrow().properties.keys().filter(|k| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|k| Value::String(k.clone())).collect()))),
+                // (0032) Its own enumerable ones.
+                Value::Function(f) => Ok(Some(Value::array(f.props().map(|p| p.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect()).unwrap_or_default()))),
                 Value::Object(map) => {
                     let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
                     Ok(Some(Value::array(keys)))
@@ -1919,6 +1955,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
         // (0023) Its own symbol keys.
         "getOwnPropertySymbols" => Ok(Some(Value::array(match args.first() {
             Some(Value::Object(map)) => map.borrow().own_symbols().into_iter().map(Value::Symbol).collect(),
+            // (0032) A function's own object's.
+            Some(Value::Function(f)) => f.props().map(|p| p.borrow().own_symbols().into_iter().map(Value::Symbol).collect()).unwrap_or_default(),
             _ => Vec::new(),
         }))),
         // (subnet patch) `values`, `entries` and `assign` are the VM's: they
@@ -2089,6 +2127,10 @@ fn call_array_static_method(
         }
         "from" => {
             let val = args.first().unwrap_or(&Value::Undefined);
+            // (0032) Not of a detached buffer.
+            if super::binary::view_detached(val) {
+                return Err(super::binary::detached_error("%TypedArray%.prototype.values"));
+            }
             match val {
                 Value::Array(arr) => Ok(Some(Value::array(arr.to_vec()))),
                 // (subnet patch) A Set's values, a Map's [key, value] pairs.
@@ -3015,7 +3057,8 @@ pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
         Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
         // (0028) Not its `prototype` (not enumerable).
-        Value::Function(f) => f.borrow().properties.iter().filter(|(k, _)| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|(k, x)| (k.clone(), x.clone())).collect(),
+        // (0032) Its own enumerable data ones.
+        Value::Function(f) => f.props().map(|p| p.borrow().enumerable().filter(|(k, _)| p.borrow().accessor(k).is_none()).map(|(k, x)| (k.clone(), x.clone())).collect()).unwrap_or_default(),
         // (0026) A Set's or Map's own properties (a subclass's fields).
         Value::Map(m) => m.borrow().props.as_ref().map(|p| p.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect()).unwrap_or_default(),
         _ => Vec::new(),

@@ -163,8 +163,14 @@ pub fn push(a: &mut String, b: &str) {
         return;
     }
     if let (Some(h), Some(l)) = (a.chars().next_back().and_then(unescape), b.chars().next().and_then(unescape)) {
-        let c = 0x10000 + ((h as u32).wrapping_sub(0xD800) << 10) + (l as u32).wrapping_sub(0xDC00);
-        if (0xD800..0xDC00).contains(&h) && (0xDC00..0xE000).contains(&l) && c < ESC_BASE {
+        // (0032) A pair only (a low surrogate then a high one is none: its
+        // sum would overflow).
+        if !((0xD800..0xDC00).contains(&h) && (0xDC00..0xE000).contains(&l)) {
+            a.push_str(b);
+            return;
+        }
+        let c = 0x10000 + (((h as u32) - 0xD800) << 10) + ((l as u32) - 0xDC00);
+        if c < ESC_BASE {
             a.pop();
             a.push(char::from_u32(c).expect("pair"));
             a.push_str(&b[4..]);

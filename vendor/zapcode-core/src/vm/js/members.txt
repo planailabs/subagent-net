@@ -122,6 +122,13 @@ Intl.Locale|length:c name:c prototype:
 Intl.Locale.prototype|constructor:wcf toString:wcf maximize:wcf minimize:wcf language:cg script:cg region:cg baseName:cg calendar:cg caseFirst:cg collation:cg hourCycle:cg numeric:cg numberingSystem:cg calendars:cg collations:cg hourCycles:cg numberingSystems:cg textInfo:cg timeZones:cg weekInfo:cg @@toStringTag:c
 Generator.prototype|constructor:c next:wcf return:wcf throw:wcf @@toStringTag:c
 AsyncGenerator.prototype|constructor:c next:wcf return:wcf throw:wcf @@toStringTag:c
+AsyncIterator.prototype|@@asyncIterator:wcf
+GeneratorFunction|length:c name:c prototype:
+GeneratorFunction.prototype|prototype:c constructor:cf @@toStringTag:c
+AsyncGeneratorFunction|length:c name:c prototype:
+AsyncGeneratorFunction.prototype|prototype:c constructor:cf @@toStringTag:c
+AsyncFunction|length:c name:c prototype:
+AsyncFunction.prototype|constructor:cf @@toStringTag:c
 Array Iterator.prototype|next:wcf @@toStringTag:c
 Map Iterator.prototype|next:wcf @@toStringTag:c
 Set Iterator.prototype|next:wcf @@toStringTag:c

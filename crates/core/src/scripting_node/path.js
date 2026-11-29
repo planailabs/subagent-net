@@ -1,5 +1,26 @@
-// node 22.23.3's lib/path.js (MIT, Node.js contributors), its comments left out.
-__defineModule("path", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/path.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const {
   ArrayPrototypeIncludes,
   ArrayPrototypeJoin,
@@ -17,6 +38,7 @@ const {
   StringPrototypeToLowerCase,
   StringPrototypeToUpperCase,
 } = primordials;
+
 const {
   CHAR_UPPERCASE_A,
   CHAR_LOWERCASE_A,
@@ -32,18 +54,23 @@ const {
   validateObject,
   validateString,
 } = require('internal/validators');
+
 const {
   getLazy,
   isWindows,
   isMacOS,
 } = require('internal/util');
-const lazyMinimatch = () => { throw new Error('path.matchesGlob is not available in scripts'); };
+
+const lazyMinimatch = getLazy(() => require('internal/deps/minimatch/index'));
+
 function isPathSeparator(code) {
   return code === CHAR_FORWARD_SLASH || code === CHAR_BACKWARD_SLASH;
 }
+
 function isPosixPathSeparator(code) {
   return code === CHAR_FORWARD_SLASH;
 }
+
 const WINDOWS_RESERVED_NAMES = [
   'CON', 'PRN', 'AUX', 'NUL',
   'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
@@ -51,14 +78,18 @@ const WINDOWS_RESERVED_NAMES = [
   'COM\xb9', 'COM\xb2', 'COM\xb3',
   'LPT\xb9', 'LPT\xb2', 'LPT\xb3',
 ];
+
 function isWindowsReservedName(path, colonIndex) {
   const devicePart = StringPrototypeToUpperCase(StringPrototypeSlice(path, 0, colonIndex));
   return ArrayPrototypeIncludes(WINDOWS_RESERVED_NAMES, devicePart);
 }
+
 function isWindowsDeviceRoot(code) {
   return (code >= CHAR_UPPERCASE_A && code <= CHAR_UPPERCASE_Z) ||
          (code >= CHAR_LOWERCASE_A && code <= CHAR_LOWERCASE_Z);
 }
+
+
 function normalizeString(path, allowAboveRoot, separator, isPathSeparator) {
   let res = '';
   let lastSegmentLength = 0;
@@ -72,8 +103,10 @@ function normalizeString(path, allowAboveRoot, separator, isPathSeparator) {
       break;
     else
       code = CHAR_FORWARD_SLASH;
+
     if (isPathSeparator(code)) {
       if (lastSlash === i - 1 || dots === 1) {
+
       } else if (dots === 2) {
         if (res.length < 2 || lastSegmentLength !== 2 ||
             StringPrototypeCharCodeAt(res, res.length - 1) !== CHAR_DOT ||
@@ -120,9 +153,22 @@ function normalizeString(path, allowAboveRoot, separator, isPathSeparator) {
   }
   return res;
 }
+
 function formatExt(ext) {
   return ext ? `${ext[0] === '.' ? '' : '.'}${ext}` : '';
 }
+
+
+
+
+
+
+
+
+
+
+
+
 function _format(sep, pathObject) {
   validateObject(pathObject, 'pathObject');
   const dir = pathObject.dir || pathObject.root;
@@ -133,6 +179,7 @@ function _format(sep, pathObject) {
   }
   return dir === pathObject.root ? `${dir}${base}` : `${dir}${sep}${base}`;
 }
+
 function glob(path, pattern, windows) {
   validateString(path, 'path');
   validateString(pattern, 'pattern');
@@ -148,21 +195,31 @@ function glob(path, pattern, windows) {
   });
 }
 const forwardSlashRegExp = /\//g;
+
 const win32 = {
+
+
+
+
+
   resolve(...args) {
     let resolvedDevice = '';
     let resolvedTail = '';
     let resolvedAbsolute = false;
+
     for (let i = args.length - 1; i >= -1; i--) {
       let path;
       if (i >= 0) {
         path = args[i];
         validateString(path, `paths[${i}]`);
+
+
         if (path.length === 0) {
           continue;
         }
       } else if (resolvedDevice.length === 0) {
         path = process.cwd();
+
         if (args.length === 0 || ((args.length === 1 && (args[0] === '' || args[0] === '.')) &&
             isPathSeparator(StringPrototypeCharCodeAt(path, 0)))) {
           if (!isWindows) {
@@ -171,7 +228,15 @@ const win32 = {
           return path;
         }
       } else {
+
+
+
+
+
         path = process.env[`=${resolvedDevice}`] || process.cwd();
+
+
+
         if (path === undefined ||
             (StringPrototypeToLowerCase(StringPrototypeSlice(path, 0, 2)) !==
             StringPrototypeToLowerCase(resolvedDevice) &&
@@ -179,44 +244,61 @@ const win32 = {
           path = `${resolvedDevice}\\`;
         }
       }
+
       const len = path.length;
       let rootEnd = 0;
       let device = '';
       let isAbsolute = false;
       const code = StringPrototypeCharCodeAt(path, 0);
+
+
       if (len === 1) {
         if (isPathSeparator(code)) {
+
           rootEnd = 1;
           isAbsolute = true;
         }
       } else if (isPathSeparator(code)) {
+
+
+
+
         isAbsolute = true;
+
         if (isPathSeparator(StringPrototypeCharCodeAt(path, 1))) {
+
           let j = 2;
           let last = j;
+
           while (j < len &&
                  !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
             j++;
           }
           if (j < len && j !== last) {
             const firstPart = StringPrototypeSlice(path, last, j);
+
             last = j;
+
             while (j < len &&
                    isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
               j++;
             }
             if (j < len && j !== last) {
+
               last = j;
+
               while (j < len &&
                      !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
                 j++;
               }
               if (j === len || j !== last) {
                 if (firstPart !== '.' && firstPart !== '?') {
+
                   device =
                     `\\\\${firstPart}\\${StringPrototypeSlice(path, last, j)}`;
                   rootEnd = j;
                 } else {
+
                   device = `\\\\${firstPart}`;
                   rootEnd = 4;
                 }
@@ -228,22 +310,28 @@ const win32 = {
         }
       } else if (isWindowsDeviceRoot(code) &&
                   StringPrototypeCharCodeAt(path, 1) === CHAR_COLON) {
+
         device = StringPrototypeSlice(path, 0, 2);
         rootEnd = 2;
         if (len > 2 && isPathSeparator(StringPrototypeCharCodeAt(path, 2))) {
+
+
           isAbsolute = true;
           rootEnd = 3;
         }
       }
+
       if (device.length > 0) {
         if (resolvedDevice.length > 0) {
           if (StringPrototypeToLowerCase(device) !==
               StringPrototypeToLowerCase(resolvedDevice))
+
             continue;
         } else {
           resolvedDevice = device;
         }
       }
+
       if (resolvedAbsolute) {
         if (resolvedDevice.length > 0)
           break;
@@ -256,12 +344,24 @@ const win32 = {
         }
       }
     }
+
+
+
+
+
+
     resolvedTail = normalizeString(resolvedTail, !resolvedAbsolute, '\\',
                                    isPathSeparator);
+
     return resolvedAbsolute ?
       `${resolvedDevice}\\${resolvedTail}` :
       `${resolvedDevice}${resolvedTail}` || '.';
   },
+
+
+
+
+
   normalize(path) {
     validateString(path, 'path');
     const len = path.length;
@@ -271,44 +371,65 @@ const win32 = {
     let device;
     let isAbsolute = false;
     const code = StringPrototypeCharCodeAt(path, 0);
+
+
     if (len === 1) {
+
+
       return isPosixPathSeparator(code) ? '\\' : path;
     }
     if (isPathSeparator(code)) {
+
+
+
+
       isAbsolute = true;
+
       if (isPathSeparator(StringPrototypeCharCodeAt(path, 1))) {
+
         let j = 2;
         let last = j;
+
         while (j < len &&
                !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
           j++;
         }
         if (j < len && j !== last) {
           const firstPart = StringPrototypeSlice(path, last, j);
+
           last = j;
+
           while (j < len &&
                  isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
             j++;
           }
           if (j < len && j !== last) {
+
             last = j;
+
             while (j < len &&
                    !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
               j++;
             }
             if (j === len || j !== last) {
               if (firstPart === '.' || firstPart === '?') {
+
                 device = `\\\\${firstPart}`;
                 rootEnd = 4;
                 const colonIndex = StringPrototypeIndexOf(path, ':');
+
                 const possibleDevice = StringPrototypeSlice(path, 4, colonIndex + 1);
                 if (isWindowsReservedName(possibleDevice, possibleDevice.length - 1)) {
                   device = `\\\\?\\${possibleDevice}`;
                   rootEnd = 4 + possibleDevice.length;
                 }
               } else if (j === len) {
+
+
+
                 return `\\\\${firstPart}\\${StringPrototypeSlice(path, last)}\\`;
               } else {
+
                 device =
                   `\\\\${firstPart}\\${StringPrototypeSlice(path, last, j)}`;
                 rootEnd = j;
@@ -332,9 +453,11 @@ const win32 = {
         } else if (isWindowsReservedName(path, colonIndex)) {
           device = StringPrototypeSlice(path, 0, colonIndex + 1);
           rootEnd = colonIndex + 1;
+
         }
       }
     }
+
     let tail = rootEnd < len ?
       normalizeString(StringPrototypeSlice(path, rootEnd),
                       !isAbsolute, '\\', isPathSeparator) :
@@ -345,12 +468,17 @@ const win32 = {
         isPathSeparator(StringPrototypeCharCodeAt(path, len - 1)))
       tail += '\\';
     if (!isAbsolute && device === undefined && StringPrototypeIncludes(path, ':')) {
+
+
+
+
       if (tail.length >= 2 &&
           isWindowsDeviceRoot(StringPrototypeCharCodeAt(tail, 0)) &&
           StringPrototypeCharCodeAt(tail, 1) === CHAR_COLON) {
         return `.\\${tail}`;
       }
       let index = StringPrototypeIndexOf(path, ':');
+
       do {
         if (index === len - 1 || isPathSeparator(StringPrototypeCharCodeAt(path, index + 1))) {
           return `.\\${tail}`;
@@ -366,21 +494,34 @@ const win32 = {
     }
     return isAbsolute ? `${device}\\${tail}` : `${device}${tail}`;
   },
+
+
+
+
+
   isAbsolute(path) {
     validateString(path, 'path');
     const len = path.length;
     if (len === 0)
       return false;
+
     const code = StringPrototypeCharCodeAt(path, 0);
     return isPathSeparator(code) ||
+
       (len > 2 &&
       isWindowsDeviceRoot(code) &&
       StringPrototypeCharCodeAt(path, 1) === CHAR_COLON &&
       isPathSeparator(StringPrototypeCharCodeAt(path, 2)));
   },
+
+
+
+
+
   join(...args) {
     if (args.length === 0)
       return '.';
+
     const path = [];
     for (let i = 0; i < args.length; ++i) {
       const arg = args[i];
@@ -389,10 +530,26 @@ const win32 = {
         ArrayPrototypePush(path, arg);
       }
     }
+
     if (path.length === 0)
       return '.';
+
     const firstPart = path[0];
     let joined = ArrayPrototypeJoin(path, '\\');
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     let needsReplace = true;
     let slashCount = 0;
     if (isPathSeparator(StringPrototypeCharCodeAt(firstPart, 0))) {
@@ -405,56 +562,85 @@ const win32 = {
           if (isPathSeparator(StringPrototypeCharCodeAt(firstPart, 2)))
             ++slashCount;
           else {
+
             needsReplace = false;
           }
         }
       }
     }
     if (needsReplace) {
+
       while (slashCount < joined.length &&
              isPathSeparator(StringPrototypeCharCodeAt(joined, slashCount))) {
         slashCount++;
       }
+
+
       if (slashCount >= 2)
         joined = `\\${StringPrototypeSlice(joined, slashCount)}`;
     }
+
+
     const parts = [];
     let part = '';
+
     for (let i = 0; i < joined.length; i++) {
       if (joined[i] === '\\') {
         if (part) parts.push(part);
         part = '';
+
         while (i + 1 < joined.length && joined[i + 1] === '\\') i++;
       } else {
         part += joined[i];
       }
     }
+
     if (part) parts.push(part);
+
+
     if (parts.some((p) => {
       const colonIndex = StringPrototypeIndexOf(p, ':');
       return colonIndex !== -1 && isWindowsReservedName(p, colonIndex);
     })) {
+
       let result = '';
       for (let i = 0; i < joined.length; i++) {
         result += joined[i] === '/' ? '\\' : joined[i];
       }
       return result;
     }
+
     return win32.normalize(joined);
   },
+
+
+
+
+
+
+
+
+
+
   relative(from, to) {
     validateString(from, 'from');
     validateString(to, 'to');
+
     if (from === to)
       return '';
+
     const fromOrig = win32.resolve(from);
     const toOrig = win32.resolve(to);
+
     if (fromOrig === toOrig)
       return '';
+
     from = StringPrototypeToLowerCase(fromOrig);
     to = StringPrototypeToLowerCase(toOrig);
+
     if (from === to)
       return '';
+
     if (fromOrig.length !== from.length || toOrig.length !== to.length) {
       const fromSplit = StringPrototypeSplit(fromOrig, '\\');
       const toSplit = StringPrototypeSplit(toOrig, '\\');
@@ -464,15 +650,18 @@ const win32 = {
       if (toSplit[toSplit.length - 1] === '') {
         toSplit.pop();
       }
+
       const fromLen = fromSplit.length;
       const toLen = toSplit.length;
       const length = fromLen < toLen ? fromLen : toLen;
+
       let i;
       for (i = 0; i < length; i++) {
         if (StringPrototypeToLowerCase(fromSplit[i]) !== StringPrototypeToLowerCase(toSplit[i])) {
           break;
         }
       }
+
       if (i === 0) {
         return toOrig;
       } else if (i === length) {
@@ -484,13 +673,17 @@ const win32 = {
         }
         return '';
       }
+
       return StringPrototypeRepeat('..\\', fromLen - i) + ArrayPrototypeJoin(ArrayPrototypeSlice(toSplit, i), '\\');
     }
+
+
     let fromStart = 0;
     while (fromStart < from.length &&
            StringPrototypeCharCodeAt(from, fromStart) === CHAR_BACKWARD_SLASH) {
       fromStart++;
     }
+
     let fromEnd = from.length;
     while (
       fromEnd - 1 > fromStart &&
@@ -499,17 +692,22 @@ const win32 = {
       fromEnd--;
     }
     const fromLen = fromEnd - fromStart;
+
+
     let toStart = 0;
     while (toStart < to.length &&
            StringPrototypeCharCodeAt(to, toStart) === CHAR_BACKWARD_SLASH) {
       toStart++;
     }
+
     let toEnd = to.length;
     while (toEnd - 1 > toStart &&
            StringPrototypeCharCodeAt(to, toEnd - 1) === CHAR_BACKWARD_SLASH) {
       toEnd--;
     }
     const toLen = toEnd - toStart;
+
+
     const length = fromLen < toLen ? fromLen : toLen;
     let lastCommonSep = -1;
     let i = 0;
@@ -520,6 +718,9 @@ const win32 = {
       else if (fromCode === CHAR_BACKWARD_SLASH)
         lastCommonSep = i;
     }
+
+
+
     if (i !== length) {
       if (lastCommonSep === -1)
         return toOrig;
@@ -527,47 +728,74 @@ const win32 = {
       if (toLen > length) {
         if (StringPrototypeCharCodeAt(to, toStart + i) ===
             CHAR_BACKWARD_SLASH) {
+
+
           return StringPrototypeSlice(toOrig, toStart + i + 1);
         }
         if (i === 2) {
+
+
           return StringPrototypeSlice(toOrig, toStart + i);
         }
       }
       if (fromLen > length) {
         if (StringPrototypeCharCodeAt(from, fromStart + i) ===
             CHAR_BACKWARD_SLASH) {
+
+
           lastCommonSep = i;
         } else if (i === 2) {
+
+
           lastCommonSep = 3;
         }
       }
       if (lastCommonSep === -1)
         lastCommonSep = 0;
     }
+
     let out = '';
+
+
     for (i = fromStart + lastCommonSep + 1; i <= fromEnd; ++i) {
       if (i === fromEnd ||
           StringPrototypeCharCodeAt(from, i) === CHAR_BACKWARD_SLASH) {
         out += out.length === 0 ? '..' : '\\..';
       }
     }
+
     toStart += lastCommonSep;
+
+
+
     if (out.length > 0)
       return `${out}${StringPrototypeSlice(toOrig, toStart, toEnd)}`;
+
     if (StringPrototypeCharCodeAt(toOrig, toStart) === CHAR_BACKWARD_SLASH)
       ++toStart;
     return StringPrototypeSlice(toOrig, toStart, toEnd);
   },
+
+
+
+
+
   toNamespacedPath(path) {
+
     if (typeof path !== 'string' || path.length === 0)
       return path;
+
     const resolvedPath = win32.resolve(path);
+
     if (resolvedPath.length <= 2)
       return path;
+
     if (StringPrototypeCharCodeAt(resolvedPath, 0) === CHAR_BACKWARD_SLASH) {
+
       if (StringPrototypeCharCodeAt(resolvedPath, 1) === CHAR_BACKWARD_SLASH) {
         const code = StringPrototypeCharCodeAt(resolvedPath, 2);
         if (code !== CHAR_QUESTION_MARK && code !== CHAR_DOT) {
+
           return `\\\\?\\UNC\\${StringPrototypeSlice(resolvedPath, 2)}`;
         }
       }
@@ -576,10 +804,17 @@ const win32 = {
       StringPrototypeCharCodeAt(resolvedPath, 1) === CHAR_COLON &&
       StringPrototypeCharCodeAt(resolvedPath, 2) === CHAR_BACKWARD_SLASH
     ) {
+
       return `\\\\?\\${resolvedPath}`;
     }
+
     return resolvedPath;
   },
+
+
+
+
+
   dirname(path) {
     validateString(path, 'path');
     const len = path.length;
@@ -588,45 +823,66 @@ const win32 = {
     let rootEnd = -1;
     let offset = 0;
     const code = StringPrototypeCharCodeAt(path, 0);
+
     if (len === 1) {
+
+
       return isPathSeparator(code) ? path : '.';
     }
+
+
     if (isPathSeparator(code)) {
+
+
       rootEnd = offset = 1;
+
       if (isPathSeparator(StringPrototypeCharCodeAt(path, 1))) {
+
         let j = 2;
         let last = j;
+
         while (j < len &&
                !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
           j++;
         }
         if (j < len && j !== last) {
+
           last = j;
+
           while (j < len &&
                  isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
             j++;
           }
           if (j < len && j !== last) {
+
             last = j;
+
             while (j < len &&
                    !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
               j++;
             }
             if (j === len) {
+
               return path;
             }
             if (j !== last) {
+
+
+
+
               rootEnd = offset = j + 1;
             }
           }
         }
       }
+
     } else if (isWindowsDeviceRoot(code) &&
                StringPrototypeCharCodeAt(path, 1) === CHAR_COLON) {
       rootEnd =
         len > 2 && isPathSeparator(StringPrototypeCharCodeAt(path, 2)) ? 3 : 2;
       offset = rootEnd;
     }
+
     let end = -1;
     let matchedSlash = true;
     for (let i = len - 1; i >= offset; --i) {
@@ -636,16 +892,25 @@ const win32 = {
           break;
         }
       } else {
+
         matchedSlash = false;
       }
     }
+
     if (end === -1) {
       if (rootEnd === -1)
         return '.';
+
       end = rootEnd;
     }
     return StringPrototypeSlice(path, 0, end);
   },
+
+
+
+
+
+
   basename(path, suffix) {
     if (suffix !== undefined)
       validateString(suffix, 'suffix');
@@ -653,11 +918,16 @@ const win32 = {
     let start = 0;
     let end = -1;
     let matchedSlash = true;
+
+
+
+
     if (path.length >= 2 &&
         isWindowsDeviceRoot(StringPrototypeCharCodeAt(path, 0)) &&
         StringPrototypeCharCodeAt(path, 1) === CHAR_COLON) {
       start = 2;
     }
+
     if (suffix !== undefined && suffix.length > 0 && suffix.length <= path.length) {
       if (suffix === path)
         return '';
@@ -666,27 +936,37 @@ const win32 = {
       for (let i = path.length - 1; i >= start; --i) {
         const code = StringPrototypeCharCodeAt(path, i);
         if (isPathSeparator(code)) {
+
+
           if (!matchedSlash) {
             start = i + 1;
             break;
           }
         } else {
           if (firstNonSlashEnd === -1) {
+
+
             matchedSlash = false;
             firstNonSlashEnd = i + 1;
           }
           if (extIdx >= 0) {
+
             if (code === StringPrototypeCharCodeAt(suffix, extIdx)) {
               if (--extIdx === -1) {
+
+
                 end = i;
               }
             } else {
+
+
               extIdx = -1;
               end = firstNonSlashEnd;
             }
           }
         }
       }
+
       if (start === end)
         end = firstNonSlashEnd;
       else if (end === -1)
@@ -695,19 +975,29 @@ const win32 = {
     }
     for (let i = path.length - 1; i >= start; --i) {
       if (isPathSeparator(StringPrototypeCharCodeAt(path, i))) {
+
+
         if (!matchedSlash) {
           start = i + 1;
           break;
         }
       } else if (end === -1) {
+
+
         matchedSlash = false;
         end = i + 1;
       }
     }
+
     if (end === -1)
       return '';
     return StringPrototypeSlice(path, start, end);
   },
+
+
+
+
+
   extname(path) {
     validateString(path, 'path');
     let start = 0;
@@ -715,15 +1005,25 @@ const win32 = {
     let startPart = 0;
     let end = -1;
     let matchedSlash = true;
+
+
     let preDotState = 0;
+
+
+
+
+
     if (path.length >= 2 &&
         StringPrototypeCharCodeAt(path, 1) === CHAR_COLON &&
         isWindowsDeviceRoot(StringPrototypeCharCodeAt(path, 0))) {
       start = startPart = 2;
     }
+
     for (let i = path.length - 1; i >= start; --i) {
       const code = StringPrototypeCharCodeAt(path, i);
       if (isPathSeparator(code)) {
+
+
         if (!matchedSlash) {
           startPart = i + 1;
           break;
@@ -731,21 +1031,29 @@ const win32 = {
         continue;
       }
       if (end === -1) {
+
+
         matchedSlash = false;
         end = i + 1;
       }
       if (code === CHAR_DOT) {
+
         if (startDot === -1)
           startDot = i;
         else if (preDotState !== 1)
           preDotState = 1;
       } else if (startDot !== -1) {
+
+
         preDotState = -1;
       }
     }
+
     if (startDot === -1 ||
         end === -1 ||
+
         preDotState === 0 ||
+
         (preDotState === 1 &&
          startDot === end - 1 &&
          startDot === startPart + 1)) {
@@ -753,47 +1061,75 @@ const win32 = {
     }
     return StringPrototypeSlice(path, startDot, end);
   },
+
   format: FunctionPrototypeBind(_format, null, '\\'),
+
+
+
+
+
+
+
+
+
+
+
   parse(path) {
     validateString(path, 'path');
+
     const ret = { root: '', dir: '', base: '', ext: '', name: '' };
     if (path.length === 0)
       return ret;
+
     const len = path.length;
     let rootEnd = 0;
     let code = StringPrototypeCharCodeAt(path, 0);
+
     if (len === 1) {
       if (isPathSeparator(code)) {
+
+
         ret.root = ret.dir = path;
         return ret;
       }
       ret.base = ret.name = path;
       return ret;
     }
+
     if (isPathSeparator(code)) {
+
+
       rootEnd = 1;
       if (isPathSeparator(StringPrototypeCharCodeAt(path, 1))) {
+
         let j = 2;
         let last = j;
+
         while (j < len &&
                !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
           j++;
         }
         if (j < len && j !== last) {
+
           last = j;
+
           while (j < len &&
                  isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
             j++;
           }
           if (j < len && j !== last) {
+
             last = j;
+
             while (j < len &&
                    !isPathSeparator(StringPrototypeCharCodeAt(path, j))) {
               j++;
             }
             if (j === len) {
+
               rootEnd = j;
             } else if (j !== last) {
+
               rootEnd = j + 1;
             }
           }
@@ -801,13 +1137,18 @@ const win32 = {
       }
     } else if (isWindowsDeviceRoot(code) &&
                StringPrototypeCharCodeAt(path, 1) === CHAR_COLON) {
+
       if (len <= 2) {
+
+
         ret.root = ret.dir = path;
         return ret;
       }
       rootEnd = 2;
       if (isPathSeparator(StringPrototypeCharCodeAt(path, 2))) {
         if (len === 3) {
+
+
           ret.root = ret.dir = path;
           return ret;
         }
@@ -816,15 +1157,23 @@ const win32 = {
     }
     if (rootEnd > 0)
       ret.root = StringPrototypeSlice(path, 0, rootEnd);
+
     let startDot = -1;
     let startPart = rootEnd;
     let end = -1;
     let matchedSlash = true;
     let i = path.length - 1;
+
+
+
     let preDotState = 0;
+
+
     for (; i >= rootEnd; --i) {
       code = StringPrototypeCharCodeAt(path, i);
       if (isPathSeparator(code)) {
+
+
         if (!matchedSlash) {
           startPart = i + 1;
           break;
@@ -832,21 +1181,29 @@ const win32 = {
         continue;
       }
       if (end === -1) {
+
+
         matchedSlash = false;
         end = i + 1;
       }
       if (code === CHAR_DOT) {
+
         if (startDot === -1)
           startDot = i;
         else if (preDotState !== 1)
           preDotState = 1;
       } else if (startDot !== -1) {
+
+
         preDotState = -1;
       }
     }
+
     if (end !== -1) {
       if (startDot === -1 ||
+
           preDotState === 0 ||
+
           (preDotState === 1 &&
            startDot === end - 1 &&
            startDot === startPart + 1)) {
@@ -857,31 +1214,49 @@ const win32 = {
         ret.ext = StringPrototypeSlice(path, startDot, end);
       }
     }
+
+
+
+
     if (startPart > 0 && startPart !== rootEnd)
       ret.dir = StringPrototypeSlice(path, 0, startPart - 1);
     else
       ret.dir = ret.root;
+
     return ret;
   },
+
   matchesGlob(path, pattern) {
     return glob(path, pattern, true);
   },
+
   sep: '\\',
   delimiter: ';',
   win32: null,
   posix: null,
 };
+
 const posixCwd = (() => {
   if (isWindows) {
+
+
     const regexp = /\\/g;
     return () => {
       const cwd = StringPrototypeReplace(process.cwd(), regexp, '/');
       return StringPrototypeSlice(cwd, StringPrototypeIndexOf(cwd, '/'));
     };
   }
+
+
   return () => process.cwd();
 })();
+
 const posix = {
+
+
+
+
+
   resolve(...args) {
     if (args.length === 0 || (args.length === 1 && (args[0] === '' || args[0] === '.'))) {
       const cwd = posixCwd();
@@ -891,38 +1266,59 @@ const posix = {
     }
     let resolvedPath = '';
     let resolvedAbsolute = false;
+
     for (let i = args.length - 1; i >= 0 && !resolvedAbsolute; i--) {
       const path = args[i];
       validateString(path, `paths[${i}]`);
+
+
       if (path.length === 0) {
         continue;
       }
+
       resolvedPath = `${path}/${resolvedPath}`;
       resolvedAbsolute =
         StringPrototypeCharCodeAt(path, 0) === CHAR_FORWARD_SLASH;
     }
+
     if (!resolvedAbsolute) {
       const cwd = posixCwd();
       resolvedPath = `${cwd}/${resolvedPath}`;
       resolvedAbsolute =
         StringPrototypeCharCodeAt(cwd, 0) === CHAR_FORWARD_SLASH;
     }
+
+
+
+
+
     resolvedPath = normalizeString(resolvedPath, !resolvedAbsolute, '/',
                                    isPosixPathSeparator);
+
     if (resolvedAbsolute) {
       return `/${resolvedPath}`;
     }
     return resolvedPath.length > 0 ? resolvedPath : '.';
   },
+
+
+
+
+
   normalize(path) {
     validateString(path, 'path');
+
     if (path.length === 0)
       return '.';
+
     const isAbsolute =
       StringPrototypeCharCodeAt(path, 0) === CHAR_FORWARD_SLASH;
     const trailingSeparator =
       StringPrototypeCharCodeAt(path, path.length - 1) === CHAR_FORWARD_SLASH;
+
+
     path = normalizeString(path, !isAbsolute, '/', isPosixPathSeparator);
+
     if (path.length === 0) {
       if (isAbsolute)
         return '/';
@@ -930,16 +1326,28 @@ const posix = {
     }
     if (trailingSeparator)
       path += '/';
+
     return isAbsolute ? `/${path}` : path;
   },
+
+
+
+
+
   isAbsolute(path) {
     validateString(path, 'path');
     return path.length > 0 &&
            StringPrototypeCharCodeAt(path, 0) === CHAR_FORWARD_SLASH;
   },
+
+
+
+
+
   join(...args) {
     if (args.length === 0)
       return '.';
+
     const path = [];
     for (let i = 0; i < args.length; ++i) {
       const arg = args[i];
@@ -948,24 +1356,39 @@ const posix = {
         path.push(arg);
       }
     }
+
     if (path.length === 0)
       return '.';
+
     return posix.normalize(ArrayPrototypeJoin(path, '/'));
   },
+
+
+
+
+
+
   relative(from, to) {
     validateString(from, 'from');
     validateString(to, 'to');
+
     if (from === to)
       return '';
+
+
     from = posix.resolve(from);
     to = posix.resolve(to);
+
     if (from === to)
       return '';
+
     const fromStart = 1;
     const fromEnd = from.length;
     const fromLen = fromEnd - fromStart;
     const toStart = 1;
     const toLen = to.length - toStart;
+
+
     const length = (fromLen < toLen ? fromLen : toLen);
     let lastCommonSep = -1;
     let i = 0;
@@ -979,32 +1402,57 @@ const posix = {
     if (i === length) {
       if (toLen > length) {
         if (StringPrototypeCharCodeAt(to, toStart + i) === CHAR_FORWARD_SLASH) {
+
+
           return StringPrototypeSlice(to, toStart + i + 1);
         }
         if (i === 0) {
+
+
           return StringPrototypeSlice(to, toStart + i);
         }
       } else if (fromLen > length) {
         if (StringPrototypeCharCodeAt(from, fromStart + i) ===
             CHAR_FORWARD_SLASH) {
+
+
           lastCommonSep = i;
         } else if (i === 0) {
+
+
           lastCommonSep = 0;
         }
       }
     }
+
     let out = '';
+
+
     for (i = fromStart + lastCommonSep + 1; i <= fromEnd; ++i) {
       if (i === fromEnd ||
           StringPrototypeCharCodeAt(from, i) === CHAR_FORWARD_SLASH) {
         out += out.length === 0 ? '..' : '/..';
       }
     }
+
+
+
     return `${out}${StringPrototypeSlice(to, toStart + lastCommonSep)}`;
   },
+
+
+
+
+
   toNamespacedPath(path) {
+
     return path;
   },
+
+
+
+
+
   dirname(path) {
     validateString(path, 'path');
     if (path.length === 0)
@@ -1019,22 +1467,32 @@ const posix = {
           break;
         }
       } else {
+
         matchedSlash = false;
       }
     }
+
     if (end === -1)
       return hasRoot ? '/' : '.';
     if (hasRoot && end === 1)
       return '//';
     return StringPrototypeSlice(path, 0, end);
   },
+
+
+
+
+
+
   basename(path, suffix) {
     if (suffix !== undefined)
       validateString(suffix, 'suffix');
     validateString(path, 'path');
+
     let start = 0;
     let end = -1;
     let matchedSlash = true;
+
     if (suffix !== undefined && suffix.length > 0 && suffix.length <= path.length) {
       if (suffix === path)
         return '';
@@ -1043,27 +1501,37 @@ const posix = {
       for (let i = path.length - 1; i >= 0; --i) {
         const code = StringPrototypeCharCodeAt(path, i);
         if (code === CHAR_FORWARD_SLASH) {
+
+
           if (!matchedSlash) {
             start = i + 1;
             break;
           }
         } else {
           if (firstNonSlashEnd === -1) {
+
+
             matchedSlash = false;
             firstNonSlashEnd = i + 1;
           }
           if (extIdx >= 0) {
+
             if (code === StringPrototypeCharCodeAt(suffix, extIdx)) {
               if (--extIdx === -1) {
+
+
                 end = i;
               }
             } else {
+
+
               extIdx = -1;
               end = firstNonSlashEnd;
             }
           }
         }
       }
+
       if (start === end)
         end = firstNonSlashEnd;
       else if (end === -1)
@@ -1072,29 +1540,43 @@ const posix = {
     }
     for (let i = path.length - 1; i >= 0; --i) {
       if (StringPrototypeCharCodeAt(path, i) === CHAR_FORWARD_SLASH) {
+
+
         if (!matchedSlash) {
           start = i + 1;
           break;
         }
       } else if (end === -1) {
+
+
         matchedSlash = false;
         end = i + 1;
       }
     }
+
     if (end === -1)
       return '';
     return StringPrototypeSlice(path, start, end);
   },
+
+
+
+
+
   extname(path) {
     validateString(path, 'path');
     let startDot = -1;
     let startPart = 0;
     let end = -1;
     let matchedSlash = true;
+
+
     let preDotState = 0;
     for (let i = path.length - 1; i >= 0; --i) {
       const char = path[i];
       if (char === '/') {
+
+
         if (!matchedSlash) {
           startPart = i + 1;
           break;
@@ -1102,21 +1584,29 @@ const posix = {
         continue;
       }
       if (end === -1) {
+
+
         matchedSlash = false;
         end = i + 1;
       }
       if (char === '.') {
+
         if (startDot === -1)
           startDot = i;
         else if (preDotState !== 1)
           preDotState = 1;
       } else if (startDot !== -1) {
+
+
         preDotState = -1;
       }
     }
+
     if (startDot === -1 ||
         end === -1 ||
+
         preDotState === 0 ||
+
         (preDotState === 1 &&
          startDot === end - 1 &&
          startDot === startPart + 1)) {
@@ -1124,9 +1614,22 @@ const posix = {
     }
     return StringPrototypeSlice(path, startDot, end);
   },
+
   format: FunctionPrototypeBind(_format, null, '/'),
+
+
+
+
+
+
+
+
+
+
+
   parse(path) {
     validateString(path, 'path');
+
     const ret = { root: '', dir: '', base: '', ext: '', name: '' };
     if (path.length === 0)
       return ret;
@@ -1144,10 +1647,17 @@ const posix = {
     let end = -1;
     let matchedSlash = true;
     let i = path.length - 1;
+
+
+
     let preDotState = 0;
+
+
     for (; i >= start; --i) {
       const code = StringPrototypeCharCodeAt(path, i);
       if (code === CHAR_FORWARD_SLASH) {
+
+
         if (!matchedSlash) {
           startPart = i + 1;
           break;
@@ -1155,22 +1665,30 @@ const posix = {
         continue;
       }
       if (end === -1) {
+
+
         matchedSlash = false;
         end = i + 1;
       }
       if (code === CHAR_DOT) {
+
         if (startDot === -1)
           startDot = i;
         else if (preDotState !== 1)
           preDotState = 1;
       } else if (startDot !== -1) {
+
+
         preDotState = -1;
       }
     }
+
     if (end !== -1) {
       const start = startPart === 0 && isAbsolute ? 1 : startPart;
       if (startDot === -1 ||
+
           preDotState === 0 ||
+
           (preDotState === 1 &&
           startDot === end - 1 &&
           startDot === startPart + 1)) {
@@ -1181,23 +1699,30 @@ const posix = {
         ret.ext = StringPrototypeSlice(path, startDot, end);
       }
     }
+
     if (startPart > 0)
       ret.dir = StringPrototypeSlice(path, 0, startPart - 1);
     else if (isAbsolute)
       ret.dir = '/';
+
     return ret;
   },
+
   matchesGlob(path, pattern) {
     return glob(path, pattern, false);
   },
+
   sep: '/',
   delimiter: ':',
   win32: null,
   posix: null,
 };
+
 posix.win32 = win32.win32 = win32;
 posix.posix = win32.posix = posix;
+
+
 win32._makeLong = win32.toNamespacedPath;
 posix._makeLong = posix.toNamespacedPath;
+
 module.exports = isWindows ? win32 : posix;
-});

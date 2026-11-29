@@ -143,14 +143,55 @@ function __toInteger(v, d) {
   const n = +v;
   return Number.isNaN(n) ? d : Math.trunc(n);
 }
+// node's pool (`Buffer.poolSize`, 8 KiB): what `allocUnsafe`, `from` and
+// `concat` make under half of it is a slice of it, each 8-aligned. A fresh
+// `node script.mjs` has used it for 8 bytes, then for the script's source
+// (under 4 KiB): the pool starts so (`__scriptBytes`, the driver's).
+let __poolSize = 0, __allocPool, __allocBuffer, __poolOffset = 0;
+function __createPool() {
+  __poolSize = Buffer.poolSize;
+  __allocBuffer = new FastBuffer(__poolSize);
+  __allocPool = __allocBuffer.buffer;
+  __poolOffset = 0;
+}
+function __alignPool() {
+  if (__poolOffset & 0x7) { __poolOffset |= 0x7; __poolOffset++; }
+}
+function __pool() {
+  if (__allocPool !== undefined) { return; }
+  __createPool();
+  __poolOffset = 8;
+  const n = typeof __scriptBytes === "number" ? __scriptBytes : 0;
+  if (n > 0 && n < 4096) { __poolOffset += n; __alignPool(); }
+}
+function __allocate(size) {
+  if (size <= 0) { return new FastBuffer(); }
+  if (size < (Buffer.poolSize >>> 1)) {
+    __pool();
+    if (size > (__poolSize - __poolOffset)) { __createPool(); }
+    const b = new FastBuffer(__allocPool, __poolOffset, size);
+    __poolOffset += size;
+    __alignPool();
+    return b;
+  }
+  return new FastBuffer(size);
+}
 function __fromString(s, enc) {
   const e = typeof enc === "string" && enc.length > 0 ? __encodingOf(enc) : "utf8";
   const bytes = __encode(s, e);
-  return new FastBuffer(bytes.buffer, bytes.byteOffset, bytes.length);
+  const n = bytes.length;
+  if (n === 0 || s.length >= (Buffer.poolSize >>> 1) || n >= (Buffer.poolSize >>> 1)) { return new FastBuffer(bytes.buffer, bytes.byteOffset, n); }
+  __pool();
+  if (n > (__poolSize - __poolOffset)) { __createPool(); }
+  const b = new FastBuffer(__allocPool, __poolOffset, n);
+  Uint8Array.prototype.set.call(b, bytes);
+  __poolOffset += n;
+  __alignPool();
+  return b;
 }
 function __fromArrayLike(a) {
   const n = a.length >>> 0;
-  const out = new FastBuffer(n);
+  const out = __allocate(n);
   if (Array.isArray(a) || ArrayBuffer.isView(a)) { Uint8Array.prototype.set.call(out, a); return out; }
   for (let i = 0; i < n; i++) { out[i] = a[i]; }
   return out;
@@ -171,9 +212,11 @@ function __bufferDeprecation() {
   __bufferWarned = true;
   process.emitWarning("Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.", "DeprecationWarning", "DEP0005");
 }
-function __validateSize(size) {
-  if (typeof size !== "number") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "size" argument must be of type number. Received ' + __argType(size)); }
-  if (!(size >= 0 && size <= __kMaxLength)) { throw __outOfRange("size", `>= 0 && <= ${__kMaxLength}`, size); }
+// (node's frame of the function the size was given to, as its validator's
+// throw shows it: `at Function.alloc (node:buffer:399:3)`.)
+function __validateSize(size, frame) {
+  if (typeof size !== "number") { throw __nodeFramed(__nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "size" argument must be of type number. Received ' + __argType(size)), frame ? [frame] : []); }
+  if (!(size >= 0 && size <= __kMaxLength)) { throw __nodeFramed(__outOfRange("size", `>= 0 && <= ${__kMaxLength}`, size), frame ? [frame] : []); }
 }
 const __bufferStatics = {
   poolSize: 8192,
@@ -196,7 +239,7 @@ const __bufferStatics = {
       const valueOf = value.valueOf && value.valueOf();
       if (valueOf != null && valueOf !== value && (typeof valueOf === "string" || typeof valueOf === "object")) { return Buffer.from(valueOf, encodingOrOffset, length); }
       if (__isView(value)) {
-        if (value instanceof Uint8Array) { const out = new FastBuffer(value.length); out.set(value); return out; }
+        if (value instanceof Uint8Array) { const out = __allocate(value.length); out.set(value); return out; }
         if (!(value instanceof DataView)) { return __fromArrayLike(value); }
       }
       if (value.length !== undefined || value instanceof ArrayBuffer) {
@@ -218,19 +261,19 @@ const __bufferStatics = {
     const end = length === undefined ? n : Math.min(n, start + length);
     if (start >= n || end <= start) { return new FastBuffer(); }
     const bytes = new Uint8Array(view.buffer, view.byteOffset + start * view.BYTES_PER_ELEMENT, (end - start) * view.BYTES_PER_ELEMENT);
-    const out = new FastBuffer(bytes.length);
+    const out = __allocate(bytes.length);
     out.set(bytes);
     return out;
   },
-  of(...items) { return __fromArrayLike(items); },
+  of(...items) { const out = new FastBuffer(items.length); for (let k = 0; k < items.length; k++) { out[k] = items[k]; } return out; },
   alloc(size, fill, encoding) {
-    __validateSize(size);
+    __validateSize(size, "Function.alloc (node:buffer:399:3)");
     const out = new FastBuffer(size);
     if (fill !== undefined && fill !== 0 && size > 0) { return out.fill(fill, encoding); }
     return out;
   },
-  allocUnsafe(size) { __validateSize(size); return new FastBuffer(size); },
-  allocUnsafeSlow(size) { __validateSize(size); return new FastBuffer(size); },
+  allocUnsafe(size) { __validateSize(size, "Function.allocUnsafe (node:buffer:412:3)"); return __allocate(size); },
+  allocUnsafeSlow(size) { __validateSize(size, "Function.allocUnsafeSlow (node:buffer:422:3)"); return new FastBuffer(size); },
   isBuffer(b) { return b instanceof Buffer; },
   compare(buf1, buf2) {
     if (!__isUint8(buf1)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "buf1" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(buf1)); }
@@ -239,7 +282,7 @@ const __bufferStatics = {
   },
   isEncoding(encoding) { return typeof encoding === "string" && encoding.length !== 0 && __normEncoding(encoding) !== undefined; },
   concat(list, length) {
-    if (!Array.isArray(list)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "list" argument must be an instance of Array. Received ' + __argType(list)); }
+    if (!Array.isArray(list)) { throw __nodeFramed(__nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "list" argument must be an instance of Array. Received ' + __argType(list)), ["Function.concat (node:buffer:583:3)"]); }
     if (list.length === 0) { return new FastBuffer(); }
     if (length === undefined) {
       length = 0;
@@ -520,3 +563,67 @@ Object.assign(Buffer.prototype, __bufferMethods);
 Object.defineProperty(Buffer.prototype, __custom, { value: Buffer.prototype.inspect, writable: true, enumerable: false, configurable: true });
 function SlowBuffer(size) { return Buffer.allocUnsafeSlow(size); }
 Object.setPrototypeOf(SlowBuffer.prototype, Uint8Array.prototype);
+// node's `Blob` and `File` (globals, and `buffer`'s): their bytes kept
+// where no listing sees them; `stream()` needs the web streams a script
+// has none of.
+const __kBlobBytes = Symbol("kHandle"), __kBlobType = Symbol("kType"), __kFileName = Symbol("kName"), __kFileModified = Symbol("kLastModified");
+function __blobPart(p) {
+  if (typeof p === "string") { return __encode(p, "utf8"); }
+  if (p instanceof Blob) { return p[__kBlobBytes]; }
+  if (p instanceof ArrayBuffer) { return new Uint8Array(p.slice(0)); }
+  if (ArrayBuffer.isView(p)) { return Uint8Array.from(new Uint8Array(p.buffer, p.byteOffset, p.byteLength)); }
+  return __encode(String(p), "utf8");
+}
+var Blob = class Blob {
+  constructor(sources = [], options = undefined) {
+    if (sources === null || typeof sources[Symbol.iterator] !== "function" || typeof sources === "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "sources" argument must be a sequence. Received ' + __argType(sources)); }
+    const parts = [];
+    let n = 0;
+    for (const p of sources) { const b = __blobPart(p); parts.push(b); n += b.length; }
+    const bytes = new Uint8Array(n);
+    let at = 0;
+    for (const b of parts) { bytes.set(b, at); at += b.length; }
+    this[__kBlobBytes] = bytes;
+    const type = options?.type === undefined ? "" : String(options.type);
+    this[__kBlobType] = /[^ -~]/.test(type) ? "" : type.toLowerCase();
+  }
+  get size() { return this[__kBlobBytes].length; }
+  get type() { return this[__kBlobType]; }
+  slice(start = 0, end = this.size, contentType = "") {
+    const n = this.size;
+    const rel = (v) => { v = Math.trunc(Number(v)) || 0; return v < 0 ? Math.max(n + v, 0) : Math.min(v, n); };
+    const b = new Blob([], { type: contentType });
+    const a = rel(start), z = rel(end);
+    b[__kBlobBytes] = this[__kBlobBytes].slice(a, Math.max(a, z));
+    return b;
+  }
+  text() { return Promise.resolve(new TextDecoder().decode(this[__kBlobBytes])); }
+  arrayBuffer() { return Promise.resolve(this[__kBlobBytes].slice().buffer); }
+  bytes() { return Promise.resolve(this[__kBlobBytes].slice()); }
+  stream() { throw __nodeError(Error, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "Blob.stream is not available in scripts (no web streams)"); }
+  [__custom](depth, options, inspect) {
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `Blob ${inspect({ size: this.size, type: this.type }, opts)}`;
+  }
+};
+Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: "Blob", writable: false, enumerable: false, configurable: true });
+var File = class File extends Blob {
+  constructor(fileBits, fileName, options = {}) {
+    if (arguments.length < 2) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "fileBits" and "fileName" arguments must be specified'); }
+    super(fileBits, options);
+    this[__kFileName] = String(fileName);
+    this[__kFileModified] = options?.lastModified === undefined ? Date.now() : Number(options.lastModified);
+  }
+  get name() { return this[__kFileName]; }
+  get lastModified() { return this[__kFileModified]; }
+  [__custom](depth, options, inspect) {
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `File ${inspect({ size: this.size, type: this.type, name: this.name, lastModified: this.lastModified }, opts)}`;
+  }
+};
+Object.defineProperty(File.prototype, Symbol.toStringTag, { value: "File", writable: false, enumerable: false, configurable: true });
+for (const C of [Blob, File]) {
+  for (const k of Reflect.ownKeys(C.prototype)) { if (k !== "constructor" && typeof k === "string") { Object.defineProperty(C.prototype, k, { enumerable: true }); } }
+}

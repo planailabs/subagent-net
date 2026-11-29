@@ -12,10 +12,7 @@
 // functions their static blocks make (they reach the private fields).
 // node's errors: a code of their own, shown in the stack's first line.
 function __nodeError(C, code, message) {
-  const e = new C(message);
-  Object.defineProperty(e, "code", { value: code, enumerable: true, writable: true, configurable: true });
-  e.stack = C.name + " [" + code + "]: " + message + e.stack.slice(e.stack.indexOf("\n") === -1 ? e.stack.length : e.stack.indexOf("\n"));
-  return e;
+  return new (__codeError(code, C, true))(message);
 }
 const __custom = Symbol.for("nodejs.util.inspect.custom");
 // node's own symbols.
@@ -543,7 +540,60 @@ function __perfAdd(e) {
   let i = __perfEntries.length;
   while (i > 0 && __perfEntries[i - 1].startTime > e.startTime) { i--; }
   __perfEntries.splice(i, 0, e);
+  __perfNotify(e);
 }
+// node's `PerformanceObserver`: told of the marks and measures made, in a
+// turn of its own (node's `setImmediate`); the run's other entries never
+// come (no resources, no gc).
+const __perfObservers = new Set();
+let __perfPending = false;
+function __perfNotify(e) {
+  for (const o of __perfObservers) { o[__kPerfQueue](e); }
+}
+const __kPerfQueue = Symbol("kQueue"), __kPerfBuffer = Symbol("kBuffer"), __kPerfCallback = Symbol("kCallback"), __kPerfTypes = Symbol("kEntryTypes");
+var PerformanceObserverEntryList = class PerformanceObserverEntryList {
+  #entries;
+  constructor(entries) { if (entries !== __kPerfBuffer) { throw new TypeError("Illegal constructor"); } this.#entries = []; }
+  static __make(entries) { const l = new PerformanceObserverEntryList(__kPerfBuffer); l.#entries = entries; return l; }
+  getEntries() { return this.#entries.slice(); }
+  getEntriesByType(type) { return this.#entries.filter((e) => e.entryType === String(type)); }
+  getEntriesByName(name, type = undefined) { return this.#entries.filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); }
+};
+var PerformanceObserver = class PerformanceObserver {
+  constructor(callback) {
+    if (typeof callback !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "callback" argument must be of type function. Received ' + __argType(callback)); }
+    this[__kPerfCallback] = callback;
+    this[__kPerfBuffer] = [];
+    this[__kPerfTypes] = new Set();
+  }
+  observe(options = {}) {
+    if (options === null || typeof options !== "object") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object. Received ' + __argType(options)); }
+    const types = options.entryTypes !== undefined ? options.entryTypes : [options.type];
+    for (const t of types) { if (PerformanceObserver.supportedEntryTypes.includes(t)) { this[__kPerfTypes].add(t); } }
+    __perfObservers.add(this);
+    if (options.buffered && options.type !== undefined) { for (const e of __perfEntries) { this[__kPerfQueue](e); } }
+  }
+  disconnect() { __perfObservers.delete(this); this[__kPerfBuffer] = []; }
+  takeRecords() { const r = this[__kPerfBuffer]; this[__kPerfBuffer] = []; return r; }
+  [__kPerfQueue](e) {
+    if (!this[__kPerfTypes].has(e.entryType)) { return; }
+    this[__kPerfBuffer].push(e);
+    if (__perfPending) { return; }
+    __perfPending = true;
+    setImmediate(() => {
+      __perfPending = false;
+      for (const o of [...__perfObservers]) {
+        const list = o.takeRecords();
+        if (list.length > 0) { o[__kPerfCallback].call(o, PerformanceObserverEntryList.__make(list), o); }
+      }
+    });
+  }
+  static get supportedEntryTypes() { return ["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]; }
+};
+var PerformanceResourceTiming = class PerformanceResourceTiming extends PerformanceEntry {
+  constructor() { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
+};
+
 let __perfKeyMade = false;
 var Performance = class Performance extends EventTarget {
   #onfull = null;

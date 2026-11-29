@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Sat, 28 Nov 2026 02:20:37 +0100
-Subject: [PATCH 20/31] destructuring assignment, microtasks, pending promises
+Subject: [PATCH 20/32] destructuring assignment, microtasks, pending promises
 
 Assignment takes patterns: [a, b] = [b, a], ({ x, y: z, ...o } = p),
 nested, with defaults and holes, members as targets, in for-of heads

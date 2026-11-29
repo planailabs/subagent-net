@@ -34,6 +34,10 @@ pub struct Program {
     /// (0025) The source the spans are in (`String(f)` gives a slice).
     #[serde(default)]
     pub source: String,
+    /// (0032) Where the program's code after a `//# script` line starts
+    /// among `body` (a host's prelude is before it): a module's own.
+    #[serde(default)]
+    pub script_from: usize,
 }
 
 /// Function definition stored separately (hoisted).

@@ -1,5 +1,28 @@
-// node 22.23.3's lib/querystring.js (MIT, Node.js contributors), its comments left out.
-__defineModule("querystring", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/querystring.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const {
   Array,
   ArrayIsArray,
@@ -12,6 +35,7 @@ const {
   StringPrototypeSlice,
   decodeURIComponent,
 } = primordials;
+
 const { Buffer } = require('buffer');
 const {
   encodeStr,
@@ -20,13 +44,19 @@ const {
 } = require('internal/querystring');
 const QueryString = module.exports = {
   unescapeBuffer,
+
   unescape: qsUnescape,
+
+
   escape: qsEscape,
+
   stringify,
   encode: stringify,
+
   parse,
   decode: parse,
 };
+
 const unhexTable = new Int8Array([
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 0 - 15
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 16 - 31
@@ -45,6 +75,12 @@ const unhexTable = new Int8Array([
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  // ... 255
 ]);
+
+
+
+
+
+
 function unescapeBuffer(s, decodeSpaces) {
   const out = Buffer.allocUnsafe(s.length);
   let index = 0;
@@ -54,6 +90,7 @@ function unescapeBuffer(s, decodeSpaces) {
   let hexHigh;
   let hexLow;
   const maxLength = s.length - 2;
+
   let hasHex = false;
   while (index < s.length) {
     currentChar = StringPrototypeCharCodeAt(s, index);
@@ -85,6 +122,12 @@ function unescapeBuffer(s, decodeSpaces) {
   }
   return hasHex ? out.slice(0, outIndex) : out;
 }
+
+
+
+
+
+
 function qsUnescape(s, decodeSpaces) {
   try {
     return decodeURIComponent(s);
@@ -92,6 +135,14 @@ function qsUnescape(s, decodeSpaces) {
     return QueryString.unescapeBuffer(s, decodeSpaces).toString();
   }
 }
+
+
+
+
+
+
+
+
 const noEscape = new Int8Array([
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0 - 15
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 16 - 31
@@ -102,6 +153,13 @@ const noEscape = new Int8Array([
   0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 96 - 111
   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0,  // 112 - 127
 ]);
+
+
+
+
+
+
+
 function qsEscape(str) {
   if (typeof str !== 'string') {
     if (typeof str === 'object')
@@ -109,8 +167,14 @@ function qsEscape(str) {
     else
       str += '';
   }
+
   return encodeStr(str, noEscape, hexTable);
 }
+
+
+
+
+
 function stringifyPrimitive(v) {
   if (typeof v === 'string')
     return v;
@@ -122,10 +186,18 @@ function stringifyPrimitive(v) {
     return v ? 'true' : 'false';
   return '';
 }
+
+
+
+
+
+
 function encodeStringified(v, encode) {
   if (typeof v === 'string')
     return (v.length ? encode(v) : '');
   if (typeof v === 'number' && NumberIsFinite(v)) {
+
+
     return (MathAbs(v) < 1e21 ? '' + v : encode('' + v));
   }
   if (typeof v === 'bigint')
@@ -134,18 +206,35 @@ function encodeStringified(v, encode) {
     return v ? 'true' : 'false';
   return '';
 }
+
+
+
+
+
+
 function encodeStringifiedCustom(v, encode) {
   return encode(stringifyPrimitive(v));
 }
+
+
+
+
+
+
+
+
+
 function stringify(obj, sep, eq, options) {
   sep ||= '&';
   eq ||= '=';
+
   let encode = QueryString.escape;
   if (options && typeof options.encodeURIComponent === 'function') {
     encode = options.encodeURIComponent;
   }
   const convert =
     (encode === qsEscape ? encodeStringified : encodeStringifiedCustom);
+
   if (obj !== null && typeof obj === 'object') {
     const keys = ObjectKeys(obj);
     const len = keys.length;
@@ -155,6 +244,7 @@ function stringify(obj, sep, eq, options) {
       const v = obj[k];
       let ks = convert(k, encode);
       ks += eq;
+
       if (ArrayIsArray(v)) {
         const vlen = v.length;
         if (vlen === 0) continue;
@@ -177,6 +267,11 @@ function stringify(obj, sep, eq, options) {
   }
   return '';
 }
+
+
+
+
+
 function charCodes(str) {
   if (str.length === 0) return [];
   if (str.length === 1) return [StringPrototypeCharCodeAt(str, 0)];
@@ -187,39 +282,67 @@ function charCodes(str) {
 }
 const defSepCodes = [38]; // &
 const defEqCodes = [61]; // =
+
 function addKeyVal(obj, key, value, keyEncoded, valEncoded, decode) {
   if (key.length > 0 && keyEncoded)
     key = decodeStr(key, decode);
   if (value.length > 0 && valEncoded)
     value = decodeStr(value, decode);
+
   if (obj[key] === undefined) {
     obj[key] = value;
   } else {
     const curValue = obj[key];
+
+
+
     if (curValue.pop)
       curValue[curValue.length] = value;
     else
       obj[key] = [curValue, value];
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
 function parse(qs, sep, eq, options) {
   const obj = { __proto__: null };
+
   if (typeof qs !== 'string' || qs.length === 0) {
     return obj;
   }
+
   const sepCodes = (!sep ? defSepCodes : charCodes(String(sep)));
   const eqCodes = (!eq ? defEqCodes : charCodes(String(eq)));
   const sepLen = sepCodes.length;
   const eqLen = eqCodes.length;
+
   let pairs = 1000;
   if (options && typeof options.maxKeys === 'number') {
+
+
+
+
+
+
     pairs = (options.maxKeys > 0 ? options.maxKeys : -1);
   }
+
   let decode = QueryString.unescape;
   if (options && typeof options.decodeURIComponent === 'function') {
     decode = options.decodeURIComponent;
   }
   const customDecode = (decode !== qsUnescape);
+
   let lastPos = 0;
   let sepIdx = 0;
   let eqIdx = 0;
@@ -231,13 +354,19 @@ function parse(qs, sep, eq, options) {
   let encodeCheck = 0;
   for (let i = 0; i < qs.length; ++i) {
     const code = StringPrototypeCharCodeAt(qs, i);
+
+
     if (code === sepCodes[sepIdx]) {
       if (++sepIdx === sepLen) {
+
         const end = i - sepIdx + 1;
         if (eqIdx < eqLen) {
+
           if (lastPos < end) {
+
             key += StringPrototypeSlice(qs, lastPos, end);
           } else if (key.length === 0) {
+
             if (--pairs === 0)
               return obj;
             lastPos = i + 1;
@@ -247,7 +376,9 @@ function parse(qs, sep, eq, options) {
         } else if (lastPos < end) {
           value += StringPrototypeSlice(qs, lastPos, end);
         }
+
         addKeyVal(obj, key, value, keyEncoded, valEncoded, decode);
+
         if (--pairs === 0)
           return obj;
         keyEncoded = valEncoded = customDecode;
@@ -258,9 +389,11 @@ function parse(qs, sep, eq, options) {
       }
     } else {
       sepIdx = 0;
+
       if (eqIdx < eqLen) {
         if (code === eqCodes[eqIdx]) {
           if (++eqIdx === eqLen) {
+
             const end = i - eqIdx + 1;
             if (lastPos < end)
               key += StringPrototypeSlice(qs, lastPos, end);
@@ -271,6 +404,8 @@ function parse(qs, sep, eq, options) {
         } else {
           eqIdx = 0;
           if (!keyEncoded) {
+
+
             if (code === 37/* % */) {
               encodeCheck = 1;
               continue;
@@ -299,6 +434,8 @@ function parse(qs, sep, eq, options) {
         value += plusChar;
         lastPos = i + 1;
       } else if (!valEncoded) {
+
+
         if (code === 37/* % */) {
           encodeCheck = 1;
         } else if (encodeCheck > 0) {
@@ -312,17 +449,32 @@ function parse(qs, sep, eq, options) {
       }
     }
   }
+
+
   if (lastPos < qs.length) {
     if (eqIdx < eqLen)
       key += StringPrototypeSlice(qs, lastPos);
     else if (sepIdx < sepLen)
       value += StringPrototypeSlice(qs, lastPos);
   } else if (eqIdx === 0 && key.length === 0) {
+
     return obj;
   }
+
   addKeyVal(obj, key, value, keyEncoded, valEncoded, decode);
+
   return obj;
 }
+
+
+
+
+
+
+
+
+
+
 function decodeStr(s, decoder) {
   try {
     return decoder(s);
@@ -330,4 +482,3 @@ function decodeStr(s, decoder) {
     return QueryString.unescape(s, true);
   }
 }
-});

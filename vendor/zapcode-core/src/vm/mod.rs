@@ -36,6 +36,7 @@ mod iterhelp;
 mod webapi;
 mod subclass;
 mod reflect;
+pub mod hostmod;
 
 pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
 use tasks::{Pending, Task};
@@ -333,6 +334,10 @@ pub struct Vm {
     pub(crate) unhandled: Vec<Value>,
     /// (subnet patch) The next `Symbol()`'s number: what makes it unique.
     pub(crate) next_symbol_id: u64,
+    /// (0032) Whether the module's top level (or what runs the script's
+    /// code as it) has waited at an `await`: before, its stack has node's
+    /// module loader's frames below it, as node's first turn has.
+    pub(crate) top_awaited: bool,
     /// (0025) Tagged templates' strings arrays, by site (each made once).
     pub(crate) templates: Vec<(usize, Value)>,
     /// (0025) A typed array's callback method under way: the kind its
@@ -464,6 +469,7 @@ impl Vm {
             receivers: Vec::new(),
             unhandled: Vec::new(),
             next_symbol_id: 0,
+            top_awaited: false,
             templates: Vec::new(),
             pending_typed: None,
             pending_typed_proto: None,
@@ -484,8 +490,8 @@ impl Vm {
     /// Names of all builtin globals registered by `register_globals`.
     pub(crate) const BUILTIN_GLOBAL_NAMES: &'static [&'static str] =
         &["console", "JSON", "Object", "Array", "Math", "Promise", "Set", "Map", "Symbol", "Function", "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError",
-          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
-          "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+          "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__formatWith", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
+          "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
           "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics", "Iterator", "performance", "crypto",
           "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global", "__nextTick", "__pending", "__exit", "__loopStarted", "__native", "__digest", "__sourceLine", "__bytesOf", "__textOf"];
 
@@ -534,6 +540,7 @@ impl Vm {
             receivers: Vec::new(),
             unhandled: Vec::new(),
             next_symbol_id: 0,
+            top_awaited: false,
             templates: Vec::new(),
             pending_typed: None,
             pending_typed_proto: None,
@@ -1143,11 +1150,34 @@ impl Vm {
     /// (0028) Whether the source offset is in the script proper (`None`:
     /// no origin was given, all of it is).
     fn in_code(&self, offset: u32) -> Option<bool> {
+        // (0032) A host module's file is shown (as node shows its own), one
+        // of no file not.
+        if let Some((_, _, file)) = self.file_at(offset) {
+            return Some(!file.is_empty());
+        }
         let (_, first, last) = self.program.origin.as_ref()?;
         let src = &self.program.source;
         let before = src.get(..(offset as usize).min(src.len())).unwrap_or("");
         let line = before.matches('\n').count() as u32 + 1;
         Some(line >= *first && line <= *last)
+    }
+
+    /// (0032) Whether a frame shows as the module's top level: the top
+    /// level itself, or a host's function running the script's code.
+    fn shown_as_top(&self, frame: &CallFrame) -> bool {
+        let Some(i) = frame.func_index else { return true };
+        let Some(f) = self.program.functions.get(i) else { return false };
+        if f.span == (0, 0) || self.in_code(f.span.0) != Some(false) {
+            return false;
+        }
+        let ip = frame.ip.saturating_sub(1) as u32;
+        let at = f.positions.partition_point(|(p, _)| *p <= ip);
+        at.checked_sub(1).map(|k| f.positions[k].1).and_then(|o| self.in_code(o)) == Some(true)
+    }
+
+    /// (0032) The host module's file a source offset is in.
+    fn file_at(&self, offset: u32) -> Option<&(u32, u32, String)> {
+        self.program.files.iter().find(|(a, b, _)| offset >= *a && offset < *b)
     }
 
     /// (0028) A frame as an error's `stack` shows it, or `None` for one of
@@ -1240,8 +1270,9 @@ impl Vm {
         let f = self.program.functions.get(func)?;
         let receiver = if f.is_arrow { frame.arrow_receiver.as_ref() } else { frame.this_value.as_ref() };
         let receiver = receiver.filter(|r| !matches!(r, Value::Undefined | Value::Null) && !global::is_global(r));
-        let found = receiver.and_then(|r| method_key(r, func));
-        let name = found.as_ref().and_then(|(_, c)| c.clone()).or(own).filter(|n| !n.is_empty()).or_else(|| f.guessed_name.clone());
+        let own_name = frame_function_name(frame, f);
+        let found = receiver.and_then(|r| method_key(r, func, own_name.as_deref()));
+        let name = found.as_ref().and_then(|(_, c, _)| c.clone()).or(own).filter(|n| !n.is_empty()).or_else(|| f.guessed_name.clone());
         let Some(r) = receiver else { return name };
         let mut ty = type_name(r);
         // (0031) A constructor that is a plain function (`process`'s): its name.
@@ -1255,12 +1286,14 @@ impl Vm {
                 }
             }
         }
-        let key = found.map(|(k, _)| k);
+        let accessor = found.as_ref().is_some_and(|(_, _, a)| *a);
+        let key = found.map(|(k, _, _)| k);
         Some(match name {
             Some(n) => {
                 let ident = !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') && !n.starts_with(|c: char| c.is_ascii_digit());
                 let mut out = if ident && !n.starts_with(ty.as_str()) { format!("{ty}.{n}") } else { n.clone() };
-                if let Some(k) = key.filter(|k| *k != n && !n.ends_with(&format!(".{k}"))) {
+                // (0032) An accessor's key only after a name of its own (`Function.set [as x]`, not `get x`).
+                if let Some(k) = key.filter(|k| *k != n && !n.ends_with(&format!(".{k}")) && (ident || !accessor)) {
                     out.push_str(&format!(" [as {k}]"));
                 }
                 out
@@ -1363,6 +1396,15 @@ impl Vm {
             // (0028) The host's frames aren't shown.
             let Some(line) = self.shown_frame(f) else { continue };
             lines.push(line);
+            // (0032) node's module loader below the module's first turn.
+            if !self.top_awaited && self.program.origin.is_some() && self.program.var_names.iter().any(|n| n == crate::parser::IMPORT) && self.shown_as_top(f) {
+                for l in MODULE_LOADER {
+                    if lines.len() < 10 {
+                        lines.push(l.to_string());
+                    }
+                }
+                break;
+            }
             // (0030) node's own below a callback it called.
             if let Some(below) = f.node_below.checked_sub(1).and_then(|i| NODE_BELOW.get(i as usize)) {
                 for l in below.iter() {
@@ -1434,6 +1476,15 @@ impl Vm {
     /// `CompiledProgram::origin`): before it, the host's prelude's.
     fn location(&self, offset: u32) -> String {
         let src = &self.program.source;
+        // (0032) In a host module's file: its own lines.
+        if let Some((start, _, name)) = self.file_at(offset) {
+            let (start, offset) = (*start as usize, (offset as usize).min(src.len()));
+            let part = src.get(start..offset).unwrap_or("");
+            let line = part.matches('\n').count() + 1;
+            let from = part.rfind('\n').map_or(start, |i| start + i + 1);
+            let col = src.get(from..offset).map_or(0, |s| s.encode_utf16().count()) + 1;
+            return format!("{name}:{line}:{col}");
+        }
         let offset = (offset as usize).min(src.len());
         let before = src.get(..offset).unwrap_or("");
         let line = before.matches('\n').count() as u32 + 1;
@@ -2497,6 +2548,10 @@ impl Vm {
             Value::Object(ref o) if o.borrow().is_iterator() => self.push(val)?,
             // (0025) A typed array's elements, URLSearchParams' pairs.
             Value::Object(ref o) if matches!(o.borrow().ext(), Some(value::Ext::View { kind, .. }) if kind.as_ref() != "DataView") => {
+                // (0032) Not of a detached buffer.
+                if binary::view_detached(&val) {
+                    return Err(binary::detached_error("%TypedArray%.prototype.values"));
+                }
                 let items = binary::typed_items(&val).unwrap_or_default();
                 self.push_new(Value::iterator(Value::array(items), IterKind::Values))?;
             }
@@ -2633,7 +2688,7 @@ impl Vm {
                 if func.uses_arguments {
                     locals.push(arguments_object(&gen_obj.args));
                 }
-                let mut frame = CallFrame::new(Some(func_idx), 0, locals, self.stack.len(), gen_obj.this.as_deref().cloned());
+                let mut frame = CallFrame::new(Some(func_idx), 0, locals, self.stack.len(), gen_obj.this_value());
                 frame.upvalues = gen_obj.captured.clone();
                 frame.generator = Some(Box::new(gen_obj));
                 self.frames.push(frame);
@@ -2660,7 +2715,7 @@ impl Vm {
                     Resume::Return(v) => Some(ZapcodeError::GeneratorReturn(v)),
                 };
                 let gen_id = gen_obj.id;
-                let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, gen_obj.this.as_deref().cloned());
+                let mut frame = CallFrame::new(Some(func_idx), suspended.ip, suspended.locals, stack_base, gen_obj.this_value());
                 frame.cells = suspended.cells;
                 frame.upvalues = gen_obj.captured.clone();
                 frame.generator = Some(Box::new(gen_obj));
@@ -2775,12 +2830,14 @@ impl Vm {
     /// (registered, so it is found by its id).
     pub(crate) fn make_generator(&mut self, closure: &FunctionRef, args: Vec<Value>, this: Option<Value>) -> Value {
         let gen_id = self.alloc_generator_id();
+        // (0032) What it inherits from: its function's `prototype`.
+        let proto = self.function_prototype(closure).ok();
         let gen_obj = GeneratorObject {
             id: gen_id,
             func_id: closure.func_id(),
             captured: closure.borrow().captured.clone(),
             args,
-            this: this.map(Box::new),
+            this: (this.is_some() || proto.is_some()).then(|| Box::new(value::GenLinks { this, proto })),
             suspended: None,
             done: false,
             is_async: self.program.functions.get(closure.func_id().0).is_some_and(|f| f.is_async),
@@ -2908,6 +2965,22 @@ impl Vm {
                 self.push(val)?;
                 if !builtin {
                     self.record_load_source(self.stack.len() - 1, ReceiverSource::Global(name));
+                }
+            }
+            // (0032) The global object's property (its getter run).
+            Instruction::LoadGlobalObject(name) => {
+                let g = self.globals.get("globalThis").cloned().unwrap_or_default();
+                let g = if global::is_global(&g) { self.global_object(g) } else { g };
+                let found = match &g {
+                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || self.globals.contains_key(&name),
+                    _ => false,
+                };
+                if !found {
+                    return Err(ZapcodeError::ReferenceError(name));
+                }
+                match self.get_property(&g, &name)? {
+                    Got::Value(v) => self.push(v)?,
+                    Got::Getter(f) => return self.call_getter(f, g).map(|_| None),
                 }
             }
             Instruction::StoreGlobal(name) => {
@@ -3073,6 +3146,10 @@ impl Vm {
                     Value::Object(o) => o.borrow().is_iterator() || v.iterable_items_cheap(),
                     _ => false,
                 };
+                // (0032) A typed array of a detached buffer.
+                if binary::view_detached(&v) {
+                    return Err(binary::detached_error("%TypedArray%.prototype.values"));
+                }
                 if !iterable {
                     let msg = msg.map(|m| m.split('\u{1}').next().unwrap_or_default().to_string()).unwrap_or_else(|| match &v {
                         Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => format!("{} is not iterable", v.to_js_string()),
@@ -3898,6 +3975,10 @@ impl Vm {
             Instruction::Yield => self.op_yield()?,
 
             Instruction::Await => {
+                // (0032) The module's first turn ends here.
+                if !self.top_awaited && self.frames.last().is_some_and(|f| self.shown_as_top(f)) {
+                    self.top_awaited = true;
+                }
                 // Check if the value on the stack is a Promise object.
                 // If resolved, unwrap its value. If rejected, throw its reason.
                 // If it's a regular (non-promise) value, leave it as-is.
@@ -4111,6 +4192,11 @@ impl Vm {
                         self.push(v)?;
                         return Ok(None);
                     }
+                }
+                // (0032) A function's own `length`, `name` and `prototype`
+                // made its own object's before they change.
+                if matches!(object_name.as_ref(), "Object" | "Reflect") {
+                    self.fn_prepare(&object_name, &method_name, &args)?;
                 }
                 // (0028) A function's or class's own `length`, `name` and `prototype`.
                 if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") {
@@ -4519,6 +4605,18 @@ impl Vm {
                         }
                         Some(Value::Undefined)
                     }
+                    // (0032) node's own inspection of its `URL`, `URLSearchParams`,
+                    // `TextEncoder`, `TextDecoder` (their prototypes'
+                    // `[util.inspect.custom]`): of `this`, at the depth given.
+                    "__ext__" if method_name.as_ref() == "@@inspect" => {
+                        let value = receiver.clone().unwrap_or_default();
+                        let depth = args.first().cloned().filter(|d| matches!(d, Value::Int(_) | Value::Float(_) | Value::Null));
+                        let req = show::Req::Inspect { value, depth, opts: args.get(1).cloned().unwrap_or_default() };
+                        match self.render(&req, &[]) {
+                            Ok(t) => Some(Value::String(Arc::from(crate::utf16::display(&t).as_ref()))),
+                            Err(_) => Some(Value::String(Arc::from(""))),
+                        }
+                    }
                     "__ext__" => match self.ext_call(receiver, &method_name, args)? {
                         ext::Called::Value(v) => Some(v),
                         ext::Called::Existing(v) => {
@@ -4555,6 +4653,10 @@ impl Vm {
                         return Ok(None);
                     }
                     // (0025) A typed array's or URLSearchParams' items.
+                    // (0032) Not of a detached buffer.
+                    "Array" if method_name.as_ref() == "from" && args.first().is_some_and(binary::view_detached) => {
+                        return Err(binary::detached_error("%TypedArray%.prototype.values"));
+                    }
                     "Array" if method_name.as_ref() == "from" && args.first().is_some_and(Value::iterable_items_cheap) => {
                         let items = args[0].iterable_items().unwrap_or_default();
                         let mut rest = args;
@@ -4678,7 +4780,7 @@ impl Vm {
                         return Ok(None);
                     }
                     // (subnet patch) An iterator is its own iterable.
-                    "__iterator__" if method_name.as_ref() == "@@iterator" => match receiver {
+                    "__iterator__" if matches!(method_name.as_ref(), "@@iterator" | "@@asyncIterator") => match receiver {
                         Some(it) => {
                             self.push(it)?;
                             return Ok(None);
@@ -4781,8 +4883,26 @@ impl Vm {
                         if !matches!(args.get(1), None | Some(Value::Undefined | Value::Null | Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Map(_))) {
                             return Err(ZapcodeError::TypeError("Failed to execute 'structuredClone': Options cannot be converted to a dictionary".to_string()));
                         }
+                        // (0032) `{ transfer: [buffer, …] }`: each moved into the copy, left detached.
+                        let transfer = match args.get(1) {
+                            Some(Value::Object(o)) => o.borrow().get("transfer").cloned().and_then(|t| t.iterable_items()),
+                            _ => None,
+                        };
                         let v = args.into_iter().next().unwrap_or_default();
-                        self.drive_task(Task::Clone(Box::new(clone::CloneTask::new(v))), None)?;
+                        let mut task = clone::CloneTask::new(v);
+                        for b in transfer.unwrap_or_default() {
+                            if binary::is_detached(&b) {
+                                return Err(clone::dom_exception("DataCloneError", "Cannot transfer object of unsupported type.", 25));
+                            }
+                            let Some(bytes) = binary::buffer_bytes(&b) else { return Err(clone::dom_exception("DataCloneError", "Value not transferable", 25)) };
+                            if task.transferred(&b) {
+                                return Err(clone::dom_exception("DataCloneError", "ArrayBuffer at index 1 is a duplicate of an earlier ArrayBuffer. Duplicate ArrayBuffers in the transfer list are not allowed.", 25));
+                            }
+                            self.tracker.check_alloc_request(bytes.len(), &self.limits)?;
+                            task.transfer(b.clone(), binary::buffer(bytes));
+                            binary::detach(&b);
+                        }
+                        self.drive_task(Task::Clone(Box::new(task)), None)?;
                         return Ok(None);
                     }
                     "__global__" if method_name.as_ref() == "__dateLocale" => Some(self.date_locale(&args)?),
@@ -4812,7 +4932,7 @@ impl Vm {
                     // `__inspect(v, depth, options)` and `util.inspect(v,
                     // options)` (what a custom inspection is given):
                     // their own inspections made as calls of the loop.
-                    "__global__" | "__inspect__" if matches!(method_name.as_ref(), "__format" | "__inspect" | "inspect") => {
+                    "__global__" | "__inspect__" if matches!(method_name.as_ref(), "__format" | "__formatWith" | "__inspect" | "inspect") => {
                         let mut a = args.into_iter();
                         let req = match method_name.as_ref() {
                             // (0029) A `%s` of an object with a `toString` of its own: run first.
@@ -4824,6 +4944,15 @@ impl Vm {
                                 return Ok(None);
                             }
                             "__format" => show::Req::Format(a.collect()),
+                            // (0032) The options, marked, before the arguments.
+                            "__formatWith" => {
+                                let opts = a.next().unwrap_or_default();
+                                let mut m = ObjectData::from(IndexMap::new());
+                                m.set_symbol(Arc::from(show::FORMAT_OPTS), opts);
+                                let mut all = vec![Value::Object(ObjectRef::new(m))];
+                                all.extend(a);
+                                show::Req::Format(all)
+                            }
                             "__inspect" => {
                                 let value = a.next().unwrap_or_default();
                                 let depth = a.next().unwrap_or(Value::Int(2));
@@ -4993,6 +5122,25 @@ impl Vm {
                         return self.call_value(target, rest);
                     }
                     // (subnet patch) An iterator's `next()`.
+                    // (0032) `%ArrayIteratorPrototype%.next` & co.: on an
+                    // iterator of their kind only.
+                    kind if builtins::ITERATOR_PROTOS[..6].contains(&kind) && method_name.as_ref() == "next" => match &receiver {
+                        Some(Value::Object(o)) if o.borrow().iterator().is_some_and(|it| format!("{}.prototype", it.tag_name()) == kind) => {
+                            let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                            let done = item.is_none();
+                            Some(self.make_iterator_result(item.unwrap_or(Value::Undefined), done))
+                        }
+                        other => {
+                            let shown = match other {
+                                // (0032) An iterator by its tag, as V8 shows one.
+                                Some(Value::Object(o)) if o.borrow().iterator().is_some_and(|it| it.tag_name() != "Object") => format!("[object {}]", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()),
+                                Some(Value::Object(o)) => self.object_tag(o),
+                                Some(v) => v.to_js_string(),
+                                None => "undefined".to_string(),
+                            };
+                            return Err(ZapcodeError::TypeError(format!("Method {kind}.next called on incompatible receiver {shown}")));
+                        }
+                    },
                     "__iterator__" if method_name.as_ref() == "next" => match &receiver {
                         Some(Value::Object(o)) if o.borrow().is_iterator() => {
                             let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
@@ -5523,6 +5671,16 @@ impl Vm {
                 _ if value::is_private_name(sym) => return Err(ZapcodeError::TypeError(format!("'{}' was defined without a getter", value::private_name_text(sym)))),
                 _ => Got::Value(Value::Undefined),
             },
+            // (0032) A function's own symbol-keyed property (a getter runs).
+            (Value::Function(f), Value::Symbol(sym)) if f.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) => {
+                let p = f.props().expect("its own object");
+                let b = p.borrow();
+                match b.symbol_accessor(sym) {
+                    Some(Accessor { get: Some(g), .. }) => Got::Getter(g.clone()),
+                    Some(_) => Got::Value(Value::Undefined),
+                    None => Got::Value(b.symbol(sym).cloned().unwrap_or_default()),
+                }
+            }
             // (0026) A subclass's array, Set or Map: its own, its class's.
             (Value::Array(_) | Value::Map(_), Value::Symbol(sym)) if !matches!(subclass::symbol_found(&obj, sym), Found::Missing) => match subclass::symbol_found(&obj, sym) {
                 Found::Data(v) => Got::Value(v),
@@ -5662,6 +5820,96 @@ impl Vm {
         }
     }
 
+    /// (0032) Assign a function's own property `key` (a string or a
+    /// symbol) as an object's is: through a setter (returned, to be called
+    /// on the function), a `TypeError` for one that is read-only (its
+    /// `length` and `name`) or a function that is not extensible.
+    pub(crate) fn assign_fn(&mut self, f: &FunctionRef, key: Value, value: Value) -> Result<Option<Pending>> {
+        let this = Value::Function(f.clone());
+        let tag = || format!("function '{}'", value::function_source(f.func_id().0));
+        let (k, sym) = match &key {
+            Value::Symbol(s) => (s.clone(), true),
+            other => (Arc::from(other.to_js_string().as_str()), false),
+        };
+        if !sym {
+            let own = f.has_own(&k);
+            let mine = f.props().is_some_and(|p| p.borrow().symbol(objects::FN_OWN).is_some());
+            if !own && !mine && matches!(k.as_ref(), "length" | "name") {
+                return Err(ZapcodeError::TypeError(format!("Cannot assign to read only property '{k}' of {}", tag())));
+            }
+            if !own && !mine && k.as_ref() == "prototype" {
+                let func = &self.program.functions[f.func_id().0];
+                if !(func.is_arrow || func.is_method || (func.is_async && !func.is_generator)) {
+                    self.function_prototype(f)?;
+                }
+            }
+        }
+        let p = f.props_mut();
+        {
+            let b = p.borrow();
+            let accessor = if sym { b.symbol_accessor(&k).cloned() } else { b.accessor(&k).cloned() };
+            if let Some(a) = accessor {
+                drop(b);
+                return match a.set {
+                    Some(setter) => Ok(Some(Pending::new(setter, this, vec![value]))),
+                    None => Err(ZapcodeError::TypeError(format!("Cannot set property {} of {} which has only a getter", key.to_js_string(), value::function_source(f.func_id().0)))),
+                };
+            }
+            let exists = if sym { b.symbol(&k).is_some() } else { b.has_own(&k) };
+            if exists && !b.is_writable(&k, sym) {
+                drop(b);
+                return Err(ZapcodeError::TypeError(format!("Cannot assign to read only property '{}' of {}", key.to_js_string(), tag())));
+            }
+            if !exists && b.level() >= 1 {
+                drop(b);
+                return Err(ZapcodeError::TypeError(format!("Cannot add property {}, object is not extensible", key.to_js_string())));
+            }
+        }
+        self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
+        let old = if sym { p.borrow_mut().set_symbol(k, value) } else { p.borrow_mut().insert(k, value) };
+        drop(old);
+        Ok(None)
+    }
+
+    /// (0032) A function's `length`, `name` and `prototype` made its own
+    /// object's, with their attributes, so they are redefined, deleted,
+    /// sealed and frozen as any property is (the VM's are then no more).
+    pub(crate) fn fn_own_intrinsics(&mut self, f: &FunctionRef) -> Result<()> {
+        if f.props().is_some_and(|p| p.borrow().symbol(objects::FN_OWN).is_some()) {
+            return Ok(());
+        }
+        let own = self.intrinsics(&Value::Function(f.clone()))?.unwrap_or_default();
+        let p = f.props_mut();
+        let mut b = p.borrow_mut();
+        for (k, v, w, c) in own.into_iter().rev() {
+            let old = b.remove(&k);
+            drop(old);
+            b.insert_first(k.clone(), v);
+            b.hide(k.clone());
+            b.set_attributes(&k, false, w, c);
+        }
+        b.set_symbol(Arc::from(objects::FN_OWN), Value::Bool(true));
+        Ok(())
+    }
+
+    /// (0032) Before `Object.defineProperty` & co. touch a function's own
+    /// `length`, `name` or `prototype`, or seal or freeze it: those made its
+    /// own object's.
+    fn fn_prepare(&mut self, object: &str, method: &str, args: &[Value]) -> Result<()> {
+        let Some(Value::Function(f)) = args.first() else { return Ok(()) };
+        let intrinsic = |k: Option<&Value>| matches!(k, Some(Value::String(s)) if matches!(s.as_ref(), "length" | "name" | "prototype"));
+        let needed = match (object, method) {
+            ("Object" | "Reflect", "defineProperty" | "deleteProperty") => intrinsic(args.get(1)),
+            ("Object", "defineProperties" | "freeze" | "seal") => true,
+            _ => false,
+        };
+        if needed {
+            let f = f.clone();
+            self.fn_own_intrinsics(&f)?;
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn op_set_property(&mut self, name: &str) -> Result<()> {
         // Stack: [value_to_store, object] with object on top
@@ -5707,11 +5955,13 @@ impl Vm {
             }
             // Functions are objects: own properties (incl. `prototype`).
             // (subnet patch) A function is a reference: in place.
+            // (0032) As an object's: setters, attributes, extensibility.
             Value::Function(f) => {
-                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
-                let old = f.insert(Arc::from(name), value);
-                drop(old);
-                self.push(Value::Function(f))
+                let then = Value::Function(f.clone());
+                match self.assign_fn(&f, Value::String(Arc::from(name)), value)? {
+                    None => self.push(then),
+                    Some(call) => self.drive_task(Task::call(call, vec![then]), None),
+                }
             }
             other => Err(set_on_primitive(&other, name)),
         }
@@ -5813,10 +6063,15 @@ impl Vm {
                     return self.assign_then(map, key, value, obj.clone());
                 }
             }
+            // (0032) As an object's: symbol keys, setters, attributes.
             Value::Function(f) => {
-                self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
-                let old = f.insert(Arc::from(index.to_js_string().as_str()), value);
-                drop(old);
+                let key = match &index {
+                    Value::Symbol(_) | Value::String(_) => index.clone(),
+                    other => Value::String(Arc::from(other.to_js_string().as_str())),
+                };
+                if let Some(call) = self.assign_fn(f, key, value)? {
+                    return self.drive_task(Task::call(call, vec![obj.clone()]), None);
+                }
             }
             // (0023) As a named property's: a TypeError.
             Value::Null | Value::Undefined | Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Symbol(_) => {
@@ -5892,12 +6147,10 @@ impl Vm {
                     drop(old);
                     Ok(())
                 }
-                Value::Function(f) => {
-                    self.admit_inserted(std::slice::from_ref(&value), "set", 0)?;
-                    let old = f.insert(key, value);
-                    drop(old);
-                    Ok(())
-                }
+                Value::Function(f) => match self.assign_fn(&f, Value::String(key), value)? {
+                    None => Ok(()),
+                    Some(call) => self.drive_task(Task::call(call, Vec::new()), None),
+                },
                 other => Err(set_on_primitive(&other, &key)),
             },
         }
@@ -5934,6 +6187,8 @@ impl Vm {
     fn intrinsics(&mut self, v: &Value) -> Result<Option<Vec<(Arc<str>, Value, bool, bool)>>> {
         let s = |x: &str| Arc::from(x);
         Ok(Some(match v {
+            // (0032) None once its own object has them.
+            Value::Function(c) if c.props().is_some_and(|p| p.borrow().symbol(objects::FN_OWN).is_some()) => Vec::new(),
             Value::Function(c) => {
                 let func = &self.program.functions[c.func_id().0];
                 let has_proto = !(func.is_arrow || func.is_method || (func.is_async && !func.is_generator));
@@ -5999,7 +6254,8 @@ impl Vm {
         };
         let rest = || -> Vec<Value> {
             match &subject {
-                Value::Function(f) => f.borrow().properties.keys().filter(|k| !matches!(k.as_ref(), "prototype" | "length" | "name")).map(|k| Value::String(k.clone())).collect(),
+                // (0032) Its own object's (not those listed first).
+                Value::Function(f) => f.props().map(|p| p.borrow().iter().map(|(k, _)| k.clone()).filter(|k| !own.iter().any(|(n, ..)| n == k) && (own.is_empty() || !matches!(k.as_ref(), "prototype" | "length" | "name"))).map(Value::String).collect()).unwrap_or_default(),
                 Value::Object(o) => o.borrow().iter().map(|(k, _)| Value::String(k.clone())).filter(|k| !own.iter().any(|(n, ..)| Value::String(n.clone()).strict_eq(k))).collect(),
                 _ => Vec::new(),
             }
@@ -6007,6 +6263,7 @@ impl Vm {
         let symbols = || -> Vec<Value> {
             match &subject {
                 Value::Object(o) => o.borrow().own_symbols().into_iter().map(Value::Symbol).collect(),
+                Value::Function(f) => f.props().map(|p| p.borrow().own_symbols().into_iter().map(Value::Symbol).collect()).unwrap_or_default(),
                 _ => Vec::new(),
             }
         };
@@ -6023,17 +6280,8 @@ impl Vm {
             "getOwnPropertyDescriptor" if !matches!(key_arg, Some(Value::Symbol(_))) => match own.iter().find(|(k, ..)| Some(k.as_ref()) == key.as_deref()) {
                 Some((_, x, w, c)) => Some(desc(x, *w, *c)),
                 None => match &subject {
-                    Value::Function(f) if key.as_deref() != Some("prototype") => Some(match f.get(key.as_deref().unwrap_or("")) {
-                        Some(x) => {
-                            let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
-                            m.insert(Arc::from("value"), x);
-                            m.insert(Arc::from("writable"), Value::Bool(true));
-                            m.insert(Arc::from("enumerable"), Value::Bool(true));
-                            m.insert(Arc::from("configurable"), Value::Bool(true));
-                            Value::object(m)
-                        }
-                        None => Value::Undefined,
-                    }),
+                    // (0032) Its own object's.
+                    Value::Function(_) => Some(objects::descriptor(&subject, key_arg.unwrap_or(&Value::Undefined))),
                     _ => None,
                 },
             },
@@ -6047,7 +6295,7 @@ impl Vm {
                 if let Value::Object(m) = &d {
                     let b = m.borrow();
                     for (k, v) in b.iter() {
-                        if !all.contains_key(k) && k.as_ref() != "prototype" {
+                        if !all.contains_key(k) {
                             all.insert(k.clone(), v.clone());
                         }
                     }
@@ -6088,8 +6336,14 @@ impl Vm {
             data.hide(Arc::from("constructor"));
         }
         let proto = Value::Object(ObjectRef::new(data));
-        if f.get("prototype").is_none() {
-            f.insert(Arc::from("prototype"), proto.clone());
+        if !f.has_own("prototype") {
+            // (0032) Not enumerable, writable, not configurable.
+            let p = f.props_mut();
+            let mut b = p.borrow_mut();
+            let k: Arc<str> = Arc::from("prototype");
+            b.insert(k.clone(), proto.clone());
+            b.hide(k.clone());
+            b.set_attributes(&k, false, true, false);
         }
         Ok(proto)
     }
@@ -6465,9 +6719,14 @@ impl Vm {
                     let key = left.to_js_string();
                     (key == "size" && !m.borrow().weak) || key == "constructor" || (is_collection_method(&key, m.borrow().is_set) && (!m.borrow().weak || matches!(key.as_str(), "has" | "delete" | "get" | "set" | "add"))) || !matches!(lookup_default(&key), Found::Missing)
                 }
+                // (0032) Its own (a symbol key too), or `Function.prototype`'s.
+                Value::Function(f) if matches!(left, Value::Symbol(_)) => {
+                    let Value::Symbol(sym) = &left else { unreachable!() };
+                    f.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) || sym.as_ref() == "Symbol.hasInstance"
+                }
                 Value::Function(f) => {
                     let key = left.to_js_string();
-                    f.get(&key).is_some() || matches!(key.as_str(), "name" | "length" | "call" | "apply" | "bind" | "toString" | "constructor") || !matches!(lookup_default(&key), Found::Missing)
+                    f.has_own(&key) || matches!(key.as_str(), "name" | "length" | "call" | "apply" | "bind" | "toString" | "constructor") || !matches!(lookup_default(&key), Found::Missing)
                 }
                 // (0024) Not an object: a TypeError, as in JavaScript.
                 Value::Null | Value::Undefined | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Symbol(_) => return Err(in_error(&left, &right)),
@@ -6542,9 +6801,35 @@ impl Vm {
                     }
                     // An array keeps its length: (0025) the element becomes a hole.
                     (Value::Array(a), _) => self.array_delete(a, &key)?,
+                    // (0032) As an object's own (its `length`, `name` and
+                    // `prototype` made its own object's first).
                     (Value::Function(f), _) => {
-                        let old = f.borrow_mut().properties.shift_remove(key.to_js_string().as_str());
-                        drop(old);
+                        let f = f.clone();
+                        if matches!(&key, Value::String(k) if matches!(k.as_ref(), "length" | "name" | "prototype")) {
+                            self.fn_own_intrinsics(&f)?;
+                        }
+                        if let Some(p) = f.props() {
+                            let mut b = p.borrow_mut();
+                            match &key {
+                                Value::Symbol(sym) => {
+                                    if b.symbol(sym).is_some() && !b.is_configurable(sym, true) {
+                                        drop(b);
+                                        return Err(ZapcodeError::TypeError(format!("Cannot delete property '{}' of {}", key.to_js_string(), value::function_source(f.func_id().0))));
+                                    }
+                                    let old = b.remove_symbol(sym);
+                                    drop(old);
+                                }
+                                _ => {
+                                    let k = key.to_js_string();
+                                    if b.has_own(&k) && !b.is_configurable(&k, false) {
+                                        drop(b);
+                                        return Err(ZapcodeError::TypeError(format!("Cannot delete property '{k}' of {}", value::function_source(f.func_id().0))));
+                                    }
+                                    let old = b.remove(&k);
+                                    drop(old);
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -7173,11 +7458,13 @@ impl Vm {
                 if map.borrow().is_iterator() && iterhelp::METHODS.contains(&name) {
                     return Ok(Got::Value(builtin_method("__iterproto__", name)));
                 }
-                // (subnet patch) An iterator's `next`.
+                // (subnet patch) An iterator's `next`. (0032) A built-in
+                // one's, its kind's prototype's.
                 if name == "next" && map.borrow().is_iterator() {
-                    return Ok(Got::Value(Value::BuiltinMethod {
-                        object_name: Arc::from("__iterator__"),
-                        method_name: Arc::from(name),
+                    let kind = map.borrow().iterator().map(|it| it.tag_name()).filter(|t| *t != "Object");
+                    return Ok(Got::Value(match kind {
+                        Some(k) => builtin_method(&format!("{k}.prototype"), "next"),
+                        None => builtin_method("__iterator__", name),
                     }));
                 }
                 // Check if this is a promise instance — expose .then/.catch/.finally
@@ -7349,8 +7636,25 @@ impl Vm {
             Value::Int(_) | Value::Float(_) if matches!(name, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => builtin_method("__numproto__", name),
             Value::Bool(_) if matches!(name, "toString" | "valueOf") => builtin_method("__numproto__", name),
             Value::Function(closure) => {
-                if let Some(val) = closure.get(name) {
-                    return Ok(Got::Value(val));
+                // (0032) Its own object's, data or accessor; once its
+                // `length`, `name` and `prototype` are that object's, what
+                // it lacks of them is `Function.prototype`'s.
+                if let Some(p) = closure.props() {
+                    let b = p.borrow();
+                    if let Some(a) = b.accessor(name) {
+                        return Ok(a.get.clone().map_or(Got::Value(Value::Undefined), Got::Getter));
+                    }
+                    if b.has_own(name) {
+                        return Ok(Got::Value(b.get(name).cloned().unwrap_or_default()));
+                    }
+                    if b.symbol(objects::FN_OWN).is_some() {
+                        match name {
+                            "length" => return Ok(Got::Value(Value::Int(0))),
+                            "name" => return Ok(Got::Value(Value::String(Arc::from("")))),
+                            "prototype" => return Ok(Got::Value(Value::Undefined)),
+                            _ => {}
+                        }
+                    }
                 }
                 let func = &self.program.functions[closure.func_id().0];
                 match name {
@@ -7485,11 +7789,12 @@ pub(crate) fn arguments_object(args: &[Value]) -> Value {
     Value::Object(ObjectRef::new(data))
 }
 
-fn publish_text(program: &CompiledProgram) {
+pub(crate) fn publish_text(program: &CompiledProgram) {
     value::set_program_text(Arc::new(value::ProgramText {
         source: program.source.clone(),
         spans: program.functions.iter().map(|f| f.span).collect(),
         names: program.functions.iter().map(|f| f.name.clone().unwrap_or_default()).collect(),
+        kinds: program.functions.iter().map(|f| u8::from(f.is_async) | (u8::from(f.is_generator) << 1)).collect(),
     }));
 }
 
@@ -7699,7 +8004,8 @@ fn for_in_keys(v: &Value) -> Vec<Value> {
     match v {
         Value::Array(a) => a.own_keys().into_iter().map(Value::String).collect(),
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| key(&i.to_string())).collect(),
-        Value::Function(f) => f.borrow().properties.keys().filter(|k| !matches!(k.as_ref(), "length" | "name")).map(|k| Value::String(k.clone())).collect(),
+        // (0032) Its own enumerable ones.
+        Value::Function(f) => f.props().map(|p| p.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect()).unwrap_or_default(),
         Value::Object(o) => {
             let mut out = Vec::new();
             let mut seen: HashSet<Arc<str>> = HashSet::new();
@@ -7823,6 +8129,16 @@ fn builtin_method(object: &str, method: &str) -> Value {
 /// (subnet patch) What the built-in prototype `proto` has as `key`.
 fn intrinsic(proto: &str, key: &str) -> Option<Value> {
     match proto {
+        // (0032) The generators' and generator functions' prototypes link
+        // each other (`GeneratorFunction.prototype.prototype`).
+        "Generator.prototype" if key == "constructor" => Some(builtins::builtin_proto("GeneratorFunction.prototype")),
+        "AsyncGenerator.prototype" if key == "constructor" => Some(builtins::builtin_proto("AsyncGeneratorFunction.prototype")),
+        "GeneratorFunction.prototype" if key == "prototype" => Some(builtins::builtin_proto("Generator.prototype")),
+        "AsyncGeneratorFunction.prototype" if key == "prototype" => Some(builtins::builtin_proto("AsyncGenerator.prototype")),
+        "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype" if key == "constructor" => Some(builtins::builtin_constructor(&proto[..proto.len() - ".prototype".len()])),
+        "Generator.prototype" | "AsyncGenerator.prototype" if matches!(key, "next" | "return" | "throw") => Some(builtin_method("__generator__", key)),
+        // (0032) A built-in iterator's `next`, its kind's.
+        p if builtins::ITERATOR_PROTOS[..6].contains(&p) && key == "next" => Some(builtin_method(p, key)),
         // (subnet patch) `Object.prototype.constructor` is `Object`, and so on.
         _ if key == "constructor" => proto.strip_suffix(".prototype").map(builtins::builtin_constructor),
         "Object.prototype" if matches!(key, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf" | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__") => {
@@ -7924,6 +8240,12 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
         "Array.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__array__", "@@iterator")),
         // (0027) An iterator is its own iterable.
         "Iterator.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__iterator__", "@@iterator")),
+        // (0032) A prototype's own tag (`Array Iterator`, `Generator`).
+        p if sym == value::TO_STRING_TAG && (builtins::ITERATOR_PROTOS.contains(&p) || matches!(p, "Generator.prototype" | "AsyncGenerator.prototype" | "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype")) => Some(Value::String(Arc::from(&p[..p.len() - ".prototype".len()]))),
+        // (0032) node's own inspections of these (theirs, written in JavaScript).
+        "URL.prototype" | "URLSearchParams.prototype" | "TextEncoder.prototype" | "TextDecoder.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method("__ext__", "@@inspect")),
+        // (0032) An async iterator, its own async iterable.
+        "AsyncIterator.prototype" if sym == builtins::ASYNC_ITERATOR => Some(builtin_method("__iterator__", "@@asyncIterator")),
         "Iterator.prototype" if sym == value::TO_STRING_TAG => Some(Value::String(Arc::from("Iterator"))),
         // (0029) A Map's and a Set's (for `.call`).
         "Map.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__collection__", "@@iterator")),
@@ -7931,6 +8253,14 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
         _ => None,
     }
 }
+
+/// (0032) node 22's frames below an ES module's top level in its first
+/// turn (`node script.mjs`).
+const MODULE_LOADER: [&str; 3] = [
+    "ModuleJob.run (node:internal/modules/esm/module_job:343:25)",
+    "async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)",
+    "async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)",
+];
 
 /// (0030) `Symbol.for('nodejs.util.promisify.custom')`.
 pub(crate) const PROMISIFY: &str = "\u{1}for\u{1}nodejs.util.promisify.custom";
@@ -7942,27 +8272,63 @@ pub(crate) fn promisified(v: &Value) -> bool {
 
 /// (0030) Where a receiver (or its chain) has the function `func` (V8's
 /// method name), and that function's own name: a bounded search.
-fn method_key(r: &Value, func: usize) -> Option<(String, Option<String>)> {
+/// (0032) As V8's `GetMethodName`: the function's own name (less `get `/
+/// `set `) if the receiver has it there (as data, or an accessor's getter or
+/// setter); else the one enumerable key along the chain that holds it (as
+/// data or accessor; none if two do).
+fn method_key(r: &Value, func: usize, own: Option<&str>) -> Option<(String, Option<String>, bool)> {
     let hit = |v: &Value| match v {
         Value::Function(c) if c.func_id().0 == func => Some(c.borrow().name.as_ref().map(|n| n.to_string())),
         _ => None,
     };
-    let mut cur = match r {
+    let holds = |d: &value::ObjectData, k: &str| -> Option<(Option<String>, bool)> {
+        if let Some(a) = d.accessor(k) {
+            return a.get.as_ref().and_then(hit).or_else(|| a.set.as_ref().and_then(hit)).map(|n| (n, true));
+        }
+        d.get(k).and_then(hit).map(|n| (n, false))
+    };
+    let start = match r {
         Value::Object(o) => Some(o.clone()),
         Value::Array(a) => a.props(),
+        Value::Function(f) => f.props(),
         _ => None,
     };
+    if let Some(name) = own.map(|n| n.strip_prefix("get ").or_else(|| n.strip_prefix("set ")).unwrap_or(n)).filter(|n| !n.is_empty()) {
+        let mut cur = start.clone();
+        for _ in 0..16 {
+            let Some(o) = cur else { break };
+            let next = {
+                let d = o.borrow();
+                if d.has_own(name) {
+                    if let Some((n, acc)) = holds(&d, name) {
+                        return Some((name.to_string(), n, acc));
+                    }
+                    break;
+                }
+                match d.proto_of() {
+                    value::Proto::Object(p) => Some(p),
+                    _ => None,
+                }
+            };
+            cur = next;
+        }
+    }
+    let mut found: Option<(String, Option<String>, bool)> = None;
+    let mut cur = start;
     for _ in 0..16 {
-        let o = cur?;
+        let Some(o) = cur else { break };
         let next = {
             let d = o.borrow();
-            for (k, v) in d.iter().take(1000) {
+            for (k, _) in d.enumerable().take(1000) {
                 // (An index is no method's name.)
                 if k.bytes().all(|b| b.is_ascii_digit()) {
                     continue;
                 }
-                if let Some(n) = hit(v) {
-                    return Some((k.to_string(), n));
+                if let Some((n, acc)) = holds(&d, k) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((k.to_string(), n, acc));
                 }
             }
             match d.proto_of() {
@@ -7972,7 +8338,14 @@ fn method_key(r: &Value, func: usize) -> Option<(String, Option<String>)> {
         };
         cur = next;
     }
-    None
+    found
+}
+
+/// (0032) The running function's own name (its closure's, else its
+/// declaration's).
+fn frame_function_name(frame: &CallFrame, f: &crate::compiler::CompiledFunction) -> Option<String> {
+    let _ = frame;
+    f.name.clone()
 }
 
 /// (0030) A receiver's type as V8 names it in a frame: its constructor's
@@ -8025,6 +8398,12 @@ fn symbol_property(v: &Value, sym: &str) -> Value {
             lookup_symbol(o, sym).unwrap_or_else(|| builtin_method("__regexp__", &format!("@@{}", &sym[7..])))
         }
         Value::Object(o) => lookup_symbol(o, sym).unwrap_or(Value::Undefined),
+        // (0032) A function's own (an accessor's value is not run).
+        Value::Function(f) if f.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) => {
+            let p = f.props().expect("its own object");
+            let b = p.borrow();
+            if b.symbol_accessor(sym).is_some() { Value::Undefined } else { b.symbol(sym).cloned().unwrap_or_default() }
+        }
         // (0025) An array's own symbol-keyed properties.
         Value::Array(a) if a.props().is_some_and(|p| p.borrow().symbol(sym).is_some()) => a.props().and_then(|p| p.borrow().symbol(sym).cloned()).unwrap_or_default(),
         Value::Array(_) if iterator => builtin_method("__array__", "@@iterator"),
@@ -8379,6 +8758,12 @@ fn inherits_from(v: &Value, proto: &ObjectRef) -> bool {
     if let Some(p) = subclass::custom_proto(v) {
         return p.same(proto) || inherits_from(&Value::Object(p), proto);
     }
+    // (0032) A generator: from its function's `prototype` on.
+    if let Value::Generator(g) = v {
+        if let Some(Value::Object(p)) = g.proto() {
+            return p.same(proto) || inherits_from(&Value::Object(p.clone()), proto);
+        }
+    }
     let Value::Object(o) = v else {
         return match v {
             Value::Array(_) => matches!(proto.borrow().builtin_proto(), Some("Array.prototype" | "Object.prototype")),
@@ -8413,7 +8798,9 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
                 ("RegExp", Some(value::Ext::RegExp(_))) => true,
                 ("WeakRef", Some(value::Ext::WeakRef(_))) => true,
                 ("FinalizationRegistry", Some(value::Ext::Registry(_))) => true,
-                ("ArrayBuffer", Some(value::Ext::Buffer(_))) => true,
+                // (0032) A `SharedArrayBuffer` is no `ArrayBuffer`.
+                ("ArrayBuffer", Some(value::Ext::Buffer(_))) => b.symbol(value::SHARED).is_none(),
+                ("SharedArrayBuffer", Some(value::Ext::Buffer(_))) => b.symbol(value::SHARED).is_some(),
                 ("TypedArray", Some(value::Ext::View { kind, .. })) => kind.as_ref() != "DataView",
                 (k, Some(value::Ext::View { kind, .. })) => kind.as_ref() == k,
                 ("TextEncoder", Some(value::Ext::Encoder)) => true,

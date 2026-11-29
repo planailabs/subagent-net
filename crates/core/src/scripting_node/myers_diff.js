@@ -1,22 +1,26 @@
-// node 22.23.3's lib/internal/assert/myers_diff.js (MIT, Node.js contributors), its comments left out.
-__defineModule("internal/assert/myers_diff", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/internal/assert/myers_diff.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
 const {
   ArrayPrototypePush,
   Int32Array,
   StringPrototypeEndsWith,
 } = primordials;
+
 const {
   codes: {
     ERR_OUT_OF_RANGE,
   },
 } = require('internal/errors');
+
 const colors = require('internal/util/colors');
+
 const kNopLinesToCollapse = 5;
 const kOperations = {
   DELETE: -1,
   NOP: 0,
   INSERT: 1,
 };
+
 function areLinesEqual(actual, expected, checkCommaDisparity) {
   if (actual === expected) {
     return true;
@@ -26,10 +30,12 @@ function areLinesEqual(actual, expected, checkCommaDisparity) {
   }
   return false;
 }
+
 function myersDiff(actual, expected, checkCommaDisparity = false) {
   const actualLength = actual.length;
   const expectedLength = expected.length;
   const max = actualLength + expectedLength;
+
   if (max > 2 ** 31 - 1) {
     throw new ERR_OUT_OF_RANGE(
       'myersDiff input size',
@@ -37,10 +43,13 @@ function myersDiff(actual, expected, checkCommaDisparity = false) {
       max,
     );
   }
+
   const v = new Int32Array(2 * max + 1);
   const trace = [];
+
   for (let diffLevel = 0; diffLevel <= max; diffLevel++) {
     ArrayPrototypePush(trace, new Int32Array(v)); // Clone the current state of `v`
+
     for (let diagonalIndex = -diffLevel; diagonalIndex <= diffLevel; diagonalIndex += 2) {
       const offset = diagonalIndex + max;
       const previousOffset = v[offset - 1];
@@ -49,6 +58,7 @@ function myersDiff(actual, expected, checkCommaDisparity = false) {
         nextOffset :
         previousOffset + 1;
       let y = x - diagonalIndex;
+
       while (
         x < actualLength &&
         y < expectedLength &&
@@ -57,24 +67,30 @@ function myersDiff(actual, expected, checkCommaDisparity = false) {
         x++;
         y++;
       }
+
       v[offset] = x;
+
       if (x >= actualLength && y >= expectedLength) {
         return backtrack(trace, actual, expected, checkCommaDisparity);
       }
     }
   }
 }
+
 function backtrack(trace, actual, expected, checkCommaDisparity) {
   const actualLength = actual.length;
   const expectedLength = expected.length;
   const max = actualLength + expectedLength;
+
   let x = actualLength;
   let y = expectedLength;
   const result = [];
+
   for (let diffLevel = trace.length - 1; diffLevel >= 0; diffLevel--) {
     const v = trace[diffLevel];
     const diagonalIndex = x - y;
     const offset = diagonalIndex + max;
+
     let prevDiagonalIndex;
     if (
       diagonalIndex === -diffLevel ||
@@ -84,8 +100,10 @@ function backtrack(trace, actual, expected, checkCommaDisparity) {
     } else {
       prevDiagonalIndex = diagonalIndex - 1;
     }
+
     const prevX = v[prevDiagonalIndex + max];
     const prevY = prevX - prevDiagonalIndex;
+
     while (x > prevX && y > prevY) {
       const actualItem = actual[x - 1];
       const value = checkCommaDisparity && !StringPrototypeEndsWith(actualItem, ',') ? expected[y - 1] : actualItem;
@@ -93,6 +111,7 @@ function backtrack(trace, actual, expected, checkCommaDisparity) {
       x--;
       y--;
     }
+
     if (diffLevel > 0) {
       if (x > prevX) {
         ArrayPrototypePush(result, [ kOperations.INSERT, actual[--x] ]);
@@ -101,29 +120,39 @@ function backtrack(trace, actual, expected, checkCommaDisparity) {
       }
     }
   }
+
   return result;
 }
+
 function printSimpleMyersDiff(diff) {
   let message = '';
+
   for (let diffIdx = diff.length - 1; diffIdx >= 0; diffIdx--) {
     const { 0: operation, 1: value } = diff[diffIdx];
     let color = colors.white;
+
     if (operation === kOperations.INSERT) {
       color = colors.green;
     } else if (operation === kOperations.DELETE) {
       color = colors.red;
     }
+
     message += `${color}${value}${colors.white}`;
   }
+
   return `\n${message}`;
 }
+
 function printMyersDiff(diff, operator) {
   let message = '';
   let skipped = false;
   let nopCount = 0;
+
   for (let diffIdx = diff.length - 1; diffIdx >= 0; diffIdx--) {
     const { 0: operation, 1: value } = diff[diffIdx];
     const previousOperation = diffIdx < diff.length - 1 ? diff[diffIdx + 1][0] : null;
+
+
     if (previousOperation === kOperations.NOP && operation !== previousOperation) {
       if (nopCount === kNopLinesToCollapse + 1) {
         message += `${colors.white}  ${diff[diffIdx + 1][1]}\n`;
@@ -137,6 +166,7 @@ function printMyersDiff(diff, operator) {
       }
       nopCount = 0;
     }
+
     if (operation === kOperations.INSERT) {
       if (operator === 'partialDeepStrictEqual') {
         message += `${colors.gray}${colors.hasColors ? ' ' : '+'} ${value}${colors.white}\n`;
@@ -152,8 +182,10 @@ function printMyersDiff(diff, operator) {
       nopCount++;
     }
   }
+
   message = message.trimEnd();
+
   return { message: `\n${message}`, skipped };
 }
+
 module.exports = { myersDiff, printMyersDiff, printSimpleMyersDiff };
-});

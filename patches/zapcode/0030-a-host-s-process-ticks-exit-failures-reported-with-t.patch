@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Sun, 29 Nov 2026 08:40:26 +0100
-Subject: [PATCH 30/31] a host's process (ticks, exit), failures reported with
+Subject: [PATCH 30/32] a host's process (ticks, exit), failures reported with
  their console, built-ins reflected as node's, native stand-ins, V8's guessed
  names, node's frames
 

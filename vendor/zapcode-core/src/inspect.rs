@@ -134,9 +134,9 @@ pub enum Kind {
     /// props.len()` (or all); `len` is the real length.
     TypedArray { name: String, items: Vec<Node>, len: usize },
     /// The first `max_array_length` bytes (or all), and `byteLength`.
-    ArrayBuffer { bytes: Vec<u8>, len: usize, shared: bool },
+    ArrayBuffer { bytes: Vec<u8>, len: usize, shared: bool, detached: bool },
     /// `buffer` is the ArrayBuffer object.
-    DataView { byte_length: usize, byte_offset: usize, buffer: Node },
+    DataView { byte_length: usize, byte_offset: Option<usize>, buffer: Node },
     /// A Map or Set iterator. `items` is what V8's `previewEntries` gives: the
     /// remaining values, or for `entries()` iterators `[k0, v0, k1, v1, ...]`
     /// (`entries = true`). Pass the first `max_array_length` values / pairs;
@@ -192,9 +192,53 @@ pub enum PropValue {
     Getter,
     Setter,
     GetterSetter,
+    /// (0032) `getters: true`: an accessor's label (`Getter`,
+    /// `Getter/Setter`) and what its getter gave.
+    Got(&'static str, Node),
+}
+
+/// (0032) A `sorted` comparator's results so far, in the order the
+/// formatting asks for them, and the first comparison it still needs.
+#[derive(Debug, Default)]
+pub struct Comparisons {
+    pub results: Vec<f64>,
+    next: std::sync::Mutex<usize>,
+    pub missing: std::sync::Mutex<Option<(String, String)>>,
+}
+
+impl Comparisons {
+    pub fn new(results: Vec<f64>) -> Self {
+        Comparisons { results, next: std::sync::Mutex::new(0), missing: std::sync::Mutex::new(None) }
+    }
+    /// The next comparison's result (0 while it is still to be made: the
+    /// formatting is then made again).
+    fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let i = *next;
+        *next += 1;
+        match self.results.get(i) {
+            Some(r) if *r < 0.0 => std::cmp::Ordering::Less,
+            Some(r) if *r > 0.0 => std::cmp::Ordering::Greater,
+            Some(_) => std::cmp::Ordering::Equal,
+            None => {
+                let mut m = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+                if m.is_none() {
+                    *m = Some((a.to_string(), b.to_string()));
+                }
+                std::cmp::Ordering::Equal
+            }
+        }
+    }
+}
+
+impl PartialEq for Comparisons {
+    fn eq(&self, o: &Self) -> bool {
+        self.results == o.results
+    }
 }
 
 /// The subset of `util.inspect` options that matter without colours.
+/// (0032) And colours, `compact: true`, numeric separators, a comparator.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     /// `usize::MAX` for `depth: null` / `Infinity`.
@@ -206,6 +250,16 @@ pub struct Options {
     pub max_array_length: usize,
     pub max_string_length: usize,
     pub sorted: bool,
+    /// (0032) `compact: true`: node's older layout (each entry on a line
+    /// of its own after the first, the brace closing the last).
+    pub compact_true: bool,
+    /// (0032) `colors`: each style's ANSI codes (`util.inspect.styles` with
+    /// `util.inspect.colors`): style, open, close.
+    pub styles: Option<std::sync::Arc<Vec<(String, String, String)>>>,
+    /// (0032) `numericSeparator`.
+    pub numeric_separator: bool,
+    /// (0032) `sorted` a comparator: its results.
+    pub comparator: Option<std::sync::Arc<Comparisons>>,
 }
 
 impl Default for Options {
@@ -218,6 +272,10 @@ impl Default for Options {
             max_array_length: 100,
             max_string_length: 10000,
             sorted: false,
+            compact_true: false,
+            styles: None,
+            numeric_separator: false,
+            comparator: None,
         }
     }
 }
@@ -293,11 +351,11 @@ pub fn format_log_with(
                                         Some(n) => to_js_string(&n),
                                         None if custom => {
                                             // Without the source text the best we have.
-                                            inspect(&args[a], &Options { depth: 0, ..o.clone() })
+                                            inspect(&args[a], &Options { depth: 0, styles: None, ..o.clone() })
                                         }
                                         None => inspect(
                                             &args[a],
-                                            &Options { depth: 0, compact: 3, ..o.clone() },
+                                            &Options { depth: 0, compact: 3, compact_true: false, styles: None, ..o.clone() },
                                         ),
                                     }
                                 }
@@ -458,6 +516,55 @@ impl<'o> Ctx<'o> {
         rt > self.o.depth
     }
 
+    /// (0032) node's `stylizeWithColor` (without colours, `s` itself).
+    fn stylize(&self, s: &str, style: &str) -> String {
+        match &self.o.styles {
+            Some(st) => match st.iter().find(|(k, _, _)| k == style) {
+                Some((_, open, close)) => format!("{open}{s}{close}"),
+                None => s.to_string(),
+            },
+            None => s.to_string(),
+        }
+    }
+
+    /// (0032) A length as node measures it: without colours' codes.
+    fn width(&self, s: &str) -> usize {
+        if self.o.styles.is_some() {
+            ulen(&strip_ansi(s))
+        } else {
+            ulen(s)
+        }
+    }
+
+    /// (0032) `formatNumber`.
+    fn number(&self, x: f64) -> String {
+        if !self.o.numeric_separator {
+            return self.stylize(&format_number(x), "number");
+        }
+        let integer = x.trunc();
+        let string = js_number_to_string(integer);
+        if integer == x {
+            if !x.is_finite() || string.contains('e') {
+                return self.stylize(&string, "number");
+            }
+            return self.stylize(&add_numeric_separator(&string), "number");
+        }
+        if x.is_nan() {
+            return self.stylize(&string, "number");
+        }
+        let all = js_number_to_string(x);
+        let frac = all.get(string.len() + 1..).unwrap_or("");
+        self.stylize(&format!("{}.{}", add_numeric_separator(&string), add_numeric_separator_end(frac)), "number")
+    }
+
+    /// (0032) `formatBigInt`.
+    fn bigint(&self, b: &str) -> String {
+        if !self.o.numeric_separator {
+            return self.stylize(&format!("{b}n"), "bigint");
+        }
+        self.stylize(&format!("{}n", add_numeric_separator(b)), "bigint")
+    }
+
     fn circular_index(&mut self, id: usize) -> usize {
         if let Some(&(_, i)) = self.circular.iter().find(|(c, _)| *c == id) {
             return i;
@@ -470,11 +577,14 @@ impl<'o> Ctx<'o> {
     fn format_value(&mut self, n: &Node, rt: usize, typed_array: bool) -> String {
         let ob = match n {
             Node::Object(ob) | Node::Truncated(ob) => ob,
-            Node::Circular(id) => return format!("[Circular *{}]", self.circular_index(*id)),
+            Node::Circular(id) => {
+                let i = self.circular_index(*id);
+                return self.stylize(&format!("[Circular *{i}]"), "special");
+            }
             // (0029) Also what a custom inspection gave, re-indented as
             // node does.
             Node::Raw(s) => return self.reindent(s),
-            Node::Null => return "null".into(),
+            Node::Null => return self.stylize("null", "null"),
             p => return self.format_primitive(p),
         };
         // Custom inspect functions of URL and URLSearchParams run before the
@@ -483,7 +593,7 @@ impl<'o> Ctx<'o> {
             Kind::Url(u) if !self.beyond(rt) => return self.format_url(ob, u),
             Kind::UrlSearchParams(list) => {
                 if self.beyond(rt) {
-                    return "[Object]".into();
+                    return self.stylize("[Object]", "special");
                 }
                 let s = self.format_search_params(ob, list);
                 return self.reindent(&s);
@@ -491,7 +601,8 @@ impl<'o> Ctx<'o> {
             _ => {}
         }
         if self.seen.contains(&ob.id) {
-            return format!("[Circular *{}]", self.circular_index(ob.id));
+            let i = self.circular_index(ob.id);
+            return self.stylize(&format!("[Circular *{i}]"), "special");
         }
         self.format_raw(ob, rt, typed_array)
     }
@@ -566,12 +677,12 @@ impl<'o> Ctx<'o> {
     fn format_primitive(&self, n: &Node) -> String {
         match n {
             Node::String(s) => self.format_string(s),
-            Node::Number(x) => format_number(*x),
-            Node::BigInt(b) => format!("{}n", b),
-            Node::Bool(b) => b.to_string(),
-            Node::Undefined => "undefined".into(),
-            Node::Symbol(d) => symbol_to_string(d),
-            Node::Null => "null".into(),
+            Node::Number(x) => self.number(*x),
+            Node::BigInt(b) => self.bigint(&b.to_string()),
+            Node::Bool(b) => self.stylize(&b.to_string(), "boolean"),
+            Node::Undefined => self.stylize("undefined", "undefined"),
+            Node::Symbol(d) => self.stylize(&symbol_to_string(d), "symbol"),
+            Node::Null => self.stylize("null", "null"),
             _ => unreachable!(),
         }
     }
@@ -584,20 +695,20 @@ impl<'o> Ctx<'o> {
             u.truncate(self.o.max_string_length);
             trailer = format!("... {} more character{}", remaining, if remaining > 1 { "s" } else { "" });
         }
-        if u.len() > 16 && (u.len() as i64) > self.o.break_length as i64 - self.indent as i64 - 4 {
+        if !self.o.compact_true && u.len() > 16 && (u.len() as i64) > self.o.break_length as i64 - self.indent as i64 - 4 {
             let mut pieces: Vec<String> = Vec::new();
             let mut start = 0;
             for (i, &c) in u.iter().enumerate() {
                 if c == 10 && i + 1 < u.len() {
-                    pieces.push(str_escape(&u[start..=i]));
+                    pieces.push(self.stylize(&str_escape(&u[start..=i]), "string"));
                     start = i + 1;
                 }
             }
-            pieces.push(str_escape(&u[start..]));
+            pieces.push(self.stylize(&str_escape(&u[start..]), "string"));
             let sep = format!(" +\n{}", " ".repeat(self.indent + 2));
             return pieces.join(&sep) + &trailer;
         }
-        str_escape(&u) + &trailer
+        self.stylize(&str_escape(&u), "string") + &trailer
     }
 
     fn format_raw<'a>(&mut self, ob: &'a Obj, mut rt: usize, typed_array: bool) -> String {
@@ -643,6 +754,11 @@ impl<'o> Ctx<'o> {
                 formatter = F_TYPED;
                 extras = K_ARRAY_EXTRAS;
             }
+            // (0032) node's own inspection of its `URLSearchParams Iterator`.
+            Kind::Iterator { .. } if tag == "URLSearchParams Iterator" => {
+                braces = ["URLSearchParams Iterator {".into(), "}".into()];
+                formatter = F_ITER;
+            }
             Kind::Iterator { map, entries, .. } => {
                 let ty = if *map { "Map" } else { "Set" };
                 let it = format!("{} Iterator", ty);
@@ -664,7 +780,7 @@ impl<'o> Ctx<'o> {
             Kind::Function { .. } => {
                 base = function_base(ob, ctor, tag);
                 if keys.is_empty() {
-                    return base;
+                    return self.stylize(&base, "special");
                 }
             }
             _ if ctor == Some("Object") => {
@@ -684,7 +800,7 @@ impl<'o> Ctx<'o> {
                     base = format!("{}{}", prefix, base);
                 }
                 if keys.is_empty() || self.beyond(rt) {
-                    return base;
+                    return self.stylize(&base, "regexp");
                 }
             }
             Kind::Date(iso) => {
@@ -694,7 +810,7 @@ impl<'o> Ctx<'o> {
                     base = format!("{}{}", prefix, base);
                 }
                 if keys.is_empty() {
-                    return base;
+                    return self.stylize(&base, "date");
                 }
             }
             Kind::Error { .. } => {
@@ -709,7 +825,7 @@ impl<'o> Ctx<'o> {
                 if !typed_array {
                     formatter = F_BUFFER;
                 } else if keys.is_empty() {
-                    return format!("{}{{ [byteLength]: {} }}", prefix, format_number(*len as f64));
+                    return format!("{}{{ [byteLength]: {} }}", prefix, self.number(*len as f64));
                 }
                 braces[0] = format!("{}{{", prefix);
                 extra_keys = &["byteLength"];
@@ -733,7 +849,14 @@ impl<'o> Ctx<'o> {
             Kind::Boxed(v) => {
                 base = self.boxed_base(v, ctor, tag);
                 if keys.is_empty() {
-                    return base;
+                    let ty = match v.as_ref() {
+                        Node::Number(_) => "number",
+                        Node::String(_) => "string",
+                        Node::Bool(_) => "boolean",
+                        Node::BigInt(_) => "bigint",
+                        _ => "symbol",
+                    };
+                    return self.stylize(&base, ty);
                 }
             }
             _ => {
@@ -747,7 +870,7 @@ impl<'o> Ctx<'o> {
         if self.beyond(rt) {
             let s = ctx_style(ob, ctor, tag);
             let name = &s[..s.len() - 1];
-            return if ctor.is_some() { format!("[{}]", name) } else { name.to_string() };
+            return self.stylize(&if ctor.is_some() { format!("[{}]", name) } else { name.to_string() }, "special");
         }
         rt += 1;
         self.seen.push(ob.id);
@@ -761,7 +884,7 @@ impl<'o> Ctx<'o> {
             F_ITER => self.format_iterator(ob, rt),
             F_BUFFER => vec![self.format_array_buffer(ob)],
             F_PROMISE => self.format_promise(ob, rt),
-            F_WEAK => vec!["<items unknown>".into()],
+            F_WEAK => vec![self.stylize("<items unknown>", "special")],
             _ => Vec::new(),
         };
         for k in extra_keys {
@@ -772,18 +895,25 @@ impl<'o> Ctx<'o> {
             let s = self.format_property(k, rt, extras);
             output.push(s);
         }
+        let mut braces = braces;
         if let Some(&(_, index)) = self.circular.iter().find(|(c, _)| *c == ob.id) {
-            let reference = format!("<ref *{}>", index);
-            base = if base.is_empty() { reference } else { format!("{} {}", reference, base) };
+            let reference = self.stylize(&format!("<ref *{}>", index), "special");
+            if self.o.compact_true {
+                braces[0] = format!("{} {}", reference, braces[0]);
+            } else {
+                base = if base.is_empty() { reference } else { format!("{} {}", reference, base) };
+            }
         }
         self.seen.pop();
 
         if self.o.sorted {
             if extras == K_OBJECT {
-                output.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                self.sort_entries(&mut output);
             } else if keys.len() > 1 {
                 let from = output.len() - keys.len();
-                output[from..].sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                let mut tail = output.split_off(from);
+                self.sort_entries(&mut tail);
+                output.extend(tail);
             }
         }
 
@@ -792,6 +922,37 @@ impl<'o> Ctx<'o> {
             _ => None,
         };
         self.reduce_to_single_string(output, &base, &braces, extras, rt, value)
+    }
+
+    /// (0032) `output.sort(comparator)`: by UTF-16 units, or by the
+    /// comparator's results (a stable merge).
+    fn sort_entries(&self, v: &mut Vec<String>) {
+        let Some(c) = self.o.comparator.clone() else {
+            v.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            return;
+        };
+        fn merge(v: Vec<String>, c: &Comparisons) -> Vec<String> {
+            if v.len() <= 1 {
+                return v;
+            }
+            let mut v = v;
+            let right = v.split_off(v.len() / 2);
+            let (l, r) = (merge(v, c), merge(right, c));
+            let mut out = Vec::with_capacity(l.len() + r.len());
+            let (mut l, mut r) = (l.into_iter().peekable(), r.into_iter().peekable());
+            while let (Some(a), Some(b)) = (l.peek(), r.peek()) {
+                if c.compare(a, b) == std::cmp::Ordering::Greater {
+                    out.push(r.next().unwrap_or_default());
+                } else {
+                    out.push(l.next().unwrap_or_default());
+                }
+            }
+            out.extend(l);
+            out.extend(r);
+            out
+        }
+        let taken = std::mem::take(v);
+        *v = merge(taken, &c);
     }
 
     fn boxed_base(&self, v: &Node, ctor: Option<&str>, tag: &str) -> String {
@@ -871,7 +1032,17 @@ impl<'o> Ctx<'o> {
             Some(ss) => {
                 let mut new_stack = crate::utf16::from_units(&su[..ss]);
                 let frame_part = crate::utf16::from_units(&su[ss + 1..]);
-                let lines = self.stack_frames(cause.as_ref(), &frame_part);
+                let mut lines = self.stack_frames(cause.as_ref(), &frame_part);
+                // (0032) With colours, node's own frames grey.
+                if self.o.styles.is_some() {
+                    for l in &mut lines {
+                        let rest = l.strip_prefix("    at ").unwrap_or("");
+                        let core = rest.strip_prefix("node:").or_else(|| rest.split_once(" (node:").map(|(_, r)| r)).is_some_and(|r| r.matches(':').count() >= 2);
+                        if core {
+                            *l = self.stylize(l, "undefined");
+                        }
+                    }
+                }
                 new_stack.push('\n');
                 new_stack += &lines.join("\n");
                 new_stack
@@ -936,9 +1107,20 @@ impl<'o> Ctx<'o> {
                 self.indent -= 2;
                 s
             }
-            (_, PropValue::Getter) => "[Getter]".into(),
-            (_, PropValue::Setter) => "[Setter]".into(),
-            (_, PropValue::GetterSetter) => "[Getter/Setter]".into(),
+            (_, PropValue::Getter) => self.stylize("[Getter]", "special"),
+            (_, PropValue::Setter) => self.stylize("[Setter]", "special"),
+            (_, PropValue::GetterSetter) => self.stylize("[Getter/Setter]", "special"),
+            // (0032) node's `getters: true`.
+            (_, PropValue::Got(label, node)) => {
+                self.indent += 2;
+                let s = match node {
+                    Node::Null => format!("{} {}{}", self.stylize(&format!("[{label}:"), "special"), self.stylize("null", "null"), self.stylize("]", "special")),
+                    Node::Object(_) | Node::Truncated(_) | Node::Circular(_) | Node::Raw(_) => format!("{} {}", self.stylize(&format!("[{label}]"), "special"), self.format_value(node, rt, false)),
+                    p => format!("{} {}{}", self.stylize(&format!("[{label}:"), "special"), self.format_primitive(p), self.stylize("]", "special")),
+                };
+                self.indent -= 2;
+                s
+            }
         };
         if ty == K_ARRAY {
             return s;
@@ -946,12 +1128,12 @@ impl<'o> Ctx<'o> {
         let name = match (k, hidden_name) {
             (_, Some(h)) => format!("[{}]", escape_all(h)),
             (KeyRef::Own(p), _) => match &p.key {
-                Key::Symbol(d) => format!("[{}]", escape_all(&symbol_to_string(d))),
+                Key::Symbol(d) => format!("[{}]", self.stylize(&escape_all(&symbol_to_string(d)), "symbol")),
                 Key::Str(s) if s == "__proto__" => "['__proto__']".into(),
-                Key::Str(s) if is_identifier(s) => s.clone(),
-                Key::Str(s) => str_escape(&crate::utf16::units(s)),
-                Key::Hidden(s) if is_identifier(s) => format!("[{s}]"),
-                Key::Hidden(s) => format!("[{}]", str_escape(&crate::utf16::units(s))),
+                Key::Str(s) if is_identifier(s) => self.stylize(s, "name"),
+                Key::Str(s) => self.stylize(&str_escape(&crate::utf16::units(s)), "string"),
+                Key::Hidden(s) if is_identifier(s) => format!("[{}]", self.stylize(s, "name")),
+                Key::Hidden(s) => format!("[{}]", self.stylize(&str_escape(&crate::utf16::units(s)), "string")),
             },
             _ => unreachable!(),
         };
@@ -1000,7 +1182,7 @@ impl<'o> Ctx<'o> {
             let key = items[k].0;
             if key != index {
                 let empty = key - index;
-                output.push(format!("<{} empty item{}>", empty, if empty > 1 { "s" } else { "" }));
+                output.push(self.stylize(&format!("<{} empty item{}>", empty, if empty > 1 { "s" } else { "" }), "undefined"));
                 index = key;
                 if output.len() == max_len {
                     break;
@@ -1014,7 +1196,7 @@ impl<'o> Ctx<'o> {
         let remaining = len - index;
         if output.len() != max_len {
             if remaining > 0 {
-                output.push(format!("<{} empty item{}>", remaining, if remaining > 1 { "s" } else { "" }));
+                output.push(self.stylize(&format!("<{} empty item{}>", remaining, if remaining > 1 { "s" } else { "" }), "undefined"));
             }
         } else if remaining > 0 {
             output.push(remaining_text(remaining));
@@ -1028,7 +1210,7 @@ impl<'o> Ctx<'o> {
         let remaining = len - max;
         let mut output: Vec<String> = items.iter().take(max).map(|n| self.format_primitive(n)).collect();
         while output.len() < max {
-            output.push("0".into());
+            output.push(self.number(0.0));
         }
         if remaining > 0 {
             output.push(remaining_text(remaining));
@@ -1112,7 +1294,11 @@ impl<'o> Ctx<'o> {
     }
 
     fn format_array_buffer(&mut self, ob: &Obj) -> String {
-        let Kind::ArrayBuffer { bytes, len, .. } = &ob.kind else { unreachable!() };
+        let Kind::ArrayBuffer { bytes, len, detached, .. } = &ob.kind else { unreachable!() };
+        // (0032) node's when it can't view it.
+        if *detached {
+            return "(detached)".to_string();
+        }
         let n = self.o.max_array_length.min(*len);
         let mut s = String::new();
         for (i, b) in bytes.iter().take(n).enumerate() {
@@ -1125,19 +1311,19 @@ impl<'o> Ctx<'o> {
             let remaining = len - self.o.max_array_length;
             let _ = write!(s, " ... {} more byte{}", remaining, if remaining > 1 { "s" } else { "" });
         }
-        format!("[Uint8Contents]: <{}>", s)
+        format!("{}: <{}>", self.stylize("[Uint8Contents]", "special"), s)
     }
 
     fn format_promise(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
         let Kind::Promise(state) = &ob.kind else { unreachable!() };
         match state {
-            PromiseState::Pending => vec!["<pending>".into()],
+            PromiseState::Pending => vec![self.stylize("<pending>", "special")],
             PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
                 self.indent += 2;
                 let s = self.format_value(v, rt, false);
                 self.indent -= 2;
                 if matches!(state, PromiseState::Rejected(_)) {
-                    vec![format!("<rejected> {}", s)]
+                    vec![format!("{} {}", self.stylize("<rejected>", "special"), s)]
                 } else {
                     vec![s]
                 }
@@ -1149,7 +1335,12 @@ impl<'o> Ctx<'o> {
         let v = match (&ob.kind, key) {
             (Kind::ArrayBuffer { len, .. }, _) => Node::Number(*len as f64),
             (Kind::DataView { byte_length, .. }, "byteLength") => Node::Number(*byte_length as f64),
-            (Kind::DataView { byte_offset, .. }, "byteOffset") => Node::Number(*byte_offset as f64),
+            (Kind::DataView { byte_offset: Some(o), .. }, "byteOffset") => Node::Number(*o as f64),
+            (Kind::DataView { byte_offset: None, .. }, "byteOffset") => {
+                // (0032) node's own throw here leaves its indentation on.
+                self.indent += 4;
+                Node::Undefined
+            }
             (Kind::DataView { buffer, .. }, _) => buffer.clone(),
             _ => Node::Undefined,
         };
@@ -1169,6 +1360,15 @@ impl<'o> Ctx<'o> {
         value: Option<&Obj>,
     ) -> String {
         let base_sp = if base.is_empty() { String::new() } else { format!("{} ", base) };
+        // (0032) `compact: true`: node's older layout.
+        if self.o.compact_true {
+            if self.is_below_break_length(&output, 0, base) {
+                return format!("{}{} {} {}", braces[0], if base.is_empty() { String::new() } else { format!(" {base}") }, output.join(", "), braces[1]);
+            }
+            let indentation = " ".repeat(self.indent);
+            let ln = if base.is_empty() && ulen(&braces[0]) == 1 { " ".to_string() } else { format!("{}\n{}  ", if base.is_empty() { String::new() } else { format!(" {base}") }, indentation) };
+            return format!("{}{}{} {}", braces[0], ln, output.join(&format!(",\n{}  ", indentation)), braces[1]);
+        }
         if self.o.compact >= 1 {
             let entries = output.len();
             if extras == K_ARRAY_EXTRAS && entries > 6 {
@@ -1203,7 +1403,7 @@ impl<'o> Ctx<'o> {
             return false;
         }
         for s in output {
-            total += ulen(s);
+            total += self.width(s);
             if total > bl {
                 return false;
             }
@@ -1222,7 +1422,7 @@ impl<'o> Ctx<'o> {
         let separator_space = 2;
         let mut data_len = Vec::with_capacity(output_length);
         for s in output.iter().take(output_length) {
-            let len = string_width(s);
+            let len = if self.o.styles.is_some() { string_width(&strip_ansi(s)) } else { string_width(s) };
             data_len.push(len);
             total_length += len + separator_space;
             if max_length < len {
@@ -1782,6 +1982,59 @@ fn string_width(s: &str) -> usize {
 
 // ---------------------------------------------------------------------------
 // Numbers and conversions.
+
+/// (0032) node's `addNumericSeparator`: `_` between each three digits
+/// from the right (after a sign).
+fn add_numeric_separator(s: &str) -> String {
+    let start = usize::from(s.starts_with('-'));
+    let mut result = String::new();
+    let mut i = s.len();
+    while i >= start + 4 {
+        result = format!("_{}{}", &s[i - 3..i], result);
+        i -= 3;
+    }
+    if i == s.len() {
+        s.to_string()
+    } else {
+        format!("{}{}", &s[..i], result)
+    }
+}
+
+/// (0032) node's `addNumericSeparatorEnd`: from the left.
+fn add_numeric_separator_end(s: &str) -> String {
+    let mut result = String::new();
+    let mut i = 0;
+    while i + 3 < s.len() {
+        result += &s[i..i + 3];
+        result.push('_');
+        i += 3;
+    }
+    if i == 0 {
+        s.to_string()
+    } else {
+        format!("{}{}", result, &s[i..])
+    }
+}
+
+/// (0032) A string without its ANSI escape sequences (node's `removeColors`).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' && it.peek() == Some(&'[') {
+            it.next();
+            while let Some(&d) = it.peek() {
+                it.next();
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// `formatNumber` without numeric separators: `-0` stays `-0`.
 fn format_number(x: f64) -> String {

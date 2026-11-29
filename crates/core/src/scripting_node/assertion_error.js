@@ -1,5 +1,5 @@
-// node 22.23.3's lib/internal/assert/assertion_error.js (MIT, Node.js contributors), its comments left out.
-__defineModule("internal/assert/assertion_error", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/internal/assert/assertion_error.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
 const {
   ArrayPrototypeJoin,
   ArrayPrototypePop,
@@ -16,12 +16,15 @@ const {
   StringPrototypeSlice,
   StringPrototypeSplit,
 } = primordials;
+
 const { isError } = require('internal/util');
+
 const { inspect } = require('internal/util/inspect');
 const colors = require('internal/util/colors');
 const { validateObject } = require('internal/validators');
 const { isErrorStackTraceLimitWritable } = require('internal/errors');
 const { myersDiff, printMyersDiff, printSimpleMyersDiff } = require('internal/assert/myers_diff');
+
 const kReadableOperator = {
   deepStrictEqual: 'Expected values to be strictly deep-equal:',
   partialDeepStrictEqual: 'Expected values to be partially and strictly deep-equal:',
@@ -36,12 +39,15 @@ const kReadableOperator = {
   notIdentical: 'Values have same structure but are not reference-equal:',
   notDeepEqualUnequal: 'Expected values not to be loosely deep-equal:',
 };
+
 const kMaxShortStringLength = 12;
 const kMaxLongStringLength = 512;
+
 const kMethodsWithCustomMessageDiff = new SafeSet()
   .add('deepStrictEqual')
   .add('strictEqual')
   .add('partialDeepStrictEqual');
+
 function copyError(source) {
   const target = ObjectAssign(
     { __proto__: ObjectGetPrototypeOf(source) },
@@ -53,29 +59,41 @@ function copyError(source) {
   });
   if (ObjectPrototypeHasOwnProperty(source, 'cause')) {
     let { cause } = source;
+
     if (isError(cause)) {
       cause = copyError(cause);
     }
+
     ObjectDefineProperty(target, 'cause', { __proto__: null, value: cause });
   }
   return target;
 }
+
 function inspectValue(val) {
+
+
   return inspect(val, {
     compact: false,
     customInspect: false,
     depth: 1000,
     maxArrayLength: Infinity,
+
     showHidden: false,
+
     showProxy: false,
     sorted: true,
+
     getters: true,
   });
 }
+
 function getErrorMessage(operator, message) {
   return message || kReadableOperator[operator];
 }
+
 function checkOperator(actual, expected, operator) {
+
+
   if (
     operator === 'strictEqual' &&
     ((typeof actual === 'object' &&
@@ -86,42 +104,57 @@ function checkOperator(actual, expected, operator) {
   ) {
     operator = 'strictEqualObject';
   }
+
   return operator;
 }
+
 function getColoredMyersDiff(actual, expected) {
   const header = `${colors.green}actual${colors.white} ${colors.red}expected${colors.white}`;
   const skipped = false;
+
   const diff = myersDiff(StringPrototypeSplit(actual, ''), StringPrototypeSplit(expected, ''));
   let message = printSimpleMyersDiff(diff);
+
   if (skipped) {
     message += '...';
   }
+
   return { message, header, skipped };
 }
+
 function getStackedDiff(actual, expected) {
   const isStringComparison = typeof actual === 'string' && typeof expected === 'string';
+
   let message = `\n${colors.green}+${colors.white} ${actual}\n${colors.red}- ${colors.white}${expected}`;
   const stringsLen = actual.length + expected.length;
   const maxTerminalLength = process.stderr.isTTY ? process.stderr.columns : 80;
   const showIndicator = isStringComparison && (stringsLen <= maxTerminalLength);
+
   if (showIndicator) {
     let indicatorIdx = -1;
+
     for (let i = 0; i < actual.length; i++) {
       if (actual[i] !== expected[i]) {
+
+
         if (i >= 3) {
           indicatorIdx = i;
         }
         break;
       }
     }
+
     if (indicatorIdx !== -1) {
       message += `\n${StringPrototypeRepeat(' ', indicatorIdx + 2)}^`;
     }
   }
+
   return { message };
 }
+
 function getSimpleDiff(originalActual, actual, originalExpected, expected) {
   let stringsLen = actual.length + expected.length;
+
   if (typeof originalActual === 'string') {
     stringsLen -= 2;
   }
@@ -131,20 +164,27 @@ function getSimpleDiff(originalActual, actual, originalExpected, expected) {
   if (stringsLen <= kMaxShortStringLength && (originalActual !== 0 || originalExpected !== 0)) {
     return { message: `${actual} !== ${expected}`, header: '' };
   }
+
   const isStringComparison = typeof originalActual === 'string' && typeof originalExpected === 'string';
+
   if (isStringComparison && colors.hasColors) {
     return getColoredMyersDiff(actual, expected);
   }
+
   return getStackedDiff(actual, expected);
 }
+
 function isSimpleDiff(actual, inspectedActual, expected, inspectedExpected) {
   if (inspectedActual.length > 1 || inspectedExpected.length > 1) {
     return false;
   }
+
   return typeof actual !== 'object' || actual === null || typeof expected !== 'object' || expected === null;
 }
+
 function createErrDiff(actual, expected, operator, customMessage, diffType = 'simple') {
   operator = checkOperator(actual, expected, operator);
+
   let skipped = false;
   let message = '';
   const inspectedActual = inspectValue(actual);
@@ -153,6 +193,7 @@ function createErrDiff(actual, expected, operator, customMessage, diffType = 'si
   const inspectedSplitExpected = StringPrototypeSplit(inspectedExpected, '\n');
   const showSimpleDiff = isSimpleDiff(actual, inspectedSplitActual, expected, inspectedSplitExpected);
   let header = `${colors.green}+ actual${colors.white} ${colors.red}- expected${colors.white}`;
+
   if (showSimpleDiff) {
     const simpleDiff = getSimpleDiff(actual, inspectedSplitActual[0], expected, inspectedSplitExpected[0]);
     message = simpleDiff.message;
@@ -163,6 +204,7 @@ function createErrDiff(actual, expected, operator, customMessage, diffType = 'si
       skipped = true;
     }
   } else if (inspectedActual === inspectedExpected) {
+
     operator = 'notIdentical';
     if (inspectedSplitActual.length > 50 && diffType !== 'full') {
       message = `${ArrayPrototypeJoin(ArrayPrototypeSlice(inspectedSplitActual, 0, 50), '\n')}\n...}`;
@@ -174,19 +216,25 @@ function createErrDiff(actual, expected, operator, customMessage, diffType = 'si
   } else {
     const checkCommaDisparity = actual != null && typeof actual === 'object';
     const diff = myersDiff(inspectedSplitActual, inspectedSplitExpected, checkCommaDisparity);
+
     const myersDiffMessage = printMyersDiff(diff, operator);
     message = myersDiffMessage.message;
+
     if (operator === 'partialDeepStrictEqual') {
       header = `${colors.gray}${colors.hasColors ? '' : '+ '}actual${colors.white} ${colors.red}- expected${colors.white}`;
     }
+
     if (myersDiffMessage.skipped) {
       skipped = true;
     }
   }
+
   const headerMessage = `${getErrorMessage(operator, customMessage)}\n${header}`;
   const skippedMessage = skipped ? '\n... Skipped lines' : '';
+
   return `${headerMessage}${skippedMessage}\n${message}\n`;
 }
+
 function addEllipsis(string) {
   const lines = StringPrototypeSplit(string, '\n', 11);
   if (lines.length > 10) {
@@ -197,6 +245,7 @@ function addEllipsis(string) {
   }
   return string;
 }
+
 class AssertionError extends Error {
   constructor(options) {
     validateObject(options, 'options');
@@ -205,6 +254,7 @@ class AssertionError extends Error {
       operator,
       stackStartFn,
       details,
+
       stackStartFunction,
       diff = 'simple',
     } = options;
@@ -212,8 +262,10 @@ class AssertionError extends Error {
       actual,
       expected,
     } = options;
+
     const limit = Error.stackTraceLimit;
     if (isErrorStackTraceLimitWritable()) Error.stackTraceLimit = 0;
+
     if (message != null) {
       if (kMethodsWithCustomMessageDiff.has(operator)) {
         super(createErrDiff(actual, expected, operator, message, diff));
@@ -221,7 +273,12 @@ class AssertionError extends Error {
         super(String(message));
       }
     } else {
+
+
       colors.refresh();
+
+
+
       if (typeof actual === 'object' && actual !== null &&
           typeof expected === 'object' && expected !== null &&
           'stack' in actual && actual instanceof Error &&
@@ -229,23 +286,33 @@ class AssertionError extends Error {
         actual = copyError(actual);
         expected = copyError(expected);
       }
+
       if (kMethodsWithCustomMessageDiff.has(operator)) {
         super(createErrDiff(actual, expected, operator, message, diff));
       } else if (operator === 'notDeepStrictEqual' ||
         operator === 'notStrictEqual') {
+
+
         let base = kReadableOperator[operator];
         const res = StringPrototypeSplit(inspectValue(actual), '\n');
+
+
+
         if (operator === 'notStrictEqual' &&
             ((typeof actual === 'object' && actual !== null) ||
              typeof actual === 'function')) {
           base = kReadableOperator.notStrictEqualObject;
         }
+
+
         if (res.length > 50 && diff !== 'full') {
           res[46] = `${colors.blue}...${colors.white}`;
           while (res.length > 47) {
             ArrayPrototypePop(res);
           }
         }
+
+
         if (res.length === 1) {
           super(`${base}${res[0].length > 5 ? '\n\n' : ' '}${res[0]}`);
         } else {
@@ -282,7 +349,9 @@ class AssertionError extends Error {
         }
       }
     }
+
     if (isErrorStackTraceLimitWritable()) Error.stackTraceLimit = limit;
+
     this.generatedMessage = !message;
     ObjectDefineProperty(this, 'name', {
       __proto__: null,
@@ -309,31 +378,45 @@ class AssertionError extends Error {
       this.operator = operator;
     }
     ErrorCaptureStackTrace(this, stackStartFn || stackStartFunction);
+
     this.stack; // eslint-disable-line no-unused-expressions
+
     this.name = 'AssertionError';
     this.diff = diff;
   }
+
   toString() {
     return `${this.name} [${this.code}]: ${this.message}`;
   }
+
   [inspect.custom](recurseTimes, ctx) {
+
     const tmpActual = this.actual;
     const tmpExpected = this.expected;
+
     if (typeof this.actual === 'string') {
       this.actual = addEllipsis(this.actual);
     }
     if (typeof this.expected === 'string') {
       this.expected = addEllipsis(this.expected);
     }
+
+
+
+
+
     const result = inspect(this, {
       ...ctx,
       customInspect: false,
       depth: 0,
     });
+
+
     this.actual = tmpActual;
     this.expected = tmpExpected;
+
     return result;
   }
 }
+
 module.exports = AssertionError;
-});

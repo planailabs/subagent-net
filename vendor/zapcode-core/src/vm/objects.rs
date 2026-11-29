@@ -230,19 +230,17 @@ pub(crate) fn define_property(target: &Value, key: &Value, desc: &Value) -> Resu
                 }
             }
         }
+        // (0032) In its own object, as any object's (the VM makes its
+        // `length`, `name` and `prototype` that object's first).
         Value::Function(f) => {
-            if let (Key::Str(k), Some(v)) = (&key, d.value) {
-                // (0031) Its `name` is the one it shows (`[Function: x]`).
+            // (0031) Its `name` is the one it shows (`[Function: x]`).
+            if let (Key::Str(k), Some(Value::String(n))) = (&key, &d.value) {
                 if k.as_ref() == "name" {
-                    if let Value::String(n) = &v {
-                        f.borrow_mut().name = Some(n.clone());
-                        return Ok(());
-                    }
+                    f.borrow_mut().name = Some(n.clone());
                 }
-                let old = f.insert(k.clone(), v);
-                drop(old);
             }
-            Ok(())
+            let p = f.props_mut();
+            define_on_object(&p, &key, d)
         }
         _ => Ok(()),
     }
@@ -266,6 +264,15 @@ pub(crate) fn define_properties(target: &Value, props: &Value) -> Result<()> {
     for (k, d) in descs {
         match target {
             Value::Object(o) => define_on_object(o, &key_of(&k), d)?,
+            // (0032) A function's, accessors and attributes too.
+            Value::Function(f) => {
+                if let (Value::String(n), Some(Value::String(v))) = (&k, &d.value) {
+                    if n.as_ref() == "name" {
+                        f.borrow_mut().name = Some(v.clone());
+                    }
+                }
+                define_on_object(&f.props_mut(), &key_of(&k), d)?
+            }
             _ => {
                 let mut m = IndexMap::new();
                 if let Some(v) = d.value {
@@ -350,17 +357,13 @@ pub(crate) fn descriptor(target: &Value, key: &Value) -> Value {
                 return Value::Undefined;
             }
         }
+        // (0032) Its own object's (its `length`, `name` and `prototype`, the
+        // VM's, are the VM's).
         Value::Function(f) => {
-            let k = key.to_js_string();
-            match f.get(&k) {
-                Some(v) => {
-                    put("value", v);
-                    put("writable", bool_v(true));
-                    put("enumerable", bool_v(true));
-                    put("configurable", bool_v(true));
-                }
-                None => return Value::Undefined,
-            }
+            return match f.props() {
+                Some(p) => descriptor(&Value::Object(p), key),
+                None => Value::Undefined,
+            };
         }
         _ => return Value::Undefined,
     }
@@ -387,7 +390,16 @@ pub(crate) fn descriptors(target: &Value) -> Value {
             k
         }
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain([Value::String(Arc::from("length"))]).collect(),
-        Value::Function(f) => f.borrow().properties.keys().map(|k| Value::String(k.clone())).collect(),
+        // (0032) Its own object's.
+        Value::Function(f) => match f.props() {
+            Some(p) => {
+                let b = p.borrow();
+                let mut k: Vec<Value> = b.iter().map(|(k, _)| Value::String(k.clone())).collect();
+                k.extend(b.own_symbols().into_iter().map(Value::Symbol));
+                k
+            }
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     };
     for k in keys {
@@ -424,6 +436,9 @@ pub(crate) fn close(target: &Value, level: u8) {
                 p.borrow_mut().close(level);
             }
         }
+        // (0032) Its own object (the VM made its `length`, `name` and
+        // `prototype` that object's first, for a seal or a freeze).
+        Value::Function(f) => f.props_mut().borrow_mut().close(level),
         _ => {}
     }
 }
@@ -446,7 +461,28 @@ pub(crate) fn is_closed(target: &Value, level: u8) -> bool {
             let d = a.borrow();
             d.level >= level || (d.level >= 1 && level >= 2 && d.items.is_empty() && d.props.is_none())
         }
-        Value::Function(_) | Value::Map(_) | Value::Generator(_) => false,
+        // (0032) Its own object's, its `length` and `name` (configurable)
+        // counting while they are the VM's.
+        Value::Function(f) => match f.props() {
+            Some(p) => {
+                let own = p.borrow().symbol(FN_OWN).is_some();
+                let b = p.borrow();
+                if b.level() >= level {
+                    return true;
+                }
+                b.level() >= 1
+                    && (level == 1 || own)
+                    && b.iter().all(|(k, _)| !b.is_configurable(k, false) && (level < 3 || !b.is_writable(k, false) || b.accessor(k).is_some()))
+                    && b.own_symbols().iter().all(|k| !b.is_configurable(k, true) && (level < 3 || !b.is_writable(k, true)))
+            }
+            None => false,
+        },
+        Value::Map(_) | Value::Generator(_) => false,
         _ => true,
     }
 }
+
+/// (0032) The mark a function's own object has once its `length`, `name`
+/// and `prototype` are its (made so for a redefinition, a deletion, a seal
+/// or a freeze): the VM's are then no more.
+pub(crate) const FN_OWN: &str = "\u{2}0\u{2}host\u{2}#fnown";

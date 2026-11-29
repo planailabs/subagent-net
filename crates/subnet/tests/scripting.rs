@@ -85,7 +85,7 @@ async fn a_failed_scripts_console_comes_with_its_error() {
     n.spawn("coder", "fail").await;
     let m = n.mail().await;
     let out: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
-    assert_eq!(out, json!({"error": "Error: no luck\n    at script:1:63", "console": "before\npartial"}), "{m}");
+    assert_eq!(out, json!({"error": "Error: no luck\n    at script:1:63\n    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)", "console": "before\npartial"}), "{m}");
     let r = n.hub.run_script(&Addr::root(), "coder", "console.log('hi'); Promise.reject('why');", None, Some(20_000)).await.unwrap();
     assert!(r.done && r.value.is_none(), "{r:?}");
     assert_eq!(r.console.as_deref(), Some("hi"));

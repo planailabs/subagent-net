@@ -68,8 +68,15 @@ pub struct Waiting {
 /// body of an async function.
 pub fn program(prelude: &str, code: &str) -> String {
     format!(
-        "{prelude}\nasync function __main() {{\n{CODE}{code}\n{END}}}\n{RUN}__main();{AFTER}"
+        "{prelude}\n{}async function __main() {{\n{CODE}{code}\n{END}}}\n{RUN}__main();{AFTER}",
+        script_bytes(code)
     )
+}
+
+/// What node had read of the script when it starts (its source's bytes):
+/// the prelude's `Buffer` pool starts after it, as node's does.
+fn script_bytes(code: &str) -> String {
+    format!("const __scriptBytes = {};\n", code.len())
 }
 
 /// A script agent's turn: the prelude, its file (which defines
@@ -77,7 +84,8 @@ pub fn program(prelude: &str, code: &str) -> String {
 pub fn agent_program(prelude: &str, file: &str, msg: &Value) -> String {
     let msg = serde_json::to_string(&msg.to_string()).unwrap();
     format!(
-        "{prelude}\n{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\n{RUN}main(JSON.parse({msg}), __ctx);{AFTER}"
+        "{prelude}\n{}{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\n{RUN}main(JSON.parse({msg}), __ctx);{AFTER}",
+        script_bytes(file)
     )
 }
 
@@ -87,8 +95,23 @@ fn limits(l: &Limits) -> ResourceLimits {
     ResourceLimits { memory_limit_bytes: l.memory_mb as usize * 1024 * 1024, time_limit_ms: l.cpu_ms, max_stack_depth: 10_000, ..ResourceLimits::default() }
 }
 
+/// node's own modules, registered with the engine once (compiled by a run
+/// only when it first imports one).
+fn register_modules() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for (id, source) in scripting::NODE_MODULES {
+            zapcode_core::register_host_module(id, &format!("node:{id}"), scripting::NODE_MODULE_PARAMS, source);
+        }
+        for (id, source) in scripting::SCRIPT_MODULES {
+            zapcode_core::register_host_module(id, "", scripting::NODE_MODULE_PARAMS, source);
+        }
+    });
+}
+
 /// Starts a program.
 pub fn start(source: &str, l: &Limits) -> (Step, Option<Waiting>) {
+    register_modules();
     let state = ZapcodeRun::new(source.to_string(), vec![], vec![CALL.into()], limits(l)).and_then(|r| {
         let (first, last) = code_lines(source);
         r.with_origin("script", first, last).with_report(LOGS).start(vec![])

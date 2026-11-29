@@ -14,6 +14,9 @@ for (const k of ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeF
 }
 const gen = function* () {}, agen = async function* () {};
 objs.push(["Generator.prototype", Object.getPrototypeOf(gen()).__proto__], ["AsyncGenerator.prototype", Object.getPrototypeOf(agen()).__proto__]);
+// (0032) %AsyncIteratorPrototype%, the generator and async functions' prototypes and constructors.
+const GF = Object.getPrototypeOf(gen), AGF = Object.getPrototypeOf(agen), AF = Object.getPrototypeOf(async function () {});
+objs.push(["AsyncIterator.prototype", Object.getPrototypeOf(Object.getPrototypeOf(agen.prototype))], ["GeneratorFunction", GF.constructor], ["GeneratorFunction.prototype", GF], ["AsyncGeneratorFunction", AGF.constructor], ["AsyncGeneratorFunction.prototype", AGF], ["AsyncFunction", AF.constructor], ["AsyncFunction.prototype", AF]);
 objs.push(["Array Iterator.prototype", Object.getPrototypeOf([][Symbol.iterator]())], ["Map Iterator.prototype", Object.getPrototypeOf(new Map()[Symbol.iterator]())], ["Set Iterator.prototype", Object.getPrototypeOf(new Set()[Symbol.iterator]())], ["String Iterator.prototype", Object.getPrototypeOf(""[Symbol.iterator]())], ["RegExp String Iterator.prototype", Object.getPrototypeOf(/a/[Symbol.matchAll](""))], ["Iterator Helper.prototype", Object.getPrototypeOf([].values().map((x) => x))]);
 const out = [];
 for (const [n, o] of objs) {

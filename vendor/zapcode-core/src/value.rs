@@ -111,6 +111,7 @@ pub fn builtin_shown_name<'a>(object: &'a str, method: &'a str) -> &'a str {
     match method.strip_prefix("@@") {
         None => method,
         Some("asyncIterator") => "[Symbol.asyncIterator]",
+        Some("inspect") => "[nodejs.util.inspect.custom]",
         Some("toPrimitive") => "[Symbol.toPrimitive]",
         Some("hasInstance") => "[Symbol.hasInstance]",
         Some("match") => "[Symbol.match]",
@@ -156,6 +157,14 @@ pub const DOM_MARK: &str = "\u{2}0\u{2}host\u{2}#dom";
 /// writes of it (`RangeError [ERR_X]: …`), kept where no listing sees them.
 pub const NODE_ABOVE: &str = "\u{2}0\u{2}host\u{2}#above";
 pub const NODE_HEADER: &str = "\u{2}0\u{2}host\u{2}#header";
+/// (0032) `Symbol.for("kIsNodeError")`: an error that has it (its class's
+/// prototype's getter, as node's) gets node's first line in its `stack`.
+pub const NODE_ERROR: &str = "\u{1}for\u{1}kIsNodeError";
+/// (0032) An `ArrayBuffer` that was transferred (`transfer()`, a
+/// `structuredClone`'s `transfer`): detached, its views of nothing.
+pub const DETACHED: &str = "\u{2}0\u{2}host\u{2}#detached";
+/// (0032) A `SharedArrayBuffer` (its `maxByteLength` when growable).
+pub const SHARED: &str = "\u{2}0\u{2}host\u{2}#shared";
 /// (0031) A `queueMicrotask` callback's wrapper (node's frames below it).
 pub const MICROTASK_MARK: &str = "\u{2}0\u{2}host\u{2}#microtask";
 
@@ -353,6 +362,14 @@ pub struct ProgramText {
     pub source: Arc<str>,
     pub spans: Vec<(u32, u32)>,
     pub names: Vec<String>,
+    /// (0032) Each function's kind: 1 `async`, 2 a generator.
+    pub kinds: Vec<u8>,
+}
+
+/// (0032) What the program's `id`th function is: `async` (1), a generator
+/// (2), both (3).
+pub fn function_kind(id: usize) -> u8 {
+    PROGRAM_TEXT.with(|p| p.borrow().as_ref().and_then(|t| t.kinds.get(id).copied()).unwrap_or(0))
 }
 
 thread_local! {
@@ -403,9 +420,12 @@ pub struct Closure {
     pub captured: Vec<CellRef>,
     /// Own properties assigned to the function object (e.g. `F.prototype`,
     /// `f.meta = …`). (subnet patch) The function is a reference, so they
-    /// are changed in place.
+    /// are changed in place. (0032) An object of its own, made when first
+    /// needed (its prototype `null`): accessors, symbol keys and attributes
+    /// as any object's; `length`, `name` and `prototype` the VM's until one
+    /// is defined there.
     #[serde(default)]
-    pub properties: IndexMap<Arc<str>, Value>,
+    pub props: Option<ObjectRef>,
     /// (subnet patch) The object a method was defined on (a class's
     /// prototype, or the class itself for a static), where `super.x` starts
     /// looking one step up. An arrow has the one of where it was made.
@@ -424,7 +444,7 @@ pub struct Closure {
 impl Closure {
     /// A closure of `func_id` over `captured`, with no properties.
     pub fn new(func_id: FunctionId, captured: Vec<CellRef>) -> Self {
-        Closure { func_id, captured, properties: IndexMap::new(), home: None, name: None, native: None }
+        Closure { func_id, captured, props: None, home: None, name: None, native: None }
     }
 }
 
@@ -451,9 +471,11 @@ pub struct GeneratorObject {
     pub captured: Vec<CellRef>,
     /// (subnet patch) The arguments it was called with, bound on the first `next()`.
     pub args: Vec<Value>,
-    /// (subnet patch) The `this` it was called with (a generator method's object).
+    /// (subnet patch) The `this` it was called with (a generator method's
+    /// object). (0032) With its function's `prototype` (what it inherits
+    /// from), boxed so a `Value` is no bigger.
     #[serde(default)]
-    pub this: Option<Box<Value>>,
+    pub this: Option<Box<GenLinks>>,
     /// Suspended execution state. None = not yet started.
     pub suspended: Option<SuspendedFrame>,
     /// Whether the generator has completed.
@@ -461,6 +483,24 @@ pub struct GeneratorObject {
     /// (0023) Made by an `async` generator function (`[object AsyncGenerator]`).
     #[serde(default)]
     pub is_async: bool,
+}
+
+/// (0032) A generator's `this` and its function's `prototype`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GenLinks {
+    pub this: Option<Value>,
+    pub proto: Option<Value>,
+}
+
+impl GeneratorObject {
+    /// (0032) What it inherits from (its function's `prototype`).
+    pub fn proto(&self) -> Option<&Value> {
+        self.this.as_ref().and_then(|l| l.proto.as_ref())
+    }
+    /// The `this` it was called with.
+    pub fn this_value(&self) -> Option<Value> {
+        self.this.as_ref().and_then(|l| l.this.clone())
+    }
 }
 
 /// Saved execution state of a suspended generator.
@@ -793,6 +833,9 @@ enum IterOf {
     AsyncCustom,
     /// (0028) A string's (over its characters).
     String,
+    /// (0032) A `URLSearchParams`'s (`keys()`, `values()`, `entries()`).
+    #[serde(other)]
+    Params,
 }
 
 /// (subnet patch) What an iterator gives.
@@ -899,6 +942,7 @@ impl IterState {
             IterOf::Array => "[object Array Iterator]",
             IterOf::RegExp => "[object RegExp String Iterator]",
             IterOf::String => "[object String Iterator]",
+            IterOf::Params => "[object URLSearchParams Iterator]",
             IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
         }
     }
@@ -999,6 +1043,13 @@ impl ObjectData {
     }
 
     /// (subnet patch) An iterator's state, if the object is one.
+    /// (0032) Its iteration's state, if it is an iterator.
+    pub fn iterator(&self) -> Option<&IterState> {
+        match &self.extra.as_ref()?.kind {
+            ObjectKind::Iterator(it) => Some(it),
+            _ => None,
+        }
+    }
     pub fn iterator_mut(&mut self) -> Option<&mut IterState> {
         match self.extra.as_mut().map(|e| &mut e.kind) {
             Some(ObjectKind::Iterator(it)) => Some(it),
@@ -1390,7 +1441,7 @@ impl Contents for ObjectData {
 impl Contents for Closure {
     fn drain_values(&mut self, out: &mut Vec<Value>) {
         std::mem::take(&mut self.captured).into_iter().for_each(|cell| unwrap_cell(cell, out));
-        out.extend(self.properties.drain(..).map(|(_, v)| v));
+        out.extend(self.props.take().map(Value::Object));
         out.extend(self.home.take());
     }
     fn wrap(shared: Shared<Self>) -> Container {
@@ -1696,7 +1747,10 @@ fn drop_values(mut pending: Vec<Value>) {
             Value::Generator(g) => {
                 g.captured.into_iter().for_each(|cell| unwrap_cell(cell, &mut pending));
                 pending.extend(g.args);
-                pending.extend(g.this.map(|b| *b));
+                if let Some(l) = g.this {
+                    pending.extend(l.this);
+                    pending.extend(l.proto);
+                }
                 if let Some(frame) = g.suspended {
                     pending.extend(frame.locals);
                     frame.cells.into_iter().flatten().for_each(|cell| unwrap_cell(cell, &mut pending));
@@ -1995,7 +2049,7 @@ impl ObjectRef {
                 }
                 if let Some(Value::String(frames)) = d.symbol(ERR_FRAMES).cloned() {
                     drop(d);
-                    let v = Value::String(Arc::from(format!("{}{frames}", cur.error_text()).as_str()));
+                    let v = Value::String(Arc::from(format!("{}{frames}", cur.stack_header()).as_str()));
                     cur.borrow_mut().set_symbol(Arc::from(ERR_STACK), v.clone());
                     return v;
                 }
@@ -2088,6 +2142,36 @@ impl ObjectRef {
         }
     }
 
+    /// (0032) Its `stack`'s first line: `name: message`, or as node's
+    /// `prepareStackTrace` makes it for one of its own errors (one that has
+    /// `Symbol.for("kIsNodeError")`, on its chain): `name [code]: message`.
+    pub fn stack_header(&self) -> String {
+        let mut cur = self.clone();
+        let mut node = false;
+        for _ in 0..=MAX_VALUE_DEPTH {
+            let next = {
+                let d = cur.borrow();
+                if d.symbol(NODE_ERROR).is_some() || d.symbol_accessor(NODE_ERROR).is_some() {
+                    node = true;
+                    break;
+                }
+                match d.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => break,
+                }
+            };
+            cur = next;
+        }
+        if !node {
+            return self.error_text();
+        }
+        let text = |k: &str, default: &str| match self.lookup_data(k) {
+            None => default.to_string(),
+            Some(v) => v.to_js_string(),
+        };
+        format!("{} [{}]: {}", text("name", "Error"), text("code", "undefined"), text("message", ""))
+    }
+
     /// (subnet patch) What `Error.prototype.toString` gives: `name: message`
     /// (either alone if the other is empty).
     pub fn error_text(&self) -> String {
@@ -2114,12 +2198,30 @@ impl FunctionRef {
     pub fn func_id(&self) -> FunctionId {
         self.borrow().func_id
     }
-    /// An own property of the function.
+    /// An own data property of the function (not an accessor's).
     pub fn get(&self, key: &str) -> Option<Value> {
-        self.borrow().properties.get(key).cloned()
+        let p = self.borrow().props.clone()?;
+        let b = p.borrow();
+        if b.accessor(key).is_some() {
+            return None;
+        }
+        b.get(key).cloned()
+    }
+    /// (0032) Whether it has an own property `key` (data or accessor) in
+    /// its own object.
+    pub fn has_own(&self, key: &str) -> bool {
+        self.borrow().props.as_ref().is_some_and(|p| p.borrow().has_own(key))
     }
     pub fn insert(&self, key: Arc<str>, v: Value) -> Option<Value> {
-        self.borrow_mut().properties.insert(key, v)
+        self.props_mut().borrow_mut().insert(key, v)
+    }
+    /// (0032) Its own properties' object, if it has one.
+    pub fn props(&self) -> Option<ObjectRef> {
+        self.borrow().props.clone()
+    }
+    /// (0032) Its own properties' object, made when first needed.
+    pub fn props_mut(&self) -> ObjectRef {
+        self.borrow_mut().props.get_or_insert_with(|| Shared::new(ObjectData::new(ObjectMap::new(), Some(Value::Null)))).clone()
     }
 }
 
@@ -2253,7 +2355,7 @@ impl fmt::Debug for FunctionRef {
             f.debug_struct("Closure")
                 .field("func_id", &c.func_id)
                 .field("captured", &c.captured)
-                .field("properties", &c.properties)
+                .field("props", &c.props)
                 .finish()
         })
     }
@@ -2621,7 +2723,7 @@ fn reachable_containers<'a>(roots: impl IntoIterator<Item = &'a Value>) -> HashS
             Value::Function(f) => {
                 if seen.insert(f.addr()) {
                     let c = f.borrow();
-                    stack.extend(c.properties.values().cloned());
+                    stack.extend(c.props.iter().map(|p| Value::Object(p.clone())));
                     stack.extend(c.home.iter().cloned());
                     for cell in &c.captured {
                         if seen.insert(cell.addr()) {
@@ -2672,7 +2774,9 @@ fn inline_children(v: &Value, f: &mut dyn FnMut(&Value)) {
         Value::Spread(inner) => f(inner),
         Value::Generator(g) => {
             g.args.iter().for_each(|v| f(v));
-            g.this.iter().for_each(|v| f(v));
+            if let Some(l) = &g.this {
+                l.this.iter().chain(l.proto.iter()).for_each(|v| f(v));
+            }
             if let Some(frame) = &g.suspended {
                 frame.locals.iter().for_each(|v| f(v));
                 frame.stack.iter().for_each(|v| f(v));
@@ -2841,11 +2945,8 @@ impl Walker<'_> {
                     return if self.reject_cycles { Err(WalkError::Circular) } else { Ok(Some((0, 1))) };
                 }
                 let c = f.borrow();
-                for k in c.properties.keys() {
-                    self.size = self.size.saturating_add(k.len());
-                }
                 self.size = self.size.saturating_add(c.captured.len().saturating_mul(std::mem::size_of::<CellRef>()));
-                let mut children: Vec<Item> = c.properties.values().cloned().map(Item::V).collect();
+                let mut children: Vec<Item> = c.props.iter().map(|p| Item::V(Value::Object(p.clone()))).collect();
                 if self.cells {
                     children.extend(c.captured.iter().cloned().map(Item::C));
                     children.extend(c.home.iter().cloned().map(Item::V));
@@ -3075,6 +3176,9 @@ impl Value {
         let mut st = IterState::new(source, IterKind::Values);
         if tag == "RegExp String Iterator" {
             st.of = IterOf::RegExp;
+        }
+        if tag == "URLSearchParams Iterator" {
+            st.of = IterOf::Params;
         }
         Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(st)))))
     }

@@ -64,6 +64,20 @@ pub(crate) fn has_member(name: &str, key: &str) -> Option<bool> {
     Some(rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, _)| k == key)))
 }
 
+/// (0032) node's built-in `name`'s own enumerable string-keyed members:
+/// each key, and whether it is an accessor's (with a getter, a setter).
+pub(crate) fn enumerable_members(name: &str) -> Vec<(String, Option<(bool, bool)>)> {
+    members(name)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.enumerable)
+        .filter_map(|m| match m.key {
+            Value::String(k) => Some((k.to_string(), (m.getter || m.setter).then_some((m.getter, m.setter)))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// (0031) Whether node's built-in `name` has a function `key` of its own
 /// (a method, not an accessor).
 pub(crate) fn member_function(name: &str, key: &str) -> bool {

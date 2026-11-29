@@ -1,5 +1,26 @@
-// node 22.23.3's lib/util.js (MIT, Node.js contributors), its comments left out.
-__defineModule("util", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/util.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const {
   ArrayIsArray,
   ArrayPrototypeJoin,
@@ -29,6 +50,7 @@ const {
   StringPrototypePadStart,
   StringPrototypeToWellFormed,
 } = primordials;
+
 const {
   ErrnoException,
   ExceptionWithHostPort,
@@ -61,12 +83,15 @@ const {
   isNodeStream,
 } = require('internal/streams/utils');
 const types = require('internal/util/types');
+
 let utilColors;
 function lazyUtilColors() {
   utilColors ??= require('internal/util/colors');
   return utilColors;
 }
 const { getOptionValue } = require('internal/options');
+
+
 const binding = { parseEnv: __parseEnv, getCallSites: __getCallSites };
 const {
   deprecate,
@@ -77,56 +102,144 @@ const {
   promisify,
   defineLazyProperties,
 } = require('internal/util');
+
 let abortController;
+
 function lazyAbortController() {
   abortController ??= require('internal/abort_controller');
   return abortController;
 }
+
 let internalDeepEqual;
+
+
+
+
+
+
 function isBoolean(arg) {
   return typeof arg === 'boolean';
 }
+
+
+
+
+
+
 function isNull(arg) {
   return arg === null;
 }
+
+
+
+
+
+
 function isNullOrUndefined(arg) {
   return arg === null || arg === undefined;
 }
+
+
+
+
+
+
 function isNumber(arg) {
   return typeof arg === 'number';
 }
+
+
+
+
+
 function isString(arg) {
   return typeof arg === 'string';
 }
+
+
+
+
+
+
 function isSymbol(arg) {
   return typeof arg === 'symbol';
 }
+
+
+
+
+
+
 function isUndefined(arg) {
   return arg === undefined;
 }
+
+
+
+
+
+
 function isObject(arg) {
   return arg !== null && typeof arg === 'object';
 }
+
+
+
+
+
+
 function isError(e) {
   return ObjectPrototypeToString(e) === '[object Error]' || e instanceof Error;
 }
+
+
+
+
+
+
 function isFunction(arg) {
   return typeof arg === 'function';
 }
+
+
+
+
+
+
 function isPrimitive(arg) {
   return arg === null ||
          (typeof arg !== 'object' && typeof arg !== 'function');
 }
+
+
+
+
+
 function pad(n) {
   return StringPrototypePadStart(n.toString(), 2, '0');
 }
+
+
+
+
+
 function escapeStyleCode(code) {
   if (code === undefined) return '';
   return `\u001b[${code}m`;
 }
+
+
+
+
+
+
+
+
+
 function styleText(format, text, { validateStream = true, stream = process.stdout } = {}) {
   validateString(text, 'text');
   validateBoolean(validateStream, 'options.validateStream');
+
   let skipColorize;
   if (validateStream) {
     if (
@@ -136,39 +249,53 @@ function styleText(format, text, { validateStream = true, stream = process.stdou
     ) {
       throw new ERR_INVALID_ARG_TYPE('stream', ['ReadableStream', 'WritableStream', 'Stream'], stream);
     }
+
+
     skipColorize = !lazyUtilColors().shouldColorize(stream);
   }
+
+
   const formatArray = ArrayIsArray(format) ? format : [format];
+
   const codes = [];
   for (const key of formatArray) {
     if (key === 'none') continue;
     const formatCodes = inspect.colors[key];
+
     if (formatCodes == null) {
       validateOneOf(key, 'format', ObjectKeys(inspect.colors));
     }
     if (skipColorize) continue;
     ArrayPrototypePush(codes, formatCodes);
   }
+
   if (skipColorize) {
     return text;
   }
+
+
   let openCodes = '';
   for (let i = 0; i < codes.length; i++) {
     openCodes += escapeStyleCode(codes[i][0]);
   }
+
+
   let processedText;
   if (codes.length > 0) {
     processedText = ArrayPrototypeReduce(
       codes,
       (text, code) => RegExpPrototypeSymbolReplace(
+
         new RegExp(`\\u001b\\[${code[1]}m`, 'g'),
         text,
         (match, offset) => {
+
           if (offset + match.length < text.length) {
             if (
               code[0] === inspect.colors.dim[0] ||
               code[0] === inspect.colors.bold[0]
             ) {
+
               return `${match}${escapeStyleCode(code[0])}`;
             }
             return escapeStyleCode(code[0]);
@@ -181,14 +308,22 @@ function styleText(format, text, { validateStream = true, stream = process.stdou
   } else {
     processedText = text;
   }
+
+
   let closeCodes = '';
   for (let i = codes.length - 1; i >= 0; i--) {
     closeCodes += escapeStyleCode(codes[i][1]);
   }
+
   return `${openCodes}${processedText}${closeCodes}`;
 }
+
 const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep',
                 'Oct', 'Nov', 'Dec'];
+
+
+
+
 function timestamp() {
   const d = new Date();
   const t = ArrayPrototypeJoin([
@@ -198,16 +333,40 @@ function timestamp() {
   ], ':');
   return `${DatePrototypeGetDate(d)} ${months[DatePrototypeGetMonth(d)]} ${t}`;
 }
+
 let console;
+
+
+
+
+
 function log(...args) {
   console ??= require('internal/console/global');
   console.log('%s - %s', timestamp(), format(...args));
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 function inherits(ctor, superCtor) {
+
   if (ctor === undefined || ctor === null)
     throw new ERR_INVALID_ARG_TYPE('ctor', 'Function', ctor);
+
   if (superCtor === undefined || superCtor === null)
     throw new ERR_INVALID_ARG_TYPE('superCtor', 'Function', superCtor);
+
   if (superCtor.prototype === undefined) {
     throw new ERR_INVALID_ARG_TYPE('superCtor.prototype',
                                    'Object', superCtor.prototype);
@@ -220,8 +379,19 @@ function inherits(ctor, superCtor) {
   });
   ObjectSetPrototypeOf(ctor.prototype, superCtor.prototype);
 }
+
+
+
+
+
+
+
+
+
 function _extend(target, source) {
+
   if (source === null || typeof source !== 'object') return target;
+
   const keys = ObjectKeys(source);
   let i = keys.length;
   while (i--) {
@@ -229,24 +399,47 @@ function _extend(target, source) {
   }
   return target;
 }
+
 const callbackifyOnRejected = (reason, cb) => {
+
+
+
+
   if (!reason) {
     reason = new ERR_FALSY_VALUE_REJECTION.HideStackFramesError(reason);
     ErrorCaptureStackTrace(reason, callbackifyOnRejected);
   }
   return cb(reason);
 };
+
+
+
+
+
+
+
+
+
 function callbackify(original) {
   validateFunction(original, 'original');
+
+
+
+
   function callbackified(...args) {
     const maybeCb = ArrayPrototypePop(args);
     validateFunction(maybeCb, 'last argument');
     const cb = FunctionPrototypeBind(maybeCb, this);
+
+
     ReflectApply(original, this, args)
       .then((ret) => process.nextTick(cb, null, ret),
             (rej) => process.nextTick(callbackifyOnRejected, rej, cb));
   }
+
   const descriptors = ObjectGetOwnPropertyDescriptors(original);
+
+
   if (typeof descriptors.length.value === 'number') {
     descriptors.length.value++;
   }
@@ -255,11 +448,18 @@ function callbackify(original) {
   }
   const propertiesValues = ObjectValues(descriptors);
   for (let i = 0; i < propertiesValues.length; i++) {
+
+
     ObjectSetPrototypeOf(propertiesValues[i], null);
   }
   ObjectDefineProperties(callbackified, descriptors);
   return callbackified;
 }
+
+
+
+
+
 function getSystemErrorMessage(err) {
   validateNumber(err, 'err');
   if (err >= 0 || !NumberIsSafeInteger(err)) {
@@ -267,6 +467,11 @@ function getSystemErrorMessage(err) {
   }
   return internalErrorMessage(err);
 }
+
+
+
+
+
 function getSystemErrorName(err) {
   validateNumber(err, 'err');
   if (err >= 0 || !NumberIsSafeInteger(err)) {
@@ -274,6 +479,7 @@ function getSystemErrorName(err) {
   }
   return internalErrorName(err);
 }
+
 function _errnoException(...args) {
   if (isErrorStackTraceLimitWritable()) {
     const limit = Error.stackTraceLimit;
@@ -285,6 +491,7 @@ function _errnoException(...args) {
   }
   return new ErrnoException(...args);
 }
+
 function _exceptionWithHostPort(...args) {
   if (isErrorStackTraceLimitWritable()) {
     const limit = Error.stackTraceLimit;
@@ -296,11 +503,32 @@ function _exceptionWithHostPort(...args) {
   }
   return new ExceptionWithHostPort(...args);
 }
+
+
+
+
+
+
 function parseEnv(content) {
   validateString(content, 'content');
   return binding.parseEnv(content);
 }
+
 const lazySourceMap = () => ({ findSourceMap() {} });
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 function reconstructCallSite(callSite) {
   const { scriptName, lineNumber, columnNumber } = callSite;
   const sourceMap = lazySourceMap().findSourceMap(scriptName);
@@ -316,6 +544,14 @@ function reconstructCallSite(callSite) {
     columnNumber: entry.originalColumn + 1,
   };
 }
+
+
+
+
+
+
+
+
 function mapCallSite(callSites) {
   const result = [];
   for (let i = 0; i < callSites.length; ++i) {
@@ -325,9 +561,23 @@ function mapCallSite(callSites) {
   }
   return result;
 }
+
+
+
+
+
+
+
+
+
+
+
+
 function getCallSites(frameCount = 10, options) {
+
   if (options === undefined) {
     if (typeof frameCount === 'object') {
+
       options = frameCount;
       validateObject(options, 'options');
       if (options.sourceMap !== undefined) {
@@ -335,20 +585,27 @@ function getCallSites(frameCount = 10, options) {
       }
       frameCount = 10;
     } else {
+
       options = {};
     };
   } else {
+
     validateObject(options, 'options');
     if (options.sourceMap !== undefined) {
       validateBoolean(options.sourceMap, 'options.sourceMap');
     }
   }
+
+
   validateNumber(frameCount, 'frameCount', 1, 200);
+
   if (options.sourceMap === true || (getOptionValue('--enable-source-maps') && options.sourceMap !== false)) {
     return mapCallSite(binding.getCallSites(frameCount));
   }
   return binding.getCallSites(frameCount);
 };
+
+
 module.exports = {
   _errnoException,
   _exceptionWithHostPort,
@@ -362,6 +619,8 @@ module.exports = {
   format,
   styleText,
   formatWithOptions,
+
+
   getCallSite: deprecate(getCallSites,
                          'The `util.getCallSite` API has been renamed to `util.getCallSites()`.',
                          'ExperimentalWarning'),
@@ -450,29 +709,33 @@ module.exports = {
   types,
   parseEnv,
 };
+
 defineLazyProperties(
   module.exports,
   'internal/util/parse_args/parse_args',
   ['parseArgs'],
 );
+
 defineLazyProperties(
   module.exports,
   'internal/encoding',
   ['TextDecoder', 'TextEncoder'],
 );
+
 defineLazyProperties(
   module.exports,
   'internal/mime',
   ['MIMEType', 'MIMEParams'],
 );
+
 defineLazyProperties(
   module.exports,
   'internal/util/diff',
   ['diff'],
 );
+
 defineLazyProperties(
   module.exports,
   'internal/util/trace_sigint',
   ['setTraceSigInt'],
 );
-});

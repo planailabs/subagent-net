@@ -421,7 +421,7 @@ impl Vm {
 pub(crate) fn is_ext_constructor(name: &str) -> bool {
     matches!(
         name,
-        "RegExp" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "ArrayBuffer" | "DataView" | "TextEncoder" | "TextDecoder" | "URL" | "URLSearchParams" | "Proxy"
+        "RegExp" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView" | "TextEncoder" | "TextDecoder" | "URL" | "URLSearchParams" | "Proxy"
     ) || super::binary::is_typed(name)
         || super::intl_vm::is_intl_constructor(name)
 }
@@ -473,9 +473,23 @@ impl Vm {
                 "constructor" => ctor("FinalizationRegistry"),
                 _ => Ok(None),
             },
+            // (0032) A `SharedArrayBuffer`'s (growable up to its `maxByteLength`).
+            Ext::Buffer(b) if o.borrow().symbol(crate::value::SHARED).is_some() => {
+                let max = o.borrow().symbol(crate::value::SHARED).cloned().unwrap_or_default();
+                match name {
+                    "byteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
+                    "maxByteLength" => Ok(Some(super::Got::Value(if matches!(max, Value::Int(_)) { max } else { Value::Int(b.len() as i64) }))),
+                    "growable" => Ok(Some(super::Got::Value(Value::Bool(matches!(max, Value::Int(_)))))),
+                    "slice" | "grow" => Ok(Some(ext_method(name))),
+                    "constructor" => ctor("SharedArrayBuffer"),
+                    _ => Ok(None),
+                }
+            }
             Ext::Buffer(b) => match name {
                 "byteLength" | "maxByteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
-                "resizable" | "detached" => Ok(Some(super::Got::Value(Value::Bool(false)))),
+                "resizable" => Ok(Some(super::Got::Value(Value::Bool(false)))),
+                // (0032) Whether it was transferred.
+                "detached" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::DETACHED).is_some())))),
                 "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method(name))),
                 "constructor" => ctor("ArrayBuffer"),
                 _ => Ok(None),
@@ -483,6 +497,13 @@ impl Vm {
             Ext::View { kind, buffer, offset, len } => {
                 let dv = kind.as_ref() == "DataView";
                 let n = if dv { 1 } else { super::binary::elem_size(kind) };
+                // (0032) Of a detached buffer: of nothing (a `DataView`'s
+                // sizes V8's `TypeError`s).
+                let gone = super::binary::is_detached(buffer);
+                if gone && dv && matches!(name, "byteLength" | "byteOffset") {
+                    return Err(super::binary::detached_error(&format!("get DataView.prototype.{name}")));
+                }
+                let (offset, len) = if gone { (&0, &0) } else { (offset, len) };
                 match name {
                     "length" if !dv => Ok(Some(super::Got::Value(Value::Int(*len as i64)))),
                     "byteLength" => Ok(Some(super::Got::Value(Value::Int((*len * n) as i64)))),
@@ -582,6 +603,38 @@ impl Vm {
             Ext::Buffer(_) if method == "resize" => return Err(ZapcodeError::TypeError(format!("Method ArrayBuffer.prototype.resize called on incompatible receiver {}", self.object_tag(o)))),
             // (0031) `transfer(n)`: its bytes (cut or padded to `n`) in a new
             // buffer, this one left empty.
+            // (0032) A `SharedArrayBuffer`'s `grow(n)` (not past its
+            // `maxByteLength`, not smaller) and `slice`.
+            Ext::Buffer(b) if o.borrow().symbol(crate::value::SHARED).is_some() && method == "grow" => {
+                let max = match o.borrow().symbol(crate::value::SHARED).cloned() {
+                    Some(Value::Int(m)) => m as usize,
+                    _ => return Err(ZapcodeError::TypeError(format!("Method SharedArrayBuffer.prototype.grow called on incompatible receiver {}", self.object_tag(o)))),
+                };
+                let n = arg(0).to_number();
+                if !(n >= 0.0) || n as usize > max || (n as usize) < b.len() {
+                    return Err(ZapcodeError::RangeError("Invalid length parameter".to_string()));
+                }
+                self.tracker.check_alloc_request(n as usize, &self.limits)?;
+                if let Some(Ext::Buffer(bytes)) = o.borrow_mut().ext_mut() {
+                    bytes.resize(n as usize, 0);
+                }
+                Called::Value(Value::Undefined)
+            }
+            Ext::Buffer(b) if o.borrow().symbol(crate::value::SHARED).is_some() && method == "slice" => {
+                let len = b.len();
+                let rel = |v: Value, d: usize| -> usize {
+                    if matches!(v, Value::Undefined) {
+                        return d;
+                    }
+                    let n = v.to_number().trunc();
+                    let n = if n.is_nan() { 0.0 } else { n };
+                    (if n < 0.0 { (len as f64 + n).max(0.0) } else { n.min(len as f64) }) as usize
+                };
+                let (a, z) = (rel(arg(0), 0), rel(arg(1), len));
+                Called::Value(super::binary::shared(b.get(a..z.max(a)).map(<[u8]>::to_vec).unwrap_or_default(), None))
+            }
+            // (0032) A detached one's methods are V8's `TypeError`s.
+            Ext::Buffer(_) if super::binary::is_detached(&this) => return Err(super::binary::detached_error(&format!("ArrayBuffer.prototype.{method}"))),
             Ext::Buffer(mut b) if matches!(method, "transfer" | "transferToFixedLength") => {
                 let n = match arg(0) {
                     Value::Undefined => b.len(),
@@ -595,9 +648,8 @@ impl Vm {
                 };
                 self.tracker.check_alloc_request(n, &self.limits)?;
                 b.resize(n, 0);
-                if let Some(Ext::Buffer(old)) = o.borrow_mut().ext_mut() {
-                    *old = Vec::new();
-                }
+                // (0032) This one detached.
+                super::binary::detach(&this);
                 Called::Value(super::binary::buffer(b))
             }
             Ext::Buffer(b) => {
@@ -614,6 +666,15 @@ impl Vm {
                 Called::Value(super::binary::buffer(b.get(a..z.max(a)).map(<[u8]>::to_vec).unwrap_or_default()))
             }
             Ext::View { kind, .. } if kind.as_ref() == "DataView" => Called::Value(super::binary::dataview_call(&this, method, &args)?.unwrap_or_default()),
+            // (0032) A typed array of a detached buffer: V8's `TypeError`.
+            Ext::View { buffer, .. } if super::binary::is_detached(&buffer) => {
+                return Err(super::binary::detached_error(&match method {
+                    "subarray" => "Construct".to_string(),
+                    "toString" => "%TypedArray%.prototype.join".to_string(),
+                    "@@iterator" => "%TypedArray%.prototype.values".to_string(),
+                    m => format!("%TypedArray%.prototype.{m}"),
+                }))
+            }
             Ext::View { kind, buffer, offset, len } => return self.typed_call(&this, &kind, &buffer, offset, len, method, args),
             Ext::Encoder => match method {
                 "encode" => Called::Value(super::binary::encode_utf8(&match arg(0) {
@@ -900,6 +961,7 @@ impl Vm {
                 made(Ext::Registry(arg(0)))
             }
             "ArrayBuffer" => super::binary::construct_buffer(&args)?,
+            "SharedArrayBuffer" => super::binary::construct_shared(&args)?,
             "DataView" => super::binary::construct_dataview(&args)?,
             k if super::binary::is_typed(k) => super::binary::construct_typed(k, &args)?,
             "TextEncoder" => made(Ext::Encoder),
@@ -948,6 +1010,8 @@ impl Vm {
             "Proxy" => method == "revocable",
             "URL" => matches!(method, "canParse" | "parse"),
             "ArrayBuffer" => method == "isView",
+            // (0032) `Atomics`' functions.
+            "Atomics" => true,
             "Intl" => true,
             "globalThis" => false,
             o if super::binary::is_typed(o) => matches!(method, "from" | "of"),
@@ -1041,11 +1105,13 @@ impl Vm {
                         self.array_set(&a, &arg(1), arg(2), Value::Bool(true))?;
                         return Ok(None);
                     }
-                    Value::Function(f) => {
-                        let old = f.insert(Arc::from(arg(1).to_js_string().as_str()), arg(2));
-                        drop(old);
-                        Value::Bool(true)
-                    }
+                    // (0032) As an object's (a setter is called).
+                    Value::Function(f) => match self.assign_fn(&f, arg(1), arg(2)) {
+                        Ok(None) => Value::Bool(true),
+                        Ok(Some(call)) => return self.drive_task(super::Task::call(call, vec![Value::Bool(true)]), None).map(|_| None),
+                        Err(ZapcodeError::TypeError(_)) => Value::Bool(false),
+                        Err(e) => return Err(e),
+                    },
                     _ => Value::Bool(false),
                 }
             }
@@ -1159,6 +1225,7 @@ impl Vm {
                 Err(_) => Value::Null,
             },
             ("ArrayBuffer", "isView") => Value::Bool(super::binary::view_of(&arg(0)).is_some()),
+            ("Atomics", m) => super::binary::atomics(m, &args)?,
             (k, "of") => super::binary::typed_of(k, &args)?,
             (k, "from") if super::binary::is_typed(k) => {
                 let items = super::binary::typed_items(&arg(0)).or_else(|| arg(0).iterable_items()).unwrap_or_default();
@@ -1253,11 +1320,10 @@ impl Vm {
                     let a = a.clone();
                     self.array_set(&a, &key, value, proxy)
                 }
-                Value::Function(f) => {
-                    let old = f.insert(Arc::from(key.to_js_string().as_str()), value);
-                    drop(old);
-                    self.push(proxy)
-                }
+                Value::Function(f) => match self.assign_fn(&f, key.clone(), value)? {
+                    None => self.push(proxy),
+                    Some(call) => self.drive_task(super::Task::call(call, vec![proxy]), None),
+                },
                 _ => self.push(proxy),
             },
         }

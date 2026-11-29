@@ -37,6 +37,19 @@ pub struct CompiledProgram {
     /// lines, which a failure reports with node's account of it.
     #[serde(default)]
     pub report: Option<String>,
+    /// (0032) The host's modules loaded into it (`__loadModule`), by name:
+    /// their wrappers' indices.
+    #[serde(default)]
+    pub host_modules: Vec<(String, usize)>,
+    /// (0032) The source's parts that are files of their own (a host
+    /// module's, `node:path`): from, to (offsets), and the file's name; an
+    /// error's `stack` gives their lines from their start.
+    #[serde(default)]
+    pub files: Vec<(u32, u32, String)>,
+    /// (0032) Its top level's own bindings and their slots: a host
+    /// module's code sees them as a function written there would.
+    #[serde(default)]
+    pub top_slots: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -90,6 +103,9 @@ pub enum Capture {
 }
 
 struct Compiler {
+    /// (0032) Compiling a host's module: its free names are the global
+    /// object's (see `Instruction::LoadGlobalObject`).
+    host_globals: bool,
     instructions: Vec<Instruction>,
     locals: Vec<String>,
     local_indices: HashMap<String, usize>,
@@ -228,6 +244,7 @@ enum Exit {
 impl Compiler {
     fn new(external_functions: HashSet<String>) -> Self {
         Self {
+            host_globals: false,
             instructions: Vec::new(),
             locals: Vec::new(),
             local_indices: HashMap::new(),
@@ -499,6 +516,8 @@ impl Compiler {
             self.emit(Instruction::LoadLocal(idx));
         } else if let Some(i) = self.resolve_upvalue(name) {
             self.emit(Instruction::LoadUpvalue(i));
+        } else if self.host_globals {
+            self.emit(Instruction::LoadGlobalObject(name.to_string()));
         } else {
             self.emit(Instruction::LoadGlobal(name.to_string()));
         }
@@ -964,22 +983,55 @@ impl Compiler {
             computed_prefix: f.computed_prefix.clone(),
             guessed_name: f.guessed_name.clone(),
         }));
-        for s in &program.body {
+        // (0032) The program's own code after a host's prelude (from
+        // `script_from`) is a module of its own: its declarations (`var`s
+        // and functions too) in a scope of their own, so an `import`'s or a
+        // declaration's name is not the prelude's of the same name (which
+        // the prelude's own code, made before, still sees).
+        let split = if program.script_from > 0 && program.script_from < program.body.len() { program.script_from } else { program.body.len() };
+        let (prelude, module) = program.body.split_at(split);
+        for s in prelude {
             function_scope_names(s, &self.defs, true, &mut self.var_names);
         }
         let mut lexical = Vec::new();
-        for s in &program.body {
+        for s in prelude {
             lexical_names(s, &mut lexical);
         }
         self.var_names.retain(|n| !lexical.contains(n));
-        self.predeclare(&program.body);
-        self.uninit_lexicals(&program.body);
-        self.hoist_functions(&program.body)?;
+        self.predeclare(prelude);
+        self.uninit_lexicals(prelude);
+        self.hoist_functions(prelude)?;
 
         // Second pass: compile body
         // For the last statement, if it's an expression, keep the value on the stack
         let len = program.body.len();
         for (i, stmt) in program.body.iter().enumerate() {
+            if i == split && !module.is_empty() {
+                // Its `var`s first (undefined until assigned), then its
+                // lexical names and functions, as a block's.
+                let mut vars = Vec::new();
+                for s in module {
+                    function_scope_names(s, &self.defs, true, &mut vars);
+                }
+                let refs: Vec<&Statement> = module.iter().collect();
+                let mut own = Vec::new();
+                for s in module {
+                    lexical_names(s, &mut own);
+                    if let Statement::FunctionDecl { func_index, .. } = s {
+                        if let Some(n) = self.defs.get(*func_index).and_then(|f| f.name.clone()) {
+                            own.push(n);
+                        }
+                    }
+                }
+                vars.retain(|n| !own.contains(n));
+                vars.dedup();
+                let slots = self.open_scope_with(vars, HashSet::new());
+                for slot in slots {
+                    self.emit(Instruction::Push(Constant::Undefined));
+                    self.emit(Instruction::InitLocal(slot));
+                }
+                self.open_block(&refs)?;
+            }
             if matches!(stmt, Statement::FunctionDecl { .. }) {
                 continue; // hoisted
             }
@@ -1011,6 +1063,7 @@ impl Compiler {
         // this one as its parent, so names it doesn't declare resolve to the
         // variables of the functions around it.
         let mut child = Compiler::new(self.external_functions.clone());
+        child.host_globals = self.host_globals;
         child.functions = self.functions.clone();
         child.defs = self.defs.clone();
         child.depth = self.depth;
@@ -3052,6 +3105,74 @@ pub fn compile_with_externals(
     Ok(out)
 }
 
+/// (0032) A host's module compiled alone, once per text (every run of a
+/// process has the same): `(function (params) {` its source `\n})`, its
+/// functions (indices from 0, offsets in `text`), which of them is the
+/// wrapper, and where the source starts in `text`.
+pub struct HostCompiled {
+    pub text: std::sync::Arc<str>,
+    pub functions: Vec<CompiledFunction>,
+    pub wrapper: usize,
+    pub body: u32,
+}
+
+/// (0032) `HostCompiled` of a module's source, the wrapper taking `params`
+/// (`a, b`), for a program whose top level has `top` (what the module's
+/// code names of it, it captures as a function written there would).
+pub fn compile_host_module(params: &str, source: &str, top: &[(String, usize)]) -> Result<std::sync::Arc<HostCompiled>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Key = (String, String, Vec<(String, usize)>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<HostCompiled>>>> = OnceLock::new();
+    let key = (params.to_string(), source.to_string(), top.to_vec());
+    if let Some(c) = CACHE.get_or_init(Default::default).lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Ok(c);
+    }
+    let head = format!("(function ({params}) {{");
+    let text = format!("{head}{source}\n}})");
+    let program = crate::parser::parse_host_module(&text)?;
+    let mut compiled = compile_within(&program, HashSet::new(), top)?;
+    // node's own code has no guessed names in its frames (its builtins'
+    // snapshot keeps none): a function there is named by its `name` alone.
+    for f in &mut compiled.functions {
+        f.guessed_name = None;
+    }
+    let wrapper = compiled
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::CreateClosure(k) => Some(*k),
+            _ => None,
+        })
+        .ok_or_else(|| ZapcodeError::CompileError("a host's module made no function".to_string()))?;
+    let made = Arc::new(HostCompiled { text: Arc::from(text.as_str()), functions: compiled.functions, wrapper, body: head.len() as u32 });
+    if let Ok(mut m) = CACHE.get_or_init(Default::default).lock() {
+        m.insert(key, made.clone());
+    }
+    Ok(made)
+}
+
+/// (0032) A host module's function moved into a program whose table has
+/// `functions` entries before it and whose source has `offset` bytes
+/// before its text.
+pub fn relocate(mut f: CompiledFunction, functions: usize, offset: u32) -> CompiledFunction {
+    if f.span != (0, 0) {
+        f.span = (f.span.0 + offset, f.span.1 + offset);
+    }
+    for p in &mut f.positions {
+        p.1 += offset;
+    }
+    for i in &mut f.instructions {
+        match i {
+            Instruction::CreateClosure(k) | Instruction::CreateGenerator(k) => *k += functions,
+            Instruction::CreateClass { span, .. } if *span != (0, 0) => *span = (span.0 + offset, span.1 + offset),
+            // A tagged template's site: unique in the program.
+            Instruction::TemplateObject { site, .. } => *site += offset as usize,
+            _ => {}
+        }
+    }
+    f
+}
+
 /// (0028) What the generic array methods' functions are named among a
 /// program's (no script's function can have such a name): `push` is
 /// `"\u{1}push"`, typed arrays' `map` `"\u{1}typedMap"`.
@@ -3076,20 +3197,38 @@ pub fn is_array_generic(method: &str) -> bool {
 pub(crate) fn without_builtin_functions(p: &CompiledProgram) -> CompiledProgram {
     let n = p.functions.len();
     let k = ARRAY_GENERIC.len();
-    let tail = n >= k && p.functions[n - k..].iter().all(|f| f.name.as_deref().is_some_and(|m| m.starts_with(ARRAY_GENERIC_PREFIX)));
-    if !tail {
-        return p.clone();
-    }
+    let generic = |f: &CompiledFunction| f.name.as_deref().is_some_and(|m| m.starts_with(ARRAY_GENERIC_PREFIX));
+    let tail = n >= k && p.functions[n - k..].iter().all(generic);
     let mut q = p.clone();
-    q.functions.truncate(n - k);
+    if tail {
+        q.functions.truncate(n - k);
+        return q;
+    }
+    // (0032) Host modules loaded after them: each left as its name alone,
+    // where it is.
+    for f in q.functions.iter_mut().filter(|f| generic(f)) {
+        f.instructions = Vec::new();
+        f.params = Vec::new();
+        f.local_names = Vec::new();
+    }
     q
 }
 
 /// (0028) A program from a snapshot, its generic array methods again.
 pub(crate) fn with_builtin_functions(mut p: CompiledProgram) -> Result<CompiledProgram> {
-    let has = p.functions.last().and_then(|f| f.name.as_deref()).is_some_and(|m| m.starts_with(ARRAY_GENERIC_PREFIX));
-    if !has {
+    let generic = |f: &CompiledFunction| f.name.as_deref().is_some_and(|m| m.starts_with(ARRAY_GENERIC_PREFIX));
+    if !p.functions.iter().any(generic) {
         p.functions.extend(array_generic_functions()?);
+        return Ok(p);
+    }
+    // (0032) Those left as their names (see `without_builtin_functions`).
+    if p.functions.iter().any(|f| generic(f) && f.instructions.is_empty()) {
+        let all = array_generic_functions()?;
+        for f in p.functions.iter_mut().filter(|f| generic(f) && f.instructions.is_empty()) {
+            if let Some(g) = all.iter().find(|g| g.name == f.name) {
+                *f = g.clone();
+            }
+        }
     }
     Ok(p)
 }
@@ -3117,8 +3256,33 @@ fn array_generic_functions() -> Result<Vec<CompiledFunction>> {
 
 /// The program's own functions only.
 fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Result<CompiledProgram> {
+    compile_within(program, external_functions, &[])
+}
+
+/// (0032) As `compile_alone`, its top level having `top`'s bindings at
+/// their slots already (a host module's, compiled for a program's top level).
+fn compile_within(program: &Program, external_functions: HashSet<String>, top: &[(String, usize)]) -> Result<CompiledProgram> {
     let mut compiler = Compiler::new(external_functions);
+    compiler.host_globals = !top.is_empty();
+    for (n, slot) in top {
+        while compiler.locals.len() <= *slot {
+            compiler.locals.push(String::new());
+        }
+        compiler.locals[*slot] = n.clone();
+        compiler.local_indices.insert(n.clone(), *slot);
+    }
     compiler.compile_program(program)?;
+    // (0032) A host module sees the prelude's top level, not the module the
+    // program's own code is (whose names may be the same: an `import`'s).
+    let mut own: Vec<String> = Vec::new();
+    if program.script_from > 0 {
+        for st in &program.body[program.script_from.min(program.body.len())..] {
+            lexical_names(st, &mut own);
+            function_scope_names(st, &program.functions, true, &mut own);
+        }
+    }
+    let mut top_slots: Vec<(String, usize)> = compiler.local_indices.iter().filter(|(n, _)| !own.contains(n)).map(|(n, i)| (n.clone(), *i)).collect();
+    top_slots.sort_by_key(|(_, i)| *i);
     let functions = compiler.functions.take();
     Ok(CompiledProgram {
         instructions: compiler.instructions,
@@ -3126,13 +3290,17 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
         local_names: compiler.locals,
         source: std::sync::Arc::from(program.source.as_str()),
         var_names: compiler.var_names,
-        lexical_names: program.body.iter().fold(Vec::new(), |mut v, s| {
+        // (0032) The prelude's (the program's own module's are not globals).
+        lexical_names: program.body[..if program.script_from > 0 { program.script_from.min(program.body.len()) } else { program.body.len() }].iter().fold(Vec::new(), |mut v, s| {
             lexical_names(s, &mut v);
             v
         }),
         positions: sorted_positions(compiler.positions),
         origin: None,
         report: None,
+        host_modules: Vec::new(),
+        files: Vec::new(),
+        top_slots,
     })
 }
 

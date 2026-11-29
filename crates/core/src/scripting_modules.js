@@ -49,10 +49,13 @@ const __primordialSpecial = {
   StringPrototypeSymbolIterator: __uncurry(String.prototype[Symbol.iterator]),
   decodeURIComponent, encodeURIComponent, decodeURI, encodeURI, parseInt, parseFloat, isNaN, isFinite,
 };
+// (One regular expression: the longest root first, as the list is.)
+const __primordialRoot = new RegExp("^(?:" + __primordialRoots.join("|") + ")");
 function __primordial(name) {
   if (Object.hasOwn(__primordialSpecial, name)) { return __primordialSpecial[name]; }
-  const root = __primordialRoots.find((r) => name.startsWith(r));
-  if (root === undefined) { return undefined; }
+  const m = __primordialRoot.exec(name);
+  if (m === null) { return undefined; }
+  const root = m[0];
   const C = globalThis[root];
   let rest = name.slice(root.length);
   if (rest === "") { return C; }
@@ -180,21 +183,41 @@ const __errorBases = { ERR_INVALID_ARG_TYPE: TypeError, ERR_INVALID_ARG_VALUE: T
 function __formatMessage(msg, args) { let i = 0; return msg.replace(/%[sdj%]/g, (m) => (m === "%%" ? "%" : String(args[i++]))); }
 // A node error of `code`: `new codes.ERR_X(...args)` (with `RangeError`
 // & co. as `codes.ERR_X.RangeError` for codes of several kinds).
-function __codeError(key, Base) {
-  const f = function NodeError(...args) {
-    const e = new Base("");
-    const msg = __errorMessages[key];
-    const message = typeof msg === "function" ? Reflect.apply(msg, e, args) : __formatMessage(msg, args);
-    Object.defineProperty(e, "message", { value: message, enumerable: false, writable: true, configurable: true });
-    Object.defineProperty(e, "code", { value: key, enumerable: true, writable: true, configurable: true });
-    Object.defineProperty(e, "toString", { value() { return `${this.name} [${key}]: ${this.message}`; }, enumerable: false, writable: true, configurable: true });
-    const s = e.stack;
-    e.stack = `${Base.name} [${key}]: ${message}` + s.slice(s.indexOf("\n") === -1 ? s.length : s.indexOf("\n"));
-    if (new.target === undefined || new.target === f) { return e; }
-    Object.setPrototypeOf(e, new.target.prototype);
-    return e;
-  };
-  return f;
+// node's errors of a code (`codes.ERR_X`), as node 22 makes them: a class
+// of `Base` per code (its `constructor` the base, `code` a field of its
+// own), the message the code's made with the arguments (or, `literal`, the
+// one given), and node's first line in the stack (`TypeError [ERR_X]: …`:
+// the engine's, for what has `Symbol.for("kIsNodeError")`).
+const __kIsNodeError = Symbol.for("kIsNodeError");
+const __errorClasses = new Map();
+function __codeError(key, Base, literal = false) {
+  let byBase = __errorClasses.get(key + (literal ? "!" : ""));
+  if (byBase === undefined) { byBase = new Map(); __errorClasses.set(key + (literal ? "!" : ""), byBase); }
+  if (byBase.has(Base)) { return byBase.get(Base); }
+  const msg = __errorMessages[key];
+  let NodeError;
+  if (literal || typeof msg === "function") {
+    NodeError = class NodeError extends Base {
+      code = key;
+      constructor(...args) {
+        super();
+        Object.defineProperty(this, "message", { value: literal ? String(args[0]) : Reflect.apply(msg, this, args), enumerable: false, writable: true, configurable: true });
+      }
+      get ["constructor"]() { return Base; }
+      get [__kIsNodeError]() { return true; }
+      toString() { return `${this.name} [${key}]: ${this.message}`; }
+    };
+  } else {
+    NodeError = class NodeError extends Base {
+      code = key;
+      constructor(...args) { super(__formatMessage(msg, args)); }
+      get ["constructor"]() { return Base; }
+      get [__kIsNodeError]() { return true; }
+      toString() { return `${this.name} [${key}]: ${this.message}`; }
+    };
+  }
+  byBase.set(Base, NodeError);
+  return NodeError;
 }
 // (Each made when first asked for.)
 const __codes = new Proxy({}, {
@@ -216,10 +239,23 @@ class __AbortErrorNode extends Error {
     this.name = "AbortError";
   }
 }
-function __hideStackFrames(f) { return f; }
+// node's: what it throws has its stack from the wrapper's caller (the
+// frames of node's validators not shown).
+function __hideStackFrames(fn) {
+  function wrappedFn(...args) {
+    try {
+      return Reflect.apply(fn, this, args);
+    } catch (error) {
+      Error.stackTraceLimit && Error.captureStackTrace(error, wrappedFn);
+      throw error;
+    }
+  }
+  wrappedFn.withoutStackTrace = fn;
+  return wrappedFn;
+}
 const __internalErrors = {
   codes: __codes, AbortError: __AbortError, hideStackFrames: __hideStackFrames, determineSpecificType: __specificType, formatList: __formatList,
-  isErrorStackTraceLimitWritable: () => false, kIsNodeError: Symbol("kIsNodeError"),
+  isErrorStackTraceLimitWritable: () => false, kIsNodeError: __kIsNodeError,
   aggregateTwoErrors(inner, outer) { if (inner && outer && inner !== outer) { return new AggregateError([outer, inner], outer.message); } return inner || outer; },
   genericNodeError(message, props) { const e = new Error(message); Object.assign(e, props); return e; },
   ErrnoException: Error, ExceptionWithHostPort: Error, UVException: Error,
@@ -248,29 +284,16 @@ const __internalUtil = {
   normalizeEncoding: (e) => { const n = __normEncoding(e); return n === "utf16le" ? "utf16le" : n; },
 };
 const __types = {
-  isAnyArrayBuffer: (v) => v instanceof ArrayBuffer,
   isArgumentsObject: (v) => Object.prototype.toString.call(v) === "[object Arguments]",
   isArrayBuffer: (v) => v instanceof ArrayBuffer,
-  isArrayBufferView: (v) => ArrayBuffer.isView(v),
   isAsyncFunction: (v) => typeof v === "function" && /^\[object Async(Generator)?Function\]$/.test(Object.prototype.toString.call(v)),
-  isBigInt64Array: (v) => v instanceof BigInt64Array,
   isBigIntObject: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object BigInt]",
-  isBigUint64Array: (v) => v instanceof BigUint64Array,
   isBooleanObject: (v) => v instanceof Boolean,
-  isBoxedPrimitive: (v) => v instanceof Number || v instanceof String || v instanceof Boolean || ((typeof v === "object" && v !== null) && ["[object Symbol]", "[object BigInt]"].includes(Object.prototype.toString.call(v))),
-  isCryptoKey: (v) => false,
   isDataView: (v) => v instanceof DataView,
   isDate: (v) => v instanceof Date,
   isExternal: (v) => false,
-  isFloat16Array: (v) => false,
-  isFloat32Array: (v) => v instanceof Float32Array,
-  isFloat64Array: (v) => v instanceof Float64Array,
   isGeneratorFunction: (v) => typeof v === "function" && /^\[object (Async)?GeneratorFunction\]$/.test(Object.prototype.toString.call(v)),
   isGeneratorObject: (v) => typeof v === "object" && v !== null && /^\[object (Async)?Generator\]$/.test(Object.prototype.toString.call(v)),
-  isInt16Array: (v) => v instanceof Int16Array,
-  isInt32Array: (v) => v instanceof Int32Array,
-  isInt8Array: (v) => v instanceof Int8Array,
-  isKeyObject: (v) => false,
   isMap: (v) => v instanceof Map,
   isMapIterator: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Map Iterator]",
   isModuleNamespaceObject: (v) => typeof v === "object" && v !== null && Object.getPrototypeOf(v) === null && v[Symbol.toStringTag] === "Module" && !Object.isExtensible(v),
@@ -281,27 +304,48 @@ const __types = {
   isRegExp: (v) => v instanceof RegExp,
   isSet: (v) => v instanceof Set,
   isSetIterator: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Set Iterator]",
-  isSharedArrayBuffer: (v) => false,
+  isSharedArrayBuffer: (v) => v instanceof SharedArrayBuffer,
   isStringObject: (v) => v instanceof String,
   isSymbolObject: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Symbol]",
-  isTypedArray: (v) => ArrayBuffer.isView(v) && !(v instanceof DataView),
-  isUint16Array: (v) => v instanceof Uint16Array,
-  isUint32Array: (v) => v instanceof Uint32Array,
-  isUint8Array: (v) => v instanceof Uint8Array,
-  isUint8ClampedArray: (v) => v instanceof Uint8ClampedArray,
   isWeakMap: (v) => v instanceof WeakMap,
   isWeakSet: (v) => v instanceof WeakSet,
+  isAnyArrayBuffer: (v) => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer,
+  isBoxedPrimitive: (v) => v instanceof Number || v instanceof String || v instanceof Boolean || ((typeof v === "object" && v !== null) && ["[object Symbol]", "[object BigInt]"].includes(Object.prototype.toString.call(v))),
+  isArrayBufferView: (v) => ArrayBuffer.isView(v),
+  isTypedArray: (v) => ArrayBuffer.isView(v) && !(v instanceof DataView),
+  isUint8Array: (v) => v instanceof Uint8Array,
+  isUint8ClampedArray: (v) => v instanceof Uint8ClampedArray,
+  isUint16Array: (v) => v instanceof Uint16Array,
+  isUint32Array: (v) => v instanceof Uint32Array,
+  isInt8Array: (v) => v instanceof Int8Array,
+  isInt16Array: (v) => v instanceof Int16Array,
+  isInt32Array: (v) => v instanceof Int32Array,
+  isFloat16Array: (v) => false,
+  isFloat32Array: (v) => v instanceof Float32Array,
+  isFloat64Array: (v) => v instanceof Float64Array,
+  isBigInt64Array: (v) => v instanceof BigInt64Array,
+  isBigUint64Array: (v) => v instanceof BigUint64Array,
+  isKeyObject: (v) => false,
+  isCryptoKey: (v) => false,
 };
 // node's own modules run on these (`require("internal/…")`).
 const __moduleDefs = { __proto__: null };
 const __moduleCache = { __proto__: null };
 function __defineModule(id, f) { __moduleDefs[id] = f; }
+// node's own code of a module (the host's: `__loadModule`) is compiled when
+// first required, run as node runs it (its wrapper's parameters node's).
 function __nodeRequire(id) {
   if (id.startsWith("node:")) { id = id.slice(5); }
   if (id in __moduleCache) { return __moduleCache[id].exports; }
   const f = __moduleDefs[id];
-  if (f === undefined) { throw new Error(`Cannot find module '${id}'`); }
   const module = { exports: {} };
+  if (f === undefined) {
+    const wrapper = __loadModule(id);
+    if (wrapper === undefined) { throw new Error(`Cannot find module '${id}'`); }
+    __moduleCache[id] = module;
+    wrapper(module.exports, __nodeRequire, module, process, undefined, __primordials);
+    return module.exports;
+  }
   __moduleCache[id] = module;
   f(module, module.exports, __nodeRequire, __primordials, process);
   return module.exports;
@@ -334,13 +378,13 @@ function __resolveModule(specifier) {
   const id = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
   if (__scriptModules.includes(id)) { return id; }
   if (__builtinNames.includes(id)) {
-    throw __codeError("ERR_UNKNOWN_BUILTIN_MODULE", Error)(`node:${id} (scripts have no file system, network, processes or threads: their modules are ${__scriptModules.map((m) => "node:" + m).join(", ")})`);
+    throw new (__codeError("ERR_UNKNOWN_BUILTIN_MODULE", Error))(`node:${id} (scripts have no file system, network, processes or threads: their modules are ${__scriptModules.map((m) => "node:" + m).join(", ")})`);
   }
-  if (specifier.startsWith("node:")) { throw __codeError("ERR_UNKNOWN_BUILTIN_MODULE", Error)(specifier); }
+  if (specifier.startsWith("node:")) { throw new (__codeError("ERR_UNKNOWN_BUILTIN_MODULE", Error))(specifier); }
   if (/^(\.{0,2}\/|file:|data:|https?:)/.test(specifier)) {
-    throw __codeError("ERR_MODULE_NOT_FOUND", Error)(`Cannot find module '${specifier.startsWith("/") ? specifier : "/" + specifier.replace(/^\.\.?\//, "")}' imported from /script (a script has no files to import)`);
+    throw new (__codeError("ERR_MODULE_NOT_FOUND", Error, true))(`Cannot find module '${specifier.startsWith("/") ? specifier : "/" + specifier.replace(/^\.\.?\//, "")}' imported from /script.mjs (a script has no files to import)`);
   }
-  throw __codeError("ERR_MODULE_NOT_FOUND", Error)(`Cannot find package '${specifier}' imported from /script (a script has no packages: only node's modules ${__scriptModules.map((m) => "node:" + m).join(", ")})`);
+  throw new (__codeError("ERR_MODULE_NOT_FOUND", Error, true))(`Cannot find package '${specifier}' imported from /script.mjs (a script has no packages: only node's modules ${__scriptModules.map((m) => "node:" + m).join(", ")})`);
 }
 function __import(specifier, names) {
   if (names === undefined) {
@@ -352,6 +396,51 @@ function __import(specifier, names) {
   }
   return ns;
 }
+// A module's `import.meta`, as node 22's for a script at `/script.mjs`
+// (`resolve` node's own function, its loader the prelude's: node's modules
+// and URLs resolve, packages don't).
+const __importMeta = (() => {
+  const defaultParentURL = "file:///script.mjs";
+  const allowParentURL = false;
+  const loader = {
+    resolveSync(specifier, parentURL) {
+      if (typeof specifier !== "string") { specifier = String(specifier); }
+      const id = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
+      if (__builtinNames.includes(id) || __scriptModules.includes(id)) { return { url: "node:" + id }; }
+      if (specifier.startsWith("node:")) { throw new (__codeError("ERR_UNKNOWN_BUILTIN_MODULE", Error))(specifier); }
+      if (/^(\.{0,2}\/)/.test(specifier) || URL.canParse(specifier)) { return { url: new URL(specifier, parentURL).href }; }
+      throw new (__codeError("ERR_MODULE_NOT_FOUND", Error, true))(`Cannot find package '${specifier}' imported from /script.mjs`);
+    },
+  };
+  const meta = Object.create(null);
+  meta.dirname = "/";
+  meta.filename = "/script.mjs";
+  meta.main = true;
+  meta.resolve = function resolve(specifier, parentURL = defaultParentURL) {
+    let url;
+
+    if (!allowParentURL) {
+      parentURL = defaultParentURL;
+    }
+
+    try {
+      ({ url } = loader.resolveSync(specifier, parentURL));
+      return url;
+    } catch (error) {
+      switch (error?.code) {
+        case 'ERR_UNSUPPORTED_DIR_IMPORT':
+        case 'ERR_MODULE_NOT_FOUND':
+          ({ url } = error);
+          if (url) {
+            return url;
+          }
+      }
+      throw error;
+    }
+  };
+  meta.url = defaultParentURL;
+  return meta;
+})();
 // The modules made here (not node's own code): util's `inspect` on the
 // interpreter's, buffer, os (fixed, machine-free figures as `process`'s),
 // timers, string_decoder, crypto (hashes by the interpreter's `__digest`,
@@ -365,17 +454,57 @@ function __utilInspect(value, opts) {
   } else if (opts !== null && typeof opts === "object") {
     o = { ...o, ...opts };
   }
+  if (o.colors) { o.__styles = __styles(); }
   return __inspect(value, o.depth === undefined ? 2 : o.depth === null ? Infinity : o.depth, o);
 }
 Object.defineProperty(__utilInspect, "name", { value: "inspect" });
 __utilInspect.custom = __custom;
-__utilInspect.defaultOptions = { showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false };
+const __inspectDefaults = { showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false };
+const __inspectDefaultOptions = { ...__inspectDefaults };
+// node's accessor: its object changed in place (a script's assignment too).
+Object.defineProperty(__utilInspect, "defaultOptions", {
+  get() { return __inspectDefaultOptions; },
+  set(options) { __nodeRequire("internal/validators").validateObject(options, "options"); return Object.assign(__inspectDefaultOptions, options); },
+  enumerable: true, configurable: true,
+});
+// The colours each style has now (`util.inspect.styles` and `colors`, a
+// script may change them), as the engine's inspection takes them.
+function __styles() {
+  const out = { __proto__: null };
+  for (const k of Object.keys(__utilInspect.styles)) {
+    const c = __utilInspect.colors[__utilInspect.styles[k]];
+    if (c !== undefined) { out[k] = ["\u001b[" + c[0] + "m", "\u001b[" + c[1] + "m"]; }
+  }
+  return out;
+}
+// What `console.log` and `util.format` write: with
+// `util.inspect.defaultOptions` when a script changed them.
+function __consoleFormat(...xs) {
+  const d = __inspectDefaultOptions;
+  for (const k in __inspectDefaults) {
+    if (d[k] !== __inspectDefaults[k]) {
+      const o = { ...d };
+      if (o.colors) { o.__styles = __styles(); }
+      return __formatWith(o, ...xs);
+    }
+  }
+  return __format(...xs);
+}
 __utilInspect.colors = Object.assign({ __proto__: null }, { reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], doubleunderline: [21, 24], black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39], bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49], framed: [51, 54], overlined: [53, 55], gray: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39], bgGray: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49] });
+// node's aliases of its colours (not listed).
+for (const [target, alias] of [["gray", "grey"], ["gray", "blackBright"], ["bgGray", "bgGrey"], ["bgGray", "bgBlackBright"], ["dim", "faint"], ["strikethrough", "crossedout"], ["strikethrough", "strikeThrough"], ["strikethrough", "crossedOut"], ["hidden", "conceal"], ["inverse", "swapColors"], ["inverse", "swapcolors"], ["doubleunderline", "doubleUnderline"]]) {
+  Object.defineProperty(__utilInspect.colors, alias, { __proto__: null, get() { return this[target]; }, set(value) { this[target] = value; }, configurable: true, enumerable: false });
+}
 __utilInspect.styles = Object.assign({ __proto__: null }, { special: "cyan", number: "yellow", bigint: "yellow", boolean: "yellow", undefined: "grey", null: "bold", string: "green", symbol: "green", date: "magenta", regexp: "red", module: "underline" });
 const __ansi = new RegExp("[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))", "g");
 __defineModule("internal/util/inspect", (module) => {
   module.exports = {
-    inspect: __utilInspect, format: (...a) => __format(...a), formatWithOptions(inspectOptions, ...args) { __nodeRequire("internal/validators").validateObject(inspectOptions, "inspectOptions", __nodeRequire("internal/validators").kValidateObjectAllowArray); return __format(...args); },
+    inspect: __utilInspect, format: (...a) => __consoleFormat(...a), formatWithOptions(inspectOptions, ...args) {
+      __nodeRequire("internal/validators").validateObject(inspectOptions, "inspectOptions", __nodeRequire("internal/validators").kValidateObjectAllowArray);
+      const o = { ...__inspectDefaultOptions, ...inspectOptions };
+      if (o.colors) { o.__styles = __styles(); }
+      return __formatWith(o, ...args);
+    },
     stripVTControlCharacters(str) { __nodeRequire("internal/validators").validateString(str, "str"); return str.replace(__ansi, ""); },
     isError: (e) => e instanceof Error, identicalSequenceRange: () => ({ len: 0, offset: 0 }),
   };
@@ -443,12 +572,29 @@ Object.assign(__internalUtil, {
   SymbolDispose: Symbol.dispose, SymbolAsyncDispose: Symbol.asyncDispose,
 });
 const __uvErrors = [[-7, "E2BIG", "argument list too long"], [-13, "EACCES", "permission denied"], [-98, "EADDRINUSE", "address already in use"], [-99, "EADDRNOTAVAIL", "address not available"], [-11, "EAGAIN", "resource temporarily unavailable"], [-9, "EBADF", "bad file descriptor"], [-16, "EBUSY", "resource busy or locked"], [-125, "ECANCELED", "operation canceled"], [-103, "ECONNABORTED", "software caused connection abort"], [-111, "ECONNREFUSED", "connection refused"], [-104, "ECONNRESET", "connection reset by peer"], [-17, "EEXIST", "file already exists"], [-14, "EFAULT", "bad address in system call argument"], [-27, "EFBIG", "file too large"], [-113, "EHOSTUNREACH", "host is unreachable"], [-4, "EINTR", "interrupted system call"], [-22, "EINVAL", "invalid argument"], [-5, "EIO", "i/o error"], [-21, "EISDIR", "illegal operation on a directory"], [-40, "ELOOP", "too many symbolic links encountered"], [-24, "EMFILE", "too many open files"], [-36, "ENAMETOOLONG", "name too long"], [-100, "ENETDOWN", "network is down"], [-101, "ENETUNREACH", "network is unreachable"], [-23, "ENFILE", "file table overflow"], [-19, "ENODEV", "no such device"], [-2, "ENOENT", "no such file or directory"], [-12, "ENOMEM", "not enough memory"], [-28, "ENOSPC", "no space left on device"], [-38, "ENOSYS", "function not implemented"], [-107, "ENOTCONN", "socket is not connected"], [-20, "ENOTDIR", "not a directory"], [-39, "ENOTEMPTY", "directory not empty"], [-88, "ENOTSOCK", "socket operation on non-socket"], [-95, "ENOTSUP", "operation not supported on socket"], [-1, "EPERM", "operation not permitted"], [-32, "EPIPE", "broken pipe"], [-30, "EROFS", "read-only file system"], [-29, "ESPIPE", "invalid seek"], [-3, "ESRCH", "no such process"], [-110, "ETIMEDOUT", "connection timed out"], [-26, "ETXTBSY", "text file is busy"], [-18, "EXDEV", "cross-device link not permitted"], [-4094, "UNKNOWN", "unknown error"], [-4095, "EOF", "end of file"]];
+// A script's `NODE_DEBUG` is empty: nothing is enabled (node's logger, its
+// `enabled` an accessor).
 __defineModule("internal/util/debuglog", (module) => {
   function debuglog(set, cb) {
     function debug(...args) {}
-    let test = () => false;
-    const logger = (...args) => debug(...args);
-    logger.enabled = false;
+    let enabled;
+    let test = () => {
+      enabled = false;
+      test = () => enabled;
+      return enabled;
+    };
+    const logger = (...args) => {
+      if (enabled === false) return;
+      return debug(...args);
+    };
+    Object.defineProperty(logger, "enabled", {
+      __proto__: null,
+      get() {
+        return test();
+      },
+      configurable: true,
+      enumerable: true,
+    });
     return logger;
   }
   module.exports = { debuglog, debugWithTimer: () => () => {} };
@@ -472,6 +618,27 @@ __defineModule("internal/abort_controller", (module) => {
   };
 });
 __defineModule("internal/console/global", (module) => { module.exports = console; });
+__defineModule("internal/process/task_queues", (module) => { module.exports = { queueMicrotask }; });
+// What node's `EventEmitterAsyncResource` is made of (scripts don't import
+// `async_hooks`: its ids are the run's own).
+let __asyncIds = 1;
+__defineModule("async_hooks", (module) => {
+  class AsyncResource {
+    #asyncId; #triggerAsyncId;
+    constructor(type, opts = {}) {
+      __nodeRequire("internal/validators").validateString(type, "type");
+      this.#triggerAsyncId = (typeof opts === "number" ? opts : opts?.triggerAsyncId) ?? 1;
+      this.#asyncId = ++__asyncIds;
+    }
+    runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); }
+    emitDestroy() { return this; }
+    asyncId() { return this.#asyncId; }
+    triggerAsyncId() { return this.#triggerAsyncId; }
+    bind(fn, thisArg) { const bound = (...args) => this.runInAsyncScope(fn, thisArg, ...args); return bound; }
+    static bind(fn, type, thisArg) { return new AsyncResource(type || fn.name || "bound-anonymous-fn").bind(fn, thisArg); }
+  }
+  module.exports = { AsyncResource };
+});
 __defineModule("internal/fixed_queue", (module) => {
   module.exports = class FixedQueue {
     constructor() { this.items = []; }
@@ -489,100 +656,6 @@ __defineModule("internal/util/trace_sigint", (module) => { module.exports = { se
 __defineModule("internal/assert", (module) => { module.exports = function assert(value, message) { if (!value) { throw new Error(message || "Assertion failed"); } }; });
 __defineModule("internal/assert/calltracker", (module) => {
   module.exports = class CallTracker { constructor() { throw new Error("assert.CallTracker is not available in scripts"); } };
-});
-__defineModule("internal/errors/error_source", (module) => {
-  // The first expression at a stack's top frame, as node's (tokens enough
-  // for a call's `assert.ok(x)`): the line from the script's own source.
-  function tokens(code) {
-    const out = [];
-    let i = 0;
-    while (i < code.length) {
-      const c = code[i];
-      if (/\s/.test(c)) { i++; continue; }
-      const start = i;
-      if (/[A-Za-z_$]/.test(c)) { while (i < code.length && /[\w$]/.test(code[i])) { i++; } out.push({ start, label: "name" }); continue; }
-      if (/[0-9]/.test(c)) { while (i < code.length && /[\w.]/.test(code[i])) { i++; } out.push({ start, label: "num" }); continue; }
-      if (c === "'" || c === '"' || c === "`") { i++; while (i < code.length && code[i] !== c) { if (code[i] === "\\") { i++; } i++; } i++; out.push({ start, label: c === "`" ? "template" : "string" }); continue; }
-      if (code.startsWith("?.", i)) { i += 2; out.push({ start, label: "?." }); continue; }
-      i++;
-      out.push({ start, label: c });
-    }
-    return out;
-  }
-  function getFirstExpression(code, startColumn) {
-    const memberAccessTokens = [".", "?.", "[", "]"];
-    const memberNameTokens = ["name", "string", "num"];
-    let lastToken, firstMemberAccessNameToken, terminatingCol, parenLvl = 0;
-    for (const token of tokens(code)) {
-      if (token.start < startColumn) {
-        if (token.label === ";") { firstMemberAccessNameToken = null; continue; }
-        if (memberAccessTokens.includes(token.label) && lastToken?.label === "name") { firstMemberAccessNameToken ??= lastToken; }
-        else if (!memberAccessTokens.includes(token.label) && !memberNameTokens.includes(token.label)) { firstMemberAccessNameToken = null; }
-        lastToken = token;
-        continue;
-      }
-      if (token.label === "(") { parenLvl++; continue; }
-      if (token.label === ")") { parenLvl--; if (parenLvl === 0) { terminatingCol = token.start + 1; break; } continue; }
-      if (token.label === ";") { terminatingCol = token; break; }
-    }
-    const start = firstMemberAccessNameToken?.start ?? startColumn;
-    return code.slice(start, terminatingCol);
-  }
-  function getErrorSourceExpression(error) {
-    const m = /\n    at (?:.*\()?script:(\d+):(\d+)\)?/.exec(error.stack);
-    if (!m) { return; }
-    const line = __sourceLine(Number(m[1]));
-    if (typeof line !== "string") { return; }
-    return getFirstExpression(line, Number(m[2]) - 1);
-  }
-  module.exports = { getErrorSourceExpression };
-});
-__defineModule("internal/url", (module) => {
-  const { codes: { ERR_INVALID_ARG_TYPE, ERR_INVALID_URL_SCHEME, ERR_INVALID_FILE_URL_HOST, ERR_INVALID_FILE_URL_PATH, ERR_MISSING_ARGS } } = __internalErrors;
-  const isURL = (v) => v instanceof URL;
-  function getPathFromURLPosix(url) {
-    if (url.hostname !== "") { throw new ERR_INVALID_FILE_URL_HOST("linux"); }
-    const pathname = url.pathname;
-    for (let n = 0; n < pathname.length; n++) {
-      if (pathname[n] === "%") {
-        const third = pathname.codePointAt(n + 2) | 0x20;
-        if (pathname[n + 1] === "2" && third === 102) { throw new ERR_INVALID_FILE_URL_PATH("must not include encoded / characters", url); }
-      }
-    }
-    return pathname.includes("%") ? decodeURIComponent(pathname) : pathname;
-  }
-  function fileURLToPath(path, options = __kEmptyObject) {
-    if (typeof path === "string") { path = new URL(path); } else if (!isURL(path)) { throw new ERR_INVALID_ARG_TYPE("path", ["string", "URL"], path); }
-    if (path.protocol !== "file:") { throw new ERR_INVALID_URL_SCHEME("file"); }
-    if (options?.windows) { throw new Error("fileURLToPath's windows paths are not available in scripts"); }
-    return getPathFromURLPosix(path);
-  }
-  function pathToFileURL(filepath, options = __kEmptyObject) {
-    let resolved = __nodeRequire("path").posix.resolve(filepath);
-    if (filepath.charCodeAt(filepath.length - 1) === 47 && resolved[resolved.length - 1] !== "/") { resolved += "/"; }
-    const escaped = resolved.replace(/%/g, "%25").replace(/\\/g, "%5C").replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/\t/g, "%09").replace(/\?/g, "%3F").replace(/#/g, "%23");
-    return new URL("file://" + escaped);
-  }
-  function urlToHttpOptions(url) {
-    const { hostname, pathname, port, username, password, search } = url;
-    const options = { __proto__: null, ...url, protocol: url.protocol, hostname: hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname, hash: url.hash, search, pathname, path: `${pathname || ""}${search || ""}`, href: url.href };
-    if (port !== "") { options.port = Number(port); }
-    if (username || password) { options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`; }
-    return options;
-  }
-  function domainToASCII(domain) { if (arguments.length < 1) { throw new ERR_MISSING_ARGS("domain"); } try { return new URL(`ws://${domain}`).hostname; } catch { return ""; } }
-  function domainToUnicode(domain) {
-    if (arguments.length < 1) { throw new ERR_MISSING_ARGS("domain"); }
-    let ascii;
-    try { ascii = new URL(`ws://${domain}`).hostname; } catch { return ""; }
-    return ascii.split(".").map((l) => (l.startsWith("xn--") ? __punyDecode(l.slice(4)) : l)).join(".");
-  }
-  module.exports = {
-    URL, URLSearchParams, isURL, fileURLToPath, fileURLToPathBuffer: (p, o) => Buffer.from(fileURLToPath(p, o)), pathToFileURL, toPathIfFileURL: (p) => (isURL(p) ? fileURLToPath(p) : p),
-    domainToASCII, domainToUnicode, urlToHttpOptions,
-    unsafeProtocol: new Set(["javascript", "javascript:"]), hostlessProtocol: new Set(["javascript", "javascript:"]),
-    slashedProtocol: new Set(["http", "http:", "https", "https:", "ftp", "ftp:", "gopher", "gopher:", "file", "file:", "ws", "ws:", "wss", "wss:"]),
-  };
 });
 // RFC 3492's decoding (a label's after `xn--`).
 function __punyDecode(input) {
@@ -617,90 +690,95 @@ function __punyDecode(input) {
   }
   return String.fromCodePoint(...output);
 }
-function __parseEnv(content) {
-  const out = {};
-  const lines = content.replace(/\r\n?/g, "\n");
-  const re = /^\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\n]+)?\s*(?:#.*)?$/gm;
-  let m;
-  while ((m = re.exec(lines)) !== null) {
-    let value = (m[2] || "").trim();
-    const q = value[0];
-    value = value.replace(/^(['"`])([\s\S]*)\1$/, "$2");
-    if (q === '"') { value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r"); }
-    out[m[1]] = value;
+// node 22.23.3's `util.parseEnv` (its C++ `Dotenv::ParseContent`, as JavaScript).
+function __parseEnv(input) {
+  const store = {};
+  const trim = (s) => s.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
+  let content = trim(input.replace(/\r/g, ""));
+  while (content.length > 0) {
+    if (content[0] === "\n" || content[0] === "#") {
+      const nl = content.indexOf("\n");
+      content = nl !== -1 ? content.slice(nl + 1) : "";
+      continue;
+    }
+    const eq = content.search(/[=\n]/);
+    if (eq === -1 || content[eq] === "\n") {
+      const nl = content.indexOf("\n");
+      if (nl !== -1) { content = trim(content.slice(nl + 1)); continue; }
+      break;
+    }
+    let key = content.slice(0, eq);
+    content = content.slice(eq + 1);
+    key = trim(key);
+    if (content.length === 0 || content[0] === "\n") { store[key] = ""; continue; }
+    content = trim(content);
+    if (key.length === 0) {
+      const nl = content.indexOf("\n");
+      if (nl !== -1) { content = trim(content.slice(nl + 1)); continue; }
+      break;
+    }
+    if (key.startsWith("export ")) { key = trim(key.slice(7)); }
+    if (content.length === 0 || content[0] === "\n") { store[key] = ""; continue; }
+    content = trim(content);
+    if (content[0] === '"') {
+      const close = content.indexOf('"', 1);
+      if (close !== -1) {
+        store[key] = content.slice(1, close).replaceAll("\\n", "\n");
+        const nl = content.indexOf("\n", close + 1);
+        content = nl !== -1 ? content.slice(nl + 1) : "";
+        continue;
+      }
+    }
+    if (content[0] === "'" || content[0] === '"' || content[0] === "`") {
+      const close = content.indexOf(content[0], 1);
+      if (close === -1) {
+        const nl = content.indexOf("\n");
+        if (nl !== -1) { store[key] = content.slice(0, nl); content = content.slice(nl); }
+        else { store[key] = content; break; }
+      } else {
+        store[key] = content.slice(1, close);
+        const nl = content.indexOf("\n", close + 1);
+        content = nl !== -1 ? content.slice(nl + 1) : "";
+      }
+    } else {
+      const nl = content.indexOf("\n");
+      if (nl !== -1) {
+        let value = content.slice(0, nl);
+        const h = value.indexOf("#");
+        if (h !== -1) { value = value.slice(0, h); }
+        store[key] = trim(value);
+        content = content.slice(nl + 1);
+      } else {
+        let value = content;
+        const h = value.indexOf("#");
+        if (h !== -1) { value = content.slice(0, h); }
+        store[key] = trim(value);
+        content = "";
+      }
+    }
+    content = trim(content);
   }
+  // node's store is a C++ `std::map`: its keys in byte order.
+  const out = {};
+  for (const k of Object.keys(store).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) { out[k] = store[k]; }
   return out;
 }
+// node's `util.getCallSites`: the frames below node's own (its `getCallSites`),
+// as V8's call sites name them (a script's `scriptName` its module's URL,
+// `scriptId` the one node's main module has).
 function __getCallSites(frameCount) {
-  const stack = new Error().stack.split("\n").slice(3, 3 + frameCount);
-  return stack.map((l) => {
-    const m = /at (?:(.*) \()?(.*?):(\d+):(\d+)\)?$/.exec(l) || [];
-    return { __proto__: null, functionName: m[1] || "", scriptId: "0", scriptName: m[2] || "", lineNumber: Number(m[3]) || 0, column: Number(m[4]) || 0, columnNumber: Number(m[4]) || 0 };
+  const lines = new Error().stack.split("\n").slice(1);
+  while (lines.length > 0 && /\(node:[^)]*\)$|^\s*at node:/.test(lines[0])) { lines.shift(); }
+  return lines.slice(0, frameCount).map((l) => {
+    const m = /^\s*at (?:(.*?) \()?(.*?):(\d+):(\d+)\)?$/.exec(l) || [];
+    let name = (m[1] || "").replace(/^async /, "").replace(/^new /, "").replace(/ \[as [^\]]*\]$/, "");
+    if (name.includes(".") && !name.startsWith("<")) { name = name.slice(name.lastIndexOf(".") + 1); }
+    if (name === "<anonymous>") { name = ""; }
+    const file = m[2] || "";
+    const script = file === "script";
+    return { __proto__: null, functionName: name, scriptId: script ? "86" : "0", scriptName: script ? "file:///script.mjs" : file, lineNumber: Number(m[3]) || 0, columnNumber: Number(m[4]) || 0, column: Number(m[4]) || 0 };
   });
 }
-__defineModule("buffer", (module) => {
-  const constants = { MAX_LENGTH: __kMaxLength, MAX_STRING_LENGTH: __kStringMaxLength };
-  Object.defineProperties(constants, { MAX_LENGTH: { enumerable: true, writable: false, configurable: false }, MAX_STRING_LENGTH: { enumerable: true, writable: false, configurable: false } });
-  module.exports = {
-    Buffer, SlowBuffer: __internalUtil.deprecate(SlowBuffer, "SlowBuffer() is deprecated. Please use Buffer.allocUnsafeSlow()", "DEP0030"),
-    transcode(source, fromEnc, toEnc) { return Buffer.from(Buffer.from(source).toString(fromEnc), toEnc); },
-    isUtf8(input) { try { new TextDecoder("utf-8", { fatal: true }).decode(input); return true; } catch { return false; } },
-    isAscii(input) { const b = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength); for (let i = 0; i < b.length; i++) { if (b[i] > 127) { return false; } } return true; },
-    kMaxLength: __kMaxLength, kStringMaxLength: __kStringMaxLength, btoa, atob, constants,
-    get INSPECT_MAX_BYTES() { return __INSPECT_MAX_BYTES; }, set INSPECT_MAX_BYTES(v) { __nodeRequire("internal/validators").validateNumber(v, "INSPECT_MAX_BYTES", 0); __INSPECT_MAX_BYTES = v; },
-  };
-});
-__defineModule("string_decoder", (module) => {
-  // node's `StringDecoder`: the bytes of a character split between writes kept.
-  const { codes: { ERR_INVALID_ARG_TYPE, ERR_UNKNOWN_ENCODING } } = __internalErrors;
-  const kNativeDecoder = Symbol("kNativeDecoder");
-  function StringDecoder(encoding) {
-    const enc = __normEncoding(encoding);
-    if (enc === undefined) { throw new ERR_UNKNOWN_ENCODING(encoding); }
-    this.encoding = enc;
-    this[kNativeDecoder] = { pending: [] };
-  }
-  const need = (enc, bytes) => {
-    if (enc === "utf8") {
-      let i = bytes.length - 1, n = 0;
-      while (i >= 0 && n < 4 && (bytes[i] & 0xc0) === 0x80) { i--; n++; }
-      if (i < 0) { return 0; }
-      const b = bytes[i];
-      const len = b >= 0xf0 && b < 0xf8 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
-      return len > n + 1 ? n + 1 : 0;
-    }
-    if (enc === "utf16le") {
-      if (bytes.length % 2 === 1) { return 1; }
-      const last = bytes.length >= 2 ? bytes[bytes.length - 2] | (bytes[bytes.length - 1] << 8) : 0;
-      return last >= 0xd800 && last <= 0xdbff ? 2 : 0;
-    }
-    if (enc === "base64" || enc === "base64url") { return bytes.length % 3; }
-    return 0;
-  };
-  StringDecoder.prototype.write = function write(buf) {
-    if (typeof buf === "string") { return buf; }
-    if (!ArrayBuffer.isView(buf)) { throw new ERR_INVALID_ARG_TYPE("buf", ["Buffer", "TypedArray", "DataView"], buf); }
-    const st = this[kNativeDecoder];
-    const bytes = [...st.pending, ...new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)];
-    const keep = need(this.encoding, bytes);
-    st.pending = bytes.slice(bytes.length - keep);
-    return __decode(Uint8Array.from(bytes.slice(0, bytes.length - keep)), this.encoding, 0, bytes.length - keep);
-  };
-  StringDecoder.prototype.end = function end(buf) {
-    let ret = "";
-    if (buf !== undefined) { ret = this.write(buf); }
-    const st = this[kNativeDecoder];
-    if (st.pending.length > 0) { ret += __decode(Uint8Array.from(st.pending), this.encoding, 0, st.pending.length); st.pending = []; }
-    return ret;
-  };
-  StringDecoder.prototype.text = function text(buf, offset) { return this.write(buf.subarray(offset)); };
-  Object.defineProperties(StringDecoder.prototype, {
-    lastChar: { configurable: true, enumerable: true, get() { return Buffer.from(this[kNativeDecoder].pending.concat([0, 0, 0, 0]).slice(0, 4)); } },
-    lastNeed: { configurable: true, enumerable: true, get() { return this[kNativeDecoder].pending.length ? 1 : 0; } },
-    lastTotal: { configurable: true, enumerable: true, get() { return this[kNativeDecoder].pending.length; } },
-  });
-  module.exports = { StringDecoder };
-});
 __defineModule("timers", (module) => {
   module.exports = {
     setTimeout, clearTimeout, setImmediate, clearImmediate, setInterval, clearInterval,
@@ -719,152 +797,53 @@ __defineModule("internal/timers", (module) => {
     insert() {},
   };
 });
-__defineModule("os", (module) => {
-  // A machine of no one's: node's `os` with the fixed figures `process` and
-  // `navigator` have (one CPU, no memory figures, no network).
-  const { codes: { ERR_INVALID_ARG_TYPE } } = __internalErrors;
-  const signals = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6, SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCHLD: 17, SIGSTKFLT: 16, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31 };
-  const priority = { PRIORITY_LOW: 19, PRIORITY_BELOW_NORMAL: 10, PRIORITY_NORMAL: 0, PRIORITY_ABOVE_NORMAL: -7, PRIORITY_HIGH: -14, PRIORITY_HIGHEST: -20 };
-  const errno = {};
-  for (const [n, name] of __uvErrors) { if (n > -200) { errno[name] = -n; } }
-  const constants = Object.freeze({ UV_UDP_REUSEADDR: 4, dlopen: Object.freeze({ RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 256, RTLD_LOCAL: 0, RTLD_DEEPBIND: 8 }), errno: Object.freeze(errno), signals: Object.freeze(signals), priority: Object.freeze(priority) });
-  const fn = (name, f) => { Object.defineProperty(f, "name", { value: name }); f[Symbol.toPrimitive] = () => f(); return f; };
-  module.exports = {
-    arch: fn("arch", () => "x64"),
-    availableParallelism: fn("availableParallelism", () => 1),
-    cpus: fn("cpus", () => [{ model: "", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }]),
-    endianness: fn("endianness", () => "LE"),
-    freemem: fn("freemem", () => 0),
-    getPriority: fn("getPriority", (pid) => 0),
-    homedir: fn("homedir", () => "/"),
-    hostname: fn("hostname", () => "localhost"),
-    loadavg: fn("loadavg", () => [0, 0, 0]),
-    networkInterfaces: fn("networkInterfaces", () => ({})),
-    platform: fn("platform", () => "linux"),
-    release: fn("release", () => "6.0.0"),
-    setPriority: fn("setPriority", (pid, priority) => { if (priority === undefined) { priority = pid; } if (typeof priority !== "number") { throw new ERR_INVALID_ARG_TYPE("priority", "number", priority); } const e = new Error("A system error occurred: uv_os_setpriority returned EACCES (permission denied)"); e.code = "ERR_SYSTEM_ERROR"; throw e; }),
-    tmpdir: fn("tmpdir", () => "/tmp"),
-    totalmem: fn("totalmem", () => 0),
-    type: fn("type", () => "Linux"),
-    userInfo: fn("userInfo", (options) => ({ uid: 0, gid: 0, username: "root", homedir: "/", shell: null })),
-    uptime: fn("uptime", () => Math.floor(performance.now() / 1000)),
-    version: fn("version", () => "#1 SMP"),
-    machine: fn("machine", () => "x86_64"),
-  };
-  Object.defineProperties(module.exports, {
-    constants: { configurable: false, enumerable: true, value: constants },
-    EOL: { configurable: true, enumerable: true, writable: false, value: "\n" },
-    devNull: { configurable: true, enumerable: true, writable: false, value: "/dev/null" },
-  });
-});
-__defineModule("crypto", (module) => {
-  // node's crypto: the hashes (`__digest`, the interpreter's md5, sha1 and
-  // sha2), HMACs over them, and the logged randomness (`crypto.getRandomValues`).
-  const { codes: { ERR_INVALID_ARG_TYPE, ERR_CRYPTO_HASH_FINALIZED, ERR_OUT_OF_RANGE } } = __internalErrors;
-  const { validateString, validateFunction, validateNumber, validateInteger } = __nodeRequire("internal/validators");
-  const algos = { md5: ["md5", 64], sha1: ["sha1", 64], "sha-1": ["sha1", 64], sha224: ["sha224", 64], "sha-224": ["sha224", 64], sha256: ["sha256", 64], "sha-256": ["sha256", 64], sha384: ["sha384", 128], "sha-384": ["sha384", 128], sha512: ["sha512", 128], "sha-512": ["sha512", 128], rsasha1: ["sha1", 64], "rsa-sha1": ["sha1", 64], "rsa-sha256": ["sha256", 64], "sha512-256": ["sha512_256", 128], "sha512-224": ["sha512_224", 128] };
-  const kState = Symbol("kState"), kFinalized = Symbol("kFinalized");
-  const toBytes = (data, encoding, name) => {
-    if (typeof data === "string") { return Buffer.from(data, encoding || "utf8"); }
-    if (ArrayBuffer.isView(data)) { return new Uint8Array(data.buffer, data.byteOffset, data.byteLength); }
-    if (data instanceof ArrayBuffer) { return new Uint8Array(data); }
-    throw new ERR_INVALID_ARG_TYPE(name, ["string", "Buffer", "TypedArray", "DataView"], data);
-  };
-  const out = (bytes, encoding) => { const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength); return encoding === undefined || encoding === "buffer" ? b : b.toString(encoding); };
-  const algorithm = (name) => {
-    const a = typeof name === "string" ? algos[name.toLowerCase()] : undefined;
-    if (a === undefined) { const e = new Error("Digest method not supported"); e.code = "ERR_OSSL_EVP_UNSUPPORTED"; throw e; }
-    return a;
-  };
-  class Hash {
-    constructor(alg, options) { validateString(alg, "algorithm"); this[kState] = { alg: algorithm(alg)[0], chunks: [] }; this[kFinalized] = false; }
-    copy() { if (this[kFinalized]) { throw new ERR_CRYPTO_HASH_FINALIZED(); } const h = Object.create(Hash.prototype); h[kState] = { alg: this[kState].alg, chunks: this[kState].chunks.slice() }; h[kFinalized] = false; return h; }
-    update(data, encoding) { if (this[kFinalized]) { throw new ERR_CRYPTO_HASH_FINALIZED(); } this[kState].chunks.push(Uint8Array.from(toBytes(data, encoding, "data"))); return this; }
-    digest(outputEncoding) {
-      if (this[kFinalized]) { throw new ERR_CRYPTO_HASH_FINALIZED(); }
-      this[kFinalized] = true;
-      return out(__digest(this[kState].alg, Buffer.concat(this[kState].chunks)), outputEncoding);
-    }
-  }
-  class Hmac {
-    constructor(alg, key, options) {
-      validateString(alg, "hmac");
-      const [name, block] = algorithm(alg);
-      let k = Uint8Array.from(toBytes(key, undefined, "key"));
-      if (k.length > block) { k = __digest(name, k); }
-      const pad = (x) => { const p = new Uint8Array(block); for (let i = 0; i < block; i++) { p[i] = (k[i] || 0) ^ x; } return p; };
-      this[kState] = { alg: name, inner: pad(0x36), outer: pad(0x5c), chunks: [] };
-      this[kFinalized] = false;
-    }
-    update(data, encoding) { if (this[kFinalized]) { throw new ERR_CRYPTO_HASH_FINALIZED(); } this[kState].chunks.push(Uint8Array.from(toBytes(data, encoding, "data"))); return this; }
-    digest(outputEncoding) {
-      const st = this[kState];
-      if (this[kFinalized]) { return out(new Uint8Array(0), outputEncoding); }
-      this[kFinalized] = true;
-      const inner = __digest(st.alg, Buffer.concat([st.inner, ...st.chunks]));
-      return out(__digest(st.alg, Buffer.concat([st.outer, inner])), outputEncoding);
-    }
-  }
-  function randomBytes(size, callback) {
-    validateNumber(size, "size", 0, 2 ** 31 - 1);
-    if (callback !== undefined) { validateFunction(callback, "callback"); }
-    const buf = Buffer.alloc(size);
-    for (let i = 0; i < size; i += 65536) { crypto.getRandomValues(buf.subarray(i, Math.min(size, i + 65536))); }
-    if (callback === undefined) { return buf; }
-    process.nextTick(callback, null, buf);
-  }
-  function randomFillSync(buf, offset = 0, size) {
-    const b = new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
-    const end = size === undefined ? b.length : offset + size;
-    for (let i = offset; i < end; i += 65536) { crypto.getRandomValues(b.subarray(i, Math.min(end, i + 65536))); }
-    return buf;
-  }
-  function randomInt(min, max, callback) {
-    if (typeof max === "undefined" || typeof max === "function") { callback = max; max = min; min = 0; }
-    validateInteger(min, "min");
-    validateInteger(max, "max");
-    if (max <= min) { throw new ERR_OUT_OF_RANGE("max", `greater than the value of "min" (${min})`, max); }
-    const range = max - min;
-    const r = Math.floor(Number(randomBytes(6).readUIntBE(0, 6)) / 2 ** 48 * range) + min;
-    if (callback === undefined) { return r; }
-    validateFunction(callback, "callback");
-    process.nextTick(callback, null, r);
-  }
-  function timingSafeEqual(a, b) {
-    if (!ArrayBuffer.isView(a) && !(a instanceof ArrayBuffer)) { throw new ERR_INVALID_ARG_TYPE("buf1", ["ArrayBuffer", "Buffer", "TypedArray", "DataView"], a); }
-    if (!ArrayBuffer.isView(b) && !(b instanceof ArrayBuffer)) { throw new ERR_INVALID_ARG_TYPE("buf2", ["ArrayBuffer", "Buffer", "TypedArray", "DataView"], b); }
-    const x = toBytes(a), y = toBytes(b);
-    if (x.length !== y.length) { throw __nodeError(RangeError, "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length"); }
-    let d = 0;
-    for (let i = 0; i < x.length; i++) { d |= x[i] ^ y[i]; }
-    return d === 0;
-  }
-  module.exports = {
-    createHash: function createHash(algorithm, options) { return new Hash(algorithm, options); },
-    createHmac: function createHmac(hmac, key, options) { return new Hmac(hmac, key, options); },
-    hash(algorithm, data, outputEncoding = "hex") { validateString(algorithm, "algorithm"); return new Hash(algorithm).update(data).digest(outputEncoding); },
-    getHashes() { return ["RSA-SHA1", "RSA-SHA256", "md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512-224", "sha512-256"]; },
-    randomBytes, randomFillSync, randomInt, timingSafeEqual,
-    randomFill(buf, offset, size, callback) { if (typeof offset === "function") { callback = offset; offset = 0; } else if (typeof size === "function") { callback = size; size = undefined; } randomFillSync(buf, offset, size); process.nextTick(callback, null, buf); },
-    randomUUID(options) { return crypto.randomUUID(); },
-    getRandomValues(array) { return crypto.getRandomValues(array); },
-    pseudoRandomBytes: randomBytes,
-    prng: randomBytes,
-    rng: randomBytes,
-    Hash, Hmac,
-    constants: {},
-    getFips() { return 0; },
-  };
-  Object.defineProperties(module.exports, {
-    webcrypto: { configurable: false, enumerable: true, get() { return crypto; } },
-    subtle: { configurable: false, enumerable: true, get() { return crypto.subtle; } },
-  });
-});
 __defineModule("process", (module) => { module.exports = process; });
-__defineModule("perf_hooks", (module) => {
-  module.exports = { Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, performance, constants: { NODE_PERFORMANCE_GC_MAJOR: 4, NODE_PERFORMANCE_GC_MINOR: 1, NODE_PERFORMANCE_GC_INCREMENTAL: 8, NODE_PERFORMANCE_GC_WEAKCB: 16, NODE_PERFORMANCE_GC_FLAGS_NO: 0, NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED: 2, NODE_PERFORMANCE_GC_FLAGS_FORCED: 4, NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING: 8, NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE: 16, NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: 32, NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64 } };
-});
 __defineModule("console", (module) => { module.exports = console; });
 __defineModule("util/types", (module) => { module.exports = __types; });
 __defineModule("assert/strict", (module) => { module.exports = __nodeRequire("assert").strict; });
 __defineModule("path/posix", (module) => { module.exports = __nodeRequire("path").posix; });
+// node's `console.Console`: a console writing to the streams it is given
+// (`process.stdout`'s writes are the run's console).
+console._times = __timers;
+console._stdout = process.stdout;
+console._stderr = process.stderr;
+console.Console = function Console(stdout, stderr, ignoreErrors) {
+  if (!new.target) { return Reflect.construct(Console, [stdout, stderr, ignoreErrors]); }
+  let options = stdout;
+  if (options === null || typeof options !== "object" || typeof options.write === "function") { options = { stdout, stderr, ignoreErrors }; }
+  const out = options.stdout;
+  if (out === undefined || typeof out.write !== "function") { throw __nodeError(TypeError, "ERR_CONSOLE_WRITABLE_STREAM", "The \"stdout\" argument must be an instance of Writable. Received " + __argType(out)); }
+  const err = options.stderr === undefined ? out : options.stderr;
+  const counts = new Map(), times = new Map();
+  let indent = "";
+  const write = (s, stream) => { stream.write((indent === "" ? s : s.split("\n").map((l) => indent + l).join("\n")) + "\n"); };
+  const fmt = (...xs) => (options.inspectOptions ? __formatWith({ ...__inspectDefaultOptions, ...options.inspectOptions }, ...xs) : __consoleFormat(...xs));
+  const methods = {
+    log: (...xs) => write(fmt(...xs), out), info: (...xs) => write(fmt(...xs), out), debug: (...xs) => write(fmt(...xs), out),
+    warn: (...xs) => write(fmt(...xs), err), error: (...xs) => write(fmt(...xs), err),
+    dir: (x, o) => write(__inspect(x, o && o.depth !== undefined ? o.depth : 2, { customInspect: false, ...o }), out),
+    time: (label = "default") => { label = `${label}`; if (!times.has(label)) { times.set(label, performance.now()); } },
+    timeEnd: (label = "default") => { label = `${label}`; if (times.has(label)) { write(label + ": " + __elapsed(performance.now() - times.get(label)), out); times.delete(label); } },
+    timeLog: (label = "default", ...xs) => { label = `${label}`; if (times.has(label)) { write(fmt(label + ": " + __elapsed(performance.now() - times.get(label)), ...xs), out); } },
+    trace: (...xs) => write("Trace: " + fmt(...xs), err),
+    assert: (ok, ...xs) => { if (!ok) { write(xs.length === 0 ? "Assertion failed" : typeof xs[0] === "string" ? fmt("Assertion failed: " + xs[0], ...xs.slice(1)) : fmt("Assertion failed:", ...xs), err); } },
+    clear: () => {},
+    count: (label = "default") => { label = `${label}`; const n = (counts.get(label) || 0) + 1; counts.set(label, n); write(label + ": " + n, out); },
+    countReset: (label = "default") => { counts.set(`${label}`, 0); },
+    group: (...xs) => { if (xs.length > 0) { write(fmt(...xs), out); } indent += "  "; },
+    groupEnd: () => { indent = indent.slice(2); },
+    table: (x, props) => write(__table(x, props), out),
+    dirxml: (...xs) => write(fmt(...xs), out),
+    groupCollapsed: (...xs) => { if (xs.length > 0) { write(fmt(...xs), out); } indent += "  "; },
+  };
+  for (const [k, f] of Object.entries(methods)) { Object.defineProperty(f, "name", { value: k }); this[k] = f; }
+  for (const [k, v] of [["_stdout", out], ["_stderr", err], ["_stdoutErrorHandler", undefined], ["_stderrErrorHandler", undefined], ["_ignoreErrors", options.ignoreErrors !== false], ["_times", times]]) {
+    Object.defineProperty(this, k, { value: v, writable: true, enumerable: false, configurable: true });
+  }
+};
+Object.defineProperty(console.Console.prototype, Symbol.toStringTag, { value: "console", writable: false, enumerable: false, configurable: true });
+// node's console's own symbols (its internals', none of them used here).
+for (const [k, v] of [["kBindStreamsEager", () => {}], ["kBindStreamsLazy", () => {}], ["kBindProperties", () => {}], ["kWriteToConsole", () => {}], ["kGetInspectOptions", () => {}], ["kFormatForStdout", (args) => __consoleFormat(...args)], ["kFormatForStderr", (args) => __consoleFormat(...args)], ["counts", __counts], ["kColorMode", "auto"], ["kIsConsole", true], ["kGroupIndentWidth", 2], ["kGroupIndentationString", ""]]) {
+  Object.defineProperty(console, Symbol(k), { value: v, writable: true, enumerable: false, configurable: true });
+}
+{ const t = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag); delete console[Symbol.toStringTag]; Object.defineProperty(console, Symbol.toStringTag, t); }

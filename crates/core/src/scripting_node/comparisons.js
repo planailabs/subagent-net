@@ -1,5 +1,5 @@
-// node 22.23.3's lib/internal/util/comparisons.js (MIT, Node.js contributors), its comments left out.
-__defineModule("internal/util/comparisons", function (module, exports, require, primordials, process) {
+// node 22.23.3's lib/internal/util/comparisons.js (MIT, Node.js contributors), its comments left out and its code on node's own lines (frames give node's line and column).
+
 const {
   Array,
   ArrayBuffer,
@@ -52,15 +52,49 @@ const {
   WeakSet,
   globalThis: { Float16Array },
 } = primordials;
+
 const compare = (a, b) => Buffer.compare(a, b);
 const assert = require('internal/assert');
 const { isError } = require('internal/util');
 const { isURL } = require('internal/url');
 const { Buffer } = require('buffer');
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const wellKnownConstructors = new SafeSet([Array, ArrayBuffer, BigInt, BigInt64Array, BigUint64Array, Boolean, Buffer, DataView, Date, Error, Float32Array, Float64Array, Function, Int16Array, Int32Array, Int8Array, Map, Number, Object, Promise, RegExp, Set, String, Symbol, Uint16Array, Uint32Array, Uint8Array, Uint8ClampedArray, WeakMap, WeakSet]);
 if (Float16Array) { // TODO(BridgeAR): Remove when regularly supported
   wellKnownConstructors.add(Float16Array);
 }
+
 const types = require('internal/util/types');
 const {
   isAnyArrayBuffer,
@@ -84,21 +118,32 @@ const {
   isWeakMap,
   isWeakSet,
 } = types;
+
+
+
+
+
+
 const ONLY_ENUMERABLE = 2, SKIP_SYMBOLS = 16;
 const getOwnNonIndexProperties = (o, filter) => { const keys = Reflect.ownKeys(o).filter((k) => typeof k !== 'string' || !/^(0|[1-9][0-9]*)$/.test(k) || Number(k) >= 4294967295); return keys.filter((k) => (!(filter & SKIP_SYMBOLS) || typeof k === 'string') && (!(filter & ONLY_ENUMERABLE) || Object.getOwnPropertyDescriptor(o, k).enumerable)); };
 const kStrict = 1;
 const kLoose = 0;
 const kPartial = 2;
+
 const kNoIterator = 0;
 const kIsArray = 1;
 const kIsSet = 2;
 const kIsMap = 3;
+
 let kKeyObject;
+
+
 function areSimilarRegExps(a, b) {
   return a.source === b.source &&
          a.flags === b.flags &&
          a.lastIndex === b.lastIndex;
 }
+
 function isPartialUint8Array(a, b) {
   const lenA = getByteLength(a);
   const lenB = getByteLength(b);
@@ -117,6 +162,7 @@ function isPartialUint8Array(a, b) {
   }
   return true;
 }
+
 function isPartialArrayBufferView(a, b) {
   if (a.byteLength < b.byteLength) {
     return false;
@@ -126,6 +172,7 @@ function isPartialArrayBufferView(a, b) {
     new Uint8Array(b.buffer, b.byteOffset, b.byteLength),
   );
 }
+
 function areSimilarFloatArrays(a, b) {
   const len = getByteLength(a);
   if (len !== getByteLength(b)) {
@@ -138,6 +185,7 @@ function areSimilarFloatArrays(a, b) {
   }
   return true;
 }
+
 function areSimilarTypedArrays(a, b) {
   if (a.byteLength !== b.byteLength) {
     return false;
@@ -145,10 +193,12 @@ function areSimilarTypedArrays(a, b) {
   return compare(new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
                  new Uint8Array(b.buffer, b.byteOffset, b.byteLength)) === 0;
 }
+
 function areEqualArrayBuffers(buf1, buf2) {
   return buf1.byteLength === buf2.byteLength &&
     compare(new Uint8Array(buf1), new Uint8Array(buf2)) === 0;
 }
+
 function isEqualBoxedPrimitive(val1, val2) {
   if (isNumberObject(val1)) {
     return isNumberObject(val2) &&
@@ -171,19 +221,27 @@ function isEqualBoxedPrimitive(val1, val2) {
     return isSymbolObject(val2) &&
           SymbolPrototypeValueOf(val1) === SymbolPrototypeValueOf(val2);
   }
+
   assert.fail(`Unknown boxed type ${val1}`);
 }
+
 function isEnumerableOrIdentical(val1, val2, prop, mode, memos, method) {
   return hasEnumerable(val2, prop) || // This is handled by Object.keys()
       (mode === kPartial && (val2[prop] === undefined || (prop === 'message' && val2[prop] === ''))) ||
       innerDeepEqual(val1[prop], val2[prop], mode, memos);
 }
+
 function innerDeepEqual(val1, val2, mode, memos) {
+
   if (val1 === val2) {
     return val1 !== 0 || ObjectIs(val1, val2) || mode === kLoose;
   }
+
+
   if (mode !== kLoose) {
     if (typeof val1 === 'number') {
+
+
       return val1 !== val1 && val2 !== val2;
     }
     if (typeof val2 !== 'object' ||
@@ -195,6 +253,8 @@ function innerDeepEqual(val1, val2, mode, memos) {
   } else {
     if (val1 === null || typeof val1 !== 'object') {
       return (val2 === null || typeof val2 !== 'object') &&
+
+
              (val1 == val2 || (val1 !== val1 && val2 !== val2));
     }
     if (val2 === null || typeof val2 !== 'object') {
@@ -203,6 +263,7 @@ function innerDeepEqual(val1, val2, mode, memos) {
   }
   return objectComparisonStart(val1, val2, mode, memos);
 }
+
 function objectComparisonStart(val1, val2, mode, memos) {
   if (mode === kStrict) {
     if (wellKnownConstructors.has(val1.constructor) ||
@@ -214,16 +275,20 @@ function objectComparisonStart(val1, val2, mode, memos) {
       return false;
     }
   }
+
   const val1Tag = ObjectPrototypeToString(val1);
   const val2Tag = ObjectPrototypeToString(val2);
+
   if (val1Tag !== val2Tag) {
     return false;
   }
+
   if (ArrayIsArray(val1)) {
     if (!ArrayIsArray(val2) ||
         (val1.length !== val2.length && (mode !== kPartial || val1.length < val2.length))) {
       return false;
     }
+
     const filter = mode !== kLoose ? ONLY_ENUMERABLE : ONLY_ENUMERABLE | SKIP_SYMBOLS;
     const keys2 = getOwnNonIndexProperties(val2, filter);
     if (mode !== kPartial &&
@@ -259,6 +324,9 @@ function objectComparisonStart(val1, val2, mode, memos) {
     } else if (!areSimilarTypedArrays(val1, val2)) {
       return false;
     }
+
+
+
     const filter = mode !== kLoose ? ONLY_ENUMERABLE : ONLY_ENUMERABLE | SKIP_SYMBOLS;
     const keys2 = getOwnNonIndexProperties(val2, filter);
     if (mode !== kPartial &&
@@ -290,6 +358,8 @@ function objectComparisonStart(val1, val2, mode, memos) {
       return false;
     }
   } else if (isError(val1)) {
+
+
     if (!isError(val2) ||
         !isEnumerableOrIdentical(val1, val2, 'message', mode, memos) ||
         !isEnumerableOrIdentical(val1, val2, 'name', mode, memos) ||
@@ -337,11 +407,14 @@ function objectComparisonStart(val1, val2, mode, memos) {
   } else if (isWeakMap(val1) || isWeakSet(val1)) {
     return false;
   }
+
   return keyCheck(val1, val2, mode, memos, kNoIterator);
 }
+
 function getEnumerables(val, keys) {
   return ArrayPrototypeFilter(keys, (key) => hasEnumerable(val, key));
 }
+
 function partialSymbolEquiv(val1, val2, keys2) {
   const symbolKeys = getOwnSymbols(val2);
   if (symbolKeys.length !== 0) {
@@ -356,13 +429,24 @@ function partialSymbolEquiv(val1, val2, keys2) {
   }
   return true;
 }
+
 function keyCheck(val1, val2, mode, memos, iterationType, keys2) {
+
+
+
+
+
+
+
   const isArrayLikeObject = keys2 !== undefined;
+
   if (keys2 === undefined) {
     keys2 = ObjectKeys(val2);
   }
   let keys1;
+
   if (!isArrayLikeObject) {
+
     if (mode === kPartial) {
       if (!partialSymbolEquiv(val1, val2, keys2)) {
         return false;
@@ -398,18 +482,22 @@ function keyCheck(val1, val2, mode, memos, iterationType, keys2) {
       }
     }
   }
+
   if (keys2.length === 0 &&
       (iterationType === kNoIterator ||
         (iterationType === kIsArray && val2.length === 0) ||
         val2.size === 0)) {
     return true;
   }
+
   if (memos === null) {
     return objEquiv(val1, val2, mode, keys1, keys2, memos, iterationType);
   }
   return handleCycles(val1, val2, mode, keys1, keys2, memos, iterationType);
 }
+
 function handleCycles(val1, val2, mode, keys1, keys2, memos, iterationType) {
+
   if (memos === undefined) {
     memos = {
       set: undefined,
@@ -421,6 +509,7 @@ function handleCycles(val1, val2, mode, keys1, keys2, memos, iterationType) {
     };
     return objEquiv(val1, val2, mode, keys1, keys2, memos, iterationType);
   }
+
   if (memos.set === undefined) {
     if (memos.deep === false) {
       if (memos.a === val1) {
@@ -439,18 +528,28 @@ function handleCycles(val1, val2, mode, keys1, keys2, memos, iterationType) {
     memos.set.add(memos.c);
     memos.set.add(memos.d);
   }
+
   const { set } = memos;
+
   const originalSize = set.size;
   set.add(val1);
   set.add(val2);
   if (originalSize === set.size) {
     return true;
   }
+
   const areEq = objEquiv(val1, val2, mode, keys1, keys2, memos, iterationType);
+
   set.delete(val1);
   set.delete(val2);
+
   return areEq;
 }
+
+
+
+
+
 function findLooseMatchingPrimitives(prim) {
   switch (typeof prim) {
     case 'undefined':
@@ -461,19 +560,27 @@ function findLooseMatchingPrimitives(prim) {
       return false;
     case 'string':
       prim = +prim;
+
+
+
     case 'number':
+
+
       if (prim !== prim) {
         return false;
       }
   }
   return true;
 }
+
 function setMightHaveLoosePrim(a, b, prim) {
   const altValue = findLooseMatchingPrimitives(prim);
   if (altValue != null)
     return altValue;
+
   return !b.has(altValue) && a.has(altValue);
 }
+
 function mapMightHaveLoosePrim(a, b, prim, item2, memo) {
   const altValue = findLooseMatchingPrimitives(prim);
   if (altValue != null) {
@@ -486,6 +593,7 @@ function mapMightHaveLoosePrim(a, b, prim, item2, memo) {
   }
   return !b.has(altValue) && innerDeepEqual(item1, item2, kLoose, memo);
 }
+
 function partialObjectSetEquiv(array, a, b, mode, memo) {
   let aPos = 0;
   let direction = 1;
@@ -504,6 +612,7 @@ function partialObjectSetEquiv(array, a, b, mode, memo) {
           continue;
         }
         if (start === end) {
+
           continue;
         }
         direction = -1;
@@ -527,10 +636,12 @@ function partialObjectSetEquiv(array, a, b, mode, memo) {
   }
   return false;
 }
+
 function arrayHasEqualElement(array, val1, mode, memo, comparator, start, end) {
   let matched = false;
   for (let i = end - 1; i >= start; i--) {
     if (comparator(val1, array[i], mode, memo)) {
+
       array.splice(i, 1);
       matched = true;
       break;
@@ -538,6 +649,7 @@ function arrayHasEqualElement(array, val1, mode, memo, comparator, start, end) {
   }
   return matched;
 }
+
 function setObjectEquiv(array, a, b, mode, memo) {
   let direction = 1;
   let start = 0;
@@ -556,6 +668,7 @@ function setObjectEquiv(array, a, b, mode, memo) {
         return false;
       }
     }
+
     let innerStart = start;
     if (direction === 1) {
       if (comparator(val1, array[start], mode, memo)) {
@@ -578,6 +691,7 @@ function setObjectEquiv(array, a, b, mode, memo) {
   }
   return true;
 }
+
 function compareSmallSets(a, b, val, iteratorB, mode, memo) {
   const iteratorA = a.values();
   const firstA = iteratorA.next().value;
@@ -595,8 +709,12 @@ function compareSmallSets(a, b, val, iteratorB, mode, memo) {
     innerDeepEqual(firstA, iteratorB.next().value, mode, memo)
   );
 }
+
 function setEquiv(a, b, mode, memo) {
+
+
   let array;
+
   const iteratorB = b.values();
   for (const val of iteratorB) {
     if (!a.has(val)) {
@@ -604,15 +722,20 @@ function setEquiv(a, b, mode, memo) {
           (mode !== kLoose || !setMightHaveLoosePrim(a, b, val))) {
         return false;
       }
+
       if (array === undefined) {
         if (a.size < 3) {
           return compareSmallSets(a, b, val, iteratorB, mode, memo);
         }
         array = [];
       }
+
+
+
       array.push(val);
     }
   }
+
   if (array === undefined) {
     return true;
   }
@@ -621,6 +744,7 @@ function setEquiv(a, b, mode, memo) {
   }
   return setObjectEquiv(array, a, b, mode, memo);
 }
+
 function partialObjectMapEquiv(array, a, b, mode, memo) {
   let aPos = 0;
   let direction = 1;
@@ -640,6 +764,7 @@ function partialObjectMapEquiv(array, a, b, mode, memo) {
           continue;
         }
         if (start === end) {
+
           continue;
         }
         direction = -1;
@@ -664,12 +789,14 @@ function partialObjectMapEquiv(array, a, b, mode, memo) {
   }
   return false;
 }
+
 function arrayHasEqualMapElement(array, key1, item1, b, mode, memo, comparator, start, end) {
   let matched = false;
   for (let i = end - 1; i >= start; i--) {
     const key2 = array[i];
     if (comparator(key1, key2, mode, memo) &&
         innerDeepEqual(item1, b.get(key2), mode, memo)) {
+
       array.splice(i, 1);
       matched = true;
       break;
@@ -677,12 +804,14 @@ function arrayHasEqualMapElement(array, key1, item1, b, mode, memo, comparator, 
   }
   return matched;
 }
+
 function mapObjectEquiv(array, a, b, mode, memo) {
   let direction = 1;
   let start = 0;
   let end = array.length - 1;
   const comparator = mode !== kLoose ? objectComparisonStart : innerDeepEqual;
   const extraChecks = mode === kLoose || array.length !== a.size;
+
   for (const { 0: key1, 1: item1 } of a) {
     if (extraChecks && (typeof key1 !== 'object' || key1 === null)) {
       if (b.has(key1)) {
@@ -693,6 +822,7 @@ function mapObjectEquiv(array, a, b, mode, memo) {
         return false;
       }
     }
+
     let innerStart = start;
     if (direction === 1) {
       const key2 = array[start];
@@ -717,8 +847,10 @@ function mapObjectEquiv(array, a, b, mode, memo) {
   }
   return true;
 }
+
 function mapEquiv(a, b, mode, memo) {
   let array;
+
   for (const { 0: key2, 1: item2 } of b) {
     if (typeof key2 === 'object' && key2 !== null) {
       if (array === undefined) {
@@ -731,11 +863,15 @@ function mapEquiv(a, b, mode, memo) {
       }
       array.push(key2);
     } else {
+
+
       const item1 = a.get(key2);
       if (((item1 === undefined && !a.has(key2)) ||
           !innerDeepEqual(item1, item2, mode, memo))) {
         if (mode !== kLoose)
           return false;
+
+
         if (!mapMightHaveLoosePrim(a, b, key2, item2, memo))
           return false;
         if (array === undefined) {
@@ -745,14 +881,18 @@ function mapEquiv(a, b, mode, memo) {
       }
     }
   }
+
   if (array === undefined) {
     return true;
   }
+
   if (mode === kPartial) {
     return partialObjectMapEquiv(array, a, b, mode, memo);
   }
+
   return mapObjectEquiv(array, a, b, mode, memo);
 }
+
 function partialSparseArrayEquiv(a, b, mode, memos, startA, startB) {
   let aPos = 0;
   const keysA = ObjectKeys(a).slice(startA);
@@ -772,6 +912,7 @@ function partialSparseArrayEquiv(a, b, mode, memos, startA, startB) {
   }
   return true;
 }
+
 function partialArrayEquiv(a, b, mode, memos) {
   let aPos = 0;
   for (let i = 0; i < b.length; i++) {
@@ -793,7 +934,10 @@ function partialArrayEquiv(a, b, mode, memos) {
   }
   return true;
 }
+
 function sparseArrayEquiv(a, b, mode, memos, i) {
+
+
   const keysA = ObjectKeys(a);
   const keysB = ObjectKeys(b);
   if (keysA.length !== keysB.length) {
@@ -807,9 +951,12 @@ function sparseArrayEquiv(a, b, mode, memos, i) {
   }
   return true;
 }
+
 function objEquiv(a, b, mode, keys1, keys2, memos, iterationType) {
+
   if (keys2.length > 0) {
     let i = 0;
+
     if (keys1 !== undefined) {
       for (; i < keys2.length; i++) {
         const key = keys2[i];
@@ -821,8 +968,12 @@ function objEquiv(a, b, mode, keys1, keys2, memos, iterationType) {
         }
       }
     }
+
     for (; i < keys2.length; i++) {
       const key = keys2[i];
+
+
+
       const descriptor = ObjectGetOwnPropertyDescriptor(a, key);
       if (!descriptor?.enumerable ||
           !innerDeepEqual(descriptor.value !== undefined ? descriptor.value : a[key], b[key], mode, memos)) {
@@ -830,6 +981,7 @@ function objEquiv(a, b, mode, keys1, keys2, memos, iterationType) {
       }
     }
   }
+
   if (iterationType === kIsArray) {
     if (mode === kPartial) {
       return partialArrayEquiv(a, b, mode, memos);
@@ -853,8 +1005,12 @@ function objEquiv(a, b, mode, keys1, keys2, memos, iterationType) {
       return false;
     }
   }
+
   return true;
 }
+
+
+
 let detectCycles = function(val1, val2, mode) {
   try {
     return innerDeepEqual(val1, val2, mode, null);
@@ -863,6 +1019,7 @@ let detectCycles = function(val1, val2, mode) {
     return innerDeepEqual(val1, val2, mode, undefined);
   }
 };
+
 module.exports = {
   isDeepEqual(val1, val2) {
     return detectCycles(val1, val2, kLoose);
@@ -874,4 +1031,3 @@ module.exports = {
     return detectCycles(val1, val2, kPartial);
   },
 };
-});

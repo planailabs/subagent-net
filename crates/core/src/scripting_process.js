@@ -80,17 +80,20 @@ var __EventEmitter = function EventEmitter(opts) {
   this._maxListeners = this._maxListeners || undefined;
   this[__kCapture] = opts?.captureRejections ? Boolean(opts.captureRejections) : __EventEmitter.prototype[__kCapture];
 };
-__EventEmitter.defaultMaxListeners = 10;
+// node's `defaultMaxListeners` (`EventEmitter.defaultMaxListeners`, node's
+// accessor, is the events module's).
+let __defaultMaxListeners = 10;
 __EventEmitter.prototype._events = undefined;
 __EventEmitter.prototype._eventsCount = 0;
 __EventEmitter.prototype._maxListeners = undefined;
 Object.assign(__EventEmitter.prototype, {
   setMaxListeners(n) {
-    if (typeof n !== "number" || n < 0 || Number.isNaN(n)) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "n" is out of range. It must be a non-negative number. Received ' + __inspect(n)); }
+    if (typeof n !== "number") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "setMaxListeners" argument must be of type number. Received ' + __argType(n)); }
+    if (n < 0 || Number.isNaN(n)) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "setMaxListeners" is out of range. It must be >= 0. Received ' + __inspect(n)); }
     this._maxListeners = n;
     return this;
   },
-  getMaxListeners() { return this._maxListeners === undefined ? __EventEmitter.defaultMaxListeners : this._maxListeners; },
+  getMaxListeners() { return this._maxListeners === undefined ? __defaultMaxListeners : this._maxListeners; },
   emit(type, ...args) {
     const events = this._events;
     if (type === "error" && events !== undefined && events[__kErrorMonitor] !== undefined) { this.emit(__kErrorMonitor, ...args); }

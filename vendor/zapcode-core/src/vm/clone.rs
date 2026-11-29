@@ -61,6 +61,16 @@ impl CloneTask {
         CloneTask { root: Some(v), out: Value::Undefined, seen: Vec::new(), stack: Vec::new(), pending: None }
     }
 
+    /// (0032) `from` moved into the copy as `to` (a `transfer` list's).
+    pub(crate) fn transfer(&mut self, from: Value, to: Value) {
+        self.seen.push((from, to));
+    }
+
+    /// (0032) Whether `b` is in the transfer list already.
+    pub(crate) fn transferred(&self, b: &Value) -> bool {
+        self.seen.iter().any(|(s, _)| same(s, b))
+    }
+
     pub(crate) fn collect(&self, out: &mut Vec<Value>) {
         out.extend(self.root.iter().cloned());
         out.push(self.out.clone());
@@ -110,6 +120,9 @@ impl CloneTask {
                     let dst = ObjectRef::new(ObjectData::new(IndexMap::new(), Some(Value::Object(p))));
                     dst.borrow_mut().set_symbol(Arc::from(crate::value::HOST_VIEW), if t.fract() == 0.0 && t.abs() < 9e15 { Value::Int(t as i64) } else { Value::Float(t) });
                     Value::Object(dst)
+                } else if super::binary::is_detached(&v) || super::binary::view_detached(&v) {
+                    // (0032) What a transfer left.
+                    return Err(data_clone_error("An ArrayBuffer is detached and"));
                 } else if let Some(c) = vm.clone_special(o)? {
                     c
                 } else if o.is_error() {

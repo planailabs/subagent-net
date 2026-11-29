@@ -60,3 +60,4 @@ pub use snapshot::ZapcodeSnapshot;
 pub use trace::{ExecutionTrace, TraceSpan, TraceStatus};
 pub use value::Value;
 pub use vm::{RunResult, VmState, ZapcodeRun};
+pub use vm::hostmod::register_host_module;

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Sun, 29 Nov 2026 09:52:00 +0100
-Subject: [PATCH 31/31] node's modules (import, import(), export), Buffer's
+Subject: [PATCH 31/32] node's modules (import, import(), export), Buffer's
  kin, the fatal hook, members that exist, node's frames
 
 ---

@@ -5,11 +5,23 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
+use std::collections::HashSet;
 
 use crate::error::{Result, ZapcodeError};
 use crate::sandbox::{MAX_SOURCE_BYTES, MAX_SYNTAX_DEPTH};
 
 pub fn parse(source: &str) -> Result<Program> {
+    parse_as(source, false)
+}
+
+/// (0032) A host's module (`(function (…) { … })`, see
+/// `compiler::compile_host_module`): `process` and `require` names like
+/// any other in it (its parameters).
+pub fn parse_host_module(source: &str) -> Result<Program> {
+    parse_as(source, true)
+}
+
+fn parse_as(source: &str, host_module: bool) -> Result<Program> {
     // Bound the *shape* of the source before any recursive-descent code — our
     // own or oxc's — touches it. See `syntax_guard`.
     syntax_guard(source)?;
@@ -41,9 +53,14 @@ pub fn parse(source: &str) -> Result<Program> {
     // declares `__import(specifier, names)` at its top level: a host's
     // modules (a bare engine still refuses them).
     lowerer.modules = ret.program.body.iter().any(|st| matches!(st, ast::Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|id| id.name == IMPORT)));
+    if host_module {
+        lowerer.process = true;
+        lowerer.modules = true;
+    }
     lowerer.lower_program(&ret.program)?;
 
     Ok(Program {
+        script_from: lowerer.script_from,
         body: lowerer.body,
         functions: lowerer.functions,
         source: source.to_string(),
@@ -563,6 +580,10 @@ fn wrap_trailing_object(source: &str) -> String {
 struct AstLowerer<'a> {
     #[allow(dead_code)]
     source: &'a str,
+    /// (0032) See `Program::script_from`.
+    script_from: usize,
+    /// (0032) Where the functions V8 leaves without a guessed name start.
+    unnamed: HashSet<u32>,
     body: Vec<Statement>,
     functions: Vec<FunctionDef>,
     /// (0024) The private names of the classes being lowered, innermost
@@ -592,11 +613,16 @@ struct AstLowerer<'a> {
 /// gives the namespace of the module `s` (checking it has `names`), and
 /// `__import(s)` (`import(s)`) a promise of it.
 pub const IMPORT: &str = "__import";
+/// (0032) What a module's `import.meta` is: a host's object.
+pub const IMPORT_META: &str = "__importMeta";
+
 
 impl<'a> AstLowerer<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
+            unnamed: HashSet::new(),
+            script_from: 0,
             body: Vec::new(),
             functions: Vec::new(),
             private_scopes: Vec::new(),
@@ -645,11 +671,28 @@ impl<'a> AstLowerer<'a> {
             let expr = Expr::StringLit(directive.directive.to_string());
             self.body.push(Statement::Expression { expr, span });
         }
+        // (0032) A module's `import`s run before its body (as ESM links
+        // them first): before the first statement of the module, which is
+        // the program's code after a `//# script` line if it has one (a
+        // host's prelude comes before it).
+        let start = program.comments.iter().find(|c| self.source.get(c.span.start as usize..c.span.end as usize) == Some("//# script")).map_or(0, |c| c.span.end);
+        let mut imports = Vec::new();
+        let mut first = None;
         for stmt in &program.body {
             self.top_level = true;
             let s = self.lower_statement(stmt)?;
-            self.body.push(s);
+            if stmt.span().start >= start && first.is_none() {
+                first = Some(self.body.len());
+            }
+            if self.modules && matches!(stmt, ast::Statement::ImportDeclaration(_)) {
+                imports.push(s);
+            } else {
+                self.body.push(s);
+            }
         }
+        let at = first.unwrap_or(self.body.len()).min(self.body.len());
+        self.body.splice(at..at, imports);
+        self.script_from = if start == 0 { 0 } else { at };
         Ok(())
     }
 
@@ -939,6 +982,7 @@ impl<'a> AstLowerer<'a> {
                     Some(match &declarator.id {
                         ast::BindingPattern::BindingIdentifier(id) => {
                             // (0030) What V8 guesses in it (`const xs = [() => …]`).
+                            self.unnamed.extend(V8Names::forgotten(expr));
                             self.guess(&e, &id.name);
                             self.named(e, &id.name)
                         }
@@ -1304,9 +1348,14 @@ impl<'a> AstLowerer<'a> {
 
     /// (0030) V8's guesses at the names of the anonymous functions in what
     /// is assigned to (or declared as) `path`, for a stack's frames.
+    /// (0032) Not those V8's parser forgets (see `V8Names`).
     fn guess(&mut self, value: &Expr, path: &str) {
         match value {
             Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
+                let forgotten = self.functions.get(*func_index).is_some_and(|f| self.unnamed.contains(&f.span.start));
+                if forgotten {
+                    return;
+                }
                 if let Some(f) = self.functions.get_mut(*func_index) {
                     // (`o.x = o.y = function () {}`: `o.x.o.y`, the outer first.)
                     if f.guessed_name.as_ref().is_none_or(|g| path.ends_with(&format!(".{g}"))) {
@@ -2016,6 +2065,7 @@ impl<'a> AstLowerer<'a> {
                     t => member_path(t),
                 };
                 if let (Some(path), AssignOp::Assign) = (path, &op) {
+                    self.unnamed.extend(V8Names::forgotten(&assign.right));
                     self.guess(&value, &path);
                 }
                 Ok(Expr::Assignment {
@@ -2158,6 +2208,8 @@ impl<'a> AstLowerer<'a> {
             ast::Expression::ClassExpression(class) => self.lower_class_expr(class),
             // (0028) `new.target` (not `import.meta`).
             ast::Expression::MetaProperty(s) if s.meta.name == "new" && s.property.name == "target" => Ok(Expr::NewTarget),
+            // (0032) A module's `import.meta`: the host's (`__importMeta`).
+            ast::Expression::MetaProperty(s) if self.modules && s.meta.name == "import" && s.property.name == "meta" => Ok(Expr::Ident(IMPORT_META.to_string())),
             ast::Expression::MetaProperty(s) => {
                 Err(self.unsupported(s.span, "meta properties are not supported"))
             }
@@ -2465,6 +2517,207 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
 
 /// (0026) Where V8 places a call in an error's `stack`: a method's property
 /// name, else the callee's start.
+/// (0032) Which anonymous functions of an initializer V8's parser leaves
+/// unnamed: it collects the function literals it finishes, in order, to
+/// name them all when the declaration (or assignment) ends, but each call
+/// (or `new`, or tagged template) it finishes drops the last one collected;
+/// an object literal's property names what it has collected so far (it
+/// can't be dropped then). Arrows' bodies are parsed then (their calls
+/// count), a `function`'s later (they don't), unless it is parenthesized: then
+/// it is parsed at once and left unnamed itself.
+struct V8Names {
+    pending: Vec<u32>,
+    forgotten: Vec<u32>,
+}
+
+impl V8Names {
+    fn forgotten(e: &ast::Expression<'_>) -> Vec<u32> {
+        let mut v = V8Names { pending: Vec::new(), forgotten: Vec::new() };
+        v.expr(e, 0);
+        v.forgotten
+    }
+
+    fn call_done(&mut self) {
+        if let Some(f) = self.pending.pop() {
+            self.forgotten.push(f);
+        }
+    }
+
+    fn args(&mut self, args: &[ast::Argument<'_>], depth: usize) {
+        for a in args {
+            match a {
+                ast::Argument::SpreadElement(sp) => self.expr(&sp.argument, depth + 1),
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        self.expr(e, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stmts(&mut self, body: &[ast::Statement<'_>], depth: usize) {
+        for st in body {
+            self.stmt(st, depth + 1);
+        }
+    }
+
+    fn stmt(&mut self, st: &ast::Statement<'_>, depth: usize) {
+        if depth > 200 {
+            return;
+        }
+        match st {
+            ast::Statement::ExpressionStatement(e) => self.expr(&e.expression, depth + 1),
+            ast::Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    self.expr(e, depth + 1);
+                }
+            }
+            ast::Statement::ThrowStatement(t) => self.expr(&t.argument, depth + 1),
+            ast::Statement::VariableDeclaration(d) => {
+                for x in &d.declarations {
+                    if let Some(e) = &x.init {
+                        self.expr(e, depth + 1);
+                    }
+                }
+            }
+            ast::Statement::IfStatement(i) => {
+                self.expr(&i.test, depth + 1);
+                self.stmt(&i.consequent, depth + 1);
+                if let Some(a) = &i.alternate {
+                    self.stmt(a, depth + 1);
+                }
+            }
+            ast::Statement::BlockStatement(b) => self.stmts(&b.body, depth),
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, e: &ast::Expression<'_>, depth: usize) {
+        if depth > 200 {
+            return;
+        }
+        match e {
+            ast::Expression::ArrowFunctionExpression(a) => {
+                self.stmts(&a.body.statements, depth);
+                self.pending.push(a.span.start);
+            }
+            ast::Expression::FunctionExpression(_) => {
+                if let ast::Expression::FunctionExpression(f) = e {
+                    self.pending.push(f.span.start);
+                }
+            }
+            ast::Expression::ParenthesizedExpression(p) => match &p.expression {
+                ast::Expression::FunctionExpression(f) => {
+                    if let Some(b) = &f.body {
+                        self.stmts(&b.statements, depth);
+                    }
+                    self.forgotten.push(f.span.start);
+                }
+                inner => self.expr(inner, depth + 1),
+            },
+            ast::Expression::CallExpression(c) => {
+                self.expr(&c.callee, depth + 1);
+                self.args(&c.arguments, depth);
+                self.call_done();
+            }
+            ast::Expression::NewExpression(c) => {
+                self.expr(&c.callee, depth + 1);
+                self.args(&c.arguments, depth);
+                self.call_done();
+            }
+            ast::Expression::TaggedTemplateExpression(t) => {
+                self.expr(&t.tag, depth + 1);
+                for q in &t.quasi.expressions {
+                    self.expr(q, depth + 1);
+                }
+                self.call_done();
+            }
+            ast::Expression::ChainExpression(c) => match &c.expression {
+                ast::ChainElement::CallExpression(call) => {
+                    self.expr(&call.callee, depth + 1);
+                    self.args(&call.arguments, depth);
+                    self.call_done();
+                }
+                other => {
+                    if let Some(m) = other.as_member_expression() {
+                        self.expr(m.object(), depth + 1);
+                    }
+                }
+            },
+            ast::Expression::ArrayExpression(a) => {
+                for el in &a.elements {
+                    match el {
+                        ast::ArrayExpressionElement::SpreadElement(sp) => self.expr(&sp.argument, depth + 1),
+                        ast::ArrayExpressionElement::Elision(_) => {}
+                        other => {
+                            if let Some(x) = other.as_expression() {
+                                self.expr(x, depth + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            ast::Expression::ObjectExpression(o) => {
+                for p in &o.properties {
+                    match p {
+                        ast::ObjectPropertyKind::ObjectProperty(p) => {
+                            if p.computed {
+                                if let Some(k) = p.key.as_expression() {
+                                    self.expr(k, depth + 1);
+                                }
+                            }
+                            self.expr(&p.value, depth + 1);
+                            // Named when the property is.
+                            self.pending.clear();
+                        }
+                        ast::ObjectPropertyKind::SpreadProperty(sp) => self.expr(&sp.argument, depth + 1),
+                    }
+                }
+            }
+            ast::Expression::AssignmentExpression(a) => {
+                self.expr(&a.right, depth + 1);
+                if !matches!(&a.right, ast::Expression::CallExpression(_) | ast::Expression::NewExpression(_)) {
+                    self.pending.clear();
+                }
+            }
+            ast::Expression::ConditionalExpression(c) => {
+                self.expr(&c.test, depth + 1);
+                self.expr(&c.consequent, depth + 1);
+                self.expr(&c.alternate, depth + 1);
+            }
+            ast::Expression::LogicalExpression(l) => {
+                self.expr(&l.left, depth + 1);
+                self.expr(&l.right, depth + 1);
+            }
+            ast::Expression::BinaryExpression(b) => {
+                self.expr(&b.left, depth + 1);
+                self.expr(&b.right, depth + 1);
+            }
+            ast::Expression::SequenceExpression(q) => {
+                for x in &q.expressions {
+                    self.expr(x, depth + 1);
+                }
+            }
+            ast::Expression::UnaryExpression(u) => self.expr(&u.argument, depth + 1),
+            ast::Expression::AwaitExpression(a) => self.expr(&a.argument, depth + 1),
+            ast::Expression::TemplateLiteral(t) => {
+                for q in &t.expressions {
+                    self.expr(q, depth + 1);
+                }
+            }
+            other => {
+                if let Some(m) = other.as_member_expression() {
+                    self.expr(m.object(), depth + 1);
+                    if let ast::MemberExpression::ComputedMemberExpression(c) = m {
+                        self.expr(&c.expression, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// (0030) An assignment target's path as V8 guesses names by it: `a.b.c`,
 /// `o.<computed>`, without `prototype` and `this`.
 fn member_path(target: &Expr) -> Option<String> {

@@ -1435,6 +1435,16 @@ impl Json {
             Some(p @ (Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))) => p,
             _ => v,
         };
+        // (0032) A typed array as the object it is: its elements by index
+        // (`{"0":1,"1":2}`).
+        let v = match super::binary::view_of(&v) {
+            Some((kind, ..)) if kind.as_ref() != "DataView" => {
+                let items = super::binary::typed_items(&v).unwrap_or_default();
+                let m: indexmap::IndexMap<Arc<str>, Value> = items.into_iter().enumerate().map(|(i, x)| (Arc::from(i.to_string().as_str()), x)).collect();
+                Value::object(m)
+            }
+            _ => v,
+        };
         match slot {
             Slot::Root if omitted(&v) => {}
             Slot::Root => self.value(v)?,
