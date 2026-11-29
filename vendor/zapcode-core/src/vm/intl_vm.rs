@@ -103,7 +103,7 @@ pub(super) fn needs_clock(this: Option<&Value>, method: &str, args: &[Value]) ->
 
 fn time_of(v: &Value) -> f64 {
     match v {
-        Value::Object(o) => o.borrow().get("t").map_or(f64::NAN, Value::to_number),
+        Value::Object(o) => crate::value::date_value(o).unwrap_or(f64::NAN),
         other => other.to_number(),
     }
 }

@@ -78,6 +78,8 @@ impl Hub {
         }
         let content = a.messages.iter().rev().find(|m| m.tool_call_id.as_deref() == Some("turn0"))?.content.clone().unwrap_or_default();
         Some(match serde_json::from_str::<Value>(&content) {
+            // A failed run: its error, and what it logged before.
+            Ok(v) if v["error"].is_string() => ScriptRunResult { agent: id, done: true, value: None, console: v["console"].as_str().map(String::from), error: v["error"].as_str().map(String::from) },
             Ok(mut v) => ScriptRunResult { agent: id, done: true, value: Some(v["value"].take()), console: v["console"].as_str().map(String::from), error: None },
             Err(_) => ScriptRunResult { agent: id, done: true, value: None, console: None, error: Some(content.strip_prefix("error: ").unwrap_or(&content).to_string()) },
         })

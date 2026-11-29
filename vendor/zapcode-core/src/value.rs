@@ -284,6 +284,23 @@ pub(crate) const TO_STRING_TAG: &str = "Symbol.toStringTag";
 /// (0023) An object's `[Symbol.toStringTag]`, own or inherited, if it is a
 /// string held as data (a getter's is not run).
 pub(crate) fn to_string_tag(o: &ObjectRef) -> Option<Arc<str>> {
+    let tag = tag_of(o);
+    // (0030) The prelude's `Date`: its time value held where no listing sees it.
+    if tag.is_none() && date_value(o).is_some() {
+        return Some(Arc::from("Date"));
+    }
+    tag
+}
+
+/// (0030) A host's `Date`'s time value (its `HOST_VIEW`, a number).
+pub fn date_value(o: &ObjectRef) -> Option<f64> {
+    match o.borrow().symbol(HOST_VIEW) {
+        Some(v @ (Value::Int(_) | Value::Float(_))) => Some(v.to_number()),
+        _ => None,
+    }
+}
+
+fn tag_of(o: &ObjectRef) -> Option<Arc<str>> {
     let mut cur = o.clone();
     for _ in 0..=MAX_VALUE_DEPTH {
         let next = {
@@ -379,12 +396,16 @@ pub struct Closure {
     /// class's getter's `get x`), over its function's.
     #[serde(default)]
     pub name: Option<Arc<str>>,
+    /// (0030) A host's stand-in for a built-in (`__native(f)`): `String(f)`
+    /// writes it as V8 writes a native function, with this name.
+    #[serde(default)]
+    pub native: Option<Arc<str>>,
 }
 
 impl Closure {
     /// A closure of `func_id` over `captured`, with no properties.
     pub fn new(func_id: FunctionId, captured: Vec<CellRef>) -> Self {
-        Closure { func_id, captured, properties: IndexMap::new(), home: None, name: None }
+        Closure { func_id, captured, properties: IndexMap::new(), home: None, name: None, native: None }
     }
 }
 
@@ -941,6 +962,14 @@ impl ObjectData {
     pub fn kind(&self) -> &ObjectKind {
         static PLAIN: ObjectKind = ObjectKind::Plain;
         self.extra.as_ref().map_or(&PLAIN, |e| &e.kind)
+    }
+
+    /// (0030) Its class's data, to change (a host's class made native).
+    pub fn class_mut(&mut self) -> Option<&mut ClassData> {
+        match self.extra.as_mut().map(|e| &mut e.kind) {
+            Some(ObjectKind::Class(c)) => Some(c),
+            _ => None,
+        }
     }
 
     pub fn class(&self) -> Option<&ClassData> {
@@ -1872,6 +1901,28 @@ impl ObjectRef {
 
     /// (subnet patch) A data property, own or inherited (getters are not
     /// run: an accessor reads as missing).
+    /// (0030) Whether `key`, found along its chain, is a getter.
+    pub fn lookup_getter(&self, key: &str) -> bool {
+        let mut cur = self.clone();
+        for _ in 0..=MAX_VALUE_DEPTH {
+            let next = {
+                let data = cur.borrow();
+                if let Some(a) = data.accessor(key) {
+                    return a.get.is_some();
+                }
+                if data.get(key).is_some() {
+                    return false;
+                }
+                match data.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => return false,
+                }
+            };
+            cur = next;
+        }
+        false
+    }
+
     pub fn lookup_data(&self, key: &str) -> Option<Value> {
         let mut cur = self.clone();
         for _ in 0..=MAX_VALUE_DEPTH {
@@ -1937,6 +1988,63 @@ impl ObjectRef {
             cur = next;
         }
         Value::Undefined
+    }
+
+    /// (0030) Its `stack` made with this first line (its `name` or
+    /// `message` a getter, called for it), if it is still to be made.
+    pub fn stack_with_header(&self, header: &str) -> Value {
+        let mut cur = self.clone();
+        for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
+            let next = {
+                let d = cur.borrow();
+                if let Some(v) = d.symbol(ERR_STACK) {
+                    return v.clone();
+                }
+                if let Some(Value::String(frames)) = d.symbol(ERR_FRAMES).cloned() {
+                    drop(d);
+                    let v = Value::String(Arc::from(format!("{header}{frames}").as_str()));
+                    cur.borrow_mut().set_symbol(Arc::from(ERR_STACK), v.clone());
+                    return v;
+                }
+                match d.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => return Value::Undefined,
+                }
+            };
+            cur = next;
+        }
+        Value::Undefined
+    }
+
+    /// (0030) Whether its `stack`'s first line is still to be made.
+    pub fn stack_pending(&self) -> bool {
+        let mut cur = self.clone();
+        for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
+            let next = {
+                let d = cur.borrow();
+                if d.symbol(ERR_STACK).is_some() {
+                    return false;
+                }
+                if d.symbol(ERR_FRAMES).is_some() {
+                    return true;
+                }
+                match d.proto_of() {
+                    Proto::Object(p) => p,
+                    _ => return false,
+                }
+            };
+            cur = next;
+        }
+        false
+    }
+
+    /// (0030) Whether its `name` or `message` is a getter (with no host
+    /// view of it): what makes its text a call of the loop.
+    pub fn error_text_calls(&self) -> bool {
+        if self.borrow().symbol(HOST_VIEW).is_some() {
+            return false;
+        }
+        ["name", "message"].iter().any(|k| self.lookup_getter(k))
     }
 
     /// (0029) Its own `stack`: V8's accessor (the one getter and setter all
@@ -3139,7 +3247,10 @@ impl Value {
                 (false, true) => "[object WeakMap]",
             }),
             // (0025) A function's source, a built-in's as V8 writes it.
-            Value::Function(f) => out.push_str(&function_source(f.func_id().0)),
+            Value::Function(f) => match f.borrow().native.clone() {
+                Some(n) => out.push_str(&native_source(&n)),
+                None => out.push_str(&function_source(f.func_id().0)),
+            },
             Value::BuiltinMethod { object_name, method_name } => out.push_str(&native_source(builtin_shown_name(object_name, method_name))),
             Value::Generator(g) => out.push_str(if g.is_async { "[object AsyncGenerator]" } else { "[object Generator]" }),
             Value::Spread(_) => out.push_str("[object Spread]"),

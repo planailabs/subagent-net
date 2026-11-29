@@ -102,17 +102,13 @@ impl CloneTask {
                     return Err(data_clone_error(&v.to_js_string()));
                 }
                 // (0026) A `Date` (the host's, a class holding its time in a hidden `t`).
-                let date = match (o.borrow().proto.clone(), o.borrow().get("t").cloned()) {
-                    (Some(Value::Object(p)), Some(t @ (Value::Int(_) | Value::Float(_)))) if !o.borrow().is_enumerable("t") && matches!(p.borrow().get("constructor"), Some(Value::Object(c)) if c.borrow().class().is_some_and(|c| c.name.as_ref() == "Date")) => Some((p, t)),
+                let date = match (o.borrow().proto.clone(), crate::value::date_value(o)) {
+                    (Some(Value::Object(p)), Some(t)) => Some((p, t)),
                     _ => None,
                 };
                 if let Some((p, t)) = date {
                     let dst = ObjectRef::new(ObjectData::new(IndexMap::new(), Some(Value::Object(p))));
-                    {
-                        let mut d = dst.borrow_mut();
-                        d.insert(Arc::from("t"), t);
-                        d.hide(Arc::from("t"));
-                    }
+                    dst.borrow_mut().set_symbol(Arc::from(crate::value::HOST_VIEW), if t.fract() == 0.0 && t.abs() < 9e15 { Value::Int(t as i64) } else { Value::Float(t) });
                     Value::Object(dst)
                 } else if let Some(c) = vm.clone_special(o)? {
                     c

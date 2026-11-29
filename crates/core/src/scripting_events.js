@@ -53,6 +53,20 @@ function __constants(o, list) { for (const [k, v] of list) { Object.defineProper
 const __domNames = [["IndexSizeError", "INDEX_SIZE_ERR"], ["DOMStringSizeError", "DOMSTRING_SIZE_ERR"], ["HierarchyRequestError", "HIERARCHY_REQUEST_ERR"], ["WrongDocumentError", "WRONG_DOCUMENT_ERR"], ["InvalidCharacterError", "INVALID_CHARACTER_ERR"], ["NoDataAllowedError", "NO_DATA_ALLOWED_ERR"], ["NoModificationAllowedError", "NO_MODIFICATION_ALLOWED_ERR"], ["NotFoundError", "NOT_FOUND_ERR"], ["NotSupportedError", "NOT_SUPPORTED_ERR"], ["InUseAttributeError", "INUSE_ATTRIBUTE_ERR"], ["InvalidStateError", "INVALID_STATE_ERR"], ["SyntaxError", "SYNTAX_ERR"], ["InvalidModificationError", "INVALID_MODIFICATION_ERR"], ["NamespaceError", "NAMESPACE_ERR"], ["InvalidAccessError", "INVALID_ACCESS_ERR"], ["ValidationError", "VALIDATION_ERR"], ["TypeMismatchError", "TYPE_MISMATCH_ERR"], ["SecurityError", "SECURITY_ERR"], ["NetworkError", "NETWORK_ERR"], ["AbortError", "ABORT_ERR"], ["URLMismatchError", "URL_MISMATCH_ERR"], ["QuotaExceededError", "QUOTA_EXCEEDED_ERR"], ["TimeoutError", "TIMEOUT_ERR"], ["InvalidNodeTypeError", "INVALID_NODE_TYPE_ERR"], ["DataCloneError", "DATA_CLONE_ERR"]];
 const __domCodes = {};
 for (let i = 0; i < __domNames.length; i++) { if (i !== 1 && i !== 5 && i !== 9 && i !== 15) { __domCodes[__domNames[i][0]] = i + 1; } }
+// node's frames above the script's in an error's stack (at most ten in all).
+function __nodeFrames(e, frames) {
+  const s = e.stack;
+  if (typeof s !== "string") { return; }
+  const i = s.indexOf("\n    at ");
+  const head = i < 0 ? s : s.slice(0, i);
+  const rest = i < 0 ? [] : s.slice(i + 1).split("\n");
+  e.stack = [head, ...frames.map((f) => "    at " + f), ...rest].slice(0, 11).join("\n");
+}
+let __domCallers = [];
+function __domAt(callers, message, name) {
+  __domCallers = callers;
+  return new DOMException(message, name);
+}
 var DOMException = class DOMException extends Error {
   constructor(message = "", options = "Error") {
     super();
@@ -60,6 +74,10 @@ var DOMException = class DOMException extends Error {
     const name = options !== null && typeof options === "object" ? (options.name === undefined ? "Error" : String(options.name)) : String(options);
     if (options !== null && typeof options === "object" && "cause" in options) { Object.defineProperty(this, "cause", { value: options.cause, configurable: true, writable: true, enumerable: false }); }
     __hostView(this, { name: name, message: String(message) });
+    // node's own frames, first: its constructor's, and the caller's of
+    // node's that made it (`AbortController.abort`).
+    __nodeFrames(this, ["new DOMException (node:internal/per_context/domexception:76:18)", ...__domCallers]);
+    __domCallers = [];
   }
   get name() { return __domView(this).name; }
   get message() { return __domView(this).message; }
@@ -370,14 +388,14 @@ var AbortSignal = class AbortSignal extends EventTarget {
     }
     this[__kHandlers].set("abort", wrapped);
   }
-  static abort(reason = new DOMException("This operation was aborted", "AbortError")) { return __newSignal({ aborted: true, reason }); }
+  static abort(reason = __domAt(["AbortSignal.abort (node:internal/abort_controller:231:14)"], "This operation was aborted", "AbortError")) { return __newSignal({ aborted: true, reason }); }
   static timeout(delay) {
     if (typeof delay !== "number") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "delay" argument must be of type number. Received ' + __argType(delay)); }
     if (!Number.isInteger(delay)) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "delay" is out of range. It must be an integer. Received ' + String(delay)); }
     if (delay < 0 || delay > 4294967295) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "delay" is out of range. It must be >= 0 && <= 4294967295. Received ' + String(delay)); }
     const s = __newSignal({});
     s[__kTimeout] = true;
-    setTimeout(() => __abortSignal(s, new DOMException("The operation was aborted due to timeout", "TimeoutError")), delay).unref();
+    setTimeout(() => __abortSignal(s, __domAt(["Timeout._onTimeout (node:internal/abort_controller:155:9)", "listOnTimeout (node:internal/timers:585:17)", "process.processTimers (node:internal/timers:521:7)"], "The operation was aborted due to timeout", "TimeoutError")), delay).unref();
     return s;
   }
   static any(signals) {
@@ -420,7 +438,7 @@ var AbortController = class AbortController {
   #signal;
   constructor() { this.#signal = __newSignal(); }
   get signal() { this.#signal ??= __newSignal(); return this.#signal; }
-  abort(reason = new DOMException("This operation was aborted", "AbortError")) { __abortSignal(this.#signal ??= __newSignal(), reason); }
+  abort(reason = __domAt(["AbortController.abort (node:internal/abort_controller:504:18)"], "This operation was aborted", "AbortError")) { __abortSignal(this.#signal ??= __newSignal(), reason); }
   [__custom](depth, options) {
     const inspect = arguments[2]; return __customInspect(this, { signal: this.signal }, depth, options, inspect); }
   static [__kTransferable]() {}
@@ -504,9 +522,10 @@ var PerformanceNodeTiming = class PerformanceNodeTiming {
   get environment() { return 0; }
   get bootstrapComplete() { return 0; }
   get idleTime() { return 0; }
-  get loopStart() { return 0; }
+  // -1 until the event loop has run (a timer's or immediate's turn), as node's.
+  get loopStart() { return __loopStarted() ? 0 : -1; }
   get loopExit() { return -1; }
-  toJSON() { return { name: "node", entryType: "node", startTime: 0, duration: this.duration, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: 0, loopExit: -1, idleTime: 0 }; }
+  toJSON() { return { name: "node", entryType: "node", startTime: 0, duration: this.duration, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: this.loopStart, loopExit: -1, idleTime: 0 }; }
 };
 __webidl(PerformanceNodeTiming, "PerformanceNodeTiming", ["name", "entryType", "startTime", "duration", "nodeStart", "v8Start", "environment", "bootstrapComplete", "idleTime", "loopStart", "loopExit"]);
 // The clock read.

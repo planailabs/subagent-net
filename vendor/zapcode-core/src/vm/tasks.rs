@@ -145,6 +145,10 @@ pub(crate) enum Task {
     /// (`[nodejs.util.inspect.custom]`) made as calls of the loop: the text
     /// pushed, or written as a line of the console's (`Some(method)`).
     Inspect { req: super::show::Req, results: Vec<Value>, waiting: bool, console: Option<Arc<str>> },
+    /// (0030) An error's `name: message` (`Error.prototype.toString`, the
+    /// first line of its `stack` when first read: then kept) with `name` or
+    /// `message` a getter, called as calls of the loop.
+    ErrText { err: Value, parts: Vec<Value>, stack: bool },
 }
 
 /// (0025) Where `JSON.parse`'s reviver is: the values being walked, each
@@ -407,6 +411,36 @@ impl Task {
                     _ => Err(ZapcodeError::TypeError("Result of the Symbol.iterator method is not an object".to_string())),
                 },
             },
+            Task::ErrText { err, parts, stack } => {
+                if let Some(v) = input {
+                    parts.push(v);
+                }
+                while parts.len() < 2 {
+                    let key = if parts.is_empty() { "name" } else { "message" };
+                    let Value::Object(o) = &*err else { return Ok(Step::Done(vec![Value::Undefined])) };
+                    match super::lookup(o, key) {
+                        super::Found::Accessor(a) => match a.get {
+                            Some(g) => return Ok(Step::Call(Pending::new(g, err.clone(), Vec::new()))),
+                            None => parts.push(Value::Undefined),
+                        },
+                        super::Found::Data(v) => parts.push(v),
+                        super::Found::Missing => parts.push(Value::Undefined),
+                    }
+                }
+                let text = |v: &Value, d: &str| if matches!(v, Value::Undefined) { d.to_string() } else { v.to_js_string() };
+                let (name, message) = (text(&parts[0], "Error"), text(&parts[1], ""));
+                let line = match (name.is_empty(), message.is_empty()) {
+                    (true, _) => message,
+                    (_, true) => name,
+                    _ => format!("{name}: {message}"),
+                };
+                vm.tracker.track_allocation(&vm.limits)?;
+                if !*stack {
+                    return Ok(Step::Done(vec![Value::String(Arc::from(line.as_str()))]));
+                }
+                let Value::Object(o) = &*err else { return Ok(Step::Done(vec![Value::Undefined])) };
+                Ok(Step::Done(vec![o.stack_with_header(&line)]))
+            }
             Task::Seq { calls, next, result } => match calls.get(*next).cloned() {
                 Some(c) => {
                     *next += 1;
@@ -563,6 +597,10 @@ impl Task {
                 pending(call, out);
                 out.extend(items.iter().cloned());
             }
+            Task::ErrText { err, parts, .. } => {
+                out.push(err.clone());
+                out.extend(parts.iter().cloned());
+            }
             Task::Seq { calls, result, .. } => {
                 for c in calls {
                     c.collect(out);
@@ -611,7 +649,7 @@ impl Vm {
         let r = self.drive_task_inner(task, input);
         let closer = self.task_closer.take();
         match (r, closer) {
-            (Err(e), Some(c)) if !e.is_limit() && self.continuations.len() == before => {
+            (Err(e), Some(c)) if !e.is_uncatchable() && self.continuations.len() == before => {
                 let thrown = self.thrown_value(&e)?;
                 match c {
                     TaskCloser::Helper(src, helper) => {
@@ -2622,6 +2660,11 @@ impl Prim {
                             self.waiting = true;
                             return Ok(Step::Call(Pending::new(g, v, Vec::new())));
                         }
+                    }
+                    // (0030) An error's, its `name` or `message` a getter: called.
+                    if object_name.as_ref() == "Error.prototype" && o.error_text_calls() {
+                        self.waiting = true;
+                        return Ok(Step::Call(Pending::new(super::builtin_method("Error.prototype", "toString"), v, Vec::new())));
                     }
                     self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
                 }

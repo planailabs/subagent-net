@@ -76,6 +76,23 @@ async fn a_failing_script_is_the_calls_error() {
 }
 
 #[tokio::test]
+async fn a_failed_scripts_console_comes_with_its_error() {
+    // What it logged before it failed: the error as node prints it, and the
+    // console, as the call's (and `run_script`'s) result.
+    let n = Net::new(&cluster("")).await;
+    n.node("s").await;
+    script_then_echo(&n, "console.log('before'); process.stdout.write('partial'); throw new Error('no luck');");
+    n.spawn("coder", "fail").await;
+    let m = n.mail().await;
+    let out: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
+    assert_eq!(out, json!({"error": "Error: no luck\n    at script:1:63", "console": "before\npartial"}), "{m}");
+    let r = n.hub.run_script(&Addr::root(), "coder", "console.log('hi'); Promise.reject('why');", None, Some(20_000)).await.unwrap();
+    assert!(r.done && r.value.is_none(), "{r:?}");
+    assert_eq!(r.console.as_deref(), Some("hi"));
+    assert!(r.error.as_deref().is_some_and(|e| e.starts_with("UnhandledPromiseRejection: ") && e.contains("with the reason \"why\".")), "{r:?}");
+}
+
+#[tokio::test]
 async fn a_script_type_answers_each_message_with_its_main() {
     let script = r#"  script = <<-TS
     async function main(msg, ctx) {

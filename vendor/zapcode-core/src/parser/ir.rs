@@ -63,6 +63,12 @@ pub struct FunctionDef {
     /// the key's name.
     #[serde(default)]
     pub computed_prefix: Option<String>,
+    /// (0030) V8's guess at an anonymous function's name, for a stack's
+    /// frames only (no `name`): where it was assigned (`retry.next = …`:
+    /// `retry.next`, `o[k]`: `o.<computed>`), the variable an array of it
+    /// was declared as.
+    #[serde(default)]
+    pub guessed_name: Option<String>,
 }
 
 /// Parameter pattern (simple name or destructuring).

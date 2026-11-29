@@ -6092,3 +6092,206 @@ DataCloneError #<WeakSet> could not be cloned.
     at f (script:17:41)"###,
     );
 }
+
+// ── 0030: a host's process (ticks, exit), failures reported with their console, built-ins reflected as node's, native stand-ins, V8's guessed names, node's frames ──
+
+/// Runs `code` as a host reporting its failures does (`with_report`, an
+/// origin from line 1), `ext(x)` answering `x * 10` through bytes.
+fn run_reported(code: &str) -> Result<Value, zapcode_core::ZapcodeError> {
+    let runner = ZapcodeRun::new(code.to_string(), vec![], vec!["ext".into()], ResourceLimits::default())?.with_origin("script", 1, u32::MAX).with_report("logs");
+    let mut state = runner.start(vec![])?;
+    loop {
+        match state {
+            VmState::Complete(v) => return Ok(v),
+            VmState::Suspended { args, snapshot, .. } => {
+                let snapshot = ZapcodeSnapshot::load(&snapshot.dump()?)?;
+                let answer = match &args[0] {
+                    Value::Int(n) => Value::Int(n * 10),
+                    other => other.clone(),
+                };
+                state = snapshot.resume(answer)?;
+            }
+        }
+    }
+}
+
+fn report_of(code: &str) -> (String, String) {
+    match run_reported(code) {
+        Err(zapcode_core::ZapcodeError::Uncaught { report, console, .. }) => (report, console),
+        other => panic!("not reported: {other:?}"),
+    }
+}
+
+#[test]
+fn failures_are_reported_as_node_prints_them_with_the_console() {
+    // `with_report`: an uncaught error as node prints it (its inspection),
+    // a rejection nothing handled in node's words (or as the error it is),
+    // the VM's own errors with the stack of where they were raised (through
+    // an `await` too: the object a `catch` gets is the one thrown), a
+    // deadlock and a limit their own words; with the console global's lines.
+    let (r, c) = report_of("const logs = ['a', 'b'];\nconst e = new Error('boom'); e.code = 'X';\nthrow e;");
+    assert_eq!((r.as_str(), c.as_str()), ("Error: boom\n    at script:2:11 {\n  code: 'X'\n}", "a\nb"));
+    let (r, c) = report_of("const logs = [];\nasync function f() { await null; logs.push(String(ext(1))); null.x; }\nawait f();");
+    assert_eq!((r.as_str(), c.as_str()), ("TypeError: Cannot read properties of null (reading 'x')\n    at f (script:2:66)\n    at async script:3:1", "10"));
+    let (r, _) = report_of("Promise.reject({ a: 1 }); await null;");
+    assert!(r.starts_with("UnhandledPromiseRejection: This error originated") && r.contains("with the reason \"#<Object>\".\n    at throwUnhandledRejectionsMode (node:internal/process/promises:392:7)"), "{r}");
+    let (r, _) = report_of("class Q {} Promise.reject(new Q()); setTimeout(() => {}, 5); await null;");
+    assert!(r.contains("with the reason \"#<Q>\"."), "{r}");
+    let (r, _) = report_of("Promise.reject(new RangeError('r')); await null;");
+    assert_eq!(r, "RangeError: r\n    at script:1:16");
+    let (r, _) = report_of("throw 'plain';");
+    assert_eq!(r, "plain");
+    let (r, c) = report_of("const logs = ['w']; await new Promise(() => {});");
+    assert!(r.starts_with("runtime error: deadlock") && c == "w", "{r}");
+    assert!(matches!(run_reported("__exit(0)"), Err(zapcode_core::ZapcodeError::Uncaught { ref error, .. }) if matches!(**error, zapcode_core::ZapcodeError::Exit(0))));
+    let (r, _) = report_of("try { __exit(4); } finally { ext(1); }");
+    assert_eq!(r, "the process exited with code 4");
+    let v = run_reported("async function f() { null.y; } let a; try { await f(); } catch (e) { a = e; } const b = await f().catch((e) => e); [a.stack, a instanceof TypeError, a === b].join(' | ')").unwrap();
+    assert_eq!(v.to_js_string(), "TypeError: Cannot read properties of null (reading 'y')\n    at f (script:1:27)\n    at script:1:51 | true | false");
+}
+
+#[test]
+fn ticks_run_in_nodes_turns_through_bytes() {
+    // `__nextTick(f, ...args)` (a host's `process.nextTick`): once the
+    // microtasks of the top level ran, drained whole (ticks they queue too)
+    // before the microtasks again; first after a timer's callback; a tick's
+    // callback may make a call (the run suspends in it and resumes from bytes).
+    let (v, calls) = run_ext(
+        r#"const log = [];
+__nextTick(() => { log.push("t1"); __nextTick(() => log.push("t1.1")); Promise.resolve().then(() => log.push("p-in-t")); });
+Promise.resolve().then(() => { log.push("p1"); __nextTick((a) => log.push("t-in-p" + a + ext(1)), "!"); });
+setTimeout(() => { log.push("timer"); __nextTick(() => log.push("timer-tick")); Promise.resolve().then(() => log.push("timer-p")); }, 1);
+await new Promise((r) => setTimeout(r, 5));
+log.join(" ")"#,
+    );
+    assert_eq!(v.to_js_string(), "p1 t1 t-in-p!10 t1.1 p-in-t timer timer-tick timer-p");
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn built_ins_reflect_node_s_members_frozen() {
+    // A built-in prototype, namespace, constructor or function lists node's
+    // own members (those the VM has) in node's order, a namespace's and
+    // constructor's with node's attributes, the prototypes' and functions'
+    // neither writable nor configurable (they can't be changed: frozen);
+    // their accessors' getters (`get size`); a namespace has only what node's
+    // has (`JSON.foo` is `undefined`); `in` finds the members; the legacy
+    // `__defineGetter__` & co.
+    as_node(
+        r#"const out = [];
+out.push(Object.getOwnPropertyNames(Array.prototype).slice(0, 6).join());
+out.push(Reflect.ownKeys(Map.prototype).map(String).join());
+out.push(Object.getOwnPropertyNames(JSON).join(), Object.getOwnPropertyNames(Reflect).length, Object.getOwnPropertyNames(Object.prototype).join());
+out.push(JSON.stringify(Object.getOwnPropertyDescriptor(Array.prototype, "map")), JSON.stringify(Object.getOwnPropertyDescriptor(Array, "from")), JSON.stringify(Object.getOwnPropertyDescriptor(Number, "EPSILON")));
+out.push([Object.isFrozen(Array.prototype), Object.isExtensible(Array.prototype), Object.isFrozen(Array), "parse" in JSON, typeof JSON.foo, JSON.name, Object.hasOwn(Array, "from"), Array.prototype.hasOwnProperty("map"), "fromCharCode" in String].join());
+const d = Object.getOwnPropertyDescriptor(Map.prototype, "size"); out.push(d.get.name, d.get.call(new Map([[1, 1]])), d.set, String(Map.prototype[Symbol.toStringTag]));
+const o = {}; o.__defineGetter__("x", () => 5); out.push(o.x, typeof o.__lookupGetter__("x"), Object.keys(o).join());
+out.push(Object.getOwnPropertyNames(String).join(), Object.getOwnPropertyNames(Error).join(), Object.getOwnPropertyNames(TypeError.prototype).join());
+out.join("\n")"#,
+        r#"length,constructor,at,concat,copyWithin,fill
+constructor,get,set,has,delete,clear,entries,forEach,keys,size,values,Symbol(Symbol.toStringTag),Symbol(Symbol.iterator)
+parse,stringify,rawJSON,isRawJSON
+13
+constructor,__defineGetter__,__defineSetter__,hasOwnProperty,__lookupGetter__,__lookupSetter__,isPrototypeOf,propertyIsEnumerable,toString,valueOf,__proto__,toLocaleString
+{"writable":false,"enumerable":false,"configurable":false}
+{"writable":true,"enumerable":false,"configurable":true}
+{"value":2.220446049250313e-16,"writable":false,"enumerable":false,"configurable":false}
+true,false,false,true,undefined,,true,true,true
+get size
+1
+
+undefined
+5
+function
+x
+length,name,prototype,fromCharCode,fromCodePoint,raw
+length,name,prototype,captureStackTrace,prepareStackTrace,stackTraceLimit
+constructor,name,message"#,
+    );
+}
+
+#[test]
+fn a_hosts_stand_ins_write_as_native_code() {
+    // `__native(f)`: a host's function standing in for a built-in writes as
+    // V8 writes a native one (by its name, or the one given); a class stays
+    // one (`[class E]`), unless it stands in for a native function
+    // (`__native(C, "function")`: `[Function: C]`, called without `new`
+    // through its host view).
+    as_node(
+        r#"const f = __native({ random() { return 4; } }.random);
+const g = __native((...xs) => xs.length, "");
+class C { constructor() { this.made = true; } }
+__native(C, "function");
+__hostView(C, function () { return "called"; });
+class E {}
+__native(E);
+[String(f), f.name, f(), String(g), g.name, g(1, 2), String(C), __inspect(C), C(), new C().made, String(E), __inspect(E), String(class F {}).length].join("\n")"#,
+        "function random() { [native code] }\nrandom\n4\nfunction () { [native code] }\n\n2\nfunction C() { [native code] }\n[Function: C]\ncalled\ntrue\nfunction E() { [native code] }\n[class E]\n10",
+    );
+}
+
+#[test]
+fn stacks_name_frames_and_calls_as_v8() {
+    // V8's guess at an anonymous function's name where it was assigned
+    // (`withRetry.retries`, `o.<computed>`, `o.x.o.y`) or the variable an array of it
+    // was declared as (`Array.arr`); a method call after its receiver's type
+    // (`Object.f`, `Map.named`, `Number.named`), with the key it was found at
+    // (`[as m]`), an anonymous one `Type.<anonymous>`; a call whose callee
+    // doesn't end in a name (`xs[0]()`, `f()()`) at its `(`.
+    let v = run_reported(
+        r#"const fr = (f, t) => { try { f.call(t); } catch (e) { return e.stack.split("\n")[1].trim().replace(/ \(.*/, ""); } };
+const withRetry = {}; withRetry.retries = function () { throw new Error(); };
+const q = {}; q.m = function named() { throw new Error(); };
+const z = {}; z["k" + 1] = function () { throw new Error(); };
+const arr = [function () { throw new Error(); }];
+const o = {}; o.x = o.y = function () { throw new Error(); };
+class C { static s = function () { throw new Error(); }; }
+const out = [fr(withRetry.retries, withRetry), fr(q.m, q), fr(z.k1, z), fr(arr[0], arr), fr(o.x, o), fr(C.s, new C()), fr(function () { throw new Error(); }, {}), fr(function named() { throw new Error(); }, new Map()), fr(function named() { throw new Error(); }, 5), fr(withRetry.retries)];
+const at = (f) => { try { f(); } catch (e) { return e.stack.split("\n")[2].trim(); } };
+out.push(at(() => arr[0]()), at(() => (() => withRetry.retries)()()));
+out.join("\n")"#,
+    )
+    .unwrap();
+    assert_eq!(
+        v.to_js_string(),
+        "at withRetry.retries\nat Object.named [as m]\nat z.<computed> [as k1]\nat Array.arr\nat o.x.o.y\nat C.s\nat Object.<anonymous>\nat Map.named\nat Number.named\nat withRetry.retries\nat script:10:25\nat script:10:66"
+    );
+}
+
+#[test]
+fn timers_ticks_and_the_loop_as_node_shows_them_through_bytes() {
+    // node's frames below the callbacks it calls (a timeout's, with
+    // arguments or not, an immediate's, a tick's); `setTimeout`'s and
+    // `setImmediate`'s promisified ones (`[util.promisify.custom]`, a getter
+    // giving the host's `__promisified_setTimeout`), listed and inspected as
+    // node's; `__loopStarted()` once a timer's turn came; an error's `name`
+    // getter called for its `stack`'s first line and `String(e)` (a call of
+    // the loop: it may make a call).
+    let (v, calls) = run_ext(
+        r#"const tail = (e) => e.stack.split("\n").slice(2).join(" | ");
+const out = [__loopStarted()];
+await new Promise((r) => setTimeout((x) => { out.push(tail(new Error())); r(); }, 1, 5));
+await new Promise((r) => setImmediate(() => { out.push(tail(new Error())); r(); }));
+await new Promise((r) => __nextTick(() => { out.push(tail(new Error())); r(); }));
+var __promisified_setTimeout = function setTimeout(ms, v) { return new Promise((r) => globalThis.setTimeout(() => r(v), ms)); };
+const c = Symbol.for("nodejs.util.promisify.custom");
+out.push(__loopStarted(), await setTimeout[c](1, "v"), typeof Object.getOwnPropertyDescriptor(setTimeout, c).get, Reflect.ownKeys(setTimeout).map(String).join(), __inspect(setTimeout));
+class Named extends Error { get name() { return "N" + ext(1); } }
+const e = new Named("m");
+out.push(e.stack.split("\n")[0], String(e), `${e}`);
+out.join("\n")"#,
+    );
+    assert_eq!(
+        v.to_js_string(),
+        "false\n    at listOnTimeout (node:internal/timers:587:11) |     at process.processTimers (node:internal/timers:521:7)\n    at process.processImmediate (node:internal/timers:484:21)\n    at process.processTicksAndRejections (node:internal/process/task_queues:84:11)\ntrue\nv\nfunction\nlength,name,prototype,Symbol(nodejs.util.promisify.custom)\n[Function: setTimeout] {\n  [Symbol(nodejs.util.promisify.custom)]: [Getter]\n}\nN10: m\nN10: m\nN10: m"
+    );
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn process_is_a_name_only_a_program_declaring_it_has() {
+    // A bare engine has no `process` (a sandbox violation to name); a host's
+    // program declaring one at its top level (its prelude's) has it.
+    assert!(matches!(eval_ts("process.exit(1)"), Err(zapcode_core::ZapcodeError::SandboxViolation(_))));
+    assert_eq!(eval_ts_text("var process = { platform: 'linux' }; process.platform"), "linux");
+}

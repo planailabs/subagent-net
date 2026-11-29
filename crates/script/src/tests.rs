@@ -99,10 +99,10 @@ fn errors_and_refusals_are_thrown_as_their_classes() {
 #[test]
 fn an_uncaught_error_fails_the_run_with_its_message() {
     let (step, _) = run_all(&prog("await tools.web.fetch({ url: 'x' });"), |_, _| ("error: gone".into(), true));
-    let Step::Failed(e) = step else { panic!("{step:?}") };
+    let Step::Failed { error: e, .. } = step else { panic!("{step:?}") };
     assert!(e.contains("ToolError: gone"), "{e}");
     let (step, _) = start(&prog("throw new Error('mine');"), &lim());
-    assert!(matches!(&step, Step::Failed(e) if e.contains("Error: mine")), "{step:?}");
+    assert!(matches!(&step, Step::Failed { error: e, .. } if e.contains("Error: mine")), "{step:?}");
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn a_sleep_replays_with_the_nodes_until_in_its_input() {
 #[test]
 fn limits_stop_a_runaway_script() {
     let (step, _) = start(&prog("while (true) {}"), &Limits { cpu_ms: 50, ..Default::default() });
-    assert!(matches!(&step, Step::Failed(e) if e.contains("time")), "{step:?}");
+    assert!(matches!(&step, Step::Failed { error: e, .. } if e.contains("time")), "{step:?}");
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn an_interval_never_cleared_says_so_when_max_calls_ends_it() {
         }
         _ => ("error: the script made its 3 calls (max_calls)".into(), true),
     });
-    let Step::Failed(e) = step else { panic!("{step:?}") };
+    let Step::Failed { error: e, .. } = step else { panic!("{step:?}") };
     assert!(e.contains("max_calls") && e.contains("interval still pending"), "{e}");
 }
 
@@ -591,7 +591,7 @@ fn inspecting_performance_reads_the_clock_once() {
     assert_eq!(value, &json!(1000));
     assert_eq!(
         console,
-        "Performance {\n  nodeTiming: PerformanceNodeTiming {\n    name: 'node',\n    entryType: 'node',\n    startTime: 0,\n    duration: 0,\n    nodeStart: 0,\n    v8Start: 0,\n    bootstrapComplete: 0,\n    environment: 0,\n    loopStart: 0,\n    loopExit: -1,\n    idleTime: 0\n  },\n  timeOrigin: 1000\n}"
+        "Performance {\n  nodeTiming: PerformanceNodeTiming {\n    name: 'node',\n    entryType: 'node',\n    startTime: 0,\n    duration: 0,\n    nodeStart: 0,\n    v8Start: 0,\n    bootstrapComplete: 0,\n    environment: 0,\n    loopStart: -1,\n    loopExit: -1,\n    idleTime: 0\n  },\n  timeOrigin: 1000\n}"
     );
     let (step, journal) = run_all(&prog("console.log(new AbortController(), [new Event('x')].length); return 1;"), |n, _| match n {
         "__now" => ("1000".into(), false),
@@ -635,4 +635,115 @@ fn performance_marks_and_console_tables_as_node() {
         console,
         "t: 50ms\n┌─────────┬───┬─────┬──────────────────────────────┐\n│ (index) │ a │ b   │ c                            │\n├─────────┼───┼─────┼──────────────────────────────┤\n│ 0       │ 1 │ 'x' │                              │\n│ 1       │ 2 │     │ [ 1, 2, 3, ... 1 more item ] │\n└─────────┴───┴─────┴──────────────────────────────┘"
     );
+}
+
+#[test]
+fn process_is_a_fixed_safe_one_as_node() {
+    // (0030) `process` as node's (a fixed one: `linux`, `x64`, node 22,
+    // pid 1): `nextTick` in node's turns (after the microtasks of the top
+    // level, first after a timer's callback), `hrtime`/`uptime` on the logged
+    // clock, `emitWarning` printed as node prints it (on a tick), its
+    // EventEmitter with `beforeExit` and `exit` at the end, `stdout.write`
+    // into the console's lines, no other process; what stands in for node's
+    // built-ins writes as native code (`Date` a function, `Date()` text, its
+    // time value no listing sees); an abort's `DOMException` with node's own
+    // frames; `setTimeout`'s promisified one; `nodeTiming.loopStart` once the
+    // loop ran; V8's guess at an assigned function's name in a stack.
+    let code = r#"const out = [];
+process.nextTick(() => out.push("tick"));
+Promise.resolve().then(() => out.push("promise"));
+setTimeout(() => { out.push("timeout"); process.nextTick(() => out.push("timeout-tick")); Promise.resolve().then(() => out.push("timeout-promise")); }, 1);
+await new Promise((r) => setTimeout(r, 5));
+console.log(out.join(" "));
+console.log(process.platform, process.arch, process.version, Object.prototype.toString.call(process), typeof process.hrtime.bigint(), process.hrtime().length, process.uptime() >= 0);
+process.emitWarning("careful", "DeprecationWarning", "DEP0001");
+process.on("exit", (c) => console.log("exit", c));
+process.on("beforeExit", (c) => console.log("beforeExit", c));
+process.stdout.write("a"); process.stdout.write("b\n");
+try { process.kill(4242424); } catch (e) { console.log(e.message, e.code); }
+console.log(String(Math.random), String(console.log), String(Date), Date.length, typeof Date());
+console.log(Object.getOwnPropertyNames(new Date(0)), Object.getOwnPropertyNames(Date.prototype).slice(0, 4), Object.prototype.toString.call(new Date(0)));
+const ac = new AbortController(); ac.abort();
+console.log(ac.signal.reason.stack);
+console.log(await setTimeout[Symbol.for("nodejs.util.promisify.custom")](1, "v"), performance.nodeTiming.loopStart >= 0);
+const withRetry = {}; withRetry.next = function () { return new Error("x").stack.split("\n")[1]; }; console.log(withRetry.next());"#;
+    let mut t = 1_000;
+    let (step, _) = run_all(&prog(code), |n, input| match n {
+        "__now" => (t.to_string(), false),
+        "__sleep" => {
+            t = input["until"].as_i64().unwrap();
+            (t.to_string(), false)
+        }
+        n => panic!("{n}"),
+    });
+    let Step::Done { console, .. } = &step else { panic!("{step:?}") };
+    assert_eq!(console, r#"promise tick timeout timeout-tick timeout-promise
+linux x64 v22.23.3 [object process] bigint 2 true
+ab
+kill ESRCH ESRCH
+function random() { [native code] } function () { [native code] } function Date() { [native code] } 7 string
+[] [ 'constructor', 'toString', 'toDateString', 'toTimeString' ] [object Date]
+AbortError: This operation was aborted
+    at new DOMException (node:internal/per_context/domexception:76:18)
+    at AbortController.abort (node:internal/abort_controller:504:18)
+    at script:15:38
+(node:1) [DEP0001] DeprecationWarning: careful
+(Use `node --trace-deprecation ...` to show where the warning was created)
+v true
+    at withRetry.next (script:18:61)
+beforeExit 0
+exit 0"#);
+}
+
+/// Runs to the end with only the clock to answer (its time moved by waits).
+fn on_clock(source: &str, l: &Limits) -> Step {
+    let mut t = 1_000;
+    let (mut step, mut w) = start(source, l);
+    while let Step::Calls(calls) = &step {
+        let answers: Vec<Value> = calls
+            .iter()
+            .map(|c| match c.name.as_str() {
+                "__now" => scripting::host_answer(&t.to_string(), false, "__now"),
+                "__sleep" => {
+                    t = c.input["until"].as_i64().unwrap_or(t);
+                    scripting::host_answer(&t.to_string(), false, "__sleep")
+                }
+                n => panic!("{n}"),
+            })
+            .collect();
+        (step, w) = resume(w.take().unwrap(), &answers);
+    }
+    step
+}
+
+#[test]
+fn process_exit_ends_the_run() {
+    // (0030) `process.exit()` ends the run where it is (no timer runs, no
+    // `finally`), with what it logged and no value; another code (or a
+    // `process.exitCode` left at the end) fails it.
+    let step = on_clock(&prog("console.log('x'); setTimeout(() => console.log('never'), 50); try { process.exit(); } finally { console.log('no'); }"), &lim());
+    assert_eq!(step, Step::Done { value: Value::Null, console: "x".into() });
+    let step = on_clock(&prog("process.on('exit', (c) => console.log('exit', c)); console.log('y'); process.exit(3);"), &lim());
+    assert_eq!(step, Step::Failed { error: "the process exited with code 3".into(), console: "y\nexit 3".into() });
+    let step = on_clock(&prog("process.exitCode = 2; return 1;"), &lim());
+    assert_eq!(step, Step::Failed { error: "the process exited with code 2".into(), console: String::new() });
+}
+
+#[test]
+fn a_failed_run_keeps_its_console_and_fails_as_node_prints_it() {
+    // (0030) What was logged before a failure comes with it; an uncaught
+    // error is its inspection (stack, own properties), a rejection nothing
+    // handled node's words, a deadlock and a limit their own.
+    let step = on_clock(&prog("console.log('a');\nprocess.stdout.write('b');\nconst e = new Error('boom'); e.code = 'X';\nthrow e;"), &lim());
+    assert_eq!(step, Step::Failed { error: "Error: boom\n    at script:3:11 {\n  code: 'X'\n}".into(), console: "a\nb".into() });
+    let step = on_clock(&prog("console.log('c'); Promise.reject('why'); await new Promise((r) => setTimeout(r, 10)); console.log('never');"), &lim());
+    let Step::Failed { error, console } = &step else { panic!("{step:?}") };
+    assert!(error.starts_with("UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"why\".\n    at throwUnhandledRejectionsMode (node:internal/process/promises:392:7)") && error.ends_with("{\n  code: 'ERR_UNHANDLED_REJECTION'\n}"), "{error}");
+    assert_eq!(console, "c");
+    let step = on_clock(&prog("console.log('d'); await new Promise(() => {});"), &lim());
+    assert!(matches!(&step, Step::Failed { error, console } if error.contains("deadlock") && console == "d"), "{step:?}");
+    let step = on_clock(&prog("console.log('e'); null.x;"), &lim());
+    assert_eq!(step, Step::Failed { error: "TypeError: Cannot read properties of null (reading 'x')\n    at script:1:24".into(), console: "e".into() });
+    let step = on_clock(&prog("console.log('f'); await null; while (true) {}"), &Limits { cpu_ms: 500, ..Default::default() });
+    assert!(matches!(&step, Step::Failed { error, console } if error.contains("time limit") && console == "f"), "{step:?}");
 }

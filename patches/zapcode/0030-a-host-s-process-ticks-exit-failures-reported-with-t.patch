@@ -1,0 +1,2348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Sun, 29 Nov 2026 08:40:26 +0100
+Subject: [PATCH 30/30] a host's process (ticks, exit), failures reported with
+ their console, built-ins reflected as node's, native stand-ins, V8's guessed
+ names, node's frames
+
+A script naming `process` was a sandbox violation, a failed run lost what
+it had logged and failed as "runtime error: Error: boom", the built-in
+prototypes listed no members (`Object.getOwnPropertyNames(Array.prototype)`
+was `[]`, `JSON.foo` a function), a host's stand-ins for built-ins wrote
+their JavaScript source, and stacks named no assigned function.
+
+A host gets node's ticks (`__nextTick`: once the microtasks ran, first
+after a timer's or immediate's callback, drained whole before them again,
+kept by snapshots) and an end (`__exit(code)`, uncatchable, no `finally`),
+`__pending()` and `__loopStarted()`; `process` is a name a program that
+declares it has (a bare engine still refuses it).
+
+`ZapcodeRun::with_report(console)` reports a failure as node prints it
+(`ZapcodeError::Uncaught`: an uncaught error's inspection, a rejection
+nothing handled in node's `UnhandledPromiseRejection` words with V8's
+`NoSideEffectsToString` of the reason, or as the error it is) with the
+console global's lines; the VM's own errors keep their object through
+`await`, so a `catch` gets the one thrown, its stack where it was raised.
+
+The built-ins reflect node's own members in node's order (`src/vm/js/
+members.txt`, made by `members.js` in node 22): prototypes, namespaces,
+constructors and functions, accessors with their `get x` getters,
+`Symbol.toStringTag`, `Symbol.unscopables`; those that can't be changed
+(prototypes, error classes, functions) neither writable nor configurable
+and frozen; a namespace has only node's members; `in` finds them;
+`__defineGetter__` and the rest. `__native(f, name?)` writes a host's
+stand-in as native code (a class kept one, or a native function as
+`Date`, called without `new` through its host view); a host's `Date` is
+known by its time value in its host view.
+
+Stacks name frames as V8: its guess at an anonymous function's name
+where it was assigned (`withRetry.retries`, `o.<computed>`, `Array.arr`),
+a method call after its receiver's type with `[as key]`, a call whose
+callee ends in no name at its `(`; node's own frames below the callbacks
+of timers, immediates and ticks and in `structuredClone`'s
+`DataCloneError`. `setTimeout` and `setImmediate` have node's promisified
+getter and a `prototype`; an error's `name` or `message` getter is called
+(a call of the loop) for its `stack`'s first line and `String(e)`.
+---
+ crates/zapcode-core/src/compiler/mod.rs     |  11 +
+ crates/zapcode-core/src/error.rs            |  26 ++
+ crates/zapcode-core/src/parser/ir.rs        |   6 +
+ crates/zapcode-core/src/parser/mod.rs       | 133 +++++-
+ crates/zapcode-core/src/value.rs            | 115 ++++-
+ crates/zapcode-core/src/vm/clone.rs         |  10 +-
+ crates/zapcode-core/src/vm/intl_vm.rs       |   2 +-
+ crates/zapcode-core/src/vm/jobs.rs          |  28 +-
+ crates/zapcode-core/src/vm/js/members.js    |  31 ++
+ crates/zapcode-core/src/vm/js/members.txt   | 130 ++++++
+ crates/zapcode-core/src/vm/mod.rs           | 447 +++++++++++++++++++-
+ crates/zapcode-core/src/vm/reflect.rs       | 300 +++++++++++++
+ crates/zapcode-core/src/vm/show.rs          |  16 +-
+ crates/zapcode-core/src/vm/tasks.rs         |  45 +-
+ crates/zapcode-core/src/vm/timers.rs        |  73 +++-
+ crates/zapcode-core/tests/subnet_patches.rs | 203 +++++++++
+ 16 files changed, 1527 insertions(+), 49 deletions(-)
+ create mode 100644 crates/zapcode-core/src/vm/js/members.js
+ create mode 100644 crates/zapcode-core/src/vm/js/members.txt
+ create mode 100644 crates/zapcode-core/src/vm/reflect.rs
+
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index cc4167a..af641aa 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -33,6 +33,10 @@ pub struct CompiledProgram {
+     /// script proper is on, first and last (the others are the host's).
+     #[serde(default)]
+     pub origin: Option<(String, u32, u32)>,
++    /// (0030) `ZapcodeRun::with_report`: the global holding the console's
++    /// lines, which a failure reports with node's account of it.
++    #[serde(default)]
++    pub report: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -72,6 +76,9 @@ pub struct CompiledFunction {
+     /// (0028) See `FunctionDef::computed_prefix`.
+     #[serde(default)]
+     pub computed_prefix: Option<String>,
++    /// (0030) See `FunctionDef::guessed_name`.
++    #[serde(default)]
++    pub guessed_name: Option<String>,
+ }
+ 
+ /// (subnet patch) Where a captured variable is found when a closure is made:
+@@ -955,6 +962,7 @@ impl Compiler {
+             uses_arguments: f.uses_arguments && !f.is_arrow,
+             positions: Vec::new(),
+             computed_prefix: f.computed_prefix.clone(),
++            guessed_name: f.guessed_name.clone(),
+         }));
+         for s in &program.body {
+             function_scope_names(s, &self.defs, true, &mut self.var_names);
+@@ -1037,6 +1045,7 @@ impl Compiler {
+             uses_arguments: func.uses_arguments && !func.is_arrow,
+             positions: sorted_positions(func_compiler.positions),
+             computed_prefix: func.computed_prefix.clone(),
++            guessed_name: func.guessed_name.clone(),
+         })
+     }
+ 
+@@ -2495,6 +2504,7 @@ impl Compiler {
+             inferred_name: None,
+             uses_arguments: false,
+             computed_prefix: None,
++            guessed_name: None,
+         };
+         let compiled = self.compile_function_def_with(
+             &def,
+@@ -3122,6 +3132,7 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
+         }),
+         positions: sorted_positions(compiler.positions),
+         origin: None,
++        report: None,
+     })
+ }
+ 
+diff --git a/crates/zapcode-core/src/error.rs b/crates/zapcode-core/src/error.rs
+index d6d70fa..bb03f9e 100644
+--- a/crates/zapcode-core/src/error.rs
++++ b/crates/zapcode-core/src/error.rs
+@@ -72,6 +72,18 @@ pub enum ZapcodeError {
+     /// keeps a run going, as it keeps node's process alive.
+     #[error("{0} (the run was kept going by an interval still pending: a setInterval never cleared with clearInterval)")]
+     IntervalPending(Box<ZapcodeError>),
++
++    /// (0030) `process.exit(code)`'s end of the run (the host's prelude calls
++    /// `__exit(code)`): nothing catches it, no `finally` runs.
++    #[error("the process exited with code {0}")]
++    Exit(i64),
++
++    /// (0030) How a run reporting its failures (`ZapcodeRun::with_report`)
++    /// failed: `error`, as node prints it (`report`: an uncaught error's
++    /// inspection, a rejection nothing handled as node words it), and what
++    /// the script logged before (the console global's lines).
++    #[error("{report}")]
++    Uncaught { error: Box<ZapcodeError>, report: String, console: String },
+ }
+ 
+ /// A thrown value as text: an object's `message` (after its `name`, if it
+@@ -103,6 +115,20 @@ impl ZapcodeError {
+         )
+     }
+ 
++    /// (0030) What nothing in the script catches: a limit, or the end
++    /// `process.exit()` makes.
++    pub fn is_uncatchable(&self) -> bool {
++        self.is_limit() || matches!(self, ZapcodeError::Exit(_))
++    }
++
++    /// (0030) The error itself, out of its report.
++    pub fn inner(&self) -> &ZapcodeError {
++        match self {
++            ZapcodeError::Uncaught { error, .. } => error.inner(),
++            e => e,
++        }
++    }
++
+     /// (subnet patch) The VM's own error again, from what `js_error` made
+     /// of it (a `finally` block ran in between).
+     pub(crate) fn from_js_error(name: &str, message: String) -> ZapcodeError {
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index 4b0d583..af52a8c 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -63,6 +63,12 @@ pub struct FunctionDef {
+     /// the key's name.
+     #[serde(default)]
+     pub computed_prefix: Option<String>,
++    /// (0030) V8's guess at an anonymous function's name, for a stack's
++    /// frames only (no `name`): where it was assigned (`retry.next = …`:
++    /// `retry.next`, `o[k]`: `o.<computed>`), the variable an array of it
++    /// was declared as.
++    #[serde(default)]
++    pub guessed_name: Option<String>,
+ }
+ 
+ /// Parameter pattern (simple name or destructuring).
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index 30b24a2..96cbaed 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -30,6 +30,13 @@ pub fn parse(source: &str) -> Result<Program> {
+     }
+ 
+     let mut lowerer = AstLowerer::new(&source);
++    // (0030) `process` is a name only a program that declares it at its top
++    // level has (a host's prelude: its own safe one).
++    lowerer.process = ret.program.body.iter().any(|st| match st {
++        ast::Statement::VariableDeclaration(d) => d.declarations.iter().any(|x| matches!(&x.id, ast::BindingPattern::BindingIdentifier(id) if id.name == "process")),
++        ast::Statement::FunctionDeclaration(f) => f.id.as_ref().is_some_and(|id| id.name == "process"),
++        _ => false,
++    });
+     lowerer.lower_program(&ret.program)?;
+ 
+     Ok(Program {
+@@ -568,6 +575,8 @@ struct AstLowerer<'a> {
+     /// this counter such a chain overflows the native stack here, after the
+     /// pre-parse guard has already passed.
+     depth: usize,
++    /// (0030) The program declares `process` (see `parse`).
++    process: bool,
+ }
+ 
+ impl<'a> AstLowerer<'a> {
+@@ -580,6 +589,7 @@ impl<'a> AstLowerer<'a> {
+             class_sites: 0,
+             template_sites: 0,
+             depth: 0,
++            process: false,
+         }
+     }
+ 
+@@ -804,7 +814,11 @@ impl<'a> AstLowerer<'a> {
+                 Some(expr) => {
+                     let e = self.lower_expr(expr)?;
+                     Some(match &declarator.id {
+-                        ast::BindingPattern::BindingIdentifier(id) => self.named(e, &id.name),
++                        ast::BindingPattern::BindingIdentifier(id) => {
++                            // (0030) What V8 guesses in it (`const xs = [() => …]`).
++                            self.guess(&e, &id.name);
++                            self.named(e, &id.name)
++                        }
+                         _ => e,
+                     })
+                 }
+@@ -1021,7 +1035,7 @@ impl<'a> AstLowerer<'a> {
+         }
+         body.push(Statement::Return { value: Some(ident(&obj)), span });
+         let func_index = self.functions.len();
+-        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false, computed_prefix: None });
++        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false, computed_prefix: None, guessed_name: None });
+         Ok(Statement::VariableDecl {
+             kind: VarKind::Const,
+             declarations: vec![VarDeclarator {
+@@ -1165,6 +1179,39 @@ impl<'a> AstLowerer<'a> {
+         value
+     }
+ 
++    /// (0030) V8's guesses at the names of the anonymous functions in what
++    /// is assigned to (or declared as) `path`, for a stack's frames.
++    fn guess(&mut self, value: &Expr, path: &str) {
++        match value {
++            Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
++                if let Some(f) = self.functions.get_mut(*func_index) {
++                    // (`o.x = o.y = function () {}`: `o.x.o.y`, the outer first.)
++                    if f.guessed_name.as_ref().is_none_or(|g| path.ends_with(&format!(".{g}"))) {
++                        f.guessed_name = Some(path.to_string());
++                    }
++                }
++            }
++            Expr::Array(items) => {
++                for e in items.iter().flatten() {
++                    self.guess(e, path);
++                }
++            }
++            Expr::Object(props) => {
++                for p in props {
++                    if !p.computed && !matches!(p.value, Expr::ArrowFunction { .. } | Expr::FunctionExpr { .. }) {
++                        self.guess(&p.value, &format!("{path}.{}", p.key));
++                    }
++                }
++            }
++            Expr::Assignment { op: AssignOp::Assign, target, value } => {
++                if let Some(inner) = member_path(target) {
++                    self.guess(value, &format!("{path}.{inner}"));
++                }
++            }
++            _ => {}
++        }
++    }
++
+     /// (0028) An anonymous function at a computed key: named when it is
+     /// defined (`prefix` then the key's name).
+     fn named_computed(&mut self, value: &Expr, prefix: &str) {
+@@ -1225,6 +1272,7 @@ impl<'a> AstLowerer<'a> {
+             is_method: false,
+             inferred_name: None,
+             computed_prefix: None,
++            guessed_name: None,
+             uses_arguments,
+         })
+     }
+@@ -1434,6 +1482,7 @@ impl<'a> AstLowerer<'a> {
+                         is_method: !matches!(method.kind, ast::MethodDefinitionKind::Constructor),
+                         inferred_name: None,
+                         computed_prefix: None,
++                        guessed_name: None,
+                         uses_arguments: self.names_arguments(method.span),
+                     };
+ 
+@@ -1556,6 +1605,7 @@ impl<'a> AstLowerer<'a> {
+                 is_method: false,
+             inferred_name: None,
+             computed_prefix: None,
++            guessed_name: None,
+             uses_arguments: false,
+             }));
+         }
+@@ -1630,7 +1680,7 @@ impl<'a> AstLowerer<'a> {
+                     // (subnet patch) `Function` is a value (`f.constructor`,
+                     // `instanceof Function`); calling it, which would be
+                     // eval, is refused where it is called.
+-                    "process" => Err(ZapcodeError::SandboxViolation(
++                    "process" if !self.process => Err(ZapcodeError::SandboxViolation(
+                         "process is forbidden in the sandbox".to_string(),
+                     )),
+                     "require" => Err(ZapcodeError::SandboxViolation(
+@@ -1835,6 +1885,14 @@ impl<'a> AstLowerer<'a> {
+                     let n = n.clone();
+                     value = self.named(value, &n);
+                 }
++                // (0030) `o.a.b = function () {}`: V8's guess at its name.
++                let path = match &target {
++                    Expr::Ident(n) if n != "this" => Some(n.clone()),
++                    t => member_path(t),
++                };
++                if let (Some(path), AssignOp::Assign) = (path, &op) {
++                    self.guess(&value, &path);
++                }
+                 Ok(Expr::Assignment {
+                     op,
+                     target: Box::new(target),
+@@ -1853,7 +1911,7 @@ impl<'a> AstLowerer<'a> {
+                     callee: Box::new(callee),
+                     args,
+                     optional: call.optional,
+-                    pos: call_pos(&call.callee),
++                    pos: call_pos(self.source, &call.callee),
+                 })
+             }
+             ast::Expression::NewExpression(new_expr) => {
+@@ -1925,6 +1983,7 @@ impl<'a> AstLowerer<'a> {
+                     is_method: false,
+             inferred_name: None,
+             computed_prefix: None,
++            guessed_name: None,
+             uses_arguments: false,
+                 });
+                 Ok(Expr::ArrowFunction { func_index })
+@@ -2002,7 +2061,7 @@ impl<'a> AstLowerer<'a> {
+                     callee: Box::new(callee),
+                     args,
+                     optional: call.optional,
+-                    pos: call_pos(&call.callee),
++                    pos: call_pos(self.source, &call.callee),
+                 })
+             }
+             ast::ChainElement::StaticMemberExpression(member) => {
+@@ -2276,11 +2335,71 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
+ 
+ /// (0026) Where V8 places a call in an error's `stack`: a method's property
+ /// name, else the callee's start.
+-fn call_pos(callee: &ast::Expression<'_>) -> u32 {
++/// (0030) An assignment target's path as V8 guesses names by it: `a.b.c`,
++/// `o.<computed>`, without `prototype` and `this`.
++fn member_path(target: &Expr) -> Option<String> {
++    fn walk(e: &Expr, out: &mut Vec<String>) {
++        match e {
++            Expr::Ident(n) if n == "this" => {}
++            Expr::Ident(n) => out.push(n.clone()),
++            Expr::Member { object, property, .. } => {
++                walk(object, out);
++                if property != "prototype" {
++                    out.push(property.clone());
++                }
++            }
++            Expr::ComputedMember { object, property, .. } => {
++                walk(object, out);
++                match property.as_ref() {
++                    Expr::StringLit(s) => out.push(s.clone()),
++                    Expr::PrivateName(_) => {}
++                    _ => out.push("<computed>".to_string()),
++                }
++            }
++            _ => {}
++        }
++    }
++    if !matches!(target, Expr::Member { .. } | Expr::ComputedMember { .. }) {
++        return None;
++    }
++    let mut out = Vec::new();
++    walk(target, &mut out);
++    (!out.is_empty()).then(|| out.join("."))
++}
++
++fn call_pos(source: &str, callee: &ast::Expression<'_>) -> u32 {
+     use oxc_span::GetSpan;
+     match callee {
+         ast::Expression::StaticMemberExpression(m) => m.property.span.start,
+         ast::Expression::PrivateFieldExpression(m) => m.field.span.start,
+-        e => e.span().start,
++        e @ (ast::Expression::Identifier(_) | ast::Expression::Super(_) | ast::Expression::ThisExpression(_)) => e.span().start,
++        // (0030) As V8's: a callee not ending in a name (`xs[0]()`, `f()()`,
++        // `(function () {})()`) is where its arguments' `(` is.
++        e => {
++            let end = e.span().end as usize;
++            let rest = source.get(end..).unwrap_or("");
++            let mut i = 0;
++            let b = rest.as_bytes();
++            while i < b.len() {
++                match b[i] {
++                    b'(' => return (end + i) as u32,
++                    b' ' | b'\t' | b'\n' | b'\r' | b'?' | b'.' => i += 1,
++                    b'/' if b.get(i + 1) == Some(&b'/') => {
++                        while i < b.len() && b[i] != b'\n' {
++                            i += 1;
++                        }
++                    }
++                    b'/' if b.get(i + 1) == Some(&b'*') => {
++                        i += 2;
++                        while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
++                            i += 1;
++                        }
++                        i += 2;
++                    }
++                    _ => break,
++                }
++            }
++            e.span().start
++        }
+     }
+ }
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 347a17a..6cdf6f2 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -284,6 +284,23 @@ pub(crate) const TO_STRING_TAG: &str = "Symbol.toStringTag";
+ /// (0023) An object's `[Symbol.toStringTag]`, own or inherited, if it is a
+ /// string held as data (a getter's is not run).
+ pub(crate) fn to_string_tag(o: &ObjectRef) -> Option<Arc<str>> {
++    let tag = tag_of(o);
++    // (0030) The prelude's `Date`: its time value held where no listing sees it.
++    if tag.is_none() && date_value(o).is_some() {
++        return Some(Arc::from("Date"));
++    }
++    tag
++}
++
++/// (0030) A host's `Date`'s time value (its `HOST_VIEW`, a number).
++pub fn date_value(o: &ObjectRef) -> Option<f64> {
++    match o.borrow().symbol(HOST_VIEW) {
++        Some(v @ (Value::Int(_) | Value::Float(_))) => Some(v.to_number()),
++        _ => None,
++    }
++}
++
++fn tag_of(o: &ObjectRef) -> Option<Arc<str>> {
+     let mut cur = o.clone();
+     for _ in 0..=MAX_VALUE_DEPTH {
+         let next = {
+@@ -379,12 +396,16 @@ pub struct Closure {
+     /// class's getter's `get x`), over its function's.
+     #[serde(default)]
+     pub name: Option<Arc<str>>,
++    /// (0030) A host's stand-in for a built-in (`__native(f)`): `String(f)`
++    /// writes it as V8 writes a native function, with this name.
++    #[serde(default)]
++    pub native: Option<Arc<str>>,
+ }
+ 
+ impl Closure {
+     /// A closure of `func_id` over `captured`, with no properties.
+     pub fn new(func_id: FunctionId, captured: Vec<CellRef>) -> Self {
+-        Closure { func_id, captured, properties: IndexMap::new(), home: None, name: None }
++        Closure { func_id, captured, properties: IndexMap::new(), home: None, name: None, native: None }
+     }
+ }
+ 
+@@ -943,6 +964,14 @@ impl ObjectData {
+         self.extra.as_ref().map_or(&PLAIN, |e| &e.kind)
+     }
+ 
++    /// (0030) Its class's data, to change (a host's class made native).
++    pub fn class_mut(&mut self) -> Option<&mut ClassData> {
++        match self.extra.as_mut().map(|e| &mut e.kind) {
++            Some(ObjectKind::Class(c)) => Some(c),
++            _ => None,
++        }
++    }
++
+     pub fn class(&self) -> Option<&ClassData> {
+         match self.kind() {
+             ObjectKind::Class(c) => Some(c),
+@@ -1872,6 +1901,28 @@ impl ObjectRef {
+ 
+     /// (subnet patch) A data property, own or inherited (getters are not
+     /// run: an accessor reads as missing).
++    /// (0030) Whether `key`, found along its chain, is a getter.
++    pub fn lookup_getter(&self, key: &str) -> bool {
++        let mut cur = self.clone();
++        for _ in 0..=MAX_VALUE_DEPTH {
++            let next = {
++                let data = cur.borrow();
++                if let Some(a) = data.accessor(key) {
++                    return a.get.is_some();
++                }
++                if data.get(key).is_some() {
++                    return false;
++                }
++                match data.proto_of() {
++                    Proto::Object(p) => p,
++                    _ => return false,
++                }
++            };
++            cur = next;
++        }
++        false
++    }
++
+     pub fn lookup_data(&self, key: &str) -> Option<Value> {
+         let mut cur = self.clone();
+         for _ in 0..=MAX_VALUE_DEPTH {
+@@ -1939,6 +1990,63 @@ impl ObjectRef {
+         Value::Undefined
+     }
+ 
++    /// (0030) Its `stack` made with this first line (its `name` or
++    /// `message` a getter, called for it), if it is still to be made.
++    pub fn stack_with_header(&self, header: &str) -> Value {
++        let mut cur = self.clone();
++        for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
++            let next = {
++                let d = cur.borrow();
++                if let Some(v) = d.symbol(ERR_STACK) {
++                    return v.clone();
++                }
++                if let Some(Value::String(frames)) = d.symbol(ERR_FRAMES).cloned() {
++                    drop(d);
++                    let v = Value::String(Arc::from(format!("{header}{frames}").as_str()));
++                    cur.borrow_mut().set_symbol(Arc::from(ERR_STACK), v.clone());
++                    return v;
++                }
++                match d.proto_of() {
++                    Proto::Object(p) => p,
++                    _ => return Value::Undefined,
++                }
++            };
++            cur = next;
++        }
++        Value::Undefined
++    }
++
++    /// (0030) Whether its `stack`'s first line is still to be made.
++    pub fn stack_pending(&self) -> bool {
++        let mut cur = self.clone();
++        for _ in 0..=crate::sandbox::MAX_VALUE_DEPTH {
++            let next = {
++                let d = cur.borrow();
++                if d.symbol(ERR_STACK).is_some() {
++                    return false;
++                }
++                if d.symbol(ERR_FRAMES).is_some() {
++                    return true;
++                }
++                match d.proto_of() {
++                    Proto::Object(p) => p,
++                    _ => return false,
++                }
++            };
++            cur = next;
++        }
++        false
++    }
++
++    /// (0030) Whether its `name` or `message` is a getter (with no host
++    /// view of it): what makes its text a call of the loop.
++    pub fn error_text_calls(&self) -> bool {
++        if self.borrow().symbol(HOST_VIEW).is_some() {
++            return false;
++        }
++        ["name", "message"].iter().any(|k| self.lookup_getter(k))
++    }
++
+     /// (0029) Its own `stack`: V8's accessor (the one getter and setter all
+     /// errors share), its first own property; what it gives is kept apart.
+     pub fn define_stack(&self, frames: Option<Value>, stack: Option<Value>) {
+@@ -3139,7 +3247,10 @@ impl Value {
+                 (false, true) => "[object WeakMap]",
+             }),
+             // (0025) A function's source, a built-in's as V8 writes it.
+-            Value::Function(f) => out.push_str(&function_source(f.func_id().0)),
++            Value::Function(f) => match f.borrow().native.clone() {
++                Some(n) => out.push_str(&native_source(&n)),
++                None => out.push_str(&function_source(f.func_id().0)),
++            },
+             Value::BuiltinMethod { object_name, method_name } => out.push_str(&native_source(builtin_shown_name(object_name, method_name))),
+             Value::Generator(g) => out.push_str(if g.is_async { "[object AsyncGenerator]" } else { "[object Generator]" }),
+             Value::Spread(_) => out.push_str("[object Spread]"),
+diff --git a/crates/zapcode-core/src/vm/clone.rs b/crates/zapcode-core/src/vm/clone.rs
+index f63c92a..9557236 100644
+--- a/crates/zapcode-core/src/vm/clone.rs
++++ b/crates/zapcode-core/src/vm/clone.rs
+@@ -102,17 +102,13 @@ impl CloneTask {
+                     return Err(data_clone_error(&v.to_js_string()));
+                 }
+                 // (0026) A `Date` (the host's, a class holding its time in a hidden `t`).
+-                let date = match (o.borrow().proto.clone(), o.borrow().get("t").cloned()) {
+-                    (Some(Value::Object(p)), Some(t @ (Value::Int(_) | Value::Float(_)))) if !o.borrow().is_enumerable("t") && matches!(p.borrow().get("constructor"), Some(Value::Object(c)) if c.borrow().class().is_some_and(|c| c.name.as_ref() == "Date")) => Some((p, t)),
++                let date = match (o.borrow().proto.clone(), crate::value::date_value(o)) {
++                    (Some(Value::Object(p)), Some(t)) => Some((p, t)),
+                     _ => None,
+                 };
+                 if let Some((p, t)) = date {
+                     let dst = ObjectRef::new(ObjectData::new(IndexMap::new(), Some(Value::Object(p))));
+-                    {
+-                        let mut d = dst.borrow_mut();
+-                        d.insert(Arc::from("t"), t);
+-                        d.hide(Arc::from("t"));
+-                    }
++                    dst.borrow_mut().set_symbol(Arc::from(crate::value::HOST_VIEW), if t.fract() == 0.0 && t.abs() < 9e15 { Value::Int(t as i64) } else { Value::Float(t) });
+                     Value::Object(dst)
+                 } else if let Some(c) = vm.clone_special(o)? {
+                     c
+diff --git a/crates/zapcode-core/src/vm/intl_vm.rs b/crates/zapcode-core/src/vm/intl_vm.rs
+index 3d70963..1824ee1 100644
+--- a/crates/zapcode-core/src/vm/intl_vm.rs
++++ b/crates/zapcode-core/src/vm/intl_vm.rs
+@@ -103,7 +103,7 @@ pub(super) fn needs_clock(this: Option<&Value>, method: &str, args: &[Value]) ->
+ 
+ fn time_of(v: &Value) -> f64 {
+     match v {
+-        Value::Object(o) => o.borrow().get("t").map_or(f64::NAN, Value::to_number),
++        Value::Object(o) => crate::value::date_value(o).unwrap_or(f64::NAN),
+         other => other.to_number(),
+     }
+ }
+diff --git a/crates/zapcode-core/src/vm/jobs.rs b/crates/zapcode-core/src/vm/jobs.rs
+index 1440abb..a00e70f 100644
+--- a/crates/zapcode-core/src/vm/jobs.rs
++++ b/crates/zapcode-core/src/vm/jobs.rs
+@@ -16,7 +16,7 @@ use indexmap::IndexMap;
+ 
+ use super::builtins::{self, promise_state, PromiseState};
+ use super::tasks::{Pending, Task};
+-use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, Resume, Resumed, TryInfo, Vm};
++use super::{is_callable, lookup, CallFrame, Found, ReceiverSource, Resume, Resumed, TryInfo, Vm};
+ use crate::error::{Result, ZapcodeError};
+ use crate::value::{Closure, FunctionId, GeneratorObject, ObjectData, ObjectKind, ObjectRef, Value};
+ 
+@@ -440,7 +440,7 @@ impl Vm {
+         self.last_receiver_source = None;
+         match state {
+             PromiseState::Resolved(v) => self.push(v),
+-            PromiseState::Rejected(r, vm) => Err(rejection_error(r, vm)),
++            PromiseState::Rejected(r, vm) => Err(self.rejected(r, vm)),
+             PromiseState::Pending => Err(ZapcodeError::RuntimeError("resumed by a promise still pending".to_string())),
+         }
+     }
+@@ -457,6 +457,28 @@ impl Vm {
+         self.stack.truncate(base);
+         self.last_receiver = None;
+         self.last_receiver_source = None;
++        // (0030) `process.nextTick`'s callbacks: once no microtask is left
++        // (or first after a timer's callback), all of them (those they
++        // queue too) before the microtasks again.
++        if self.timers.ticking || self.jobs.is_empty() {
++            if let Some((f, args)) = self.timers.ticks.pop_front() {
++                self.timers.ticking = true;
++                let (depth, below) = (self.frames.len(), if args.is_empty() { 5 } else { 6 });
++                let r = self.drive_task(super::tasks::Task::call(super::tasks::Pending::new(f, Value::Undefined, args), Vec::new()), None);
++                if let Some(fr) = self.frames.get_mut(depth) {
++                    fr.node_below = below;
++                }
++                return match r {
++                    Ok(()) => None,
++                    Err(e) => match self.try_handle_error(&e, 0) {
++                        Ok(true) => None,
++                        Ok(false) => Some(Err(e)),
++                        Err(e) => Some(Err(e)),
++                    },
++                };
++            }
++            self.timers.ticking = false;
++        }
+         if let Some(job) = self.jobs.pop_front() {
+             return match self.run_job(job) {
+                 Ok(()) => None,
+@@ -519,7 +541,7 @@ impl Vm {
+                 self.idle = None;
+                 match state {
+                     PromiseState::Resolved(v) => self.push(v),
+-                    PromiseState::Rejected(r, vm) => Err(rejection_error(r, vm)),
++                    PromiseState::Rejected(r, vm) => Err(self.rejected(r, vm)),
+                     PromiseState::Pending => Err(deadlock()),
+                 }
+             }
+diff --git a/crates/zapcode-core/src/vm/js/members.js b/crates/zapcode-core/src/vm/js/members.js
+new file mode 100644
+index 0000000..33672e3
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/js/members.js
+@@ -0,0 +1,31 @@
++// node's own members of its built-ins, in its order, with their attributes:
++// `name|key:flags` rows (flags: w e c, f a function, g/s an accessor's getter/setter).
++const TA = Object.getPrototypeOf(Int8Array);
++const globals = ["Object", "Function", "Array", "Number", "Boolean", "String", "Symbol", "BigInt", "JSON", "Reflect", "Promise", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "RegExp", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Iterator", "Proxy", "Atomics", "Intl", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "Math"];
++const objs = [];
++for (const g of globals) {
++  const o = globalThis[g];
++  objs.push([g, o]);
++  if (typeof o === "function" && o.prototype) objs.push([g + ".prototype", o.prototype]);
++}
++objs.push(["TypedArray", TA], ["TypedArray.prototype", TA.prototype], ...["setTimeout", "setImmediate", "setInterval", "clearTimeout", "clearInterval", "clearImmediate", "queueMicrotask", "structuredClone", "atob", "btoa"].map((n) => [n, globalThis[n]]));
++for (const k of ["NumberFormat", "DateTimeFormat", "PluralRules", "RelativeTimeFormat", "ListFormat", "Collator", "DisplayNames", "Segmenter", "Locale"]) {
++  objs.push(["Intl." + k, Intl[k]], ["Intl." + k + ".prototype", Intl[k].prototype]);
++}
++const gen = function* () {}, agen = async function* () {};
++objs.push(["Generator.prototype", Object.getPrototypeOf(gen()).__proto__], ["AsyncGenerator.prototype", Object.getPrototypeOf(agen()).__proto__]);
++objs.push(["Array Iterator.prototype", Object.getPrototypeOf([][Symbol.iterator]())], ["Map Iterator.prototype", Object.getPrototypeOf(new Map()[Symbol.iterator]())], ["Set Iterator.prototype", Object.getPrototypeOf(new Set()[Symbol.iterator]())], ["String Iterator.prototype", Object.getPrototypeOf(""[Symbol.iterator]())], ["RegExp String Iterator.prototype", Object.getPrototypeOf(/a/[Symbol.matchAll](""))], ["Iterator Helper.prototype", Object.getPrototypeOf([].values().map((x) => x))]);
++const out = [];
++for (const [n, o] of objs) {
++  const rows = [];
++  for (const k of Reflect.ownKeys(o)) {
++    const d = Object.getOwnPropertyDescriptor(o, k);
++    let f = (d.writable ? "w" : "") + (d.enumerable ? "e" : "") + (d.configurable ? "c" : "");
++    if ("value" in d) { if (typeof d.value === "function") f += "f"; }
++    else { if (d.get) f += "g"; if (d.set) f += "s"; }
++    const key = typeof k !== "symbol" ? k : Symbol.keyFor(k) !== undefined ? "@@for:" + Symbol.keyFor(k) : "@@" + k.description.replace(/^Symbol\./, "");
++    rows.push(key + ":" + f);
++  }
++  out.push(n + "|" + rows.join(" "));
++}
++console.log(out.join("\n"));
+diff --git a/crates/zapcode-core/src/vm/js/members.txt b/crates/zapcode-core/src/vm/js/members.txt
+new file mode 100644
+index 0000000..3c1601e
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/js/members.txt
+@@ -0,0 +1,130 @@
++Object|length:c name:c prototype: assign:wcf getOwnPropertyDescriptor:wcf getOwnPropertyDescriptors:wcf getOwnPropertyNames:wcf getOwnPropertySymbols:wcf hasOwn:wcf is:wcf preventExtensions:wcf seal:wcf create:wcf defineProperties:wcf defineProperty:wcf freeze:wcf getPrototypeOf:wcf setPrototypeOf:wcf isExtensible:wcf isFrozen:wcf isSealed:wcf keys:wcf entries:wcf fromEntries:wcf values:wcf groupBy:wcf
++Object.prototype|constructor:wcf __defineGetter__:wcf __defineSetter__:wcf hasOwnProperty:wcf __lookupGetter__:wcf __lookupSetter__:wcf isPrototypeOf:wcf propertyIsEnumerable:wcf toString:wcf valueOf:wcf __proto__:cgs toLocaleString:wcf
++Function|length:c name:c prototype:f
++Function.prototype|length:c name:c arguments:cgs caller:cgs constructor:wcf apply:wcf bind:wcf call:wcf toString:wcf @@hasInstance:f
++Array|length:c name:c prototype: isArray:wcf from:wcf of:wcf fromAsync:wcf @@species:cg
++Array.prototype|length:w constructor:wcf at:wcf concat:wcf copyWithin:wcf fill:wcf find:wcf findIndex:wcf findLast:wcf findLastIndex:wcf lastIndexOf:wcf pop:wcf push:wcf reverse:wcf shift:wcf unshift:wcf slice:wcf sort:wcf splice:wcf includes:wcf indexOf:wcf join:wcf keys:wcf entries:wcf values:wcf forEach:wcf filter:wcf flat:wcf flatMap:wcf map:wcf every:wcf some:wcf reduce:wcf reduceRight:wcf toReversed:wcf toSorted:wcf toSpliced:wcf with:wcf toLocaleString:wcf toString:wcf @@iterator:wcf @@unscopables:c
++Number|length:c name:c prototype: isFinite:wcf isInteger:wcf isNaN:wcf isSafeInteger:wcf parseFloat:wcf parseInt:wcf MAX_VALUE: MIN_VALUE: NaN: NEGATIVE_INFINITY: POSITIVE_INFINITY: MAX_SAFE_INTEGER: MIN_SAFE_INTEGER: EPSILON:
++Number.prototype|constructor:wcf toExponential:wcf toFixed:wcf toPrecision:wcf toString:wcf valueOf:wcf toLocaleString:wcf
++Boolean|length:c name:c prototype:
++Boolean.prototype|constructor:wcf toString:wcf valueOf:wcf
++String|length:c name:c prototype: fromCharCode:wcf fromCodePoint:wcf raw:wcf
++String.prototype|length: constructor:wcf anchor:wcf at:wcf big:wcf blink:wcf bold:wcf charAt:wcf charCodeAt:wcf codePointAt:wcf concat:wcf endsWith:wcf fontcolor:wcf fontsize:wcf fixed:wcf includes:wcf indexOf:wcf isWellFormed:wcf italics:wcf lastIndexOf:wcf link:wcf localeCompare:wcf match:wcf matchAll:wcf normalize:wcf padEnd:wcf padStart:wcf repeat:wcf replace:wcf replaceAll:wcf search:wcf slice:wcf small:wcf split:wcf strike:wcf sub:wcf substr:wcf substring:wcf sup:wcf startsWith:wcf toString:wcf toWellFormed:wcf trim:wcf trimStart:wcf trimLeft:wcf trimEnd:wcf trimRight:wcf toLocaleLowerCase:wcf toLocaleUpperCase:wcf toLowerCase:wcf toUpperCase:wcf valueOf:wcf @@iterator:wcf
++Symbol|length:c name:c prototype: for:wcf keyFor:wcf asyncIterator: hasInstance: isConcatSpreadable: iterator: match: matchAll: replace: search: species: split: toPrimitive: toStringTag: unscopables: dispose: asyncDispose:
++Symbol.prototype|constructor:wcf toString:wcf valueOf:wcf description:cg @@toStringTag:c @@toPrimitive:cf
++BigInt|length:c name:c prototype: asUintN:wcf asIntN:wcf
++BigInt.prototype|constructor:wcf toLocaleString:wcf toString:wcf valueOf:wcf @@toStringTag:c
++JSON|parse:wcf stringify:wcf rawJSON:wcf isRawJSON:wcf @@toStringTag:c
++Reflect|defineProperty:wcf deleteProperty:wcf apply:wcf construct:wcf get:wcf getOwnPropertyDescriptor:wcf getPrototypeOf:wcf has:wcf isExtensible:wcf ownKeys:wcf preventExtensions:wcf set:wcf setPrototypeOf:wcf @@toStringTag:c
++Promise|length:c name:c prototype: all:wcf allSettled:wcf any:wcf race:wcf resolve:wcf reject:wcf withResolvers:wcf @@species:cg
++Promise.prototype|constructor:wcf then:wcf catch:wcf finally:wcf @@toStringTag:c
++Map|length:c name:c prototype: groupBy:wcf @@species:cg
++Map.prototype|constructor:wcf get:wcf set:wcf has:wcf delete:wcf clear:wcf entries:wcf forEach:wcf keys:wcf size:cg values:wcf @@toStringTag:c @@iterator:wcf
++Set|length:c name:c prototype: @@species:cg
++Set.prototype|constructor:wcf has:wcf add:wcf delete:wcf clear:wcf entries:wcf forEach:wcf size:cg values:wcf keys:wcf union:wcf intersection:wcf difference:wcf symmetricDifference:wcf isSubsetOf:wcf isSupersetOf:wcf isDisjointFrom:wcf @@toStringTag:c @@iterator:wcf
++WeakMap|length:c name:c prototype:
++WeakMap.prototype|constructor:wcf delete:wcf get:wcf set:wcf has:wcf @@toStringTag:c
++WeakSet|length:c name:c prototype:
++WeakSet.prototype|constructor:wcf delete:wcf has:wcf add:wcf @@toStringTag:c
++WeakRef|length:c name:c prototype:
++WeakRef.prototype|constructor:wcf deref:wcf @@toStringTag:c
++FinalizationRegistry|length:c name:c prototype:
++FinalizationRegistry.prototype|constructor:wcf register:wcf unregister:wcf @@toStringTag:c
++RegExp|length:c name:c prototype: input:cgs $_:cgs lastMatch:cgs $&:cgs lastParen:cgs $+:cgs leftContext:cgs $`:cgs rightContext:cgs $':cgs $1:cgs $2:cgs $3:cgs $4:cgs $5:cgs $6:cgs $7:cgs $8:cgs $9:cgs @@species:cg
++RegExp.prototype|constructor:wcf exec:wcf dotAll:cg flags:cg global:cg hasIndices:cg ignoreCase:cg multiline:cg source:cg sticky:cg unicode:cg compile:wcf toString:wcf test:wcf unicodeSets:cg @@match:wcf @@matchAll:wcf @@replace:wcf @@search:wcf @@split:wcf
++Error|length:c name:c prototype: captureStackTrace:wcf prepareStackTrace:wcf stackTraceLimit:wec
++Error.prototype|constructor:wcf name:wc message:wc toString:wcf
++TypeError|length:c name:c prototype:
++TypeError.prototype|constructor:wcf name:wc message:wc
++RangeError|length:c name:c prototype:
++RangeError.prototype|constructor:wcf name:wc message:wc
++SyntaxError|length:c name:c prototype:
++SyntaxError.prototype|constructor:wcf name:wc message:wc
++ReferenceError|length:c name:c prototype:
++ReferenceError.prototype|constructor:wcf name:wc message:wc
++EvalError|length:c name:c prototype:
++EvalError.prototype|constructor:wcf name:wc message:wc
++URIError|length:c name:c prototype:
++URIError.prototype|constructor:wcf name:wc message:wc
++AggregateError|length:c name:c prototype:
++AggregateError.prototype|constructor:wcf name:wc message:wc
++ArrayBuffer|length:c name:c prototype: isView:wcf @@species:cg
++ArrayBuffer.prototype|constructor:wcf byteLength:cg slice:wcf maxByteLength:cg resizable:cg resize:wcf transfer:wcf transferToFixedLength:wcf detached:cg @@toStringTag:c
++SharedArrayBuffer|length:c name:c prototype: @@species:cg
++SharedArrayBuffer.prototype|constructor:wcf byteLength:cg slice:wcf maxByteLength:cg growable:cg grow:wcf @@toStringTag:c
++DataView|length:c name:c prototype:
++DataView.prototype|constructor:wcf buffer:cg byteLength:cg byteOffset:cg getInt8:wcf setInt8:wcf getUint8:wcf setUint8:wcf getInt16:wcf setInt16:wcf getUint16:wcf setUint16:wcf getInt32:wcf setInt32:wcf getUint32:wcf setUint32:wcf getFloat32:wcf setFloat32:wcf getFloat64:wcf setFloat64:wcf getBigInt64:wcf setBigInt64:wcf getBigUint64:wcf setBigUint64:wcf @@toStringTag:c
++Int8Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Int8Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Uint8Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Uint8Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Uint8ClampedArray|length:c name:c prototype: BYTES_PER_ELEMENT:
++Uint8ClampedArray.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Int16Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Int16Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Uint16Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Uint16Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Int32Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Int32Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Uint32Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Uint32Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Float32Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Float32Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Float64Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++Float64Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++BigInt64Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++BigInt64Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++BigUint64Array|length:c name:c prototype: BYTES_PER_ELEMENT:
++BigUint64Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
++Iterator|length:c name:c prototype: from:wcf
++Iterator.prototype|constructor:cgs reduce:wcf toArray:wcf forEach:wcf some:wcf every:wcf find:wcf map:wcf filter:wcf take:wcf drop:wcf flatMap:wcf @@iterator:wcf @@toStringTag:cgs
++Proxy|length:c name:c revocable:wcf
++Atomics|load:wcf store:wcf add:wcf sub:wcf and:wcf or:wcf xor:wcf exchange:wcf compareExchange:wcf isLockFree:wcf wait:wcf waitAsync:wcf notify:wcf @@toStringTag:c
++Intl|getCanonicalLocales:wcf supportedValuesOf:wcf DateTimeFormat:wcf NumberFormat:wcf Collator:wcf PluralRules:wcf RelativeTimeFormat:wcf ListFormat:wcf Locale:wcf DisplayNames:wcf Segmenter:wcf @@toStringTag:c
++URL|length:c name:c prototype: parse:wecf canParse:wecf createObjectURL:wecf revokeObjectURL:wecf
++URL.prototype|constructor:wcf toString:wecf href:ecgs origin:ecg protocol:ecgs username:ecgs password:ecgs host:ecgs hostname:ecgs port:ecgs pathname:ecgs search:ecgs searchParams:ecg hash:ecgs toJSON:wecf @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c
++URLSearchParams|length:c name:c prototype:
++URLSearchParams.prototype|constructor:wcf size:ecg append:wecf delete:wecf get:wecf getAll:wecf has:wecf set:wecf sort:wecf entries:wecf forEach:wecf keys:wecf values:wecf toString:wecf @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c @@iterator:wcf
++TextEncoder|length:c name:c prototype:
++TextEncoder.prototype|constructor:wcf encoding:ecg encode:wecf encodeInto:wecf @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c
++TextDecoder|length:c name:c prototype:
++TextDecoder.prototype|constructor:wcf decode:wecf encoding:ecg fatal:ecg ignoreBOM:ecg @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c
++Math|abs:wcf acos:wcf acosh:wcf asin:wcf asinh:wcf atan:wcf atanh:wcf atan2:wcf ceil:wcf cbrt:wcf expm1:wcf clz32:wcf cos:wcf cosh:wcf exp:wcf floor:wcf fround:wcf hypot:wcf imul:wcf log:wcf log1p:wcf log2:wcf log10:wcf max:wcf min:wcf pow:wcf random:wcf round:wcf sign:wcf sin:wcf sinh:wcf sqrt:wcf tan:wcf tanh:wcf trunc:wcf E: LN10: LN2: LOG10E: LOG2E: PI: SQRT1_2: SQRT2: @@toStringTag:c
++TypedArray|length:c name:c prototype: of:wcf from:wcf @@species:cg
++TypedArray.prototype|constructor:wcf buffer:cg byteLength:cg byteOffset:cg length:cg entries:wcf keys:wcf values:wcf at:wcf copyWithin:wcf every:wcf fill:wcf filter:wcf find:wcf findIndex:wcf findLast:wcf findLastIndex:wcf forEach:wcf includes:wcf indexOf:wcf join:wcf lastIndexOf:wcf map:wcf reverse:wcf reduce:wcf reduceRight:wcf set:wcf slice:wcf some:wcf sort:wcf subarray:wcf toReversed:wcf toSorted:wcf with:wcf toLocaleString:wcf toString:wcf @@toStringTag:cg @@iterator:wcf
++setTimeout|length:c name:c prototype:w @@for:nodejs.util.promisify.custom:eg
++setImmediate|length:c name:c prototype:w @@for:nodejs.util.promisify.custom:eg
++setInterval|length:c name:c prototype:w
++clearTimeout|length:c name:c prototype:w
++clearInterval|length:c name:c prototype:w
++clearImmediate|length:c name:c prototype:w
++queueMicrotask|length:c name:c prototype:w
++structuredClone|length:c name:c prototype:w
++atob|length:c name:c prototype:w
++btoa|length:c name:c prototype:w
++Intl.NumberFormat|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.NumberFormat.prototype|constructor:wcf resolvedOptions:wcf formatToParts:wcf format:cg formatRange:wcf formatRangeToParts:wcf @@toStringTag:c
++Intl.DateTimeFormat|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.DateTimeFormat.prototype|constructor:wcf resolvedOptions:wcf formatToParts:wcf format:cg formatRange:wcf formatRangeToParts:wcf @@toStringTag:c
++Intl.PluralRules|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.PluralRules.prototype|constructor:wcf resolvedOptions:wcf select:wcf selectRange:wcf @@toStringTag:c
++Intl.RelativeTimeFormat|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.RelativeTimeFormat.prototype|constructor:wcf resolvedOptions:wcf format:wcf formatToParts:wcf @@toStringTag:c
++Intl.ListFormat|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.ListFormat.prototype|constructor:wcf resolvedOptions:wcf format:wcf formatToParts:wcf @@toStringTag:c
++Intl.Collator|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.Collator.prototype|constructor:wcf resolvedOptions:wcf compare:cg @@toStringTag:c
++Intl.DisplayNames|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.DisplayNames.prototype|constructor:wcf resolvedOptions:wcf of:wcf @@toStringTag:c
++Intl.Segmenter|length:c name:c prototype: supportedLocalesOf:wcf
++Intl.Segmenter.prototype|constructor:wcf resolvedOptions:wcf segment:wcf @@toStringTag:c
++Intl.Locale|length:c name:c prototype:
++Intl.Locale.prototype|constructor:wcf toString:wcf maximize:wcf minimize:wcf language:cg script:cg region:cg baseName:cg calendar:cg caseFirst:cg collation:cg hourCycle:cg numeric:cg numberingSystem:cg calendars:cg collations:cg hourCycles:cg numberingSystems:cg textInfo:cg timeZones:cg weekInfo:cg @@toStringTag:c
++Generator.prototype|constructor:c next:wcf return:wcf throw:wcf @@toStringTag:c
++AsyncGenerator.prototype|constructor:c next:wcf return:wcf throw:wcf @@toStringTag:c
++Array Iterator.prototype|next:wcf @@toStringTag:c
++Map Iterator.prototype|next:wcf @@toStringTag:c
++Set Iterator.prototype|next:wcf @@toStringTag:c
++String Iterator.prototype|next:wcf @@toStringTag:c
++RegExp String Iterator.prototype|next:wcf @@toStringTag:c
++Iterator Helper.prototype|next:wcf return:wcf @@toStringTag:c
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 48a3799..20583c4 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -35,6 +35,7 @@ mod proxy;
+ mod iterhelp;
+ mod webapi;
+ mod subclass;
++mod reflect;
+ 
+ pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
+ use tasks::{Pending, Task};
+@@ -128,8 +129,23 @@ pub(crate) struct CallFrame {
+     /// node calls it as the timer's `_onTimeout`/`_onImmediate`.
+     #[serde(default)]
+     pub(crate) timer: u8,
++    /// (0030) node's own frames below a callback it calls (see `NODE_BELOW`).
++    #[serde(default)]
++    pub(crate) node_below: u8,
+ }
+ 
++/// (0030) node's frames below the callbacks it calls, as its stacks show
++/// them (by `CallFrame::node_below`): a timeout's (with arguments, without),
++/// an immediate's, a tick's.
++const NODE_BELOW: [&[&str]; 6] = [
++    &["listOnTimeout (node:internal/timers:585:17)", "process.processTimers (node:internal/timers:521:7)"],
++    &["listOnTimeout (node:internal/timers:587:11)", "process.processTimers (node:internal/timers:521:7)"],
++    &["process.processImmediate (node:internal/timers:484:21)"],
++    &["process.processImmediate (node:internal/timers:486:21)"],
++    &["process.processTicksAndRejections (node:internal/process/task_queues:84:11)"],
++    &["process.processTicksAndRejections (node:internal/process/task_queues:88:21)"],
++];
++
+ impl CallFrame {
+     fn new(func_index: Option<usize>, ip: usize, locals: Vec<Value>, stack_base: usize, this_value: Option<Value>) -> Self {
+         CallFrame {
+@@ -148,6 +164,7 @@ impl CallFrame {
+             async_promise: None,
+             handed: false,
+             timer: 0,
++            node_below: 0,
+         }
+     }
+ 
+@@ -337,6 +354,11 @@ pub struct Vm {
+     pub(crate) async_gens: HashMap<u64, std::collections::VecDeque<AsyncRequest>>,
+     /// (0026) The timers (see `timers`).
+     pub(crate) timers: timers::Timers,
++    /// (0030) The reason of the rejection last raised as the VM's own error
++    /// (its object keeps its `stack`), and whether the run fails for a
++    /// rejection nothing handled: what a failure's report shows.
++    pub(crate) last_reason: Option<Value>,
++    pub(crate) failed_unhandled: bool,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -445,6 +467,8 @@ impl Vm {
+             idle: None,
+             async_gens: HashMap::new(),
+             timers: timers::Timers::default(),
++            last_reason: None,
++            failed_unhandled: false,
+         }
+     }
+ 
+@@ -454,7 +478,7 @@ impl Vm {
+           "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number", "Boolean", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "BigInt", "escape", "unescape", "__format", "__inspect", "__hostView", "__dateLocale", "queueMicrotask", "EvalError", "AggregateError", "structuredClone", "atob", "btoa", "Intl",
+           "RegExp", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+           "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Proxy", "Reflect", "globalThis", "Atomics", "Iterator", "performance", "crypto",
+-          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global"];
++          "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "global", "__nextTick", "__pending", "__exit", "__loopStarted", "__native"];
+ 
+     /// Restore a VM from snapshot state and continue execution.
+     /// Builtins are re-registered after restoring user globals.
+@@ -513,6 +537,8 @@ impl Vm {
+             idle: None,
+             async_gens: HashMap::new(),
+             timers: timers::Timers::default(),
++            last_reason: None,
++            failed_unhandled: false,
+         }
+     }
+ 
+@@ -525,14 +551,134 @@ impl Vm {
+         let state = self.execute();
+         crate::regress::interrupt::arm(None);
+         let state = self.interval_note(state);
++        let state = self.failure_report(state);
+         self.check_escaping(state)
+     }
+ 
++    /// (0030) A run reporting its failures (`with_report`): the error as
++    /// node prints it, and the console so far.
++    fn failure_report(&mut self, state: Result<VmState>) -> Result<VmState> {
++        let Some(name) = self.program.report.clone() else { return state };
++        let Err(e) = state else { return state };
++        if matches!(e, ZapcodeError::Uncaught { .. }) {
++            return Err(e);
++        }
++        let mut console = String::new();
++        // A top-level binding (its slot in the top frame), or a global.
++        let lines = self.program.local_names.iter().position(|n| *n == name).and_then(|i| self.frames.first().map(|f| f.local(i))).or_else(|| self.globals.get(&name).cloned());
++        if let Some(Value::Array(a)) = &lines {
++            for (i, line) in a.borrow().iter().enumerate() {
++                if i > 0 {
++                    console.push('\n');
++                }
++                console.push_str(&line.to_js_string());
++                if console.len() > crate::sandbox::MAX_STRING_BYTES {
++                    break;
++                }
++            }
++        }
++        let report = self.uncaught_text(&e);
++        Err(ZapcodeError::Uncaught { error: Box::new(e), report, console })
++    }
++
++    /// (0030) What node prints of an uncaught error (its inspection: the
++    /// `stack`, its own properties, its `cause`; a string as itself), or of
++    /// a rejection nothing handled (an error-like reason as an uncaught
++    /// error, any other in node's `UnhandledPromiseRejection`). A limit, a
++    /// deadlock, an exit: their own words.
++    fn uncaught_text(&mut self, e: &ZapcodeError) -> String {
++        let inner = match e {
++            ZapcodeError::IntervalPending(_) | ZapcodeError::Exit(_) => return e.to_string(),
++            e if e.is_limit() => return e.to_string(),
++            ZapcodeError::RuntimeError(m) if m.starts_with("deadlock:") => return e.to_string(),
++            ZapcodeError::ParseError(_) | ZapcodeError::CompileError(_) | ZapcodeError::UnsupportedSyntax { .. } | ZapcodeError::SnapshotError(_) | ZapcodeError::SandboxViolation(_) | ZapcodeError::SourceTooLarge(_) | ZapcodeError::UnknownExternalFunction(_) => return e.to_string(),
++            e => e,
++        };
++        // The VM's own error a rejection carried: its object, with its stack.
++        let reason = match inner {
++            ZapcodeError::Thrown(v) => Some(v.clone()),
++            e => self.reason_of(e),
++        };
++        let value = match reason {
++            Some(v) => v,
++            None => match self.thrown_value(inner) {
++                Ok(v) => v,
++                Err(_) => return inner.to_string(),
++            },
++        };
++        let error_like = matches!(&value, Value::Object(o) if o.borrow().has_own("stack") || o.is_error());
++        if self.failed_unhandled && !error_like {
++            return format!(
++                "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{}\".\n    at throwUnhandledRejectionsMode (node:internal/process/promises:392:7)\n    at processPromiseRejections (node:internal/process/promises:475:17)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:32) {{\n  code: 'ERR_UNHANDLED_REJECTION'\n}}",
++                self.no_side_effects_text(&value)
++            );
++        }
++        if let Value::String(s) = &value {
++            return crate::utf16::display(s).into_owned();
++        }
++        let req = show::Req::Inspect { value: value.clone(), depth: None, opts: Value::Undefined };
++        match self.render(&req, &[]) {
++            Ok(t) => crate::utf16::display(&t).into_owned(),
++            Err(_) => value.to_js_string(),
++        }
++    }
++
++    /// (0030) V8's `NoSideEffectsToString`: a primitive's text, an error's
++    /// `name: message`, `#<C>` of an object with `Object.prototype`'s
++    /// `toString` and a constructor `C`, else `[object Tag]`.
++    fn no_side_effects_text(&self, v: &Value) -> String {
++        match v {
++            Value::String(s) => crate::utf16::display(s).into_owned(),
++            Value::Symbol(s) => format!("Symbol({})", crate::value::symbol_description(s).unwrap_or_default()),
++            Value::Function(_) | Value::BuiltinMethod { .. } => v.to_js_string(),
++            Value::Object(o) if o.is_error() => {
++                let text = |k: &str| o.lookup_data(k).map(|v| v.to_js_string());
++                let name = text("name").unwrap_or_else(|| "Error".to_string());
++                match text("message").filter(|m| !m.is_empty()) {
++                    Some(m) if !name.is_empty() => format!("{name}: {m}"),
++                    Some(m) => m,
++                    None => name,
++                }
++            }
++            Value::Object(o) if o.borrow().class().is_some() => v.to_js_string(),
++            Value::Object(o) => {
++                let plain_to_string = match o.lookup_data("toString") {
++                    Some(Value::BuiltinMethod { object_name, method_name }) => object_name.as_ref() == "Object.prototype" && method_name.as_ref() == "toString",
++                    None => !o.borrow().proto.as_ref().is_some_and(|p| matches!(p, Value::Null)),
++                    _ => false,
++                };
++                if plain_to_string {
++                    // (`Object.prototype`'s own, which the default chain ends in.)
++                    let c = o.lookup_data("constructor").or_else(|| (!o.borrow().proto.as_ref().is_some_and(|p| matches!(p, Value::Null))).then(|| builtins::builtin_constructor("Object")));
++                    if let Some(c) = c {
++                        let name = match &c {
++                            Value::Object(co) => co.borrow().class().map(|cd| cd.name.to_string()).or_else(|| co.builtin_identity().map(|n| n.to_string())),
++                            Value::Function(f) => f.get("name").map(|n| n.to_js_string()),
++                            Value::BuiltinMethod { method_name, .. } => Some(method_name.to_string()),
++                            _ => None,
++                        };
++                        if let Some(n) = name.filter(|n| !n.is_empty()) {
++                            return format!("#<{n}>");
++                        }
++                    }
++                }
++                let tag = match o.borrow().symbol(crate::value::TO_STRING_TAG) {
++                    Some(Value::String(t)) => t.to_string(),
++                    _ => "Object".to_string(),
++                };
++                format!("[object {tag}]")
++            }
++            Value::Array(_) => "[object Array]".to_string(),
++            Value::Map(_) => v.to_js_string(),
++            other => other.to_js_string(),
++        }
++    }
++
+     /// (0027) A run ended by a limit (or a failed wait for a timer) while an
+     /// interval was pending says so.
+     fn interval_note(&self, state: Result<VmState>) -> Result<VmState> {
+         match state {
+-            Err(e) if !matches!(e, ZapcodeError::IntervalPending(_)) && self.timers.interval_pending() && (e.is_limit() || self.timers.in_wait) => Err(ZapcodeError::IntervalPending(Box::new(e))),
++            Err(e) if !matches!(e, ZapcodeError::IntervalPending(_) | ZapcodeError::Exit(_)) && self.timers.interval_pending() && (e.is_limit() || self.timers.in_wait) => Err(ZapcodeError::IntervalPending(Box::new(e))),
+             s => s,
+         }
+     }
+@@ -891,7 +1037,7 @@ impl Vm {
+     }
+ 
+     fn try_handle_error(&mut self, err: &ZapcodeError, min_frame_depth: usize) -> Result<bool> {
+-        if err.is_limit() {
++        if err.is_uncatchable() {
+             return Ok(false);
+         }
+         // (subnet patch) A generator's `return()` stops at a `finally`
+@@ -924,15 +1070,19 @@ impl Vm {
+                 }
+                 (v.clone(), CAUGHT_THROW)
+             }
+-            e => {
+-                let (name, message) = e.js_error();
+-                self.tracker.track_allocation(&self.limits)?;
+-                let made = builtins::make_error(name, &message);
+-                if let Value::Object(o) = &made {
+-                    self.set_stack(o)?;
++            e => match self.reason_of(e) {
++                // (0030) The object a rejection carried (the same error).
++                Some(v) => (v, CAUGHT_VM_ERROR),
++                None => {
++                    let (name, message) = e.js_error();
++                    self.tracker.track_allocation(&self.limits)?;
++                    let made = builtins::make_error(name, &message);
++                    if let Value::Object(o) = &made {
++                        self.set_stack(o)?;
++                    }
++                    (made, CAUGHT_VM_ERROR)
+                 }
+-                (made, CAUGHT_VM_ERROR)
+-            }
++            },
+         };
+         // (subnet patch) An `async` function's (or a promise callback's)
+         // frame: what is thrown out of it is its result, a rejected promise.
+@@ -1036,19 +1186,15 @@ impl Vm {
+                         },
+                         _ => None,
+                     };
+-                    let method = self.program.functions.get(i).is_some_and(|f| f.is_method);
+                     if frame.timer != 0 {
+                         let (owner, prop) = if frame.timer == 2 { ("Immediate", "_onImmediate") } else { ("Timeout", "_onTimeout") };
+                         return format!("{owner}.{n} [as {prop}]");
+                     }
+                     match (frame.construct, frame.home.as_ref().and_then(class)) {
+                         (Construct::New, _) => format!("new {}", frame.home_class.as_deref().and_then(class).unwrap_or(n)),
+-                        (_, Some(c)) if n != "constructor" => format!("{c}.{n}"),
+-                        // An object literal's method: its receiver's kind.
+-                        (_, None) if method && matches!(frame.this_value, Some(Value::Object(_))) => format!("Object.{n}"),
+-                        _ => n,
++                        _ => self.method_frame_name(frame, i, Some(n)).unwrap_or_default(),
+                     }
+-                }),
++                }).or_else(|| (frame.timer == 0 && frame.construct == Construct::No).then(|| self.method_frame_name(frame, i, None)).flatten()),
+                 None => None,
+             };
+             // (0028) A timer's anonymous callback: as the timer's method.
+@@ -1074,6 +1220,33 @@ impl Vm {
+             }
+     }
+ 
++    /// (0030) A frame's name as V8 writes it: the function's name (its own,
++    /// else V8's guess at it); for a method call (a receiver) after its
++    /// receiver's type (`Object.f`, `C.m`, `Array.xs`) unless the name isn't
++    /// an identifier (`retry.next`, `get x`) or starts with it, with the key
++    /// it was found at when that is another (`Object.f [as g]`); an
++    /// anonymous method `Type.key` (`Type.<anonymous>`).
++    fn method_frame_name(&self, frame: &CallFrame, func: usize, own: Option<String>) -> Option<String> {
++        let f = self.program.functions.get(func)?;
++        let receiver = frame.this_value.as_ref().filter(|r| !matches!(r, Value::Undefined | Value::Null) && !global::is_global(r));
++        let found = receiver.and_then(|r| method_key(r, func));
++        let name = found.as_ref().and_then(|(_, c)| c.clone()).or(own).filter(|n| !n.is_empty()).or_else(|| f.guessed_name.clone());
++        let Some(r) = receiver else { return name };
++        let ty = type_name(r);
++        let key = found.map(|(k, _)| k);
++        Some(match name {
++            Some(n) => {
++                let ident = !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') && !n.starts_with(|c: char| c.is_ascii_digit());
++                let mut out = if ident && !n.starts_with(ty.as_str()) { format!("{ty}.{n}") } else { n.clone() };
++                if let Some(k) = key.filter(|k| *k != n && !n.ends_with(&format!(".{k}"))) {
++                    out.push_str(&format!(" [as {k}]"));
++                }
++                out
++            }
++            None => format!("{ty}.{}", key.unwrap_or_else(|| "<anonymous>".to_string())),
++        })
++    }
++
+     /// (0028) A generic method's frame as V8 names it: `Proxy.push`,
+     /// `Bytes.map` (by what it is called on), `Bytes.from`.
+     fn generic_frame_name(&self, frame: &CallFrame, name: &str) -> String {
+@@ -1098,8 +1271,21 @@ impl Vm {
+     }
+ 
+     fn set_stack(&mut self, o: &ObjectRef) -> Result<()> {
++        let dom = o.borrow().symbol(value::DOM_MARK).is_some() && self.global_get("DOMException").is_some() && matches!(o.lookup_data("name"), Some(Value::String(n)) if n.as_ref() == "DataCloneError");
+         self.dom_exception(o);
+-        self.capture_stack(o, None)
++        self.capture_stack(o, None)?;
++        // (0030) node's frames of its `DOMException`'s making (`structuredClone`'s).
++        if dom {
++            let frames = match o.borrow().symbol(value::ERR_FRAMES) {
++                Some(Value::String(f)) => f.to_string(),
++                _ => String::new(),
++            };
++            let mut lines: Vec<&str> = vec!["", "    at new DOMException (node:internal/per_context/domexception:76:18)", "    at structuredClone (node:internal/worker/js_transferable:126:26)"];
++            lines.extend(frames.split('\n').filter(|l| !l.is_empty()));
++            lines.truncate(11);
++            o.borrow_mut().set_symbol(Arc::from(value::ERR_FRAMES), Value::String(Arc::from(lines.join("\n").as_str())));
++        }
++        Ok(())
+     }
+ 
+     /// (0029) An error the VM made that node throws as a `DOMException`
+@@ -1150,6 +1336,14 @@ impl Vm {
+             // (0028) The host's frames aren't shown.
+             let Some(line) = self.shown_frame(f) else { continue };
+             lines.push(line);
++            // (0030) node's own below a callback it called.
++            if let Some(below) = f.node_below.checked_sub(1).and_then(|i| NODE_BELOW.get(i as usize)) {
++                for l in below.iter() {
++                    if lines.len() < 10 {
++                        lines.push(l.to_string());
++                    }
++                }
++            }
+             // (0027) A built-in that called it (`Array.map`), as V8 shows one.
+             if let Some(b) = self.continuations.iter().find_map(|c| match c {
+                 Continuation::Task { task, callback_frame_index, .. } if callback_frame_index == k => task.shown(),
+@@ -1218,6 +1412,9 @@ impl Vm {
+                 v.clone()
+             }
+             e => {
++                if let Some(v) = self.reason_of(e) {
++                    return Ok(v);
++                }
+                 let (name, message) = e.js_error();
+                 self.tracker.track_allocation(&self.limits)?;
+                 let made = builtins::make_error(name, &message);
+@@ -1499,11 +1696,30 @@ impl Vm {
+     pub(crate) fn rejection(&mut self, p: &Value) -> ZapcodeError {
+         self.handle_promise(p);
+         match builtins::promise_state(p) {
+-            Some(builtins::PromiseState::Rejected(reason, vm_error)) => rejection_error(reason, vm_error),
++            Some(builtins::PromiseState::Rejected(reason, vm_error)) => self.rejected(reason, vm_error),
+             _ => ZapcodeError::RuntimeError("not a rejected promise".to_string()),
+         }
+     }
+ 
++    /// (0030) What a rejection raises where it is awaited, its reason kept
++    /// when it is the VM's own error (its object, with its `stack`: what a
++    /// `catch` gets again, and a failure's report shows).
++    pub(crate) fn rejected(&mut self, reason: Value, vm_error: bool) -> ZapcodeError {
++        self.last_reason = vm_error.then(|| reason.clone());
++        rejection_error(reason, vm_error)
++    }
++
++    /// (0030) The object of the VM's own error `e` that a rejection raised.
++    fn reason_of(&mut self, e: &ZapcodeError) -> Option<Value> {
++        let Some(Value::Object(o)) = &self.last_reason else { return None };
++        if matches!(e, ZapcodeError::Thrown(_)) || e.is_uncatchable() {
++            return None;
++        }
++        let (name, message) = e.js_error();
++        let same = o.lookup_data("name").map(|v| v.to_js_string()).as_deref() == Some(name) && o.lookup_data("message").map(|v| v.to_js_string()) == Some(message);
++        if same { self.last_reason.take() } else { None }
++    }
++
+     /// (subnet patch) The end of the run, with `v`: a promise is what it
+     /// settled to (the host gets the value of `main()`, not a promise); a
+     /// rejected promise nothing handled fails the run with its reason.
+@@ -1516,6 +1732,7 @@ impl Vm {
+             None => v,
+         };
+         if let Some(p) = self.unhandled.first().cloned() {
++            self.failed_unhandled = true;
+             return Err(self.rejection(&p));
+         }
+         Ok(VmState::Complete(v))
+@@ -1532,6 +1749,7 @@ impl Vm {
+         let state = self.execute();
+         crate::regress::interrupt::arm(None);
+         let state = self.interval_note(state);
++        let state = self.failure_report(state);
+         self.check_escaping(state)
+     }
+ 
+@@ -3818,6 +4036,13 @@ impl Vm {
+                 if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") && self.proxy_method(&object_name, &method_name, receiver.as_ref(), &args)? {
+                     return Ok(None);
+                 }
++                // (0030) A built-in's own members, as node's.
++                if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") {
++                    if let Some(v) = self.builtin_reflect(&object_name, &method_name, receiver.as_ref(), &args)? {
++                        self.push(v)?;
++                        return Ok(None);
++                    }
++                }
+                 // (0028) A function's or class's own `length`, `name` and `prototype`.
+                 if matches!(object_name.as_ref(), "Object" | "Reflect" | "Object.prototype") {
+                     if let Some(v) = self.function_reflect(&object_name, &method_name, receiver.as_ref(), &args)? {
+@@ -4377,7 +4602,41 @@ impl Vm {
+                         let v = receiver.clone().unwrap_or_default();
+                         return self.drive_task(Task::tag(v), None).map(|_| None);
+                     }
++                    // (0030) The legacy accessors' methods.
++                    "Object.prototype" if matches!(method_name.as_ref(), "__defineGetter__" | "__defineSetter__") => {
++                        let key = args.first().map(|k| k.to_js_string()).unwrap_or_else(|| "undefined".to_string());
++                        let f = args.get(1).cloned().unwrap_or_default();
++                        if !is_callable(&f) {
++                            return Err(ZapcodeError::TypeError(format!("Object.prototype.{method_name}: Expecting function")));
++                        }
++                        match &receiver {
++                            Some(Value::Object(o)) if o.builtin_identity().is_none() => {
++                                if o.borrow().level() > 0 && !o.borrow().has_own(&key) {
++                                    return Err(ZapcodeError::TypeError(format!("Cannot define property {key}, object is not extensible")));
++                                }
++                                o.borrow_mut().define_accessor(Arc::from(key.as_str()), f, method_name.as_ref() == "__defineSetter__");
++                            }
++                            Some(Value::Object(o)) => return Err(ZapcodeError::TypeError(format!("Cannot define property {key}, object is not extensible{}", if o.builtin_identity().is_some() { "" } else { "" }))),
++                            _ => {}
++                        }
++                        Some(Value::Undefined)
++                    }
++                    "Object.prototype" if matches!(method_name.as_ref(), "__lookupGetter__" | "__lookupSetter__") => {
++                        let key = args.first().map(|k| k.to_js_string()).unwrap_or_else(|| "undefined".to_string());
++                        Some(match &receiver {
++                            Some(Value::Object(o)) => match lookup(o, &key) {
++                                Found::Accessor(a) => (if method_name.as_ref() == "__lookupGetter__" { a.get } else { a.set }).unwrap_or_default(),
++                                _ => Value::Undefined,
++                            },
++                            _ => Value::Undefined,
++                        })
++                    }
+                     "Object.prototype" => builtins::object_proto_method(receiver.as_ref(), &method_name, &args),
++                    // (0030) Its `name` or `message` a getter: called.
++                    "Error.prototype" if matches!(&receiver, Some(Value::Object(o)) if o.error_text_calls()) => {
++                        let err = receiver.clone().unwrap_or_default();
++                        return self.drive_task(Task::ErrText { err, parts: Vec::new(), stack: false }, None).map(|_| None);
++                    }
+                     "Error.prototype" => Some(Value::String(Arc::from(match &receiver {
+                         Some(Value::Object(o)) => o.error_text(),
+                         _ => "Error".to_string(),
+@@ -4511,6 +4770,11 @@ impl Vm {
+                         _ => Value::Undefined,
+                     }),
+                     // (0029) Errors' `stack` accessor.
++                    // (0030) Its first line made now, its `name` or `message` a getter.
++                    "__stackget__" if matches!(receiver.as_ref(), Some(Value::Object(o)) if o.stack_pending() && o.error_text_calls()) => {
++                        let err = receiver.clone().unwrap_or_default();
++                        return self.drive_task(Task::ErrText { err, parts: Vec::new(), stack: true }, None).map(|_| None);
++                    }
+                     "__stackget__" => Some(match receiver.as_ref() {
+                         Some(Value::Object(o)) => o.stack_value(),
+                         _ => Value::Undefined,
+@@ -4521,6 +4785,33 @@ impl Vm {
+                         }
+                         Some(Value::Undefined)
+                     }
++                    // (0030) A built-in's accessor, as its descriptor gives it
++                    // (`get size`): the property of its receiver.
++                    "__builtinget__" | "__builtinset__" => {
++                        let key = method_name.split_once(' ').map_or("", |(_, k)| k).to_string();
++                        let key = match key.strip_prefix('[').and_then(|k| k.strip_suffix(']')) {
++                            Some(sym) => Value::Symbol(Arc::from(sym)),
++                            // A registered symbol's (`setTimeout`'s promisified one).
++                            None if key.is_empty() => Value::Symbol(Arc::from(PROMISIFY)),
++                            None => Value::String(Arc::from(key.as_str())),
++                        };
++                        let Some(r) = receiver.clone() else {
++                            return Err(ZapcodeError::TypeError(format!("Method {method_name} called on incompatible receiver undefined")));
++                        };
++                        if object_name.as_ref() == "__builtinset__" {
++                            self.push(r)?;
++                            self.push(key)?;
++                            self.push(args.into_iter().next().unwrap_or_default())?;
++                            self.op_set_index()?;
++                            self.pop()?;
++                            Some(Value::Undefined)
++                        } else {
++                            self.push(r)?;
++                            self.push(key)?;
++                            self.op_get_index()?;
++                            return Ok(None);
++                        }
++                    }
+                     // (0029) The global object's accessors (`get performance`).
+                     "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
+                     "__globalset__" => {
+@@ -4710,6 +5001,14 @@ impl Vm {
+                 return self.call_value(target, args);
+             }
+             // (subnet patch) A class is called with `new` only.
++            // (0030) A host's class standing in for a native function (`Date`)
++            // called without `new`: what its host view gives (`Date()`, text).
++            Value::Object(c) if c.borrow().class().is_some_and(|cd| cd.span == (0, 0)) && matches!(c.borrow().symbol(show::HOST_VIEW), Some(Value::Function(_))) => {
++                let f = c.borrow().symbol(show::HOST_VIEW).cloned().unwrap_or_default();
++                self.last_receiver = None;
++                self.last_receiver_source = None;
++                return self.call_value(f, args);
++            }
+             Value::Object(c) if c.borrow().class().is_some() => {
+                 let name = c.borrow().class().map(|c| c.name.clone()).unwrap_or_default();
+                 return Err(ZapcodeError::TypeError(format!("Class constructor {name} cannot be invoked without 'new'")));
+@@ -5106,6 +5405,9 @@ impl Vm {
+                 builtins::ASYNC_ITERATOR => builtin_method("__generator__", "@@asyncIterator"),
+                 _ => Value::Undefined,
+             }),
++            // (0030) `setTimeout[util.promisify.custom]` (and `setImmediate`'s):
++            // node's `timers/promises` one, the host's (`__promisified_setTimeout`).
++            (Value::BuiltinMethod { method_name, .. }, Value::Symbol(sym)) if sym.as_ref() == PROMISIFY && promisified(&obj) => Got::Value(self.global_get(&format!("__promisified_{method_name}")).unwrap_or_default()),
+             (_, Value::Symbol(sym)) => Got::Value(symbol_property(&obj, sym)),
+             (_, Value::String(k)) => self.get_property(&obj, k)?,
+             _ => self.get_property(&obj, &index.to_js_string())?,
+@@ -6012,6 +6314,13 @@ impl Vm {
+                     // (subnet patch) Own or inherited, data or accessor
+                     // (`__proto__` is always there).
+                     key == "__proto__" || !matches!(lookup(map, &key), Found::Missing)
++                        // (0030) A built-in's member the VM finds by name.
++                        || (map.builtin_identity().is_some() && !matches!(self.get_property(&right, &key)?, Got::Value(Value::Undefined)))
++                }
++                // (0030) A built-in function's (`'fromCharCode' in String`).
++                Value::BuiltinMethod { .. } => {
++                    let key = left.to_js_string();
++                    matches!(key.as_str(), "name" | "length" | "call" | "apply" | "bind" | "toString" | "constructor") || !matches!(self.get_property(&right, &key)?, Got::Value(Value::Undefined))
+                 }
+                 // (0025) Own (no hole), or `Array.prototype`'s.
+                 Value::Array(arr) => {
+@@ -6782,6 +7091,10 @@ impl Vm {
+                 // (subnet patch) Known by the object's own mark, not by the
+                 // name last loaded: a script's own `console` is its own.
+                 if let Some(global_name) = builtins::builtin_name(obj) {
++                    // (0030) Only what node's has (`JSON.foo` is `undefined`).
++                    if reflect::has_member(&global_name, name) == Some(false) {
++                        return Ok(Got::Value(Value::Undefined));
++                    }
+                     return Ok(Got::Value(Value::BuiltinMethod {
+                         object_name: global_name,
+                         method_name: Arc::from(name),
+@@ -6868,6 +7181,8 @@ impl Vm {
+                 "constructor" => builtins::builtin_constructor("Function"),
+                 // (0025) `String.prototype` and the like.
+                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "String" | "Number" | "Boolean" | "BigInt") => builtins::builtin_proto(&format!("{method_name}.prototype")),
++                // (0030) node's functions written in JavaScript have one (`setTimeout.prototype`).
++                "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone" | "atob" | "btoa") => builtins::builtin_proto(&format!("{method_name}.prototype")),
+                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
+                 "asIntN" | "asUintN" if object_name.as_ref() == "__global__" && method_name.as_ref() == "BigInt" => builtin_method("__bigint__", name),
+                 // (0024) `String.fromCharCode`, `String.fromCodePoint`.
+@@ -7363,7 +7678,7 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+     match proto {
+         // (subnet patch) `Object.prototype.constructor` is `Object`, and so on.
+         _ if key == "constructor" => proto.strip_suffix(".prototype").map(builtins::builtin_constructor),
+-        "Object.prototype" if matches!(key, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf") => {
++        "Object.prototype" if matches!(key, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf" | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__") => {
+             Some(builtin_method("Object.prototype", key))
+         }
+         "Array.prototype" if is_array_method(key) => Some(builtin_method("__array__", key)),
+@@ -7403,6 +7718,79 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
+     }
+ }
+ 
++/// (0030) `Symbol.for('nodejs.util.promisify.custom')`.
++pub(crate) const PROMISIFY: &str = "\u{1}for\u{1}nodejs.util.promisify.custom";
++
++/// (0030) `setTimeout` or `setImmediate`, which have node's promisified one.
++pub(crate) fn promisified(v: &Value) -> bool {
++    matches!(v, Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "setTimeout" | "setImmediate"))
++}
++
++/// (0030) Where a receiver (or its chain) has the function `func` (V8's
++/// method name), and that function's own name: a bounded search.
++fn method_key(r: &Value, func: usize) -> Option<(String, Option<String>)> {
++    let hit = |v: &Value| match v {
++        Value::Function(c) if c.func_id().0 == func => Some(c.borrow().name.as_ref().map(|n| n.to_string())),
++        _ => None,
++    };
++    let mut cur = match r {
++        Value::Object(o) => Some(o.clone()),
++        Value::Array(a) => a.props(),
++        _ => None,
++    };
++    for _ in 0..16 {
++        let o = cur?;
++        let next = {
++            let d = o.borrow();
++            for (k, v) in d.iter().take(1000) {
++                // (An index is no method's name.)
++                if k.bytes().all(|b| b.is_ascii_digit()) {
++                    continue;
++                }
++                if let Some(n) = hit(v) {
++                    return Some((k.to_string(), n));
++                }
++            }
++            match d.proto_of() {
++                value::Proto::Object(p) => Some(p),
++                _ => None,
++            }
++        };
++        cur = next;
++    }
++    None
++}
++
++/// (0030) A receiver's type as V8 names it in a frame: its constructor's
++/// name (a class's own for a static), `Object`, `Array`, `Number`, ….
++fn type_name(r: &Value) -> String {
++    match r {
++        Value::Object(o) => {
++            if let Some(c) = o.borrow().class().filter(|c| !c.name.is_empty()) {
++                return c.name.to_string();
++            }
++            match lookup(o, "constructor") {
++                Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()).filter(|n| !n.is_empty()).or_else(|| builtins::builtin_name(&Value::Object(c.clone())).map(|n| n.to_string())).unwrap_or_else(|| "Object".to_string()),
++                Found::Data(Value::Function(f)) => f.get("name").map(|n| n.to_js_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Object".to_string()),
++                Found::Data(Value::BuiltinMethod { method_name, .. }) => method_name.to_string(),
++                _ => "Object".to_string(),
++            }
++        }
++        Value::Array(_) => subclass::custom_proto(r).and_then(|p| match lookup(&p, "constructor") {
++            Found::Data(Value::Object(c)) => c.borrow().class().map(|c| c.name.to_string()),
++            _ => None,
++        }).unwrap_or_else(|| "Array".to_string()),
++        Value::Map(m) => (if m.borrow().is_set { if m.borrow().weak { "WeakSet" } else { "Set" } } else if m.borrow().weak { "WeakMap" } else { "Map" }).to_string(),
++        Value::Function(_) | Value::BuiltinMethod { .. } => "Function".to_string(),
++        Value::Int(_) | Value::Float(_) => "Number".to_string(),
++        Value::String(_) => "String".to_string(),
++        Value::Bool(_) => "Boolean".to_string(),
++        Value::BigInt(_) => "BigInt".to_string(),
++        Value::Symbol(_) => "Symbol".to_string(),
++        _ => "Object".to_string(),
++    }
++}
++
+ /// (subnet patch) `v[sym]`.
+ fn symbol_property(v: &Value, sym: &str) -> Value {
+     let iterator = sym == builtins::ITERATOR;
+@@ -7659,6 +8047,10 @@ fn needs_prim(v: &Value) -> bool {
+     if tag_getter(o).is_some() {
+         return true;
+     }
++    // (0030) An error whose `name` or `message` is a getter.
++    if o.is_error() && o.error_text_calls() {
++        return true;
++    }
+     ["valueOf", "toString"].iter().any(|k| matches!(lookup(o, k), Found::Data(f) if is_callable(&f)))
+ }
+ 
+@@ -7829,6 +8221,8 @@ pub struct ZapcodeRun {
+     limits: ResourceLimits,
+     /// (0026) See `with_origin`.
+     origin: Option<(String, u32, u32)>,
++    /// (0030) See `with_report`.
++    report: Option<String>,
+ }
+ 
+ impl ZapcodeRun {
+@@ -7844,9 +8238,19 @@ impl ZapcodeRun {
+             external_functions,
+             limits,
+             origin: None,
++            report: None,
+         })
+     }
+ 
++    /// (0030) A failure is reported as node prints it (an uncaught error's
++    /// inspection, a rejection nothing handled as node words it), with the
++    /// console so far: the strings of the array global `console` holds
++    /// (`ZapcodeError::Uncaught`).
++    pub fn with_report(mut self, console: &str) -> Self {
++        self.report = Some(console.to_string());
++        self
++    }
++
+     /// (0026) An error's `stack` calls the source `name`, its lines counted
+     /// from `first_line` to `last_line` (the others are a host's: (0028) its
+     /// frames there are left out, and a function of the host's running these
+@@ -7880,6 +8284,7 @@ impl ZapcodeRun {
+         let ext_set: HashSet<String> = self.external_functions.iter().cloned().collect();
+         let compiled = match crate::compiler::compile_with_externals(&program, ext_set.clone()).map(|mut c| {
+             c.origin = self.origin.clone();
++            c.report = self.report.clone();
+             c
+         }) {
+             Ok(c) => {
+@@ -8085,6 +8490,8 @@ fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option
+ /// parameters), by where the VM keeps it.
+ fn builtin_length(object: &str, method: &str) -> i64 {
+     match object {
++        "__builtinget__" => 0,
++        "__builtinset__" => 1,
+         "__array__" => match method { "at" => 1, "concat" => 1, "copyWithin" => 2, "fill" => 1, "find" => 1, "findIndex" => 1, "findLast" => 1, "findLastIndex" => 1, "lastIndexOf" => 1, "push" => 1, "unshift" => 1, "slice" => 2, "sort" => 1, "splice" => 2, "includes" => 1, "indexOf" => 1, "join" => 1, "forEach" => 1, "filter" => 1, "flatMap" => 1, "map" => 1, "every" => 1, "some" => 1, "reduce" => 1, "reduceRight" => 1, "toSorted" => 1, "toSpliced" => 2, "with" => 2, _ => 0 },
+         "__string__" => match method { "anchor" => 1, "at" => 1, "charAt" => 1, "charCodeAt" => 1, "codePointAt" => 1, "concat" => 1, "endsWith" => 1, "fontcolor" => 1, "fontsize" => 1, "includes" => 1, "indexOf" => 1, "lastIndexOf" => 1, "link" => 1, "localeCompare" => 1, "match" => 1, "matchAll" => 1, "padEnd" => 1, "padStart" => 1, "repeat" => 1, "replace" => 2, "replaceAll" => 2, "search" => 1, "slice" => 2, "split" => 2, "substr" => 2, "substring" => 2, "startsWith" => 1, _ => 0 },
+         "Math" => match method { "abs" => 1, "acos" => 1, "acosh" => 1, "asin" => 1, "asinh" => 1, "atan" => 1, "atanh" => 1, "atan2" => 2, "ceil" => 1, "cbrt" => 1, "expm1" => 1, "clz32" => 1, "cos" => 1, "cosh" => 1, "exp" => 1, "floor" => 1, "fround" => 1, "hypot" => 2, "imul" => 2, "log" => 1, "log1p" => 1, "log2" => 1, "log10" => 1, "max" => 2, "min" => 2, "pow" => 2, "round" => 1, "sign" => 1, "sin" => 1, "sinh" => 1, "sqrt" => 1, "tan" => 1, "tanh" => 1, "trunc" => 1, _ => 0 },
+diff --git a/crates/zapcode-core/src/vm/reflect.rs b/crates/zapcode-core/src/vm/reflect.rs
+new file mode 100644
+index 0000000..80cf766
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/reflect.rs
+@@ -0,0 +1,300 @@
++//! (0030) The built-ins reflected as node has them: `Object.getOwnPropertyNames`,
++//! `Reflect.ownKeys`, `Object.getOwnPropertySymbols`, the descriptors and
++//! `hasOwn` of a built-in prototype (`Array.prototype`), namespace (`JSON`,
++//! `Reflect`), constructor (`Map`, `String`, `Error`) or function list node's
++//! own members, in node's order (`js/members.txt`, made by `js/members.js`
++//! in node 22), as far as the VM has them. The prototypes, the error classes
++//! and the built-in functions can't be changed (the VM's own decision), so
++//! they say so: their members neither writable nor configurable, the objects
++//! frozen (`Object.isFrozen`); the namespaces and constructors that are kept
++//! (`JSON.x = 1` stays) have node's attributes.
++
++use std::sync::Arc;
++
++use indexmap::IndexMap;
++
++use super::{symbol_property, Got, Vm};
++use crate::error::Result;
++use crate::value::{ObjectKind, Value};
++
++/// node's members: `name|key:flags …` rows (flags: `w` writable, `e`
++/// enumerable, `c` configurable, `f` a function, `g`/`s` an accessor's
++/// getter and setter; a key `@@x` is `Symbol.x`).
++const MEMBERS: &str = include_str!("js/members.txt");
++
++/// One of node's own members.
++struct Member {
++    key: Value,
++    writable: bool,
++    enumerable: bool,
++    configurable: bool,
++    getter: bool,
++    setter: bool,
++}
++
++fn members(name: &str) -> Option<Vec<Member>> {
++    let line = MEMBERS.lines().find(|l| l.split_once('|').is_some_and(|(n, _)| n == name))?;
++    let (_, rows) = line.split_once('|')?;
++    Some(
++        rows.split(' ')
++            .filter(|r| !r.is_empty())
++            .filter_map(|r| {
++                let (k, f) = r.rsplit_once(':')?;
++                let key = match k.strip_prefix("@@") {
++                    // (a registered one: `Symbol.for(…)`)
++                    Some(s) if s.starts_with("for:") => Value::Symbol(Arc::from(format!("\u{1}for\u{1}{}", &s[4..]).as_str())),
++                    Some(s) => Value::Symbol(Arc::from(format!("Symbol.{s}").as_str())),
++                    None => Value::String(Arc::from(k)),
++                };
++                Some(Member { key, writable: f.contains('w'), enumerable: f.contains('e'), configurable: f.contains('c'), getter: f.contains('g'), setter: f.contains('s') })
++            })
++            .collect(),
++    )
++}
++
++/// Whether node's built-in `name` has a member `key` of its own (`None`:
++/// no table of it).
++pub(crate) fn has_member(name: &str, key: &str) -> Option<bool> {
++    // A typed array's statics are `%TypedArray%`'s (`Uint8Array.from`).
++    if super::binary::is_typed(name) && has_member("TypedArray", key) == Some(true) {
++        return Some(true);
++    }
++    let line = MEMBERS.lines().find(|l| l.split_once('|').is_some_and(|(n, _)| n == name))?;
++    let (_, rows) = line.split_once('|')?;
++    Some(rows.split(' ').any(|r| r.rsplit_once(':').is_some_and(|(k, _)| k == key)))
++}
++
++/// What a built-in subject is: its name in the table, and whether it is
++/// one that can't be changed.
++fn builtin_subject(v: &Value) -> Option<(String, bool)> {
++    match v {
++        Value::Object(o) => {
++            if let Some(n) = o.builtin_identity() {
++                if let Some(class) = n.strip_prefix("class ") {
++                    return Some((class.to_string(), true));
++                }
++                let frozen = n.ends_with(".prototype");
++                return Some((n.to_string(), frozen));
++            }
++            None
++        }
++        Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__global__" => Some((method_name.to_string(), true)),
++        Value::BuiltinMethod { .. } => Some((String::new(), true)),
++        _ => None,
++    }
++}
++
++/// What node has that the VM gives no value of where it is read: a
++/// prototype's `length` (`Array.prototype` is an array), a built-in's
++/// `name` and `length`, its `Symbol.toStringTag`, `Array.prototype`'s
++/// `Symbol.unscopables`.
++fn fallback(name: &str, key: &Value) -> Value {
++    let proto = name.strip_suffix(".prototype");
++    match key {
++        Value::String(k) if k.as_ref() == "length" => Value::Int(if proto.is_some() { 0 } else { super::builtin_length("__global__", name) }),
++        Value::String(k) if k.as_ref() == "name" => Value::String(Arc::from(if proto.is_some() { "" } else { name.rsplit('.').next().unwrap_or(name) })),
++        Value::Symbol(s) if s.as_ref() == crate::value::TO_STRING_TAG => Value::String(Arc::from(proto.unwrap_or(name))),
++        Value::Symbol(s) if s.as_ref() == "Symbol.unscopables" && name == "Array.prototype" => {
++            let mut d = crate::value::ObjectData::new(IndexMap::new(), Some(Value::Null));
++            for k in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] {
++                d.insert(Arc::from(k), Value::Bool(true));
++            }
++            Value::Object(crate::value::ObjectRef::new(d))
++        }
++        _ => Value::Undefined,
++    }
++}
++
++/// An own member found: its key, and either its value or its accessor.
++struct Own {
++    key: Value,
++    value: Value,
++    get: Option<Value>,
++    set: Option<Value>,
++    writable: bool,
++    enumerable: bool,
++    configurable: bool,
++}
++
++fn key_text(k: &Value) -> String {
++    match k {
++        Value::Symbol(s) => format!("[{}]", crate::value::symbol_description(s).unwrap_or_default()),
++        other => other.to_js_string(),
++    }
++}
++
++impl Vm {
++    /// The own members of a built-in, in node's order.
++    fn builtin_own(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
++        let mut out: Vec<Own> = Vec::new();
++        let table = members(name).unwrap_or_else(|| {
++            // A built-in function of none of node's tables: its `length` and `name`.
++            ["length", "name"].iter().map(|k| Member { key: Value::String(Arc::from(*k)), writable: false, enumerable: false, configurable: true, getter: false, setter: false }).collect()
++        });
++        let own_data = |k: &Value| -> bool {
++            match (subject, k) {
++                (Value::Object(o), Value::String(s)) => o.borrow().has_own(s),
++                (Value::Object(o), Value::Symbol(s)) => o.borrow().symbol(s).is_some(),
++                _ => false,
++            }
++        };
++        for m in table {
++            self.tracker.check_time(&self.limits)?;
++            let (w, c) = (m.writable && !frozen, m.configurable && !frozen);
++            if m.getter || m.setter {
++                // (node's getters of registered symbols are plain `get`s: `setTimeout`'s.)
++                let shown = match &m.key {
++                    Value::Symbol(s) if s.starts_with("\u{1}for\u{1}") => String::new(),
++                    k => key_text(k),
++                };
++                let get = m.getter.then(|| super::builtin_method("__builtinget__", format!("get {shown}").trim_end()));
++                let set = m.setter.then(|| super::builtin_method("__builtinset__", &format!("set {shown}")));
++                out.push(Own { key: m.key, value: Value::Undefined, get, set, writable: false, enumerable: m.enumerable, configurable: c });
++                continue;
++            }
++            // A script's own value of it (on a namespace that is kept: an
++            // assignment keeps a member's attributes, as JavaScript's).
++            let value = if own_data(&m.key) {
++                match (subject, &m.key) {
++                    (Value::Object(o), Value::String(k)) => o.borrow().get(k).cloned().unwrap_or_default(),
++                    (Value::Object(o), Value::Symbol(k)) => o.borrow().symbol(k).cloned().unwrap_or_default(),
++                    _ => Value::Undefined,
++                }
++            } else {
++                match &m.key {
++                    Value::Symbol(s) => symbol_property(subject, s),
++                    Value::String(k) => match self.get_property(subject, k)? {
++                        Got::Value(v) => v,
++                        Got::Getter(_) => Value::Undefined,
++                    },
++                    _ => Value::Undefined,
++                }
++            };
++            let value = match (value, &m.key) {
++                (Value::Undefined, k) => fallback(name, k),
++                (v, _) => v,
++            };
++            if matches!(value, Value::Undefined) {
++                continue;
++            }
++            out.push(Own { key: m.key, value, get: None, set: None, writable: w, enumerable: m.enumerable, configurable: c });
++        }
++        Ok(out)
++    }
++
++    /// (0030) `Object.getOwnPropertyNames`, `Reflect.ownKeys`,
++    /// `Object.getOwnPropertySymbols`, the descriptors, `hasOwn` and
++    /// `hasOwnProperty`, and `isFrozen`/`isSealed`/`isExtensible`, of a
++    /// built-in: node's members (`None`: not one, or the VM's own answer).
++    pub(crate) fn builtin_reflect(&mut self, object: &str, method: &str, receiver: Option<&Value>, args: &[Value]) -> Result<Option<Value>> {
++        let subject = if object == "Object.prototype" { receiver.cloned().unwrap_or_default() } else { args.first().cloned().unwrap_or_default() };
++        let wanted = matches!(
++            (object, method),
++            ("Object", "getOwnPropertyNames" | "getOwnPropertySymbols" | "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors" | "hasOwn" | "isFrozen" | "isSealed" | "isExtensible")
++                | ("Reflect", "ownKeys" | "getOwnPropertyDescriptor" | "isExtensible")
++                | ("Object.prototype", "hasOwnProperty")
++        );
++        if !wanted {
++            return Ok(None);
++        }
++        let Some((name, frozen)) = builtin_subject(&subject) else { return Ok(None) };
++        // A class of the script's (or a function) isn't one.
++        if let Value::Object(o) = &subject {
++            if matches!(o.borrow().kind(), ObjectKind::Class(_)) && !name.ends_with("Error") {
++                return Ok(None);
++            }
++        }
++        match method {
++            "isFrozen" | "isSealed" if frozen => return Ok(Some(Value::Bool(true))),
++            "isExtensible" if frozen => return Ok(Some(Value::Bool(false))),
++            "isFrozen" | "isSealed" | "isExtensible" => return Ok(None),
++            _ => {}
++        }
++        let mut own = self.builtin_own(&subject, &name, frozen)?;
++        // The rest: what the object has of its own besides (a kept
++        // namespace's script-set members, an error prototype's).
++        if let Value::Object(o) = &subject {
++            let d = super::objects::descriptors(&subject);
++            if let Value::Object(m) = &d {
++                let b = m.borrow();
++                for (k, v) in b.iter() {
++                    if own.iter().any(|x| matches!(&x.key, Value::String(s) if s == k)) {
++                        continue;
++                    }
++                    let flag = |f: &str| matches!(&v, Value::Object(dd) if matches!(dd.borrow().get(f), Some(Value::Bool(true))));
++                    let field = |f: &str| match &v {
++                        Value::Object(dd) => dd.borrow().get(f).cloned(),
++                        _ => None,
++                    };
++                    let accessor = field("get").is_some() || field("set").is_some();
++                    own.push(Own {
++                        key: Value::String(k.clone()),
++                        value: field("value").unwrap_or_default(),
++                        get: field("get").filter(|_| accessor),
++                        set: field("set").filter(|_| accessor),
++                        writable: flag("writable") && !frozen,
++                        enumerable: flag("enumerable"),
++                        configurable: flag("configurable") && !frozen,
++                    });
++                }
++            }
++            for s in o.borrow().own_symbols() {
++                if own.iter().any(|x| matches!(&x.key, Value::Symbol(t) if *t == s)) {
++                    continue;
++                }
++                let value = o.borrow().symbol(&s).cloned().unwrap_or_default();
++                own.push(Own { key: Value::Symbol(s), value, get: None, set: None, writable: !frozen, enumerable: false, configurable: !frozen });
++            }
++        }
++        self.tracker.track_allocations(&self.limits, own.len() + 1)?;
++        let descriptor = |x: &Own| -> Value {
++            let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
++            if x.get.is_some() || x.set.is_some() {
++                m.insert(Arc::from("get"), x.get.clone().unwrap_or_default());
++                m.insert(Arc::from("set"), x.set.clone().unwrap_or_default());
++            } else {
++                m.insert(Arc::from("value"), x.value.clone());
++                m.insert(Arc::from("writable"), Value::Bool(x.writable));
++            }
++            m.insert(Arc::from("enumerable"), Value::Bool(x.enumerable));
++            m.insert(Arc::from("configurable"), Value::Bool(x.configurable));
++            Value::object(m)
++        };
++        let key_arg = if object == "Object.prototype" { args.first() } else { args.get(1) };
++        let same = |x: &Own| match (key_arg, &x.key) {
++            (Some(Value::Symbol(a)), Value::Symbol(b)) => a == b,
++            (Some(Value::Symbol(_)), _) | (_, Value::Symbol(_)) => false,
++            (Some(k), Value::String(s)) => k.to_js_string() == s.as_ref(),
++            (None, Value::String(s)) => s.as_ref() == "undefined",
++            _ => false,
++        };
++        Ok(Some(match method {
++            "getOwnPropertyNames" => Value::array(own.iter().filter(|x| !matches!(x.key, Value::Symbol(_))).map(|x| x.key.clone()).collect()),
++            "getOwnPropertySymbols" => Value::array(own.iter().filter(|x| matches!(x.key, Value::Symbol(_))).map(|x| x.key.clone()).collect()),
++            "ownKeys" => {
++                let mut keys: Vec<Value> = own.iter().filter(|x| !matches!(x.key, Value::Symbol(_))).map(|x| x.key.clone()).collect();
++                keys.extend(own.iter().filter(|x| matches!(x.key, Value::Symbol(_))).map(|x| x.key.clone()));
++                Value::array(keys)
++            }
++            "getOwnPropertyDescriptor" => match own.iter().find(|x| same(x)) {
++                Some(x) => descriptor(x),
++                None => Value::Undefined,
++            },
++            "getOwnPropertyDescriptors" => {
++                let out = crate::value::ObjectRef::from(IndexMap::new());
++                for x in own.iter().filter(|x| !matches!(x.key, Value::Symbol(_))) {
++                    if let Value::String(k) = &x.key {
++                        out.insert(k.clone(), descriptor(x));
++                    }
++                }
++                for x in own.iter() {
++                    if let Value::Symbol(s) = &x.key {
++                        out.borrow_mut().set_symbol(s.clone(), descriptor(x));
++                    }
++                }
++                Value::Object(out)
++            }
++            _ => Value::Bool(own.iter().any(|x| same(x))),
++        }))
++    }
++}
+diff --git a/crates/zapcode-core/src/vm/show.rs b/crates/zapcode-core/src/vm/show.rs
+index f75edb8..1de4e59 100644
+--- a/crates/zapcode-core/src/vm/show.rs
++++ b/crates/zapcode-core/src/vm/show.rs
+@@ -570,7 +570,8 @@ impl Vm {
+                 Some("Function".to_string()),
+                 None,
+                 Kind::Function { name: value::builtin_shown_name(object_name, method_name).to_string(), class: false, extends: None, is_async: false, generator: false },
+-                Vec::new(),
++                // (0030) node's promisified timers, a getter of `setTimeout` and `setImmediate`.
++                if super::promisified(v) { vec![Prop { key: Key::Symbol(Some("nodejs.util.promisify.custom".into())), value: PropValue::Getter }] } else { Vec::new() },
+             ),
+             Value::Generator(g) => plain(Some("Object".to_string()), Some(if g.is_async { "AsyncGenerator" } else { "Generator" }.to_string()), Kind::Plain, Vec::new()),
+             Value::Object(o) => self.object_obj(o, id, level, shallow, b),
+@@ -612,7 +613,9 @@ impl Vm {
+                     head.append(&mut props);
+                     props = head;
+                 }
+-                let native = c.span.1 <= c.span.0;
++                // (0030) A host's class standing in for a native function
++                // (`__native(C, "function")`) is one; its others stay classes.
++                let native = c.span == (0, 0);
+                 if native {
+                     return mk(Some("Function".to_string()), None, Kind::Function { name: c.name.to_string(), class: false, extends: None, is_async: false, generator: false }, props);
+                 }
+@@ -747,11 +750,10 @@ impl Vm {
+                     }
+                 }
+                 // The prelude's `Date` (a class named `Date` holding its time
+-                // value in `t`).
+-                if ctor.as_deref() == Some("Date") && matches!(o.borrow().get("t"), Some(Value::Int(_) | Value::Float(_))) {
+-                    if let Some(t) = o.borrow().get("t").map(Value::to_number) {
+-                        return mk(Some("Date".to_string()), None, Kind::Date(iso(t)), Vec::new());
+-                    }
++                // value where no listing sees it: (0030) its host view).
++                if let Some(t) = crate::value::date_value(o) {
++                    let props = self.props_of(o, level, shallow, b, &[]);
++                    return mk(ctor.or(Some("Date".to_string())), None, Kind::Date(iso(t)), props);
+                 }
+                 let props = self.props_of(o, level, shallow, b, &[]);
+                 mk(ctor, tag, Kind::Plain, props)
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index 9296875..0e5d178 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -145,6 +145,10 @@ pub(crate) enum Task {
+     /// (`[nodejs.util.inspect.custom]`) made as calls of the loop: the text
+     /// pushed, or written as a line of the console's (`Some(method)`).
+     Inspect { req: super::show::Req, results: Vec<Value>, waiting: bool, console: Option<Arc<str>> },
++    /// (0030) An error's `name: message` (`Error.prototype.toString`, the
++    /// first line of its `stack` when first read: then kept) with `name` or
++    /// `message` a getter, called as calls of the loop.
++    ErrText { err: Value, parts: Vec<Value>, stack: bool },
+ }
+ 
+ /// (0025) Where `JSON.parse`'s reviver is: the values being walked, each
+@@ -407,6 +411,36 @@ impl Task {
+                     _ => Err(ZapcodeError::TypeError("Result of the Symbol.iterator method is not an object".to_string())),
+                 },
+             },
++            Task::ErrText { err, parts, stack } => {
++                if let Some(v) = input {
++                    parts.push(v);
++                }
++                while parts.len() < 2 {
++                    let key = if parts.is_empty() { "name" } else { "message" };
++                    let Value::Object(o) = &*err else { return Ok(Step::Done(vec![Value::Undefined])) };
++                    match super::lookup(o, key) {
++                        super::Found::Accessor(a) => match a.get {
++                            Some(g) => return Ok(Step::Call(Pending::new(g, err.clone(), Vec::new()))),
++                            None => parts.push(Value::Undefined),
++                        },
++                        super::Found::Data(v) => parts.push(v),
++                        super::Found::Missing => parts.push(Value::Undefined),
++                    }
++                }
++                let text = |v: &Value, d: &str| if matches!(v, Value::Undefined) { d.to_string() } else { v.to_js_string() };
++                let (name, message) = (text(&parts[0], "Error"), text(&parts[1], ""));
++                let line = match (name.is_empty(), message.is_empty()) {
++                    (true, _) => message,
++                    (_, true) => name,
++                    _ => format!("{name}: {message}"),
++                };
++                vm.tracker.track_allocation(&vm.limits)?;
++                if !*stack {
++                    return Ok(Step::Done(vec![Value::String(Arc::from(line.as_str()))]));
++                }
++                let Value::Object(o) = &*err else { return Ok(Step::Done(vec![Value::Undefined])) };
++                Ok(Step::Done(vec![o.stack_with_header(&line)]))
++            }
+             Task::Seq { calls, next, result } => match calls.get(*next).cloned() {
+                 Some(c) => {
+                     *next += 1;
+@@ -563,6 +597,10 @@ impl Task {
+                 pending(call, out);
+                 out.extend(items.iter().cloned());
+             }
++            Task::ErrText { err, parts, .. } => {
++                out.push(err.clone());
++                out.extend(parts.iter().cloned());
++            }
+             Task::Seq { calls, result, .. } => {
+                 for c in calls {
+                     c.collect(out);
+@@ -611,7 +649,7 @@ impl Vm {
+         let r = self.drive_task_inner(task, input);
+         let closer = self.task_closer.take();
+         match (r, closer) {
+-            (Err(e), Some(c)) if !e.is_limit() && self.continuations.len() == before => {
++            (Err(e), Some(c)) if !e.is_uncatchable() && self.continuations.len() == before => {
+                 let thrown = self.thrown_value(&e)?;
+                 match c {
+                     TaskCloser::Helper(src, helper) => {
+@@ -2623,6 +2661,11 @@ impl Prim {
+                             return Ok(Step::Call(Pending::new(g, v, Vec::new())));
+                         }
+                     }
++                    // (0030) An error's, its `name` or `message` a getter: called.
++                    if object_name.as_ref() == "Error.prototype" && o.error_text_calls() {
++                        self.waiting = true;
++                        return Ok(Step::Call(Pending::new(super::builtin_method("Error.prototype", "toString"), v, Vec::new())));
++                    }
+                     self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));
+                 }
+                 // (0026) A subclass's array, Set or Map without a `toString`
+diff --git a/crates/zapcode-core/src/vm/timers.rs b/crates/zapcode-core/src/vm/timers.rs
+index b3014bf..8093358 100644
+--- a/crates/zapcode-core/src/vm/timers.rs
++++ b/crates/zapcode-core/src/vm/timers.rs
+@@ -117,6 +117,19 @@ pub(crate) struct Timers {
+     /// still to say it is done.
+     #[serde(default)]
+     ran: Value,
++    /// (0030) `process.nextTick`'s queue (the host's prelude queues through
++    /// `__nextTick(f, ...args)`): run once the microtasks have, or first
++    /// after a timer's (or immediate's) callback, drained whole (ticks the
++    /// ticks queue too) before the microtasks again, as node's
++    /// `processTicksAndRejections`.
++    #[serde(default)]
++    pub(crate) ticks: VecDeque<(Value, Vec<Value>)>,
++    /// (0030) The tick queue is being drained (or is first: a callback just ran).
++    #[serde(default)]
++    pub(crate) ticking: bool,
++    /// (0030) The event loop has run (a timer's turn): `nodeTiming.loopStart`.
++    #[serde(default)]
++    pub(crate) loop_started: bool,
+ }
+ 
+ /// (0027) A timer no longer pending, as its object shows it.
+@@ -163,6 +176,10 @@ impl Timers {
+         }
+         out.push(self.ran.clone());
+         out.extend(self.waiters.iter().cloned());
++        for (f, args) in &self.ticks {
++            out.push(f.clone());
++            out.extend(args.iter().cloned());
++        }
+     }
+ 
+     pub(crate) fn find(&self, id: u64) -> Option<&Timer> {
+@@ -232,7 +249,7 @@ impl Timers {
+ }
+ 
+ /// The timer functions (globals).
+-pub(crate) const FUNCTIONS: [&str; 7] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle"];
++pub(crate) const FUNCTIONS: [&str; 12] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native"];
+ 
+ /// Where a `Task::Clock` is.
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -500,6 +517,54 @@ impl Vm {
+                 }
+                 Ok(Some(Value::Undefined))
+             }
++            // (0030) `process.nextTick(f, ...args)`'s queue (each tick an
++            // `asyncId`, as node's).
++            "__nextTick" => {
++                let f = args.next().unwrap_or_default();
++                if !is_callable(&f) {
++                    return Err(not_a_function(&f));
++                }
++                self.tracker.track_allocation(&self.limits)?;
++                self.timers.next_id = self.timers.next_id.max(1) + 1;
++                self.timers.ticks.push_back((f, args.collect()));
++                Ok(Some(Value::Undefined))
++            }
++            // (0030) Whether a timer (`ref()`ed) keeps the run going.
++            "__pending" => Ok(Some(Value::Bool(self.timers.keeps_alive()))),
++            "__loopStarted" => Ok(Some(Value::Bool(self.timers.loop_started))),
++            // (0030) A host's stand-in for a built-in: `String(f)` writes it
++            // as native code (`__native(f)` by its name, `__native(f, n)` as
++            // `n`; a class keeps being one, `__native(C, "function")` is a
++            // native function as V8's `Date`). It gives `f`.
++            "__native" => {
++                let f = args.next().unwrap_or_default();
++                let mode = args.next();
++                match &f {
++                    Value::Function(c) => {
++                        let name = match &mode {
++                            Some(Value::String(n)) => n.clone(),
++                            _ => match c.borrow().name.clone() {
++                                Some(n) => n,
++                                None => Arc::from(self.program.functions[c.func_id().0].name.clone().unwrap_or_default().as_str()),
++                            },
++                        };
++                        c.borrow_mut().native = Some(name);
++                    }
++                    Value::Object(o) => {
++                        let function = matches!(&mode, Some(Value::String(m)) if m.as_ref() == "function");
++                        if let Some(cd) = o.borrow_mut().class_mut() {
++                            cd.span = if function { (0, 0) } else { (1, 0) };
++                        }
++                    }
++                    _ => {}
++                }
++                Ok(Some(f))
++            }
++            // (0030) `process.exit(code)`: the run ends here.
++            "__exit" => {
++                let code = args.next().unwrap_or_default().to_number();
++                Err(ZapcodeError::Exit(if code.is_finite() { code as i64 } else { 0 }))
++            }
+             // The host's: a promise fulfilled once nothing is left to run
+             // (no microtask, no timer): a program's result is made after it.
+             _ => {
+@@ -596,6 +661,7 @@ impl Vm {
+         // As node: a rejection nothing handled by the time the microtasks
+         // ran ends the run, timers or not.
+         if let Some(p) = self.unhandled.first().cloned() {
++            self.failed_unhandled = true;
+             return Some(Some(Err(self.rejection(&p))));
+         }
+         if let Some(t) = self.timers.running.pop_front() {
+@@ -684,11 +750,16 @@ impl Vm {
+         }
+         self.timers.sync_except(t.id);
+         self.timers.ran = this.clone();
++        // (0030) After a callback, its ticks run before the microtasks.
++        self.timers.ticking = true;
++        self.timers.loop_started = true;
+         let depth = self.frames.len();
++        let has_args = !t.args.is_empty();
+         let r = self.drive_task(Task::call(Pending::new(t.f, this, t.args), Vec::new()), None);
+         // (0028) Its frame is the timer's `_onTimeout` (`_onImmediate`), as node calls it.
+         if let Some(f) = self.frames.get_mut(depth) {
+             f.timer = if t.kind == Kind::Immediate { 2 } else { 1 };
++            f.node_below = if t.kind == Kind::Immediate { 3 } else { 1 } + u8::from(has_args);
+         }
+         match r {
+             Ok(()) => Some(None),
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 049775d..3c6e541 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -6092,3 +6092,206 @@ DataCloneError #<WeakSet> could not be cloned.
+     at f (script:17:41)"###,
+     );
+ }
++
++// ── 0030: a host's process (ticks, exit), failures reported with their console, built-ins reflected as node's, native stand-ins, V8's guessed names, node's frames ──
++
++/// Runs `code` as a host reporting its failures does (`with_report`, an
++/// origin from line 1), `ext(x)` answering `x * 10` through bytes.
++fn run_reported(code: &str) -> Result<Value, zapcode_core::ZapcodeError> {
++    let runner = ZapcodeRun::new(code.to_string(), vec![], vec!["ext".into()], ResourceLimits::default())?.with_origin("script", 1, u32::MAX).with_report("logs");
++    let mut state = runner.start(vec![])?;
++    loop {
++        match state {
++            VmState::Complete(v) => return Ok(v),
++            VmState::Suspended { args, snapshot, .. } => {
++                let snapshot = ZapcodeSnapshot::load(&snapshot.dump()?)?;
++                let answer = match &args[0] {
++                    Value::Int(n) => Value::Int(n * 10),
++                    other => other.clone(),
++                };
++                state = snapshot.resume(answer)?;
++            }
++        }
++    }
++}
++
++fn report_of(code: &str) -> (String, String) {
++    match run_reported(code) {
++        Err(zapcode_core::ZapcodeError::Uncaught { report, console, .. }) => (report, console),
++        other => panic!("not reported: {other:?}"),
++    }
++}
++
++#[test]
++fn failures_are_reported_as_node_prints_them_with_the_console() {
++    // `with_report`: an uncaught error as node prints it (its inspection),
++    // a rejection nothing handled in node's words (or as the error it is),
++    // the VM's own errors with the stack of where they were raised (through
++    // an `await` too: the object a `catch` gets is the one thrown), a
++    // deadlock and a limit their own words; with the console global's lines.
++    let (r, c) = report_of("const logs = ['a', 'b'];\nconst e = new Error('boom'); e.code = 'X';\nthrow e;");
++    assert_eq!((r.as_str(), c.as_str()), ("Error: boom\n    at script:2:11 {\n  code: 'X'\n}", "a\nb"));
++    let (r, c) = report_of("const logs = [];\nasync function f() { await null; logs.push(String(ext(1))); null.x; }\nawait f();");
++    assert_eq!((r.as_str(), c.as_str()), ("TypeError: Cannot read properties of null (reading 'x')\n    at f (script:2:66)\n    at async script:3:1", "10"));
++    let (r, _) = report_of("Promise.reject({ a: 1 }); await null;");
++    assert!(r.starts_with("UnhandledPromiseRejection: This error originated") && r.contains("with the reason \"#<Object>\".\n    at throwUnhandledRejectionsMode (node:internal/process/promises:392:7)"), "{r}");
++    let (r, _) = report_of("class Q {} Promise.reject(new Q()); setTimeout(() => {}, 5); await null;");
++    assert!(r.contains("with the reason \"#<Q>\"."), "{r}");
++    let (r, _) = report_of("Promise.reject(new RangeError('r')); await null;");
++    assert_eq!(r, "RangeError: r\n    at script:1:16");
++    let (r, _) = report_of("throw 'plain';");
++    assert_eq!(r, "plain");
++    let (r, c) = report_of("const logs = ['w']; await new Promise(() => {});");
++    assert!(r.starts_with("runtime error: deadlock") && c == "w", "{r}");
++    assert!(matches!(run_reported("__exit(0)"), Err(zapcode_core::ZapcodeError::Uncaught { ref error, .. }) if matches!(**error, zapcode_core::ZapcodeError::Exit(0))));
++    let (r, _) = report_of("try { __exit(4); } finally { ext(1); }");
++    assert_eq!(r, "the process exited with code 4");
++    let v = run_reported("async function f() { null.y; } let a; try { await f(); } catch (e) { a = e; } const b = await f().catch((e) => e); [a.stack, a instanceof TypeError, a === b].join(' | ')").unwrap();
++    assert_eq!(v.to_js_string(), "TypeError: Cannot read properties of null (reading 'y')\n    at f (script:1:27)\n    at script:1:51 | true | false");
++}
++
++#[test]
++fn ticks_run_in_nodes_turns_through_bytes() {
++    // `__nextTick(f, ...args)` (a host's `process.nextTick`): once the
++    // microtasks of the top level ran, drained whole (ticks they queue too)
++    // before the microtasks again; first after a timer's callback; a tick's
++    // callback may make a call (the run suspends in it and resumes from bytes).
++    let (v, calls) = run_ext(
++        r#"const log = [];
++__nextTick(() => { log.push("t1"); __nextTick(() => log.push("t1.1")); Promise.resolve().then(() => log.push("p-in-t")); });
++Promise.resolve().then(() => { log.push("p1"); __nextTick((a) => log.push("t-in-p" + a + ext(1)), "!"); });
++setTimeout(() => { log.push("timer"); __nextTick(() => log.push("timer-tick")); Promise.resolve().then(() => log.push("timer-p")); }, 1);
++await new Promise((r) => setTimeout(r, 5));
++log.join(" ")"#,
++    );
++    assert_eq!(v.to_js_string(), "p1 t1 t-in-p!10 t1.1 p-in-t timer timer-tick timer-p");
++    assert_eq!(calls, 1);
++}
++
++#[test]
++fn built_ins_reflect_node_s_members_frozen() {
++    // A built-in prototype, namespace, constructor or function lists node's
++    // own members (those the VM has) in node's order, a namespace's and
++    // constructor's with node's attributes, the prototypes' and functions'
++    // neither writable nor configurable (they can't be changed: frozen);
++    // their accessors' getters (`get size`); a namespace has only what node's
++    // has (`JSON.foo` is `undefined`); `in` finds the members; the legacy
++    // `__defineGetter__` & co.
++    as_node(
++        r#"const out = [];
++out.push(Object.getOwnPropertyNames(Array.prototype).slice(0, 6).join());
++out.push(Reflect.ownKeys(Map.prototype).map(String).join());
++out.push(Object.getOwnPropertyNames(JSON).join(), Object.getOwnPropertyNames(Reflect).length, Object.getOwnPropertyNames(Object.prototype).join());
++out.push(JSON.stringify(Object.getOwnPropertyDescriptor(Array.prototype, "map")), JSON.stringify(Object.getOwnPropertyDescriptor(Array, "from")), JSON.stringify(Object.getOwnPropertyDescriptor(Number, "EPSILON")));
++out.push([Object.isFrozen(Array.prototype), Object.isExtensible(Array.prototype), Object.isFrozen(Array), "parse" in JSON, typeof JSON.foo, JSON.name, Object.hasOwn(Array, "from"), Array.prototype.hasOwnProperty("map"), "fromCharCode" in String].join());
++const d = Object.getOwnPropertyDescriptor(Map.prototype, "size"); out.push(d.get.name, d.get.call(new Map([[1, 1]])), d.set, String(Map.prototype[Symbol.toStringTag]));
++const o = {}; o.__defineGetter__("x", () => 5); out.push(o.x, typeof o.__lookupGetter__("x"), Object.keys(o).join());
++out.push(Object.getOwnPropertyNames(String).join(), Object.getOwnPropertyNames(Error).join(), Object.getOwnPropertyNames(TypeError.prototype).join());
++out.join("\n")"#,
++        r#"length,constructor,at,concat,copyWithin,fill
++constructor,get,set,has,delete,clear,entries,forEach,keys,size,values,Symbol(Symbol.toStringTag),Symbol(Symbol.iterator)
++parse,stringify,rawJSON,isRawJSON
++13
++constructor,__defineGetter__,__defineSetter__,hasOwnProperty,__lookupGetter__,__lookupSetter__,isPrototypeOf,propertyIsEnumerable,toString,valueOf,__proto__,toLocaleString
++{"writable":false,"enumerable":false,"configurable":false}
++{"writable":true,"enumerable":false,"configurable":true}
++{"value":2.220446049250313e-16,"writable":false,"enumerable":false,"configurable":false}
++true,false,false,true,undefined,,true,true,true
++get size
++1
++
++undefined
++5
++function
++x
++length,name,prototype,fromCharCode,fromCodePoint,raw
++length,name,prototype,captureStackTrace,prepareStackTrace,stackTraceLimit
++constructor,name,message"#,
++    );
++}
++
++#[test]
++fn a_hosts_stand_ins_write_as_native_code() {
++    // `__native(f)`: a host's function standing in for a built-in writes as
++    // V8 writes a native one (by its name, or the one given); a class stays
++    // one (`[class E]`), unless it stands in for a native function
++    // (`__native(C, "function")`: `[Function: C]`, called without `new`
++    // through its host view).
++    as_node(
++        r#"const f = __native({ random() { return 4; } }.random);
++const g = __native((...xs) => xs.length, "");
++class C { constructor() { this.made = true; } }
++__native(C, "function");
++__hostView(C, function () { return "called"; });
++class E {}
++__native(E);
++[String(f), f.name, f(), String(g), g.name, g(1, 2), String(C), __inspect(C), C(), new C().made, String(E), __inspect(E), String(class F {}).length].join("\n")"#,
++        "function random() { [native code] }\nrandom\n4\nfunction () { [native code] }\n\n2\nfunction C() { [native code] }\n[Function: C]\ncalled\ntrue\nfunction E() { [native code] }\n[class E]\n10",
++    );
++}
++
++#[test]
++fn stacks_name_frames_and_calls_as_v8() {
++    // V8's guess at an anonymous function's name where it was assigned
++    // (`withRetry.retries`, `o.<computed>`, `o.x.o.y`) or the variable an array of it
++    // was declared as (`Array.arr`); a method call after its receiver's type
++    // (`Object.f`, `Map.named`, `Number.named`), with the key it was found at
++    // (`[as m]`), an anonymous one `Type.<anonymous>`; a call whose callee
++    // doesn't end in a name (`xs[0]()`, `f()()`) at its `(`.
++    let v = run_reported(
++        r#"const fr = (f, t) => { try { f.call(t); } catch (e) { return e.stack.split("\n")[1].trim().replace(/ \(.*/, ""); } };
++const withRetry = {}; withRetry.retries = function () { throw new Error(); };
++const q = {}; q.m = function named() { throw new Error(); };
++const z = {}; z["k" + 1] = function () { throw new Error(); };
++const arr = [function () { throw new Error(); }];
++const o = {}; o.x = o.y = function () { throw new Error(); };
++class C { static s = function () { throw new Error(); }; }
++const out = [fr(withRetry.retries, withRetry), fr(q.m, q), fr(z.k1, z), fr(arr[0], arr), fr(o.x, o), fr(C.s, new C()), fr(function () { throw new Error(); }, {}), fr(function named() { throw new Error(); }, new Map()), fr(function named() { throw new Error(); }, 5), fr(withRetry.retries)];
++const at = (f) => { try { f(); } catch (e) { return e.stack.split("\n")[2].trim(); } };
++out.push(at(() => arr[0]()), at(() => (() => withRetry.retries)()()));
++out.join("\n")"#,
++    )
++    .unwrap();
++    assert_eq!(
++        v.to_js_string(),
++        "at withRetry.retries\nat Object.named [as m]\nat z.<computed> [as k1]\nat Array.arr\nat o.x.o.y\nat C.s\nat Object.<anonymous>\nat Map.named\nat Number.named\nat withRetry.retries\nat script:10:25\nat script:10:66"
++    );
++}
++
++#[test]
++fn timers_ticks_and_the_loop_as_node_shows_them_through_bytes() {
++    // node's frames below the callbacks it calls (a timeout's, with
++    // arguments or not, an immediate's, a tick's); `setTimeout`'s and
++    // `setImmediate`'s promisified ones (`[util.promisify.custom]`, a getter
++    // giving the host's `__promisified_setTimeout`), listed and inspected as
++    // node's; `__loopStarted()` once a timer's turn came; an error's `name`
++    // getter called for its `stack`'s first line and `String(e)` (a call of
++    // the loop: it may make a call).
++    let (v, calls) = run_ext(
++        r#"const tail = (e) => e.stack.split("\n").slice(2).join(" | ");
++const out = [__loopStarted()];
++await new Promise((r) => setTimeout((x) => { out.push(tail(new Error())); r(); }, 1, 5));
++await new Promise((r) => setImmediate(() => { out.push(tail(new Error())); r(); }));
++await new Promise((r) => __nextTick(() => { out.push(tail(new Error())); r(); }));
++var __promisified_setTimeout = function setTimeout(ms, v) { return new Promise((r) => globalThis.setTimeout(() => r(v), ms)); };
++const c = Symbol.for("nodejs.util.promisify.custom");
++out.push(__loopStarted(), await setTimeout[c](1, "v"), typeof Object.getOwnPropertyDescriptor(setTimeout, c).get, Reflect.ownKeys(setTimeout).map(String).join(), __inspect(setTimeout));
++class Named extends Error { get name() { return "N" + ext(1); } }
++const e = new Named("m");
++out.push(e.stack.split("\n")[0], String(e), `${e}`);
++out.join("\n")"#,
++    );
++    assert_eq!(
++        v.to_js_string(),
++        "false\n    at listOnTimeout (node:internal/timers:587:11) |     at process.processTimers (node:internal/timers:521:7)\n    at process.processImmediate (node:internal/timers:484:21)\n    at process.processTicksAndRejections (node:internal/process/task_queues:84:11)\ntrue\nv\nfunction\nlength,name,prototype,Symbol(nodejs.util.promisify.custom)\n[Function: setTimeout] {\n  [Symbol(nodejs.util.promisify.custom)]: [Getter]\n}\nN10: m\nN10: m\nN10: m"
++    );
++    assert_eq!(calls, 3);
++}
++
++#[test]
++fn process_is_a_name_only_a_program_declaring_it_has() {
++    // A bare engine has no `process` (a sandbox violation to name); a host's
++    // program declaring one at its top level (its prelude's) has it.
++    assert!(matches!(eval_ts("process.exit(1)"), Err(zapcode_core::ZapcodeError::SandboxViolation(_))));
++    assert_eq!(eval_ts_text("var process = { platform: 'linux' }; process.platform"), "linux");
++}

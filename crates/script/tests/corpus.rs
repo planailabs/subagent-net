@@ -113,7 +113,7 @@ fn record(source: &str) -> (Step, Vec<Suspension>) {
 fn end(step: &Step) -> Value {
     match step {
         Step::Done { value, console } => json!({"value": value, "console": console}),
-        Step::Failed(e) => json!({"failed": e}),
+        Step::Failed { error, console } => json!({"failed": error, "console": console}),
         Step::Calls(c) => panic!("not at its end: {c:?}"),
     }
 }

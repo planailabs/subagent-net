@@ -570,7 +570,8 @@ impl Vm {
                 Some("Function".to_string()),
                 None,
                 Kind::Function { name: value::builtin_shown_name(object_name, method_name).to_string(), class: false, extends: None, is_async: false, generator: false },
-                Vec::new(),
+                // (0030) node's promisified timers, a getter of `setTimeout` and `setImmediate`.
+                if super::promisified(v) { vec![Prop { key: Key::Symbol(Some("nodejs.util.promisify.custom".into())), value: PropValue::Getter }] } else { Vec::new() },
             ),
             Value::Generator(g) => plain(Some("Object".to_string()), Some(if g.is_async { "AsyncGenerator" } else { "Generator" }.to_string()), Kind::Plain, Vec::new()),
             Value::Object(o) => self.object_obj(o, id, level, shallow, b),
@@ -612,7 +613,9 @@ impl Vm {
                     head.append(&mut props);
                     props = head;
                 }
-                let native = c.span.1 <= c.span.0;
+                // (0030) A host's class standing in for a native function
+                // (`__native(C, "function")`) is one; its others stay classes.
+                let native = c.span == (0, 0);
                 if native {
                     return mk(Some("Function".to_string()), None, Kind::Function { name: c.name.to_string(), class: false, extends: None, is_async: false, generator: false }, props);
                 }
@@ -747,11 +750,10 @@ impl Vm {
                     }
                 }
                 // The prelude's `Date` (a class named `Date` holding its time
-                // value in `t`).
-                if ctor.as_deref() == Some("Date") && matches!(o.borrow().get("t"), Some(Value::Int(_) | Value::Float(_))) {
-                    if let Some(t) = o.borrow().get("t").map(Value::to_number) {
-                        return mk(Some("Date".to_string()), None, Kind::Date(iso(t)), Vec::new());
-                    }
+                // value where no listing sees it: (0030) its host view).
+                if let Some(t) = crate::value::date_value(o) {
+                    let props = self.props_of(o, level, shallow, b, &[]);
+                    return mk(ctor.or(Some("Date".to_string())), None, Kind::Date(iso(t)), props);
                 }
                 let props = self.props_of(o, level, shallow, b, &[]);
                 mk(ctor, tag, Kind::Plain, props)

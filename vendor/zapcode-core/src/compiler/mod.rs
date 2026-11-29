@@ -33,6 +33,10 @@ pub struct CompiledProgram {
     /// script proper is on, first and last (the others are the host's).
     #[serde(default)]
     pub origin: Option<(String, u32, u32)>,
+    /// (0030) `ZapcodeRun::with_report`: the global holding the console's
+    /// lines, which a failure reports with node's account of it.
+    #[serde(default)]
+    pub report: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -72,6 +76,9 @@ pub struct CompiledFunction {
     /// (0028) See `FunctionDef::computed_prefix`.
     #[serde(default)]
     pub computed_prefix: Option<String>,
+    /// (0030) See `FunctionDef::guessed_name`.
+    #[serde(default)]
+    pub guessed_name: Option<String>,
 }
 
 /// (subnet patch) Where a captured variable is found when a closure is made:
@@ -955,6 +962,7 @@ impl Compiler {
             uses_arguments: f.uses_arguments && !f.is_arrow,
             positions: Vec::new(),
             computed_prefix: f.computed_prefix.clone(),
+            guessed_name: f.guessed_name.clone(),
         }));
         for s in &program.body {
             function_scope_names(s, &self.defs, true, &mut self.var_names);
@@ -1037,6 +1045,7 @@ impl Compiler {
             uses_arguments: func.uses_arguments && !func.is_arrow,
             positions: sorted_positions(func_compiler.positions),
             computed_prefix: func.computed_prefix.clone(),
+            guessed_name: func.guessed_name.clone(),
         })
     }
 
@@ -2495,6 +2504,7 @@ impl Compiler {
             inferred_name: None,
             uses_arguments: false,
             computed_prefix: None,
+            guessed_name: None,
         };
         let compiled = self.compile_function_def_with(
             &def,
@@ -3122,6 +3132,7 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
         }),
         positions: sorted_positions(compiler.positions),
         origin: None,
+        report: None,
     })
 }
 

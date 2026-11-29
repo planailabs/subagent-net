@@ -2052,6 +2052,8 @@ impl Agent {
         if let Some(id) = self.turn.take() {
             let result = self.messages.iter().rev().find(|m| m.tool_call_id.as_deref() == Some(id.as_str())).and_then(|m| m.content.clone()).unwrap_or_default();
             let answer = match serde_json::from_str::<Value>(&result) {
+                // A failed run (`{error, console}`): its error is the answer.
+                Ok(v) if v["error"].is_string() => format!("error: {}", v["error"].as_str().unwrap_or_default()),
                 Ok(v) => match &v["value"] {
                     Value::Null => String::new(),
                     Value::String(s) => s.clone(),

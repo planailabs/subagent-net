@@ -117,6 +117,19 @@ pub(crate) struct Timers {
     /// still to say it is done.
     #[serde(default)]
     ran: Value,
+    /// (0030) `process.nextTick`'s queue (the host's prelude queues through
+    /// `__nextTick(f, ...args)`): run once the microtasks have, or first
+    /// after a timer's (or immediate's) callback, drained whole (ticks the
+    /// ticks queue too) before the microtasks again, as node's
+    /// `processTicksAndRejections`.
+    #[serde(default)]
+    pub(crate) ticks: VecDeque<(Value, Vec<Value>)>,
+    /// (0030) The tick queue is being drained (or is first: a callback just ran).
+    #[serde(default)]
+    pub(crate) ticking: bool,
+    /// (0030) The event loop has run (a timer's turn): `nodeTiming.loopStart`.
+    #[serde(default)]
+    pub(crate) loop_started: bool,
 }
 
 /// (0027) A timer no longer pending, as its object shows it.
@@ -163,6 +176,10 @@ impl Timers {
         }
         out.push(self.ran.clone());
         out.extend(self.waiters.iter().cloned());
+        for (f, args) in &self.ticks {
+            out.push(f.clone());
+            out.extend(args.iter().cloned());
+        }
     }
 
     pub(crate) fn find(&self, id: u64) -> Option<&Timer> {
@@ -232,7 +249,7 @@ impl Timers {
 }
 
 /// The timer functions (globals).
-pub(crate) const FUNCTIONS: [&str; 7] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle"];
+pub(crate) const FUNCTIONS: [&str; 12] = ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "__idle", "__nextTick", "__pending", "__exit", "__loopStarted", "__native"];
 
 /// Where a `Task::Clock` is.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -500,6 +517,54 @@ impl Vm {
                 }
                 Ok(Some(Value::Undefined))
             }
+            // (0030) `process.nextTick(f, ...args)`'s queue (each tick an
+            // `asyncId`, as node's).
+            "__nextTick" => {
+                let f = args.next().unwrap_or_default();
+                if !is_callable(&f) {
+                    return Err(not_a_function(&f));
+                }
+                self.tracker.track_allocation(&self.limits)?;
+                self.timers.next_id = self.timers.next_id.max(1) + 1;
+                self.timers.ticks.push_back((f, args.collect()));
+                Ok(Some(Value::Undefined))
+            }
+            // (0030) Whether a timer (`ref()`ed) keeps the run going.
+            "__pending" => Ok(Some(Value::Bool(self.timers.keeps_alive()))),
+            "__loopStarted" => Ok(Some(Value::Bool(self.timers.loop_started))),
+            // (0030) A host's stand-in for a built-in: `String(f)` writes it
+            // as native code (`__native(f)` by its name, `__native(f, n)` as
+            // `n`; a class keeps being one, `__native(C, "function")` is a
+            // native function as V8's `Date`). It gives `f`.
+            "__native" => {
+                let f = args.next().unwrap_or_default();
+                let mode = args.next();
+                match &f {
+                    Value::Function(c) => {
+                        let name = match &mode {
+                            Some(Value::String(n)) => n.clone(),
+                            _ => match c.borrow().name.clone() {
+                                Some(n) => n,
+                                None => Arc::from(self.program.functions[c.func_id().0].name.clone().unwrap_or_default().as_str()),
+                            },
+                        };
+                        c.borrow_mut().native = Some(name);
+                    }
+                    Value::Object(o) => {
+                        let function = matches!(&mode, Some(Value::String(m)) if m.as_ref() == "function");
+                        if let Some(cd) = o.borrow_mut().class_mut() {
+                            cd.span = if function { (0, 0) } else { (1, 0) };
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(Some(f))
+            }
+            // (0030) `process.exit(code)`: the run ends here.
+            "__exit" => {
+                let code = args.next().unwrap_or_default().to_number();
+                Err(ZapcodeError::Exit(if code.is_finite() { code as i64 } else { 0 }))
+            }
             // The host's: a promise fulfilled once nothing is left to run
             // (no microtask, no timer): a program's result is made after it.
             _ => {
@@ -596,6 +661,7 @@ impl Vm {
         // As node: a rejection nothing handled by the time the microtasks
         // ran ends the run, timers or not.
         if let Some(p) = self.unhandled.first().cloned() {
+            self.failed_unhandled = true;
             return Some(Some(Err(self.rejection(&p))));
         }
         if let Some(t) = self.timers.running.pop_front() {
@@ -684,11 +750,16 @@ impl Vm {
         }
         self.timers.sync_except(t.id);
         self.timers.ran = this.clone();
+        // (0030) After a callback, its ticks run before the microtasks.
+        self.timers.ticking = true;
+        self.timers.loop_started = true;
         let depth = self.frames.len();
+        let has_args = !t.args.is_empty();
         let r = self.drive_task(Task::call(Pending::new(t.f, this, t.args), Vec::new()), None);
         // (0028) Its frame is the timer's `_onTimeout` (`_onImmediate`), as node calls it.
         if let Some(f) = self.frames.get_mut(depth) {
             f.timer = if t.kind == Kind::Immediate { 2 } else { 1 };
+            f.node_below = if t.kind == Kind::Immediate { 3 } else { 1 } + u8::from(has_args);
         }
         match r {
             Ok(()) => Some(None),

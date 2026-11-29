@@ -107,7 +107,8 @@ you, as the client tool would.
 - `tools.parallel([{ tool, args }, …])` makes several calls at once and returns their results in order \
 (`Promise.all` runs them one after the other).
 - A failing call throws `ToolError` (`e.message`, `e.tool`); one a hook or a person refused throws \
-`Denied` (`e.message`, `e.by`). Uncaught, the run fails with that error.
+`Denied` (`e.message`, `e.by`). Uncaught, the run fails with that error (as node prints it), and the result is \
+`{error, console}`: what was logged before is kept.
 - Each call is judged as if you made it: hooks see it, `approve` asks a person. A call that waits (an \
 approval, a client's answer, a child) makes the run wait; nothing is lost meanwhile.
 - `now()` is the time (unix ms), `random()` a number in [0, 1), `sleep(\"10m\")` waits (durably); `setTimeout` and \
@@ -205,14 +206,29 @@ objects (`EventTarget`, `AbortSignal`, `Event`, `performance`, `Timeout`, …) c
 `at f (script:LINE:COL)`, lines of your code only (your top level unnamed, `at script:4:7`, as a module's in node; the \
 host's own frames are left out, as node's own would be), with the `async` functions waiting at `await` for it \
 (`at async g (script:…)`, `at async Promise.all (index 0)`) and the built-in a callback runs in (`at Array.map (<anonymous>)`, \
-`at Timeout._onTimeout (…)`), as V8's are.
+`at Timeout._onTimeout (…)`, node's own frames below a timer's, an immediate's or a tick's callback), as V8's are, with V8's \
+names (`at Object.f`, `at withRetry.retries` for a function assigned there, `at Object.named [as m]`).
+
+`process` is there, a fixed and safe one: `platform` `linux`, `arch` `x64`, node 22's `version`/`versions`/`release`, \
+`pid` 1, `argv` `['node', 'script']`, an empty `env` of the run's own, `cwd()` `/`, `hrtime()`/`hrtime.bigint()`/`uptime()` \
+on the logged clock, `nextTick` (in node's order: after the promise callbacks of the top level, first after a timer's \
+callback), `emitWarning` (printed as node prints it), `stdout.write`/`stderr.write` (into the console, without a line \
+break of their own), node's EventEmitter methods (`on`, `once`, `off`, `emit`, …; `beforeExit` and `exit` are emitted \
+at the end), `exitCode`, and `exit(code)`: it ends the run at once (no timer, no `finally` runs), with what was logged; \
+`exit()`/`exit(0)` is a run that returned nothing, any other code (or an `exitCode` left at the end) fails the run. \
+There is nothing of the machine's behind it: `memoryUsage()` and `cpuUsage()` are zeros, `kill` finds no process, \
+`chdir` no directory, `abort()` is `exit(134)`.
+
+A run that fails (an uncaught error, a rejection nothing handled, a limit) fails with the error as node prints it \
+(`Error: boom\n    at script:3:7 {\n  code: 'X'\n}`; a rejection of what is no error in node's `UnhandledPromiseRejection` \
+words), and keeps what it logged before: `scripting.run`'s result is then `{error, console}`.
 
 The locale is always `en-US` and the time zone always `UTC` unless a script names others, and `navigator` is fixed \
 (`userAgent` `Node.js/22`, `language` `en-US`, `platform` `Linux x86_64`, `hardwareConcurrency` 1): the machine a run is on \
 never shows (a run replays alike anywhere).
 
-Not there: `import`/`require`, `eval`/`new Function`, decorators, node's modules and its process's objects (`process`, \
-`Buffer`: `globalThis` has none of them). `sleep(\"10m\")` pauses the whole run (timers fire after it); \
+Not there: `import`/`require`, `eval`/`new Function`, decorators, node's modules, `Buffer`, `process.stdin` and \
+`process.on('uncaughtException')`/`('unhandledRejection')` (a failure ends the run). `sleep(\"10m\")` pauses the whole run (timers fire after it); \
 `await new Promise((r) => setTimeout(r, ms))` lets other timers run meanwhile. \
 The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match`, `re.matchAll`, `re.replace` \
 (`$1` refers to a group), `re.split`. `Promise.all` works, but runs tool calls one after the other: use \
@@ -220,8 +236,13 @@ The older `re.*` helpers still work: `re.test(pattern, text, flags?)`, `re.match
 (`xs.map((x) => tools.a.b(x))`: there it gives its result, not a promise), a sort's comparator, a replacer, a reviver, \
 a `replace` function, a `.then` callback, a getter, setter, `toString()` or `next()`, a proxy's trap, and a generator's body.\n\
 \
-Intended differences from node (by design): the built-in prototypes and error classes are frozen \
-(`Array.prototype.x = …` is a `TypeError`); the code runs in strict mode; there is no `fetch` (the network is reached \
+Intended differences from node (by design): the built-in prototypes, error classes and functions are frozen \
+(`Array.prototype.x = …` is a `TypeError`; reflected, they list node's members but say so: \
+`Object.isFrozen(Array.prototype)`, their members neither writable nor configurable); `process` is the fixed one above \
+(its `pid`, `argv`, `env`, `execPath` `node`, `cwd()` and figures are no machine's, its signal and file-system calls fail); \
+what stands in for node's built-ins written in JavaScript (`setTimeout`, `EventTarget`, `process.nextTick`, …) writes as \
+native code (`String(f)`), not as node's source; a failed run's error is what node prints of it without the source line \
+and caret above it and node's version below; the code runs in strict mode; there is no `fetch` (the network is reached \
 only through the mixture's governed tools); times are the logged clock's whole milliseconds counted from the run's first \
 reading of it, not the machine's (a `Timeout`'s `_idleStart`, `performance.now()`, an event's `timeStamp` and \
 `console.time` are whole milliseconds, `performance.nodeTiming`'s start-up figures are 0, `eventLoopUtilization()` counts \
@@ -395,7 +416,9 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          const __logs = [];\n\
          let __indent = \"\";\n\
          const __counts = new Map();\n\
-         function __log(text) { __logs.push(__indent === \"\" ? text : text.split(\"\\n\").map((l) => __indent + l).join(\"\\n\")); }\n\
+         let __open = false;\n\
+         function __write(s) { if (s === \"\") { return; } const parts = s.split(\"\\n\"); if (!__open) { __logs.push(\"\"); } __logs[__logs.length - 1] += parts[0]; for (let i = 1; i < parts.length; i++) { __logs.push(parts[i]); } __open = parts[parts.length - 1] !== \"\"; if (!__open) { __logs.pop(); } }\n\
+         function __log(text) { __write((__indent === \"\" ? text : text.split(\"\\n\").map((l) => __indent + l).join(\"\\n\")) + \"\\n\"); }\n\
          var console = {\n\
          \x20 log: (...xs) => __log(__format(...xs)), info: (...xs) => __log(__format(...xs)), debug: (...xs) => __log(__format(...xs)),\n\
          \x20 warn: (...xs) => __log(__format(...xs)), error: (...xs) => __log(__format(...xs)), trace: (...xs) => __log(\"Trace: \" + __format(...xs)),\n\
@@ -453,9 +476,8 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
            function random() { return __random(); }\n\
            const __Math = Math;\n\
            Math = {};\n\
-           for (const k of [\"PI\", \"E\", \"LN2\", \"LN10\", \"LOG2E\", \"LOG10E\", \"SQRT2\", \"SQRT1_2\"]) { Object.defineProperty(Math, k, { value: __Math[k] }); }\n\
-           Object.defineProperty(Math, \"random\", { value: { random() { return random(); } }.random, writable: true, configurable: true });\n\
-           for (const k of [\"abs\", \"floor\", \"ceil\", \"round\", \"trunc\", \"sqrt\", \"cbrt\", \"pow\", \"log\", \"log2\", \"log10\", \"exp\", \"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"max\", \"min\", \"sign\", \"hypot\", \"log1p\", \"expm1\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"fround\", \"clz32\", \"imul\"]) { Object.defineProperty(Math, k, { value: __Math[k], writable: true, configurable: true }); }\n\
+           for (const k of [\"abs\", \"acos\", \"acosh\", \"asin\", \"asinh\", \"atan\", \"atanh\", \"atan2\", \"ceil\", \"cbrt\", \"expm1\", \"clz32\", \"cos\", \"cosh\", \"exp\", \"floor\", \"fround\", \"hypot\", \"imul\", \"log\", \"log1p\", \"log2\", \"log10\", \"max\", \"min\", \"pow\", \"random\", \"round\", \"sign\", \"sin\", \"sinh\", \"sqrt\", \"tan\", \"tanh\", \"trunc\"]) { Object.defineProperty(Math, k, { value: k === \"random\" ? __native({ random() { return random(); } }.random) : __Math[k], writable: true, configurable: true }); }\n\
+           for (const k of [\"E\", \"LN10\", \"LN2\", \"LOG10E\", \"LOG2E\", \"PI\", \"SQRT1_2\", \"SQRT2\"]) { Object.defineProperty(Math, k, { value: __Math[k] }); }\n\
            Object.defineProperty(Math, Symbol.toStringTag, { value: \"Math\", configurable: true });\n\
            function sleep(d) { __c(\"__sleep\", { d: d }); }\n\
            function __re(op, pattern, text, extra, flags) { return __c(\"__re\", { op: op, pattern: pattern, text: text, replacement: extra, flags: flags }); }\n\
@@ -469,6 +491,14 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js += DATE;
     js += EVENTS;
     js += CONSOLE;
+    js += PROCESS;
+    // What stands in for node's built-ins writes as native code (`String(f)`).
+    js += "function __nativeAll(x, mode) { if (typeof x === \"function\") { __native(x, mode); } for (const o of typeof x === \"function\" ? [x, x.prototype] : [x]) { if (o === undefined || o === null) { continue; } for (const k of Reflect.ownKeys(o)) { if (k === \"constructor\" || k === \"prototype\") { continue; } const d = Object.getOwnPropertyDescriptor(o, k); if (typeof d.value === \"function\") { __native(d.value); } if (d.get) { __native(d.get); } if (d.set) { __native(d.set); } } } }\n\
+           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, Navigator, __EventEmitter, __WriteStream]) { __nativeAll(C); }\n\
+           __nativeAll(Date, \"function\");\n\
+           __nativeAll(process);\n\
+           for (const f of [process.hrtime.bigint, process.memoryUsage.rss]) { __native(f); }\n\
+           for (const k of Object.keys(console)) { __native(console[k], \"\"); }\n";
     // The host's globals aren't listed (node's own aren't), but for those
     // node lists.
     js += "for (const k of Object.keys(globalThis)) { if (![\"global\", \"clearImmediate\", \"setImmediate\", \"clearInterval\", \"clearTimeout\", \"setInterval\", \"setTimeout\", \"queueMicrotask\", \"structuredClone\", \"atob\", \"btoa\", \"performance\", \"navigator\", \"crypto\"].includes(k)) { Object.defineProperty(globalThis, k, { enumerable: false }); } }\n";
@@ -484,6 +514,9 @@ const EVENTS: &str = include_str!("scripting_events.js");
 
 /// `console.table`, as node writes it.
 const CONSOLE: &str = include_str!("scripting_console.js");
+
+/// `process`, a fixed and safe one, as node has it.
+const PROCESS: &str = include_str!("scripting_process.js");
 
 /// Tools a script can call that match a query, best first (at most
 /// `max`): each word of it found in a tool's name counts 3, in its

@@ -108,6 +108,30 @@ function __parse(s) {
   if (pm !== null) h = (h % 12) + (pm ? 12 : 0);
   return __clip(__makeDate(y, mo, d, h, mi, sec, ms) - off * 60000);
 }
+// A date's time value, kept where no listing sees it (`__hostView`).
+function __tv(d) {
+  const v = typeof d === "object" && d !== null ? __hostView(d) : undefined;
+  if (typeof v !== "number") throw new TypeError("this is not a Date object.");
+  return v;
+}
+function __dparts(t) {
+  const days = Math.floor(t / 86400000);
+  const rest = t - days * 86400000;
+  const ymd = __civilFromDays(days);
+  return [ymd[0], ymd[1], ymd[2], Math.floor(rest / 3600000), Math.floor(rest / 60000) % 60, Math.floor(rest / 1000) % 60, rest % 1000, (days + 4) - Math.floor((days + 4) / 7) * 7];
+}
+function __dget(d, i) { const t = __tv(d); return Number.isNaN(t) ? NaN : __dparts(t)[i]; }
+// Set some of the parts (`undefined`: kept), as the setters do.
+function __dset(d, changes) {
+  const t = __tv(d);
+  if (Number.isNaN(t) && changes[0] === undefined) return NaN;
+  const p = Number.isNaN(t) ? [1970, 1, 1, 0, 0, 0, 0] : __dparts(t);
+  const v = (i, dflt) => (changes[i] === undefined ? dflt : Number(changes[i]));
+  const n = __clip(__makeDate(v(0, p[0]), v(1, p[1] - 1), v(2, p[2]), v(3, p[3]), v(4, p[4]), v(5, p[5]), v(6, p[6])));
+  __hostView(d, n);
+  return n;
+}
+function __year4(y) { return y < 0 ? "-" + __pad(-y, 6) : __pad(y, 4); }
 var Date = class Date {
   constructor(...a) {
     let t;
@@ -122,104 +146,89 @@ var Date = class Date {
     } else {
       t = __makeDate(__year(a[0]), Number(a[1]), __num(a[2], 1), __num(a[3], 0), __num(a[4], 0), __num(a[5], 0), __num(a[6], 0));
     }
-    Object.defineProperty(this, "t", { value: __clip(t), writable: true, enumerable: false, configurable: true });
+    __hostView(this, __clip(t));
   }
   static now() {
     return __now();
   }
-  static UTC(y, month, day, hours, minutes, seconds, ms) {
-    return __clip(__makeDate(__year(y), __num(month, 0), __num(day, 1), __num(hours, 0), __num(minutes, 0), __num(seconds, 0), __num(ms, 0)));
-  }
   static parse(s) {
     return __parse(s);
   }
-  get [Symbol.toStringTag]() { return "Date"; }
-  getTime() { return this.t; }
-  valueOf() { return this.t; }
-  setTime(t) { this.t = __clip(Number(t)); return this.t; }
-  __parts() {
-    const days = Math.floor(this.t / 86400000);
-    const rest = this.t - days * 86400000;
-    const ymd = __civilFromDays(days);
-    return [ymd[0], ymd[1], ymd[2], Math.floor(rest / 3600000), Math.floor(rest / 60000) % 60, Math.floor(rest / 1000) % 60, rest % 1000, (days + 4) - Math.floor((days + 4) / 7) * 7];
+  static UTC(y, month, day, hours, minutes, seconds, ms) {
+    return __clip(__makeDate(__year(y), __num(month, 0), __num(day, 1), __num(hours, 0), __num(minutes, 0), __num(seconds, 0), __num(ms, 0)));
   }
-  __get(i) { return Number.isNaN(this.t) ? NaN : this.__parts()[i]; }
-  // Set some of the parts (`undefined`: kept), as the setters do.
-  __set(changes) {
-    if (Number.isNaN(this.t) && changes[0] === undefined) return NaN;
-    const p = Number.isNaN(this.t) ? [1970, 1, 1, 0, 0, 0, 0] : this.__parts();
-    const v = (i, d) => (changes[i] === undefined ? d : Number(changes[i]));
-    this.t = __clip(__makeDate(v(0, p[0]), v(1, p[1] - 1), v(2, p[2]), v(3, p[3]), v(4, p[4]), v(5, p[5]), v(6, p[6])));
-    return this.t;
+  toString() {
+    if (Number.isNaN(__tv(this))) return "Invalid Date";
+    return this.toDateString() + " " + this.toTimeString();
   }
-  getUTCFullYear() { return this.__get(0); }
-  getUTCMonth() { return this.__get(1) - 1; }
-  getUTCDate() { return this.__get(2); }
-  getUTCHours() { return this.__get(3); }
-  getUTCMinutes() { return this.__get(4); }
-  getUTCSeconds() { return this.__get(5); }
-  getUTCMilliseconds() { return this.__get(6); }
-  getUTCDay() { return this.__get(7); }
-  getFullYear() { return this.getUTCFullYear(); }
-  getYear() { return this.getUTCFullYear() - 1900; }
-  getMonth() { return this.getUTCMonth(); }
-  getDate() { return this.getUTCDate(); }
-  getHours() { return this.getUTCHours(); }
-  getMinutes() { return this.getUTCMinutes(); }
-  getSeconds() { return this.getUTCSeconds(); }
-  getMilliseconds() { return this.getUTCMilliseconds(); }
-  getDay() { return this.getUTCDay(); }
-  getTimezoneOffset() { return Number.isNaN(this.t) ? NaN : 0; }
-  setUTCFullYear(y, m, d) { return this.__set([y, m, d]); }
-  setUTCMonth(m, d) { return this.__set([undefined, m, d]); }
-  setUTCDate(d) { return this.__set([undefined, undefined, d]); }
-  setUTCHours(h, mi, s, ms) { return this.__set([undefined, undefined, undefined, h, mi, s, ms]); }
-  setUTCMinutes(mi, s, ms) { return this.__set([undefined, undefined, undefined, undefined, mi, s, ms]); }
-  setUTCSeconds(s, ms) { return this.__set([undefined, undefined, undefined, undefined, undefined, s, ms]); }
-  setUTCMilliseconds(ms) { return this.__set([undefined, undefined, undefined, undefined, undefined, undefined, ms]); }
-  setFullYear(y, m, d) { return this.setUTCFullYear(y, m, d); }
-  setYear(y) { return this.setUTCFullYear(__year(y)); }
-  setMonth(m, d) { return this.setUTCMonth(m, d); }
-  setDate(d) { return this.setUTCDate(d); }
-  setHours(h, mi, s, ms) { return this.setUTCHours(h, mi, s, ms); }
-  setMinutes(mi, s, ms) { return this.setUTCMinutes(mi, s, ms); }
-  setSeconds(s, ms) { return this.setUTCSeconds(s, ms); }
-  setMilliseconds(ms) { return this.setUTCMilliseconds(ms); }
+  toDateString() {
+    if (Number.isNaN(__tv(this))) return "Invalid Date";
+    const p = __dparts(__tv(this));
+    return __DAYS[p[7]] + " " + __MONTHS[p[1] - 1] + " " + __pad(p[2], 2) + " " + __year4(p[0]);
+  }
+  toTimeString() {
+    if (Number.isNaN(__tv(this))) return "Invalid Date";
+    const p = __dparts(__tv(this));
+    return __pad(p[3], 2) + ":" + __pad(p[4], 2) + ":" + __pad(p[5], 2) + " GMT+0000 (Coordinated Universal Time)";
+  }
   toISOString() {
-    if (Number.isNaN(this.t)) throw new RangeError("Invalid time value");
-    const p = this.__parts();
+    if (Number.isNaN(__tv(this))) throw new RangeError("Invalid time value");
+    const p = __dparts(__tv(this));
     const y = p[0] >= 0 && p[0] <= 9999 ? __pad(p[0], 4) : (p[0] < 0 ? "-" : "+") + __pad(Math.abs(p[0]), 6);
     return y + "-" + __pad(p[1], 2) + "-" + __pad(p[2], 2) + "T" + __pad(p[3], 2) + ":" + __pad(p[4], 2) + ":" + __pad(p[5], 2) + "." + __pad(p[6], 3) + "Z";
   }
-  toJSON() { return Number.isNaN(this.t) ? null : this.toISOString(); }
-  __year4(y) { return y < 0 ? "-" + __pad(-y, 6) : __pad(y, 4); }
-  toDateString() {
-    if (Number.isNaN(this.t)) return "Invalid Date";
-    const p = this.__parts();
-    return __DAYS[p[7]] + " " + __MONTHS[p[1] - 1] + " " + __pad(p[2], 2) + " " + this.__year4(p[0]);
-  }
-  toTimeString() {
-    if (Number.isNaN(this.t)) return "Invalid Date";
-    const p = this.__parts();
-    return __pad(p[3], 2) + ":" + __pad(p[4], 2) + ":" + __pad(p[5], 2) + " GMT+0000 (Coordinated Universal Time)";
-  }
-  toString() {
-    if (Number.isNaN(this.t)) return "Invalid Date";
-    return this.toDateString() + " " + this.toTimeString();
-  }
   toUTCString() {
-    if (Number.isNaN(this.t)) return "Invalid Date";
-    const p = this.__parts();
-    return __DAYS[p[7]] + ", " + __pad(p[2], 2) + " " + __MONTHS[p[1] - 1] + " " + this.__year4(p[0]) + " " + __pad(p[3], 2) + ":" + __pad(p[4], 2) + ":" + __pad(p[5], 2) + " GMT";
+    if (Number.isNaN(__tv(this))) return "Invalid Date";
+    const p = __dparts(__tv(this));
+    return __DAYS[p[7]] + ", " + __pad(p[2], 2) + " " + __MONTHS[p[1] - 1] + " " + __year4(p[0]) + " " + __pad(p[3], 2) + ":" + __pad(p[4], 2) + ":" + __pad(p[5], 2) + " GMT";
   }
   toGMTString() { return this.toUTCString(); }
-  toLocaleString(locales, options) { return __dateLocale(this.t, "any", locales, options); }
-  toLocaleDateString(locales, options) { return __dateLocale(this.t, "date", locales, options); }
-  toLocaleTimeString(locales, options) { return __dateLocale(this.t, "time", locales, options); }
-  // As JavaScript's: text, except where a number is asked for (`date - other`).
+  getDate() { return this.getUTCDate(); }
+  setDate(d) { return this.setUTCDate(d); }
+  getDay() { return this.getUTCDay(); }
+  getFullYear() { return this.getUTCFullYear(); }
+  setFullYear(y, m, d) { return this.setUTCFullYear(y, m, d); }
+  getHours() { return this.getUTCHours(); }
+  setHours(h, mi, s, ms) { return this.setUTCHours(h, mi, s, ms); }
+  getMilliseconds() { return this.getUTCMilliseconds(); }
+  setMilliseconds(ms) { return this.setUTCMilliseconds(ms); }
+  getMinutes() { return this.getUTCMinutes(); }
+  setMinutes(mi, s, ms) { return this.setUTCMinutes(mi, s, ms); }
+  getMonth() { return this.getUTCMonth(); }
+  setMonth(m, d) { return this.setUTCMonth(m, d); }
+  getSeconds() { return this.getUTCSeconds(); }
+  setSeconds(s, ms) { return this.setUTCSeconds(s, ms); }
+  getTime() { return __tv(this); }
+  setTime(t) { __tv(this); const n = __clip(Number(t)); __hostView(this, n); return n; }
+  getTimezoneOffset() { return Number.isNaN(__tv(this)) ? NaN : 0; }
+  getUTCDate() { return __dget(this, 2); }
+  setUTCDate(d) { return __dset(this, [undefined, undefined, d]); }
+  getUTCDay() { return __dget(this, 7); }
+  getUTCFullYear() { return __dget(this, 0); }
+  setUTCFullYear(y, m, d) { return __dset(this, [y, m, d]); }
+  getUTCHours() { return __dget(this, 3); }
+  setUTCHours(h, mi, s, ms) { return __dset(this, [undefined, undefined, undefined, h, mi, s, ms]); }
+  getUTCMilliseconds() { return __dget(this, 6); }
+  setUTCMilliseconds(ms) { return __dset(this, [undefined, undefined, undefined, undefined, undefined, undefined, ms]); }
+  getUTCMinutes() { return __dget(this, 4); }
+  setUTCMinutes(mi, s, ms) { return __dset(this, [undefined, undefined, undefined, undefined, mi, s, ms]); }
+  getUTCMonth() { return __dget(this, 1) - 1; }
+  setUTCMonth(m, d) { return __dset(this, [undefined, m, d]); }
+  getUTCSeconds() { return __dget(this, 5); }
+  setUTCSeconds(s, ms) { return __dset(this, [undefined, undefined, undefined, undefined, undefined, s, ms]); }
+  valueOf() { return __tv(this); }
+  getYear() { return this.getUTCFullYear() - 1900; }
+  setYear(y) { return this.setUTCFullYear(__year(y)); }
+  toJSON() { return Number.isNaN(__tv(this)) ? null : this.toISOString(); }
+  toLocaleString(locales, options) { return __dateLocale(__tv(this), "any", locales, options); }
+  toLocaleDateString(locales, options) { return __dateLocale(__tv(this), "date", locales, options); }
+  toLocaleTimeString(locales, options) { return __dateLocale(__tv(this), "time", locales, options); }
   [Symbol.toPrimitive](hint) {
-    if (hint === "number") return this.t;
+    if (hint === "number") return __tv(this);
     if (hint === "string" || hint === "default") return this.toString();
     throw new TypeError("Invalid hint: " + hint);
   }
 };
+Object.defineProperty(Date, "length", { value: 7, writable: false, enumerable: false, configurable: true });
+// `Date()` called (not `new`ed): the time now, as text.
+__hostView(Date, function () { return new Date().toString(); });

@@ -30,6 +30,13 @@ pub fn parse(source: &str) -> Result<Program> {
     }
 
     let mut lowerer = AstLowerer::new(&source);
+    // (0030) `process` is a name only a program that declares it at its top
+    // level has (a host's prelude: its own safe one).
+    lowerer.process = ret.program.body.iter().any(|st| match st {
+        ast::Statement::VariableDeclaration(d) => d.declarations.iter().any(|x| matches!(&x.id, ast::BindingPattern::BindingIdentifier(id) if id.name == "process")),
+        ast::Statement::FunctionDeclaration(f) => f.id.as_ref().is_some_and(|id| id.name == "process"),
+        _ => false,
+    });
     lowerer.lower_program(&ret.program)?;
 
     Ok(Program {
@@ -568,6 +575,8 @@ struct AstLowerer<'a> {
     /// this counter such a chain overflows the native stack here, after the
     /// pre-parse guard has already passed.
     depth: usize,
+    /// (0030) The program declares `process` (see `parse`).
+    process: bool,
 }
 
 impl<'a> AstLowerer<'a> {
@@ -580,6 +589,7 @@ impl<'a> AstLowerer<'a> {
             class_sites: 0,
             template_sites: 0,
             depth: 0,
+            process: false,
         }
     }
 
@@ -804,7 +814,11 @@ impl<'a> AstLowerer<'a> {
                 Some(expr) => {
                     let e = self.lower_expr(expr)?;
                     Some(match &declarator.id {
-                        ast::BindingPattern::BindingIdentifier(id) => self.named(e, &id.name),
+                        ast::BindingPattern::BindingIdentifier(id) => {
+                            // (0030) What V8 guesses in it (`const xs = [() => …]`).
+                            self.guess(&e, &id.name);
+                            self.named(e, &id.name)
+                        }
                         _ => e,
                     })
                 }
@@ -1021,7 +1035,7 @@ impl<'a> AstLowerer<'a> {
         }
         body.push(Statement::Return { value: Some(ident(&obj)), span });
         let func_index = self.functions.len();
-        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false, computed_prefix: None });
+        self.functions.push(FunctionDef { name: None, params: Vec::new(), body, is_async: false, is_generator: false, is_arrow: true, span, is_method: false, inferred_name: None, uses_arguments: false, computed_prefix: None, guessed_name: None });
         Ok(Statement::VariableDecl {
             kind: VarKind::Const,
             declarations: vec![VarDeclarator {
@@ -1165,6 +1179,39 @@ impl<'a> AstLowerer<'a> {
         value
     }
 
+    /// (0030) V8's guesses at the names of the anonymous functions in what
+    /// is assigned to (or declared as) `path`, for a stack's frames.
+    fn guess(&mut self, value: &Expr, path: &str) {
+        match value {
+            Expr::ArrowFunction { func_index } | Expr::FunctionExpr { func_index } => {
+                if let Some(f) = self.functions.get_mut(*func_index) {
+                    // (`o.x = o.y = function () {}`: `o.x.o.y`, the outer first.)
+                    if f.guessed_name.as_ref().is_none_or(|g| path.ends_with(&format!(".{g}"))) {
+                        f.guessed_name = Some(path.to_string());
+                    }
+                }
+            }
+            Expr::Array(items) => {
+                for e in items.iter().flatten() {
+                    self.guess(e, path);
+                }
+            }
+            Expr::Object(props) => {
+                for p in props {
+                    if !p.computed && !matches!(p.value, Expr::ArrowFunction { .. } | Expr::FunctionExpr { .. }) {
+                        self.guess(&p.value, &format!("{path}.{}", p.key));
+                    }
+                }
+            }
+            Expr::Assignment { op: AssignOp::Assign, target, value } => {
+                if let Some(inner) = member_path(target) {
+                    self.guess(value, &format!("{path}.{inner}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// (0028) An anonymous function at a computed key: named when it is
     /// defined (`prefix` then the key's name).
     fn named_computed(&mut self, value: &Expr, prefix: &str) {
@@ -1225,6 +1272,7 @@ impl<'a> AstLowerer<'a> {
             is_method: false,
             inferred_name: None,
             computed_prefix: None,
+            guessed_name: None,
             uses_arguments,
         })
     }
@@ -1434,6 +1482,7 @@ impl<'a> AstLowerer<'a> {
                         is_method: !matches!(method.kind, ast::MethodDefinitionKind::Constructor),
                         inferred_name: None,
                         computed_prefix: None,
+                        guessed_name: None,
                         uses_arguments: self.names_arguments(method.span),
                     };
 
@@ -1556,6 +1605,7 @@ impl<'a> AstLowerer<'a> {
                 is_method: false,
             inferred_name: None,
             computed_prefix: None,
+            guessed_name: None,
             uses_arguments: false,
             }));
         }
@@ -1630,7 +1680,7 @@ impl<'a> AstLowerer<'a> {
                     // (subnet patch) `Function` is a value (`f.constructor`,
                     // `instanceof Function`); calling it, which would be
                     // eval, is refused where it is called.
-                    "process" => Err(ZapcodeError::SandboxViolation(
+                    "process" if !self.process => Err(ZapcodeError::SandboxViolation(
                         "process is forbidden in the sandbox".to_string(),
                     )),
                     "require" => Err(ZapcodeError::SandboxViolation(
@@ -1835,6 +1885,14 @@ impl<'a> AstLowerer<'a> {
                     let n = n.clone();
                     value = self.named(value, &n);
                 }
+                // (0030) `o.a.b = function () {}`: V8's guess at its name.
+                let path = match &target {
+                    Expr::Ident(n) if n != "this" => Some(n.clone()),
+                    t => member_path(t),
+                };
+                if let (Some(path), AssignOp::Assign) = (path, &op) {
+                    self.guess(&value, &path);
+                }
                 Ok(Expr::Assignment {
                     op,
                     target: Box::new(target),
@@ -1853,7 +1911,7 @@ impl<'a> AstLowerer<'a> {
                     callee: Box::new(callee),
                     args,
                     optional: call.optional,
-                    pos: call_pos(&call.callee),
+                    pos: call_pos(self.source, &call.callee),
                 })
             }
             ast::Expression::NewExpression(new_expr) => {
@@ -1925,6 +1983,7 @@ impl<'a> AstLowerer<'a> {
                     is_method: false,
             inferred_name: None,
             computed_prefix: None,
+            guessed_name: None,
             uses_arguments: false,
                 });
                 Ok(Expr::ArrowFunction { func_index })
@@ -2002,7 +2061,7 @@ impl<'a> AstLowerer<'a> {
                     callee: Box::new(callee),
                     args,
                     optional: call.optional,
-                    pos: call_pos(&call.callee),
+                    pos: call_pos(self.source, &call.callee),
                 })
             }
             ast::ChainElement::StaticMemberExpression(member) => {
@@ -2276,11 +2335,71 @@ fn lower_assign_op(op: ast::AssignmentOperator) -> AssignOp {
 
 /// (0026) Where V8 places a call in an error's `stack`: a method's property
 /// name, else the callee's start.
-fn call_pos(callee: &ast::Expression<'_>) -> u32 {
+/// (0030) An assignment target's path as V8 guesses names by it: `a.b.c`,
+/// `o.<computed>`, without `prototype` and `this`.
+fn member_path(target: &Expr) -> Option<String> {
+    fn walk(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Ident(n) if n == "this" => {}
+            Expr::Ident(n) => out.push(n.clone()),
+            Expr::Member { object, property, .. } => {
+                walk(object, out);
+                if property != "prototype" {
+                    out.push(property.clone());
+                }
+            }
+            Expr::ComputedMember { object, property, .. } => {
+                walk(object, out);
+                match property.as_ref() {
+                    Expr::StringLit(s) => out.push(s.clone()),
+                    Expr::PrivateName(_) => {}
+                    _ => out.push("<computed>".to_string()),
+                }
+            }
+            _ => {}
+        }
+    }
+    if !matches!(target, Expr::Member { .. } | Expr::ComputedMember { .. }) {
+        return None;
+    }
+    let mut out = Vec::new();
+    walk(target, &mut out);
+    (!out.is_empty()).then(|| out.join("."))
+}
+
+fn call_pos(source: &str, callee: &ast::Expression<'_>) -> u32 {
     use oxc_span::GetSpan;
     match callee {
         ast::Expression::StaticMemberExpression(m) => m.property.span.start,
         ast::Expression::PrivateFieldExpression(m) => m.field.span.start,
-        e => e.span().start,
+        e @ (ast::Expression::Identifier(_) | ast::Expression::Super(_) | ast::Expression::ThisExpression(_)) => e.span().start,
+        // (0030) As V8's: a callee not ending in a name (`xs[0]()`, `f()()`,
+        // `(function () {})()`) is where its arguments' `(` is.
+        e => {
+            let end = e.span().end as usize;
+            let rest = source.get(end..).unwrap_or("");
+            let mut i = 0;
+            let b = rest.as_bytes();
+            while i < b.len() {
+                match b[i] {
+                    b'(' => return (end + i) as u32,
+                    b' ' | b'\t' | b'\n' | b'\r' | b'?' | b'.' => i += 1,
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        i += 2;
+                        while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                            i += 1;
+                        }
+                        i += 2;
+                    }
+                    _ => break,
+                }
+            }
+            e.span().start
+        }
     }
 }

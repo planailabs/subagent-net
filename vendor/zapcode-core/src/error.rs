@@ -72,6 +72,18 @@ pub enum ZapcodeError {
     /// keeps a run going, as it keeps node's process alive.
     #[error("{0} (the run was kept going by an interval still pending: a setInterval never cleared with clearInterval)")]
     IntervalPending(Box<ZapcodeError>),
+
+    /// (0030) `process.exit(code)`'s end of the run (the host's prelude calls
+    /// `__exit(code)`): nothing catches it, no `finally` runs.
+    #[error("the process exited with code {0}")]
+    Exit(i64),
+
+    /// (0030) How a run reporting its failures (`ZapcodeRun::with_report`)
+    /// failed: `error`, as node prints it (`report`: an uncaught error's
+    /// inspection, a rejection nothing handled as node words it), and what
+    /// the script logged before (the console global's lines).
+    #[error("{report}")]
+    Uncaught { error: Box<ZapcodeError>, report: String, console: String },
 }
 
 /// A thrown value as text: an object's `message` (after its `name`, if it
@@ -101,6 +113,20 @@ impl ZapcodeError {
                 | ZapcodeError::AllocationLimitExceeded
                 | ZapcodeError::IntervalPending(_)
         )
+    }
+
+    /// (0030) What nothing in the script catches: a limit, or the end
+    /// `process.exit()` makes.
+    pub fn is_uncatchable(&self) -> bool {
+        self.is_limit() || matches!(self, ZapcodeError::Exit(_))
+    }
+
+    /// (0030) The error itself, out of its report.
+    pub fn inner(&self) -> &ZapcodeError {
+        match self {
+            ZapcodeError::Uncaught { error, .. } => error.inner(),
+            e => e,
+        }
     }
 
     /// (subnet patch) The VM's own error again, from what `js_error` made

@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 
 use super::builtins::{self, promise_state, PromiseState};
 use super::tasks::{Pending, Task};
-use super::{is_callable, lookup, rejection_error, CallFrame, Found, ReceiverSource, Resume, Resumed, TryInfo, Vm};
+use super::{is_callable, lookup, CallFrame, Found, ReceiverSource, Resume, Resumed, TryInfo, Vm};
 use crate::error::{Result, ZapcodeError};
 use crate::value::{Closure, FunctionId, GeneratorObject, ObjectData, ObjectKind, ObjectRef, Value};
 
@@ -440,7 +440,7 @@ impl Vm {
         self.last_receiver_source = None;
         match state {
             PromiseState::Resolved(v) => self.push(v),
-            PromiseState::Rejected(r, vm) => Err(rejection_error(r, vm)),
+            PromiseState::Rejected(r, vm) => Err(self.rejected(r, vm)),
             PromiseState::Pending => Err(ZapcodeError::RuntimeError("resumed by a promise still pending".to_string())),
         }
     }
@@ -457,6 +457,28 @@ impl Vm {
         self.stack.truncate(base);
         self.last_receiver = None;
         self.last_receiver_source = None;
+        // (0030) `process.nextTick`'s callbacks: once no microtask is left
+        // (or first after a timer's callback), all of them (those they
+        // queue too) before the microtasks again.
+        if self.timers.ticking || self.jobs.is_empty() {
+            if let Some((f, args)) = self.timers.ticks.pop_front() {
+                self.timers.ticking = true;
+                let (depth, below) = (self.frames.len(), if args.is_empty() { 5 } else { 6 });
+                let r = self.drive_task(super::tasks::Task::call(super::tasks::Pending::new(f, Value::Undefined, args), Vec::new()), None);
+                if let Some(fr) = self.frames.get_mut(depth) {
+                    fr.node_below = below;
+                }
+                return match r {
+                    Ok(()) => None,
+                    Err(e) => match self.try_handle_error(&e, 0) {
+                        Ok(true) => None,
+                        Ok(false) => Some(Err(e)),
+                        Err(e) => Some(Err(e)),
+                    },
+                };
+            }
+            self.timers.ticking = false;
+        }
         if let Some(job) = self.jobs.pop_front() {
             return match self.run_job(job) {
                 Ok(()) => None,
@@ -519,7 +541,7 @@ impl Vm {
                 self.idle = None;
                 match state {
                     PromiseState::Resolved(v) => self.push(v),
-                    PromiseState::Rejected(r, vm) => Err(rejection_error(r, vm)),
+                    PromiseState::Rejected(r, vm) => Err(self.rejected(r, vm)),
                     PromiseState::Pending => Err(deadlock()),
                 }
             }

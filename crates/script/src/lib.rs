@@ -18,6 +18,9 @@ pub const ENGINE: &str = env!("SUBNET_ZAPCODE_ENGINE");
 /// The one external function the prelude calls.
 const CALL: &str = "__call";
 
+/// The prelude's console: the lines a failed run had logged.
+const LOGS: &str = "__logs";
+
 /// The line before a program's own code: errors' `stack` counts lines from
 /// the one after it (`script:1:…`); the prelude's frames are left out.
 const CODE: &str = "//# script\n";
@@ -39,8 +42,10 @@ pub enum Step {
     Calls(Vec<ScriptCallItem>),
     /// It ended: what it returned (JSON) and what it logged.
     Done { value: Value, console: String },
-    /// It failed: an uncaught exception, a limit, code that doesn't parse.
-    Failed(String),
+    /// It failed: an uncaught exception or a rejection nothing handled (as
+    /// node prints it), a limit, code that doesn't parse, `process.exit(n)`
+    /// with `n` not 0; with what it logged until then.
+    Failed { error: String, console: String },
 }
 
 /// A run waiting for its calls' answers: the interpreter's state, which
@@ -56,7 +61,7 @@ pub struct Waiting {
 /// body of an async function.
 pub fn program(prelude: &str, code: &str) -> String {
     format!(
-        "{prelude}\nasync function __main() {{\n{CODE}{code}\n{END}}}\nconst __out = await __main();\nawait __idle();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
+        "{prelude}\nasync function __main() {{\n{CODE}{code}\n{END}}}\nconst __out = await __main();\nawait __idle();\nawait __atExit();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
     )
 }
 
@@ -65,7 +70,7 @@ pub fn program(prelude: &str, code: &str) -> String {
 pub fn agent_program(prelude: &str, file: &str, msg: &Value) -> String {
     let msg = serde_json::to_string(&msg.to_string()).unwrap();
     format!(
-        "{prelude}\n{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\nconst __out = await main(JSON.parse({msg}), __ctx);\nawait __idle();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
+        "{prelude}\n{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\nconst __out = await main(JSON.parse({msg}), __ctx);\nawait __idle();\nawait __atExit();\nJSON.stringify({{ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") }})\n"
     )
 }
 
@@ -79,7 +84,7 @@ fn limits(l: &Limits) -> ResourceLimits {
 pub fn start(source: &str, l: &Limits) -> (Step, Option<Waiting>) {
     let state = ZapcodeRun::new(source.to_string(), vec![], vec![CALL.into()], limits(l)).and_then(|r| {
         let (first, last) = code_lines(source);
-        r.with_origin("script", first, last).start(vec![])
+        r.with_origin("script", first, last).with_report(LOGS).start(vec![])
     });
     drive(state)
 }
@@ -145,7 +150,7 @@ fn describe(step: &Step) -> String {
     match step {
         Step::Calls(c) => format!("calls {}", names(c)),
         Step::Done { .. } => "it returned".into(),
-        Step::Failed(e) => format!("it failed: {e}"),
+        Step::Failed { error, .. } => format!("it failed: {error}"),
     }
 }
 
@@ -153,11 +158,11 @@ fn describe(step: &Step) -> String {
 fn drive(mut state: Result<VmState, zapcode_core::ZapcodeError>) -> (Step, Option<Waiting>) {
     loop {
         match state {
-            Err(e) => return (Step::Failed(e.to_string()), None),
+            Err(e) => return (failed(e), None),
             Ok(VmState::Complete(v)) => return (done(v), None),
             Ok(VmState::Suspended { function_name, args, snapshot }) => {
                 if function_name != CALL {
-                    return (Step::Failed(format!("unknown external function {function_name}")), None);
+                    return (Step::Failed { error: format!("unknown external function {function_name}"), console: String::new() }, None);
                 }
                 let text = |i: usize| match args.get(i) {
                     Some(Z::String(s)) => s.to_string(),
@@ -236,12 +241,25 @@ fn well_formed(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// How a run failed: the error as node prints it, with what it logged;
+/// `process.exit(0)` is an end without a value.
+fn failed(e: zapcode_core::ZapcodeError) -> Step {
+    match e {
+        zapcode_core::ZapcodeError::Uncaught { error, report, console } => match *error {
+            zapcode_core::ZapcodeError::Exit(0) => Step::Done { value: Value::Null, console },
+            _ => Step::Failed { error: report, console },
+        },
+        e => Step::Failed { error: e.to_string(), console: String::new() },
+    }
+}
+
 /// The program's last value: JSON text of `{value, console}`.
 fn done(v: Z) -> Step {
-    let Z::String(s) = v else { return Step::Failed(format!("the program ended without its result ({v:?})")) };
+    let fail = |error: String| Step::Failed { error, console: String::new() };
+    let Z::String(s) = v else { return fail(format!("the program ended without its result ({v:?})")) };
     match serde_json::from_str::<Value>(&well_formed(&s)) {
         Ok(mut o) => Step::Done { value: o["value"].take(), console: o["console"].as_str().unwrap_or_default().to_string() },
-        Err(e) => Step::Failed(format!("the program's result isn't JSON: {e}")),
+        Err(e) => fail(format!("the program's result isn't JSON: {e}")),
     }
 }
 

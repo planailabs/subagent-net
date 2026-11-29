@@ -1,0 +1,130 @@
+Object|length:c name:c prototype: assign:wcf getOwnPropertyDescriptor:wcf getOwnPropertyDescriptors:wcf getOwnPropertyNames:wcf getOwnPropertySymbols:wcf hasOwn:wcf is:wcf preventExtensions:wcf seal:wcf create:wcf defineProperties:wcf defineProperty:wcf freeze:wcf getPrototypeOf:wcf setPrototypeOf:wcf isExtensible:wcf isFrozen:wcf isSealed:wcf keys:wcf entries:wcf fromEntries:wcf values:wcf groupBy:wcf
+Object.prototype|constructor:wcf __defineGetter__:wcf __defineSetter__:wcf hasOwnProperty:wcf __lookupGetter__:wcf __lookupSetter__:wcf isPrototypeOf:wcf propertyIsEnumerable:wcf toString:wcf valueOf:wcf __proto__:cgs toLocaleString:wcf
+Function|length:c name:c prototype:f
+Function.prototype|length:c name:c arguments:cgs caller:cgs constructor:wcf apply:wcf bind:wcf call:wcf toString:wcf @@hasInstance:f
+Array|length:c name:c prototype: isArray:wcf from:wcf of:wcf fromAsync:wcf @@species:cg
+Array.prototype|length:w constructor:wcf at:wcf concat:wcf copyWithin:wcf fill:wcf find:wcf findIndex:wcf findLast:wcf findLastIndex:wcf lastIndexOf:wcf pop:wcf push:wcf reverse:wcf shift:wcf unshift:wcf slice:wcf sort:wcf splice:wcf includes:wcf indexOf:wcf join:wcf keys:wcf entries:wcf values:wcf forEach:wcf filter:wcf flat:wcf flatMap:wcf map:wcf every:wcf some:wcf reduce:wcf reduceRight:wcf toReversed:wcf toSorted:wcf toSpliced:wcf with:wcf toLocaleString:wcf toString:wcf @@iterator:wcf @@unscopables:c
+Number|length:c name:c prototype: isFinite:wcf isInteger:wcf isNaN:wcf isSafeInteger:wcf parseFloat:wcf parseInt:wcf MAX_VALUE: MIN_VALUE: NaN: NEGATIVE_INFINITY: POSITIVE_INFINITY: MAX_SAFE_INTEGER: MIN_SAFE_INTEGER: EPSILON:
+Number.prototype|constructor:wcf toExponential:wcf toFixed:wcf toPrecision:wcf toString:wcf valueOf:wcf toLocaleString:wcf
+Boolean|length:c name:c prototype:
+Boolean.prototype|constructor:wcf toString:wcf valueOf:wcf
+String|length:c name:c prototype: fromCharCode:wcf fromCodePoint:wcf raw:wcf
+String.prototype|length: constructor:wcf anchor:wcf at:wcf big:wcf blink:wcf bold:wcf charAt:wcf charCodeAt:wcf codePointAt:wcf concat:wcf endsWith:wcf fontcolor:wcf fontsize:wcf fixed:wcf includes:wcf indexOf:wcf isWellFormed:wcf italics:wcf lastIndexOf:wcf link:wcf localeCompare:wcf match:wcf matchAll:wcf normalize:wcf padEnd:wcf padStart:wcf repeat:wcf replace:wcf replaceAll:wcf search:wcf slice:wcf small:wcf split:wcf strike:wcf sub:wcf substr:wcf substring:wcf sup:wcf startsWith:wcf toString:wcf toWellFormed:wcf trim:wcf trimStart:wcf trimLeft:wcf trimEnd:wcf trimRight:wcf toLocaleLowerCase:wcf toLocaleUpperCase:wcf toLowerCase:wcf toUpperCase:wcf valueOf:wcf @@iterator:wcf
+Symbol|length:c name:c prototype: for:wcf keyFor:wcf asyncIterator: hasInstance: isConcatSpreadable: iterator: match: matchAll: replace: search: species: split: toPrimitive: toStringTag: unscopables: dispose: asyncDispose:
+Symbol.prototype|constructor:wcf toString:wcf valueOf:wcf description:cg @@toStringTag:c @@toPrimitive:cf
+BigInt|length:c name:c prototype: asUintN:wcf asIntN:wcf
+BigInt.prototype|constructor:wcf toLocaleString:wcf toString:wcf valueOf:wcf @@toStringTag:c
+JSON|parse:wcf stringify:wcf rawJSON:wcf isRawJSON:wcf @@toStringTag:c
+Reflect|defineProperty:wcf deleteProperty:wcf apply:wcf construct:wcf get:wcf getOwnPropertyDescriptor:wcf getPrototypeOf:wcf has:wcf isExtensible:wcf ownKeys:wcf preventExtensions:wcf set:wcf setPrototypeOf:wcf @@toStringTag:c
+Promise|length:c name:c prototype: all:wcf allSettled:wcf any:wcf race:wcf resolve:wcf reject:wcf withResolvers:wcf @@species:cg
+Promise.prototype|constructor:wcf then:wcf catch:wcf finally:wcf @@toStringTag:c
+Map|length:c name:c prototype: groupBy:wcf @@species:cg
+Map.prototype|constructor:wcf get:wcf set:wcf has:wcf delete:wcf clear:wcf entries:wcf forEach:wcf keys:wcf size:cg values:wcf @@toStringTag:c @@iterator:wcf
+Set|length:c name:c prototype: @@species:cg
+Set.prototype|constructor:wcf has:wcf add:wcf delete:wcf clear:wcf entries:wcf forEach:wcf size:cg values:wcf keys:wcf union:wcf intersection:wcf difference:wcf symmetricDifference:wcf isSubsetOf:wcf isSupersetOf:wcf isDisjointFrom:wcf @@toStringTag:c @@iterator:wcf
+WeakMap|length:c name:c prototype:
+WeakMap.prototype|constructor:wcf delete:wcf get:wcf set:wcf has:wcf @@toStringTag:c
+WeakSet|length:c name:c prototype:
+WeakSet.prototype|constructor:wcf delete:wcf has:wcf add:wcf @@toStringTag:c
+WeakRef|length:c name:c prototype:
+WeakRef.prototype|constructor:wcf deref:wcf @@toStringTag:c
+FinalizationRegistry|length:c name:c prototype:
+FinalizationRegistry.prototype|constructor:wcf register:wcf unregister:wcf @@toStringTag:c
+RegExp|length:c name:c prototype: input:cgs $_:cgs lastMatch:cgs $&:cgs lastParen:cgs $+:cgs leftContext:cgs $`:cgs rightContext:cgs $':cgs $1:cgs $2:cgs $3:cgs $4:cgs $5:cgs $6:cgs $7:cgs $8:cgs $9:cgs @@species:cg
+RegExp.prototype|constructor:wcf exec:wcf dotAll:cg flags:cg global:cg hasIndices:cg ignoreCase:cg multiline:cg source:cg sticky:cg unicode:cg compile:wcf toString:wcf test:wcf unicodeSets:cg @@match:wcf @@matchAll:wcf @@replace:wcf @@search:wcf @@split:wcf
+Error|length:c name:c prototype: captureStackTrace:wcf prepareStackTrace:wcf stackTraceLimit:wec
+Error.prototype|constructor:wcf name:wc message:wc toString:wcf
+TypeError|length:c name:c prototype:
+TypeError.prototype|constructor:wcf name:wc message:wc
+RangeError|length:c name:c prototype:
+RangeError.prototype|constructor:wcf name:wc message:wc
+SyntaxError|length:c name:c prototype:
+SyntaxError.prototype|constructor:wcf name:wc message:wc
+ReferenceError|length:c name:c prototype:
+ReferenceError.prototype|constructor:wcf name:wc message:wc
+EvalError|length:c name:c prototype:
+EvalError.prototype|constructor:wcf name:wc message:wc
+URIError|length:c name:c prototype:
+URIError.prototype|constructor:wcf name:wc message:wc
+AggregateError|length:c name:c prototype:
+AggregateError.prototype|constructor:wcf name:wc message:wc
+ArrayBuffer|length:c name:c prototype: isView:wcf @@species:cg
+ArrayBuffer.prototype|constructor:wcf byteLength:cg slice:wcf maxByteLength:cg resizable:cg resize:wcf transfer:wcf transferToFixedLength:wcf detached:cg @@toStringTag:c
+SharedArrayBuffer|length:c name:c prototype: @@species:cg
+SharedArrayBuffer.prototype|constructor:wcf byteLength:cg slice:wcf maxByteLength:cg growable:cg grow:wcf @@toStringTag:c
+DataView|length:c name:c prototype:
+DataView.prototype|constructor:wcf buffer:cg byteLength:cg byteOffset:cg getInt8:wcf setInt8:wcf getUint8:wcf setUint8:wcf getInt16:wcf setInt16:wcf getUint16:wcf setUint16:wcf getInt32:wcf setInt32:wcf getUint32:wcf setUint32:wcf getFloat32:wcf setFloat32:wcf getFloat64:wcf setFloat64:wcf getBigInt64:wcf setBigInt64:wcf getBigUint64:wcf setBigUint64:wcf @@toStringTag:c
+Int8Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Int8Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Uint8Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Uint8Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Uint8ClampedArray|length:c name:c prototype: BYTES_PER_ELEMENT:
+Uint8ClampedArray.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Int16Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Int16Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Uint16Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Uint16Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Int32Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Int32Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Uint32Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Uint32Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Float32Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Float32Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Float64Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+Float64Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+BigInt64Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+BigInt64Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+BigUint64Array|length:c name:c prototype: BYTES_PER_ELEMENT:
+BigUint64Array.prototype|constructor:wcf BYTES_PER_ELEMENT:
+Iterator|length:c name:c prototype: from:wcf
+Iterator.prototype|constructor:cgs reduce:wcf toArray:wcf forEach:wcf some:wcf every:wcf find:wcf map:wcf filter:wcf take:wcf drop:wcf flatMap:wcf @@iterator:wcf @@toStringTag:cgs
+Proxy|length:c name:c revocable:wcf
+Atomics|load:wcf store:wcf add:wcf sub:wcf and:wcf or:wcf xor:wcf exchange:wcf compareExchange:wcf isLockFree:wcf wait:wcf waitAsync:wcf notify:wcf @@toStringTag:c
+Intl|getCanonicalLocales:wcf supportedValuesOf:wcf DateTimeFormat:wcf NumberFormat:wcf Collator:wcf PluralRules:wcf RelativeTimeFormat:wcf ListFormat:wcf Locale:wcf DisplayNames:wcf Segmenter:wcf @@toStringTag:c
+URL|length:c name:c prototype: parse:wecf canParse:wecf createObjectURL:wecf revokeObjectURL:wecf
+URL.prototype|constructor:wcf toString:wecf href:ecgs origin:ecg protocol:ecgs username:ecgs password:ecgs host:ecgs hostname:ecgs port:ecgs pathname:ecgs search:ecgs searchParams:ecg hash:ecgs toJSON:wecf @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c
+URLSearchParams|length:c name:c prototype:
+URLSearchParams.prototype|constructor:wcf size:ecg append:wecf delete:wecf get:wecf getAll:wecf has:wecf set:wecf sort:wecf entries:wecf forEach:wecf keys:wecf values:wecf toString:wecf @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c @@iterator:wcf
+TextEncoder|length:c name:c prototype:
+TextEncoder.prototype|constructor:wcf encoding:ecg encode:wecf encodeInto:wecf @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c
+TextDecoder|length:c name:c prototype:
+TextDecoder.prototype|constructor:wcf decode:wecf encoding:ecg fatal:ecg ignoreBOM:ecg @@for:nodejs.util.inspect.custom:wcf @@toStringTag:c
+Math|abs:wcf acos:wcf acosh:wcf asin:wcf asinh:wcf atan:wcf atanh:wcf atan2:wcf ceil:wcf cbrt:wcf expm1:wcf clz32:wcf cos:wcf cosh:wcf exp:wcf floor:wcf fround:wcf hypot:wcf imul:wcf log:wcf log1p:wcf log2:wcf log10:wcf max:wcf min:wcf pow:wcf random:wcf round:wcf sign:wcf sin:wcf sinh:wcf sqrt:wcf tan:wcf tanh:wcf trunc:wcf E: LN10: LN2: LOG10E: LOG2E: PI: SQRT1_2: SQRT2: @@toStringTag:c
+TypedArray|length:c name:c prototype: of:wcf from:wcf @@species:cg
+TypedArray.prototype|constructor:wcf buffer:cg byteLength:cg byteOffset:cg length:cg entries:wcf keys:wcf values:wcf at:wcf copyWithin:wcf every:wcf fill:wcf filter:wcf find:wcf findIndex:wcf findLast:wcf findLastIndex:wcf forEach:wcf includes:wcf indexOf:wcf join:wcf lastIndexOf:wcf map:wcf reverse:wcf reduce:wcf reduceRight:wcf set:wcf slice:wcf some:wcf sort:wcf subarray:wcf toReversed:wcf toSorted:wcf with:wcf toLocaleString:wcf toString:wcf @@toStringTag:cg @@iterator:wcf
+setTimeout|length:c name:c prototype:w @@for:nodejs.util.promisify.custom:eg
+setImmediate|length:c name:c prototype:w @@for:nodejs.util.promisify.custom:eg
+setInterval|length:c name:c prototype:w
+clearTimeout|length:c name:c prototype:w
+clearInterval|length:c name:c prototype:w
+clearImmediate|length:c name:c prototype:w
+queueMicrotask|length:c name:c prototype:w
+structuredClone|length:c name:c prototype:w
+atob|length:c name:c prototype:w
+btoa|length:c name:c prototype:w
+Intl.NumberFormat|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.NumberFormat.prototype|constructor:wcf resolvedOptions:wcf formatToParts:wcf format:cg formatRange:wcf formatRangeToParts:wcf @@toStringTag:c
+Intl.DateTimeFormat|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.DateTimeFormat.prototype|constructor:wcf resolvedOptions:wcf formatToParts:wcf format:cg formatRange:wcf formatRangeToParts:wcf @@toStringTag:c
+Intl.PluralRules|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.PluralRules.prototype|constructor:wcf resolvedOptions:wcf select:wcf selectRange:wcf @@toStringTag:c
+Intl.RelativeTimeFormat|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.RelativeTimeFormat.prototype|constructor:wcf resolvedOptions:wcf format:wcf formatToParts:wcf @@toStringTag:c
+Intl.ListFormat|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.ListFormat.prototype|constructor:wcf resolvedOptions:wcf format:wcf formatToParts:wcf @@toStringTag:c
+Intl.Collator|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.Collator.prototype|constructor:wcf resolvedOptions:wcf compare:cg @@toStringTag:c
+Intl.DisplayNames|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.DisplayNames.prototype|constructor:wcf resolvedOptions:wcf of:wcf @@toStringTag:c
+Intl.Segmenter|length:c name:c prototype: supportedLocalesOf:wcf
+Intl.Segmenter.prototype|constructor:wcf resolvedOptions:wcf segment:wcf @@toStringTag:c
+Intl.Locale|length:c name:c prototype:
+Intl.Locale.prototype|constructor:wcf toString:wcf maximize:wcf minimize:wcf language:cg script:cg region:cg baseName:cg calendar:cg caseFirst:cg collation:cg hourCycle:cg numeric:cg numberingSystem:cg calendars:cg collations:cg hourCycles:cg numberingSystems:cg textInfo:cg timeZones:cg weekInfo:cg @@toStringTag:c
+Generator.prototype|constructor:c next:wcf return:wcf throw:wcf @@toStringTag:c
+AsyncGenerator.prototype|constructor:c next:wcf return:wcf throw:wcf @@toStringTag:c
+Array Iterator.prototype|next:wcf @@toStringTag:c
+Map Iterator.prototype|next:wcf @@toStringTag:c
+Set Iterator.prototype|next:wcf @@toStringTag:c
+String Iterator.prototype|next:wcf @@toStringTag:c
+RegExp String Iterator.prototype|next:wcf @@toStringTag:c
+Iterator Helper.prototype|next:wcf return:wcf @@toStringTag:c

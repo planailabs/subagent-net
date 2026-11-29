@@ -126,7 +126,8 @@ fn step_events(call_id: &str, n: usize, step: Step) -> Vec<Event> {
             vec![Event::ScriptCall { call_id: call_id.into(), n, calls }]
         }
         Step::Done { value, console } => vec![end(json!({"value": value, "console": console}).to_string(), false)],
-        Step::Failed(e) => vec![end(format!("error: {e}"), true)],
+        // As node prints it, and what it logged before (as the end's `console`).
+        Step::Failed { error, console } => vec![end(json!({"error": error, "console": console}).to_string(), true)],
     }
 }
 
