@@ -1,0 +1,138 @@
+Object|=1 assign=2 getOwnPropertyDescriptor=2 getOwnPropertyDescriptors=1 getOwnPropertyNames=1 getOwnPropertySymbols=1 hasOwn=2 is=2 preventExtensions=1 seal=1 create=2 defineProperties=2 defineProperty=3 freeze=1 getPrototypeOf=1 setPrototypeOf=2 isExtensible=1 isFrozen=1 isSealed=1 keys=1 entries=1 fromEntries=1 values=1 groupBy=2
+Object.prototype|constructor=1/Object __defineGetter__=2 __defineSetter__=2 hasOwnProperty=1 __lookupGetter__=1 __lookupSetter__=1 isPrototypeOf=1 propertyIsEnumerable=1 toString=0 valueOf=0 get:__proto__=0 set:__proto__=1 toLocaleString=0
+Function|=1 prototype=0/
+Function.prototype|=0 get:arguments=0/ set:arguments=0/ get:caller=0/ set:caller=0/ constructor=1/Function apply=2 bind=1 call=1 toString=0 @@hasInstance=1
+Array|=1 isArray=1 from=1 of=0 fromAsync=1 get:@@species=0
+Array.prototype|constructor=1/Array at=1 concat=1 copyWithin=2 fill=1 find=1 findIndex=1 findLast=1 findLastIndex=1 lastIndexOf=1 pop=0 push=1 reverse=0 shift=0 unshift=1 slice=2 sort=1 splice=2 includes=1 indexOf=1 join=1 keys=0 entries=0 values=0 forEach=1 filter=1 flat=0 flatMap=1 map=1 every=1 some=1 reduce=1 reduceRight=1 toReversed=0 toSorted=1 toSpliced=2 with=2 toLocaleString=0 toString=0 @@iterator=0/values
+Number|=1 isFinite=1 isInteger=1 isNaN=1 isSafeInteger=1 parseFloat=1 parseInt=2
+Number.prototype|constructor=1/Number toExponential=1 toFixed=1 toPrecision=1 toString=1 valueOf=0 toLocaleString=0
+Boolean|=1
+Boolean.prototype|constructor=1/Boolean toString=0 valueOf=0
+String|=1 fromCharCode=1 fromCodePoint=1 raw=1
+String.prototype|constructor=1/String anchor=1 at=1 big=0 blink=0 bold=0 charAt=1 charCodeAt=1 codePointAt=1 concat=1 endsWith=1 fontcolor=1 fontsize=1 fixed=0 includes=1 indexOf=1 isWellFormed=0 italics=0 lastIndexOf=1 link=1 localeCompare=1 match=1 matchAll=1 normalize=0 padEnd=1 padStart=1 repeat=1 replace=2 replaceAll=2 search=1 slice=2 small=0 split=2 strike=0 sub=0 substr=2 substring=2 sup=0 startsWith=1 toString=0 toWellFormed=0 trim=0 trimStart=0 trimLeft=0/trimStart trimEnd=0 trimRight=0/trimEnd toLocaleLowerCase=0 toLocaleUpperCase=0 toLowerCase=0 toUpperCase=0 valueOf=0 @@iterator=0
+Symbol|=0 for=1 keyFor=1
+Symbol.prototype|constructor=0/Symbol toString=0 valueOf=0 get:description=0 @@toPrimitive=1
+BigInt|=1 asUintN=2 asIntN=2
+BigInt.prototype|constructor=1/BigInt toLocaleString=0 toString=0 valueOf=0
+JSON|parse=2 stringify=3 rawJSON=1 isRawJSON=1
+Reflect|defineProperty=3 deleteProperty=2 apply=3 construct=2 get=2 getOwnPropertyDescriptor=2 getPrototypeOf=1 has=2 isExtensible=1 ownKeys=1 preventExtensions=1 set=3 setPrototypeOf=2
+Promise|=1 all=1 allSettled=1 any=1 race=1 resolve=1 reject=1 withResolvers=0 get:@@species=0
+Promise.prototype|constructor=1/Promise then=2 catch=1 finally=1
+Map|=0 groupBy=2 get:@@species=0
+Map.prototype|constructor=0/Map get=1 set=2 has=1 delete=1 clear=0 entries=0 forEach=1 keys=0 get:size=0 values=0 @@iterator=0/entries
+Set|=0 get:@@species=0
+Set.prototype|constructor=0/Set has=1 add=1 delete=1 clear=0 entries=0 forEach=1 get:size=0 values=0 keys=0/values union=1 intersection=1 difference=1 symmetricDifference=1 isSubsetOf=1 isSupersetOf=1 isDisjointFrom=1 @@iterator=0/values
+WeakMap|=0
+WeakMap.prototype|constructor=0/WeakMap delete=1 get=1 set=2 has=1
+WeakSet|=0
+WeakSet.prototype|constructor=0/WeakSet delete=1 has=1 add=1
+WeakRef|=1
+WeakRef.prototype|constructor=1/WeakRef deref=0
+FinalizationRegistry|=1
+FinalizationRegistry.prototype|constructor=1/FinalizationRegistry register=2 unregister=1
+RegExp|=2 get:input=0 set:input=1 get:$_=0 set:$_=1 get:lastMatch=0 set:lastMatch=1 get:$&=0 set:$&=1 get:lastParen=0 set:lastParen=1 get:$+=0 set:$+=1 get:leftContext=0 set:leftContext=1 get:$`=0 set:$`=1 get:rightContext=0 set:rightContext=1 get:$'=0 set:$'=1 get:$1=0 set:$1=1 get:$2=0 set:$2=1 get:$3=0 set:$3=1 get:$4=0 set:$4=1 get:$5=0 set:$5=1 get:$6=0 set:$6=1 get:$7=0 set:$7=1 get:$8=0 set:$8=1 get:$9=0 set:$9=1 get:@@species=0
+RegExp.prototype|constructor=2/RegExp exec=1 get:dotAll=0 get:flags=0 get:global=0 get:hasIndices=0 get:ignoreCase=0 get:multiline=0 get:source=0 get:sticky=0 get:unicode=0 compile=2 toString=0 test=1 get:unicodeSets=0 @@match=1 @@matchAll=1 @@replace=2 @@search=1 @@split=2
+Error|=1 captureStackTrace=2 prepareStackTrace=2/ErrorPrepareStackTrace
+Error.prototype|constructor=1/Error toString=0
+TypeError|=1
+TypeError.prototype|constructor=1/TypeError
+RangeError|=1
+RangeError.prototype|constructor=1/RangeError
+SyntaxError|=1
+SyntaxError.prototype|constructor=1/SyntaxError
+ReferenceError|=1
+ReferenceError.prototype|constructor=1/ReferenceError
+EvalError|=1
+EvalError.prototype|constructor=1/EvalError
+URIError|=1
+URIError.prototype|constructor=1/URIError
+AggregateError|=2
+AggregateError.prototype|constructor=2/AggregateError
+ArrayBuffer|=1 isView=1 get:@@species=0
+ArrayBuffer.prototype|constructor=1/ArrayBuffer get:byteLength=0 slice=2 get:maxByteLength=0 get:resizable=0 resize=1 transfer=0 transferToFixedLength=0 get:detached=0
+SharedArrayBuffer|=1 get:@@species=0
+SharedArrayBuffer.prototype|constructor=1/SharedArrayBuffer get:byteLength=0 slice=2 get:maxByteLength=0 get:growable=0 grow=1
+DataView|=1
+DataView.prototype|constructor=1/DataView get:buffer=0 get:byteLength=0 get:byteOffset=0 getInt8=1 setInt8=2 getUint8=1 setUint8=2 getInt16=1 setInt16=2 getUint16=1 setUint16=2 getInt32=1 setInt32=2 getUint32=1 setUint32=2 getFloat32=1 setFloat32=2 getFloat64=1 setFloat64=2 getBigInt64=1 setBigInt64=2 getBigUint64=1 setBigUint64=2
+Int8Array|=3
+Int8Array.prototype|constructor=3/Int8Array
+Uint8Array|=3
+Uint8Array.prototype|constructor=3/Uint8Array
+Uint8ClampedArray|=3
+Uint8ClampedArray.prototype|constructor=3/Uint8ClampedArray
+Int16Array|=3
+Int16Array.prototype|constructor=3/Int16Array
+Uint16Array|=3
+Uint16Array.prototype|constructor=3/Uint16Array
+Int32Array|=3
+Int32Array.prototype|constructor=3/Int32Array
+Uint32Array|=3
+Uint32Array.prototype|constructor=3/Uint32Array
+Float32Array|=3
+Float32Array.prototype|constructor=3/Float32Array
+Float64Array|=3
+Float64Array.prototype|constructor=3/Float64Array
+BigInt64Array|=3
+BigInt64Array.prototype|constructor=3/BigInt64Array
+BigUint64Array|=3
+BigUint64Array.prototype|constructor=3/BigUint64Array
+Iterator|=0 from=1
+Iterator.prototype|get:constructor=0 set:constructor=1 reduce=1 toArray=0 forEach=1 some=1 every=1 find=1 map=1 filter=1 take=1 drop=1 flatMap=1 @@iterator=0 get:@@toStringTag=0 set:@@toStringTag=1
+Proxy|=2 revocable=2
+Atomics|load=2 store=3 add=3 sub=3 and=3 or=3 xor=3 exchange=3 compareExchange=4 isLockFree=1 wait=4 waitAsync=4 notify=3
+Intl|getCanonicalLocales=1 supportedValuesOf=1 DateTimeFormat=0 NumberFormat=0 Collator=0 PluralRules=0 RelativeTimeFormat=0 ListFormat=0 Locale=1 DisplayNames=2 Segmenter=0
+URL|=1 parse=1 canParse=1 createObjectURL=1 revokeObjectURL=1
+URL.prototype|constructor=1/URL toString=0 get:href=0 set:href=1 get:origin=0 get:protocol=0 set:protocol=1 get:username=0 set:username=1 get:password=0 set:password=1 get:host=0 set:host=1 get:hostname=0 set:hostname=1 get:port=0 set:port=1 get:pathname=0 set:pathname=1 get:search=0 set:search=1 get:searchParams=0 get:hash=0 set:hash=1 toJSON=0 @@for:nodejs.util.inspect.custom=2
+URLSearchParams|=0
+URLSearchParams.prototype|constructor=0/URLSearchParams get:size=0 append=2 delete=1 get=1 getAll=1 has=1 set=2 sort=0 entries=0 forEach=1 keys=0 values=0 toString=0 @@for:nodejs.util.inspect.custom=2 @@iterator=0/entries
+TextEncoder|=0
+TextEncoder.prototype|constructor=0/TextEncoder get:encoding=0 encode=0 encodeInto=2 @@for:nodejs.util.inspect.custom=2
+TextDecoder|=0
+TextDecoder.prototype|constructor=0/TextDecoder decode=0 get:encoding=0 get:fatal=0 get:ignoreBOM=0 @@for:nodejs.util.inspect.custom=2
+Math|abs=1 acos=1 acosh=1 asin=1 asinh=1 atan=1 atanh=1 atan2=2 ceil=1 cbrt=1 expm1=1 clz32=1 cos=1 cosh=1 exp=1 floor=1 fround=1 hypot=2 imul=2 log=1 log1p=1 log2=1 log10=1 max=2 min=2 pow=2 random=0 round=1 sign=1 sin=1 sinh=1 sqrt=1 tan=1 tanh=1 trunc=1
+TypedArray|=0 of=0 from=1 get:@@species=0
+TypedArray.prototype|constructor=0/TypedArray get:buffer=0 get:byteLength=0 get:byteOffset=0 get:length=0 entries=0 keys=0 values=0 at=1 copyWithin=2 every=1 fill=1 filter=1 find=1 findIndex=1 findLast=1 findLastIndex=1 forEach=1 includes=1 indexOf=1 join=1 lastIndexOf=1 map=1 reverse=0 reduce=1 reduceRight=1 set=1 slice=2 some=1 sort=1 subarray=2 toReversed=0 toSorted=1 with=2 toLocaleString=0 toString=0 get:@@toStringTag=0 @@iterator=0/values
+setTimeout|=2 get:@@for:nodejs.util.promisify.custom=0/get
+setImmediate|=1 get:@@for:nodejs.util.promisify.custom=0/get
+setInterval|=2
+clearTimeout|=1
+clearInterval|=1
+clearImmediate|=1
+queueMicrotask|=1
+structuredClone|=2
+atob|=1
+btoa|=1
+Intl.NumberFormat|=0 supportedLocalesOf=1
+Intl.NumberFormat.prototype|constructor=0/NumberFormat resolvedOptions=0 formatToParts=1 get:format=0 formatRange=2 formatRangeToParts=2
+Intl.DateTimeFormat|=0 supportedLocalesOf=1
+Intl.DateTimeFormat.prototype|constructor=0/DateTimeFormat resolvedOptions=0 formatToParts=1 get:format=0 formatRange=2 formatRangeToParts=2
+Intl.PluralRules|=0 supportedLocalesOf=1
+Intl.PluralRules.prototype|constructor=0/PluralRules resolvedOptions=0 select=1 selectRange=2
+Intl.RelativeTimeFormat|=0 supportedLocalesOf=1
+Intl.RelativeTimeFormat.prototype|constructor=0/RelativeTimeFormat resolvedOptions=0 format=2 formatToParts=2
+Intl.ListFormat|=0 supportedLocalesOf=1
+Intl.ListFormat.prototype|constructor=0/ListFormat resolvedOptions=0 format=1 formatToParts=1
+Intl.Collator|=0 supportedLocalesOf=1
+Intl.Collator.prototype|constructor=0/Collator resolvedOptions=0 get:compare=0
+Intl.DisplayNames|=2 supportedLocalesOf=1
+Intl.DisplayNames.prototype|constructor=2/DisplayNames resolvedOptions=0 of=1
+Intl.Segmenter|=0 supportedLocalesOf=1
+Intl.Segmenter.prototype|constructor=0/Segmenter resolvedOptions=0 segment=1
+Intl.Locale|=1
+Intl.Locale.prototype|constructor=1/Locale toString=0 maximize=0 minimize=0 get:language=0 get:script=0 get:region=0 get:baseName=0 get:calendar=0 get:caseFirst=0 get:collation=0 get:hourCycle=0 get:numeric=0 get:numberingSystem=0 get:calendars=0 get:collations=0 get:hourCycles=0 get:numberingSystems=0 get:textInfo=0 get:timeZones=0 get:weekInfo=0
+Generator.prototype|next=1 return=1 throw=1
+AsyncGenerator.prototype|next=1 return=1 throw=1
+AsyncIterator.prototype|@@asyncIterator=0
+GeneratorFunction|=1
+GeneratorFunction.prototype|constructor=1/GeneratorFunction
+AsyncGeneratorFunction|=1
+AsyncGeneratorFunction.prototype|constructor=1/AsyncGeneratorFunction
+AsyncFunction|=1
+AsyncFunction.prototype|constructor=1/AsyncFunction
+Array Iterator.prototype|next=0
+Map Iterator.prototype|next=0
+Set Iterator.prototype|next=0
+String Iterator.prototype|next=0
+RegExp String Iterator.prototype|next=0
+Iterator Helper.prototype|next=0 return=0
+globalThis|Object=1 Function=1 Array=1 Number=1 parseFloat=1 parseInt=2 Boolean=1 String=1 Symbol=0 Date=7 Promise=1 RegExp=2 Error=1 AggregateError=2 EvalError=1 RangeError=1 ReferenceError=1 SyntaxError=1 TypeError=1 URIError=1 ArrayBuffer=1 Uint8Array=3 Int8Array=3 Uint16Array=3 Int16Array=3 Uint32Array=3 Int32Array=3 Float32Array=3 Float64Array=3 Uint8ClampedArray=3 BigUint64Array=3 BigInt64Array=3 DataView=1 Map=0 BigInt=1 Set=0 WeakMap=0 WeakSet=0 Proxy=2 FinalizationRegistry=1 WeakRef=1 decodeURI=1 decodeURIComponent=1 encodeURI=1 encodeURIComponent=1 escape=1 unescape=1 eval=1 isFinite=1 isNaN=1 clearImmediate=1 setImmediate=1 URL=1 URLSearchParams=0 DOMException=0 AbortController=0 AbortSignal=0 Event=1 EventTarget=0 TextEncoder=0 TextDecoder=0 TransformStream=0 TransformStreamDefaultController=0 WritableStream=0 WritableStreamDefaultController=0 WritableStreamDefaultWriter=1 ReadableStream=0 ReadableStreamDefaultReader=1 ReadableStreamBYOBReader=1 ReadableStreamBYOBRequest=0 ReadableByteStreamController=0 ReadableStreamDefaultController=0 ByteLengthQueuingStrategy=1 CountQueuingStrategy=1 TextEncoderStream=0 TextDecoderStream=0 CompressionStream=1 DecompressionStream=1 clearInterval=1 clearTimeout=1 setInterval=2 setTimeout=2 queueMicrotask=1 structuredClone=2 atob=1 btoa=1 BroadcastChannel=1 MessageChannel=0 MessagePort=0 Blob=0 File=2 Performance=0 PerformanceEntry=0 PerformanceMark=1 PerformanceMeasure=0 PerformanceObserver=1 PerformanceObserverEntryList=0 PerformanceResourceTiming=0 fetch=1 FormData=1 Headers=0 Request=1 Response=0 MessageEvent=1 WebSocket=1 Iterator=0 SharedArrayBuffer=1 Navigator=0 Crypto=0 CryptoKey=0 SubtleCrypto=0 CustomEvent=1

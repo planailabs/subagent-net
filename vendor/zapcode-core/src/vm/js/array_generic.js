@@ -538,3 +538,28 @@ function typedOf(O, a, E) {
   return A;
 }
 0;
+// (0034) Each element's `toLocaleString(locales, options)`, as ECMA-402 has it.
+function toLocaleString(O, a, E) {
+  let len = +O.length;
+  if (!(len > 0)) len = 0;
+  len = len - (len % 1);
+  let R = "";
+  for (let k = 0; k !== len; k++) {
+    if (k !== 0) R += ",";
+    const x = O["" + k];
+    if (x !== undefined && x !== null) R += `${x.toLocaleString(a[0], a[1])}`;
+  }
+  return R;
+}
+// (0034) V8's `SortCompareDefault`: both converted to strings at each
+// comparison (a sort's comparator when none is given and an item converts
+// by code of its own), compared by UTF-16 units.
+function sortCompareDefault(x, y) {
+  const a = `${x}`;
+  const b = `${y}`;
+  if (a === b) return 0;
+  if (a < b) {
+    return -1;
+  }
+  return 1;
+}

@@ -551,10 +551,13 @@ function __perfNotify(e) {
   for (const o of __perfObservers) { o[__kPerfQueue](e); }
 }
 const __kPerfQueue = Symbol("kQueue"), __kPerfBuffer = Symbol("kBuffer"), __kPerfCallback = Symbol("kCallback"), __kPerfTypes = Symbol("kEntryTypes");
+// (0034) A list made only by the observers (`__perfList`), its
+// constructor of node's length.
+let __perfList;
 var PerformanceObserverEntryList = class PerformanceObserverEntryList {
   #entries;
-  constructor(entries) { if (entries !== __kPerfBuffer) { throw new TypeError("Illegal constructor"); } this.#entries = []; }
-  static __make(entries) { const l = new PerformanceObserverEntryList(__kPerfBuffer); l.#entries = entries; return l; }
+  constructor() { if (arguments[0] !== __kPerfBuffer) { throw new TypeError("Illegal constructor"); } this.#entries = []; }
+  static { __perfList = (entries) => { const l = new PerformanceObserverEntryList(__kPerfBuffer); l.#entries = entries; return l; }; }
   getEntries() { return this.#entries.slice(); }
   getEntriesByType(type) { return this.#entries.filter((e) => e.entryType === String(type)); }
   getEntriesByName(name, type = undefined) { return this.#entries.filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); }
@@ -584,12 +587,16 @@ var PerformanceObserver = class PerformanceObserver {
       __perfPending = false;
       for (const o of [...__perfObservers]) {
         const list = o.takeRecords();
-        if (list.length > 0) { o[__kPerfCallback].call(o, PerformanceObserverEntryList.__make(list), o); }
+        if (list.length > 0) { o[__kPerfCallback].call(o, __perfList(list), o); }
       }
     });
   }
   static get supportedEntryTypes() { return ["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]; }
 };
+// (0034) node's enumerable members.
+for (const [C, ks] of [[PerformanceObserver, ["observe", "disconnect", "takeRecords"]], [PerformanceObserverEntryList, ["getEntries", "getEntriesByType", "getEntriesByName"]]]) {
+  for (const k of ks) { Object.defineProperty(C.prototype, k, { enumerable: true }); }
+}
 var PerformanceResourceTiming = class PerformanceResourceTiming extends PerformanceEntry {
   constructor() { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
 };

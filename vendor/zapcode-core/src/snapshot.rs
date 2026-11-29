@@ -112,7 +112,8 @@ impl ZapcodeSnapshot {
         let user_globals: Vec<(String, Value)> = vm
             .globals
             .iter()
-            .filter(|(k, v)| !(builtin_names.contains(k.as_str()) && crate::vm::is_builtin_global(v)))
+            // (0034) `crypto` with node's `Crypto.prototype` (a host's) is kept.
+            .filter(|(k, v)| !(builtin_names.contains(k.as_str()) && crate::vm::is_builtin_global(v)) || matches!(v, Value::Object(o) if o.builtin_identity().as_deref() == Some("crypto") && o.borrow().proto.is_some()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 

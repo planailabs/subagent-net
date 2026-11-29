@@ -969,7 +969,7 @@ class Crypto {
     return subtle;
   }
 }
-const crypto = ReflectConstruct(function() {}, [], Crypto);
+const crypto = globalThis.crypto; Object.setPrototypeOf(crypto, Crypto.prototype);
 
 function getRandomValues(array) {
   if (this !== crypto) throw new ERR_INVALID_THIS('Crypto');

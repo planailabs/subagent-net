@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Fri, 27 Nov 2026 07:19:47 +0100
-Subject: [PATCH 02/33] standalone crate: its own manifest and license, no
+Subject: [PATCH 02/34] standalone crate: its own manifest and license, no
  benches or examples
 
 Builds outside zapcode's workspace (dependency versions written out instead

@@ -20,7 +20,6 @@ var Buffer = class Buffer extends Uint8Array {
     }
     return __bufferCall(arg, encodingOrOffset, length);
   }
-  static get [Symbol.species]() { return FastBuffer; }
 };
 const FastBuffer = function FastBuffer(bufferOrLength, byteOffset, length) {
   __fastMaking = true;
@@ -314,6 +313,9 @@ const __bufferStatics = {
   },
 };
 Object.assign(Buffer, __bufferStatics);
+// (0034) node's: a plain `get`, and its `isEncoding` under a symbol of its own.
+Object.defineProperty(Buffer, Symbol.species, { get() { return FastBuffer; }, enumerable: false, configurable: true });
+Buffer[Symbol("kIsEncodingSymbol")] = Buffer.isEncoding;
 function __nodeFramed(e, frames) { __nodeFrames(e, frames); return e; }
 // Bytes compared and searched as Latin-1 strings (each byte one unit:
 // their order is the bytes' order), by the interpreter's string methods.
@@ -461,6 +463,12 @@ function __bufWrite(buf, string, offset, length, e) {
   buf.set(bytes.subarray(0, n), offset);
   return n;
 }
+// (0034) node's names of the float methods (this machine's order: little-endian).
+for (const [k, n] of [["readFloatLE", "readFloatForwards"], ["readFloatBE", "readFloatBackwards"], ["readDoubleLE", "readDoubleForwards"], ["readDoubleBE", "readDoubleBackwards"], ["writeFloatLE", "writeFloatForwards"], ["writeFloatBE", "writeFloatBackwards"], ["writeDoubleLE", "writeDoubleForwards"], ["writeDoubleBE", "writeDoubleBackwards"]]) {
+  Object.defineProperty(__bp[k], "name", { value: n });
+}
+// (0034) node's lengths of these (its own `…Write`s take what they're given).
+for (const k of ["base64Write", "base64urlWrite", "hexWrite", "ucs2Write"]) { Object.defineProperty(__bp[k], "length", { value: 0 }); }
 Object.assign(Buffer.prototype, __bp);
 Object.defineProperty(Buffer.prototype, "parent", { get() { if (!(this instanceof Buffer)) { return undefined; } return this.buffer; }, enumerable: true, configurable: true });
 Object.defineProperty(Buffer.prototype, "offset", { get() { if (!(this instanceof Buffer)) { return undefined; } return this.byteOffset; }, enumerable: true, configurable: true });
@@ -645,7 +653,8 @@ var Blob = class Blob {
       cancel(reason) { for (const pending of this.pendingPulls) { pending.reject(reason); } this.pendingPulls = []; },
     });
   }
-  [__custom](depth, options, inspect) {
+  [__custom](depth, options) {
+    const inspect = arguments[2];
     if (depth < 0) { return this; }
     const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
     return `Blob ${inspect({ size: this.size, type: this.type }, opts)}`;
@@ -661,7 +670,8 @@ var File = class File extends Blob {
   }
   get name() { return this[__kFileName]; }
   get lastModified() { return this[__kFileModified]; }
-  [__custom](depth, options, inspect) {
+  [__custom](depth, options) {
+    const inspect = arguments[2];
     if (depth < 0) { return this; }
     const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
     return `File ${inspect({ size: this.size, type: this.type, name: this.name, lastModified: this.lastModified }, opts)}`;

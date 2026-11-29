@@ -344,7 +344,7 @@ impl Vm {
             },
             Found::Missing => return None,
         };
-        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if (object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") || (object_name.as_ref() == "__ext__" && method_name.as_ref() == "@@inspect")) {
+        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if (object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") || (super::builtin_base(object_name) == "__ext__" && method_name.as_ref() == "@@inspect")) {
             return None;
         }
         // Not a prototype's own (`value.constructor.prototype === value`).
@@ -748,6 +748,8 @@ impl Vm {
             }
             // (0029) The global object, as node shows it.
             ObjectKind::Builtin(n) if n.as_ref() == "globalThis" => mk(Some("Object".to_string()), Some("global".to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
+            // (0034) `crypto`, a `Crypto` (its own members none).
+            ObjectKind::Builtin(n) if n.as_ref() == "crypto" => mk(Some("Crypto".to_string()), None, Kind::Plain, self.props_of(o, level, shallow, b, &[])),
             // (0032) As node shows one: its constructor's name (a generator
             // or async function's prototype is a `Function`'s), its tag if it
             // has one, its enumerable members (`URL.prototype`'s).

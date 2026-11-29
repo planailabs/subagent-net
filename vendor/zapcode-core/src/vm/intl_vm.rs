@@ -214,7 +214,9 @@ impl Vm {
     /// A property of an `Intl` object (`format` and `compare` are bound).
     pub(super) fn intl_get(&mut self, o: &ObjectRef, x: &IntlObject, name: &str) -> Option<Value> {
         let method = |n: &str| Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(crate::value::Bound::new(super::builtin_method("__intl__", n), Value::Object(o.clone()), Vec::new()))))));
-        let plain = |n: &str| super::builtin_method("__intl__", n);
+        // (0034) Its kind's prototype's own.
+        let owner = format!("__intl__@Intl.{}.prototype", x.kind_name());
+        let plain = |n: &str| super::builtin_method(&owner, n);
         Some(match (x, name) {
             (_, "resolvedOptions") => plain(name),
             (_, "constructor") => super::builtins::builtin_constructor(&format!("Intl.{}", x.kind_name())),

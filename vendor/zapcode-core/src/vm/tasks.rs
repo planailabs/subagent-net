@@ -1306,7 +1306,7 @@ enum JsonFrame {
 fn to_json_fn(v: &Value) -> Option<Value> {
     match v {
         // (0025) A URL's `toJSON`.
-        Value::Object(o) if matches!(o.borrow().ext(), Some(crate::value::Ext::Url { .. })) => Some(super::builtin_method("__ext__", "toJSON")),
+        Value::Object(o) if matches!(o.borrow().ext(), Some(crate::value::Ext::Url { .. })) => Some(super::builtin_method("__ext__@URL.prototype", "toJSON")),
         Value::Object(o) => match super::lookup(o, "toJSON") {
             super::Found::Data(f) if super::is_callable(&f) => Some(f),
             _ => None,

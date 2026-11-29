@@ -50,7 +50,24 @@ const osslErrors = {
   "oaep decoding error": () => ossl("ERR_OSSL_RSA_OAEP_DECODING_ERROR", "02000079", "rsa routines", "oaep decoding error"),
   "decryption failed": () => ossl("ERR_OSSL_RSA_PKCS_DECODING_ERROR", "02000072", "rsa routines", "padding check failed"),
   "data too large for key size": () => ossl("ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE", "0200006E", "rsa routines", "data too large for key size"),
-  "operation not supported for this keytype": () => ossl("ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "1C8000A5", "Provider routines", "operation not supported for this keytype"),
+  "operation not supported for this keytype": () => ossl("ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "03000096", "digital envelope routines", "operation not supported for this keytype"),
+  // (0034) An rsa-pss key's refusals.
+  "rsa-pss operation not supported": () => ossl("ERR_OSSL_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "1C8000B2", "Provider routines", "operation not supported for this keytype"),
+  "salt too large": () => ossl("ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE", "0200006E", "rsa routines", "data too large for key size", ["error:1C880004:Provider routines::RSA lib"]),
+  "digest not allowed": () => ossl("ERR_OSSL_DIGEST_NOT_ALLOWED", "1C8000AE", "Provider routines", "digest not allowed"),
+  "pss saltlen too small": () => ossl("ERR_OSSL_PSS_SALTLEN_TOO_SMALL", "1C8000AC", "Provider routines", "pss saltlen too small"),
+  "illegal or unsupported padding mode": () => ossl("ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "1C8000A5", "Provider routines", "illegal or unsupported padding mode"),
+  "invalid digest": () => ossl("ERR_OSSL_INVALID_DIGEST", "1C80007A", "Provider routines", "invalid digest"),
+  "mismatching domain parameters": () => ossl("ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS", "1C8000CB", "Provider routines", "mismatching domain parameters"),
+  "modulus too small": () => ossl("ERR_OSSL_DH_MODULUS_TOO_SMALL", "0280007E", "Diffie-Hellman routines", "modulus too small", ["error:0280007E:Diffie-Hellman routines::modulus too small"]),
+  "bad generator": () => ossl("ERR_OSSL_DH_BAD_GENERATOR", "02800065", "Diffie-Hellman routines", "bad generator"),
+};
+// (0034) What a key pair's generation fails with: OpenSSL's text alone, as node's.
+const keygenErrors = {
+  "key size too small": "error:1C8000AB:Provider routines::key size too small",
+  "bad ffc parameters": "error:05000072:dsa routines::bad ffc parameters",
+  "keygen failed": "error:030000E9:digital envelope routines::provider keymgmt failure",
+  "modulus too small": "error:0280007E:Diffie-Hellman routines::modulus too small",
 };
 function failed(r, otherwise) {
   const f = osslErrors[r.err];
@@ -72,7 +89,9 @@ function bytes(v, enc) {
 const kNativeHandle = Symbol("kNativeHandle");
 function handleIn(x) { return x !== null && typeof x === "object" && x[kNativeHandle] instanceof KeyObjectHandle ? x[kNativeHandle] : x; }
 function secretBytes(x) { x = handleIn(x); return x instanceof KeyObjectHandle ? x.k.bytes : bytes(x); }
-function seed() { return crypto.getRandomValues(new Uint8Array(32)); }
+// (0034) The engine's own (`crypto` becomes node's `Crypto`, whose
+// `getRandomValues` is node's code on this binding).
+function seed() { return __cryptoRandom(new Uint8Array(32)); }
 // A Buffer of its own memory (node's C++ makes them so: none of the pool).
 function own(u8) { return Buffer.from(toAB(u8)); }
 function toAB(u8) { const out = new ArrayBuffer(u8.byteLength); new Uint8Array(out).set(u8); return out; }
@@ -80,7 +99,7 @@ function toAB(u8) { const out = new ArrayBuffer(u8.byteLength); new Uint8Array(o
 const digestNames = { md5: "md5", "rsa-md5": "md5", md5withrsaencryption: "md5", sha1: "sha1", "sha-1": "sha1", "rsa-sha1": "sha1", "rsa-sha1-2": "sha1", sha1withrsaencryption: "sha1", sha224: "sha224", "sha-224": "sha224", "rsa-sha224": "sha224", sha224withrsaencryption: "sha224", sha256: "sha256", "sha-256": "sha256", "rsa-sha256": "sha256", sha256withrsaencryption: "sha256", sha384: "sha384", "sha-384": "sha384", "rsa-sha384": "sha384", sha384withrsaencryption: "sha384", sha512: "sha512", "sha-512": "sha512", "rsa-sha512": "sha512", sha512withrsaencryption: "sha512", "sha512-224": "sha512_224", "rsa-sha512/224": "sha512_224", "sha512-224withrsaencryption": "sha512_224", "sha512-256": "sha512_256", "rsa-sha512/256": "sha512_256", "sha512-256withrsaencryption": "sha512_256" };
 const blockSizes = { md5: 64, sha1: 64, sha224: 64, sha256: 64, sha384: 128, sha512: 128, sha512_224: 128, sha512_256: 128 };
 function digestName(name) { return typeof name === "string" ? digestNames[name.toLowerCase()] : undefined; }
-const signDigest = (d) => (d === "sha512_224" || d === "sha512_256" ? undefined : d);
+const signDigest = (d) => d;
 
 // ── Hash, Hmac ──
 class Hash {
@@ -207,9 +226,10 @@ class KeyObjectHandle {
 }
 let nativeKeyObject;
 function createNativeKeyObjectClass(callback) {
-  class NativeKeyObject {
-    constructor(handle) { Object.defineProperty(this, kNativeHandle, { value: handle }); }
-  }
+  // (0034) node's: of no name, no parameters.
+  const NativeKeyObject = [class {
+    constructor() { Object.defineProperty(this, kNativeHandle, { value: arguments[0] }); }
+  }][0];
   nativeKeyObject = NativeKeyObject;
   const classes = callback(NativeKeyObject);
   return classes;
@@ -230,6 +250,11 @@ const ciphers = {
   "aes-128-gcm": ["gcm", 16, 12], "aes-192-gcm": ["gcm", 24, 12], "aes-256-gcm": ["gcm", 32, 12],
   "id-aes128-gcm": ["gcm", 16, 12], "id-aes192-gcm": ["gcm", 24, 12], "id-aes256-gcm": ["gcm", 32, 12],
   "chacha20-poly1305": ["chacha", 32, 12],
+  // (0034) AES key wrap (RFC 3394, and RFC 5649's with padding).
+  "id-aes128-wrap": ["wrap", 16, 8], "id-aes192-wrap": ["wrap", 24, 8], "id-aes256-wrap": ["wrap", 32, 8],
+  "aes128-wrap": ["wrap", 16, 8], "aes192-wrap": ["wrap", 24, 8], "aes256-wrap": ["wrap", 32, 8],
+  "id-aes128-wrap-pad": ["wrappad", 16, 4], "id-aes192-wrap-pad": ["wrappad", 24, 4], "id-aes256-wrap-pad": ["wrappad", 32, 4],
+  "aes128-wrap-pad": ["wrappad", 16, 4], "aes192-wrap-pad": ["wrappad", 24, 4], "aes256-wrap-pad": ["wrappad", 32, 4],
 };
 class CipherBase {
   constructor(encrypt) { this.enc = Boolean(encrypt); }
@@ -245,6 +270,7 @@ class CipherBase {
     if (mode === "ecb" && ivb.length !== 0 && iv !== null) { throw ERR_CRYPTO_INVALID_IV(); }
     if (mode === "gcm" && ivb.length === 0) { throw ERR_CRYPTO_INVALID_IV(); }
     if (mode === "chacha" && (ivb.length < 1 || ivb.length > 12)) { throw ERR_CRYPTO_INVALID_IV(); }
+    if ((mode === "wrap" || mode === "wrappad") && (iv === null || ivb.length !== ivLen)) { throw ERR_CRYPTO_INVALID_IV(); }
     if (mode === "chacha" && authTagLength !== -1 && authTagLength !== 16) { throw new Error(`Invalid authentication tag length: ${authTagLength}`); }
     if (mode === "gcm" && authTagLength !== -1 && ![4, 8, 12, 13, 14, 15, 16].includes(authTagLength)) { throw new Error(`Invalid authentication tag length: ${authTagLength}`); }
     let nonce = Uint8Array.from(ivb);
@@ -258,6 +284,12 @@ class CipherBase {
     const input = Uint8Array.from(bytes(data, enc));
     let out;
     switch (s.mode) {
+      // (0034) Each update wraps (or unwraps) what it is given, as OpenSSL's.
+      case "wrap": case "wrappad": {
+        out = __crypto("aes_kw", s.key, s.iv, input, this.enc, s.mode === "wrappad");
+        if (!ok(out)) { throw new Error("Trying to add data in unsupported state"); }
+        break;
+      }
       case "ctr": out = __crypto("aes_ctr", s.key, s.iv, s.offset, input); s.offset += input.length; break;
       case "gcm": out = __crypto("gcm_ctr", s.key, s.iv, s.offset, input); s.offset += input.length; s.all.push(this.enc ? out : input); break;
       case "chacha": out = __crypto("chacha_xor", s.key, s.iv, s.offset, input); s.offset += input.length; s.all.push(this.enc ? input : input); s.plain = s.plain ?? []; s.plain.push(this.enc ? input : out); break;
@@ -279,7 +311,7 @@ class CipherBase {
     if (s.finished) { throw ERR_CRYPTO_INVALID_STATE(); }
     s.finished = true;
     switch (s.mode) {
-      case "ctr": return Buffer.alloc(0);
+      case "ctr": case "wrap": case "wrappad": return Buffer.alloc(0);
       case "gcm": {
         const ct = Buffer.concat(s.all);
         if (this.enc) { s.tag = Buffer.from(__crypto("gcm_tag", s.key, s.iv, s.aad, ct, s.tagLen)); return Buffer.alloc(0); }
@@ -334,8 +366,8 @@ class CipherBase {
   }
 }
 // OpenSSL's facts of the ciphers there are (name, mode, key, iv, block, nid).
-const cipherInfo = { "aes-128-cbc": ["cbc", 16, 16, 16, 419], "aes-192-cbc": ["cbc", 24, 16, 16, 423], "aes-256-cbc": ["cbc", 32, 16, 16, 427], "aes-128-ecb": ["ecb", 16, 0, 16, 418], "aes-192-ecb": ["ecb", 24, 0, 16, 422], "aes-256-ecb": ["ecb", 32, 0, 16, 426], "aes-128-ctr": ["ctr", 16, 16, 1, 904], "aes-192-ctr": ["ctr", 24, 16, 1, 905], "aes-256-ctr": ["ctr", 32, 16, 1, 906], "id-aes128-gcm": ["gcm", 16, 12, 1, 895], "id-aes192-gcm": ["gcm", 24, 12, 1, 898], "id-aes256-gcm": ["gcm", 32, 12, 1, 901], "chacha20-poly1305": ["stream", 32, 12, 0, 1018] };
-const cipherAlias = { aes128: "aes-128-cbc", aes192: "aes-192-cbc", aes256: "aes-256-cbc", "aes-128-gcm": "id-aes128-gcm", "aes-192-gcm": "id-aes192-gcm", "aes-256-gcm": "id-aes256-gcm" };
+const cipherInfo = { "aes-128-cbc": ["cbc", 16, 16, 16, 419], "aes-192-cbc": ["cbc", 24, 16, 16, 423], "aes-256-cbc": ["cbc", 32, 16, 16, 427], "aes-128-ecb": ["ecb", 16, 0, 16, 418], "aes-192-ecb": ["ecb", 24, 0, 16, 422], "aes-256-ecb": ["ecb", 32, 0, 16, 426], "aes-128-ctr": ["ctr", 16, 16, 1, 904], "aes-192-ctr": ["ctr", 24, 16, 1, 905], "aes-256-ctr": ["ctr", 32, 16, 1, 906], "id-aes128-gcm": ["gcm", 16, 12, 1, 895], "id-aes192-gcm": ["gcm", 24, 12, 1, 898], "id-aes256-gcm": ["gcm", 32, 12, 1, 901], "chacha20-poly1305": ["stream", 32, 12, 0, 1018], "id-aes128-wrap": ["wrap", 16, 8, 8, 788], "id-aes192-wrap": ["wrap", 24, 8, 8, 789], "id-aes256-wrap": ["wrap", 32, 8, 8, 790], "id-aes128-wrap-pad": ["wrap", 16, 4, 8, 897], "id-aes192-wrap-pad": ["wrap", 24, 4, 8, 900], "id-aes256-wrap-pad": ["wrap", 32, 4, 8, 903] };
+const cipherAlias = { aes128: "aes-128-cbc", aes192: "aes-192-cbc", aes256: "aes-256-cbc", "aes-128-gcm": "id-aes128-gcm", "aes-192-gcm": "id-aes192-gcm", "aes-256-gcm": "id-aes256-gcm", "aes128-wrap": "id-aes128-wrap", "aes192-wrap": "id-aes192-wrap", "aes256-wrap": "id-aes256-wrap", "aes128-wrap-pad": "id-aes128-wrap-pad", "aes192-wrap-pad": "id-aes192-wrap-pad", "aes256-wrap-pad": "id-aes256-wrap-pad" };
 function getCipherInfo(out, nameOrNid, keyLength, ivLength) {
   const name = typeof nameOrNid === "number" ? Object.keys(cipherInfo).find((n) => cipherInfo[n][4] === nameOrNid) : cipherAlias[String(nameOrNid).toLowerCase()] ?? String(nameOrNid).toLowerCase();
   const row = cipherInfo[name];
@@ -367,14 +399,14 @@ function rsaCrypt(encrypt, privateOp) {
 // ── Signatures ──
 function signWith(k, alg, data, padding, saltLength, dsaSigEnc) {
   if (k.kind !== "private") { throw new ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(k.kind, "private"); }
-  const salt = saltLength === undefined || saltLength === null || saltLength < 0 ? undefined : saltLength;
-  const r = __crypto("sign", k.der, alg === undefined || alg === null ? "" : alg, bytes(data), padding ?? 1, salt, dsaSigEnc === kSigEncP1363, seed());
+  const salt = saltLength === undefined || saltLength === null ? undefined : saltLength;
+  const r = __crypto("sign", k.der, alg === undefined || alg === null ? "" : alg, bytes(data), padding ?? -1, salt, dsaSigEnc === kSigEncP1363, seed());
   if (!ok(r)) { throw failed(r); }
   return own(r);
 }
 function verifyWith(k, alg, data, sig, padding, saltLength, dsaSigEnc) {
-  const salt = saltLength === undefined || saltLength === null || saltLength < 0 ? undefined : saltLength;
-  const r = __crypto("verify", k.der, k.kind === "private", alg === undefined || alg === null ? "" : alg, bytes(data), bytes(sig), padding ?? 1, salt, dsaSigEnc === kSigEncP1363);
+  const salt = saltLength === undefined || saltLength === null ? undefined : saltLength;
+  const r = __crypto("verify", k.der, k.kind === "private", alg === undefined || alg === null ? "" : alg, bytes(data), bytes(sig), padding ?? -1, salt, dsaSigEnc === kSigEncP1363);
   if (!ok(r)) { throw failed(r); }
   return r;
 }
@@ -383,7 +415,9 @@ class Sign {
   update(data, enc) { this.chunks.push(Uint8Array.from(bytes(data, enc))); }
   sign(data, format, type, passphrase, rsaPadding, pssSaltLength, dsaSigEnc) {
     const k = parse("private", data, format, type, passphrase);
-    return signWith(k, k.asym === "ed25519" ? undefined : this.alg, Buffer.concat(this.chunks), rsaPadding, pssSaltLength, dsaSigEnc);
+    // (0034) node's `Sign` of an Ed25519/Ed448 key (they sign no digest).
+    if (k.asym === "ed25519" || k.asym === "ed448") { throw cerr(Error, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation"); }
+    return signWith(k, this.alg, Buffer.concat(this.chunks), rsaPadding, pssSaltLength, dsaSigEnc);
   }
 }
 class Verify {
@@ -391,6 +425,7 @@ class Verify {
   update(data, enc) { this.chunks.push(Uint8Array.from(bytes(data, enc))); }
   verify(data, format, type, passphrase, signature, rsaPadding, pssSaltLength, dsaSigEnc) {
     const k = parse("public", data, format, type, passphrase);
+    if (k.asym === "ed25519" || k.asym === "ed448") { throw cerr(Error, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation"); }
     return verifyWith(k, this.alg, Buffer.concat(this.chunks), signature, rsaPadding, pssSaltLength, dsaSigEnc);
   }
 }
@@ -441,7 +476,7 @@ const ScryptJob = job("ScryptJob", {
   run([password, salt, N, r, p, keylen]) { const out = __crypto("scrypt", bytes(password), bytes(salt), N, r, p, keylen); if (!ok(out)) { throw ERR_CRYPTO_INVALID_SCRYPT_PARAMS(); } return toAB(out); },
 });
 const RandomBytesJob = job("RandomBytesJob", {
-  run([buf, offset, size]) { const b = bytes(buf); for (let i = offset; i < offset + size; i += 65536) { crypto.getRandomValues(b.subarray(i, Math.min(offset + size, i + 65536))); } return undefined; },
+  run([buf, offset, size]) { const b = bytes(buf); for (let i = offset; i < offset + size; i += 65536) { __cryptoRandom(b.subarray(i, Math.min(offset + size, i + 65536))); } return undefined; },
 });
 const HashJob = job("HashJob", {
   prepare(alg, data, length) { const a = digestName(alg); if (a === undefined) { throw new Error("Digest method not supported"); } return [a, data]; },
@@ -485,7 +520,12 @@ const AESCipherJob = job("AESCipherJob", {
         if (!Buffer.from(__crypto("gcm_tag", k, iv, a, input, tag.length)).equals(tag)) { throw domFailure(); }
         return toAB(__crypto("gcm_ctr", k, iv, 0, input));
       }
-      default: throw new DOMException("AES-KW is not supported in scripts", "NotSupportedError");
+      // (0034) AES-KW: RFC 3394's wrap with its default value.
+      default: {
+        const r = __crypto("aes_kw", k, new Uint8Array([0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6]), input, mode === kWebCryptoCipherEncrypt, false);
+        if (!ok(r)) { throw domFailure(); }
+        return toAB(r);
+      }
     }
   },
 });
@@ -519,15 +559,19 @@ function pairOf(der, spki, asym, curve, enc) {
 }
 function keypair(asym, opts, curve, enc) {
   const r = __crypto("keygen", asym, opts, seed());
-  if (!ok(r)) { throw new Error("Key generation failed"); }
+  if (!ok(r)) { throw new Error(keygenErrors[r.err] ?? "Key generation failed"); }
   return pairOf(r[0], r[1], asym, curve, enc);
 }
 const RsaKeyPairGenJob = job("RsaKeyPairGenJob", {
+  // (0034) rsa-pss keys too (their restrictions, if any asked for).
   prepare(variant, modulusLength, publicExponent, ...rest) {
-    if (variant === kKeyVariantRSA_PSS) { throw new (__codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM)("rsa-pss keys are not available in scripts (rsa keys sign with PSS padding)"); }
-    return [variant, modulusLength, publicExponent, rest];
+    if (variant === kKeyVariantRSA_PSS) {
+      const [hashAlgorithm, mgf1HashAlgorithm, saltLength, ...enc] = rest;
+      return ["rsa-pss", { modulusLength, publicExponent, hashAlgorithm, mgf1HashAlgorithm, saltLength }, enc];
+    }
+    return ["rsa", { modulusLength, publicExponent }, rest];
   },
-  run([variant, modulusLength, publicExponent, enc]) { return keypair("rsa", { modulusLength, publicExponent }, undefined, enc); },
+  run([asym, opts, enc]) { return keypair(asym, opts, undefined, enc); },
 });
 const EcKeyPairGenJob = job("EcKeyPairGenJob", {
   prepare(namedCurve, paramEncoding, ...enc) {
@@ -539,18 +583,28 @@ const EcKeyPairGenJob = job("EcKeyPairGenJob", {
 });
 const EVP_PKEY_ED25519 = 1087, EVP_PKEY_ED448 = 1088, EVP_PKEY_X25519 = 1034, EVP_PKEY_X448 = 1035;
 const NidKeyPairGenJob = job("NidKeyPairGenJob", {
-  prepare(id, ...enc) {
-    const asym = { [EVP_PKEY_ED25519]: "ed25519", [EVP_PKEY_X25519]: "x25519" }[id];
-    if (asym === undefined) { throw new (__codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM)("ed448 and x448 keys are not available in scripts"); }
-    return [asym, enc];
-  },
+  prepare(id, ...enc) { return [{ [EVP_PKEY_ED25519]: "ed25519", [EVP_PKEY_X25519]: "x25519", [EVP_PKEY_ED448]: "ed448", [EVP_PKEY_X448]: "x448" }[id], enc]; },
   run([asym, enc]) { return keypair(asym, {}, undefined, enc); },
 });
-const unavailableJob = (name, what) => job(name, { prepare() { throw new (__codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM)(`${what} are not available in scripts`); }, run() {} });
-const DhKeyPairGenJob = unavailableJob("DhKeyPairGenJob", "finite-field Diffie-Hellman key pairs");
-const DsaKeyPairGenJob = unavailableJob("DsaKeyPairGenJob", "DSA key pairs");
+// (0034) Finite-field Diffie-Hellman's (of a group, a prime and generator,
+// or a prime's length) and DSA's key pairs.
+const DhKeyPairGenJob = job("DhKeyPairGenJob", {
+  prepare(groupOrPrime, ...rest) {
+    if (typeof groupOrPrime === "string") {
+      if (!ok(__crypto("dh_group", groupOrPrime))) { throw cerr(Error, "ERR_CRYPTO_UNKNOWN_DH_GROUP", "Unknown DH group"); }
+      return [{ group: groupOrPrime }, rest];
+    }
+    const [generator, ...enc] = rest;
+    return [typeof groupOrPrime === "number" ? { primeLength: groupOrPrime, generator } : { prime: Uint8Array.from(bytes(groupOrPrime)), generator }, enc];
+  },
+  run([opts, enc]) { return keypair("dh", opts, undefined, enc); },
+});
+const DsaKeyPairGenJob = job("DsaKeyPairGenJob", {
+  prepare(modulusLength, divisorLength, ...enc) { return [{ modulusLength, divisorLength: divisorLength < 0 ? undefined : divisorLength }, enc]; },
+  run([opts, enc]) { return keypair("dsa", opts, undefined, enc); },
+});
 const SecretKeyGenJob = job("SecretKeyGenJob", {
-  run([length]) { const h = new KeyObjectHandle(); h.init(kKeyTypeSecret, crypto.getRandomValues(new Uint8Array(length / 8))); return h; },
+  run([length]) { const h = new KeyObjectHandle(); h.init(kKeyTypeSecret, __cryptoRandom(new Uint8Array(length / 8))); return h; },
 });
 // Primes: on the logged randomness (Miller-Rabin of BigInts).
 function bigOf(b) { let x = 0n; for (const v of b) { x = (x << 8n) | BigInt(v); } return x; }
@@ -562,7 +616,7 @@ function isPrime(n, rounds) {
   while ((d & 1n) === 0n) { d >>= 1n; s++; }
   const bits = n.toString(2).length;
   for (let i = 0; i < Math.max(rounds, 20); i++) {
-    const a = 2n + (bigOf(crypto.getRandomValues(new Uint8Array(Math.ceil(bits / 8) + 1))) % (n - 3n));
+    const a = 2n + (bigOf(__cryptoRandom(new Uint8Array(Math.ceil(bits / 8) + 1))) % (n - 3n));
     let x = modpow(a, d, n);
     if (x === 1n || x === n - 1n) { continue; }
     let comp = true;
@@ -576,7 +630,7 @@ const RandomPrimeJob = job("RandomPrimeJob", {
   run([size, safe, add, rem]) {
     const A = add === undefined ? undefined : bigOf(bytes(add)), R = rem === undefined ? undefined : bigOf(bytes(rem));
     for (;;) {
-      const b = crypto.getRandomValues(new Uint8Array(Math.ceil(size / 8)));
+      const b = __cryptoRandom(new Uint8Array(Math.ceil(size / 8)));
       let x = bigOf(b) & ((1n << BigInt(size)) - 1n);
       x |= (1n << BigInt(size - 1)) | 1n;
       if (size > 1) { x |= 1n << BigInt(size - 2); }
@@ -627,8 +681,51 @@ function statelessDH(priv, pub) {
   if (!ok(r)) { throw failed(r, () => new Error("Failed to derive shared secret")); }
   return own(r);
 }
-class DiffieHellman { constructor() { throw new (__codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM)("crypto.createDiffieHellman is not available in scripts (finite-field Diffie-Hellman: use ECDH)"); } }
-class DiffieHellmanGroup { constructor() { throw new (__codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM)("crypto.getDiffieHellman is not available in scripts (finite-field Diffie-Hellman: use ECDH)"); } }
+// (0034) Finite-field Diffie-Hellman (`createDiffieHellman`, `getDiffieHellman`):
+// its prime and generator, its values once made or set; `verifyError`
+// OpenSSL's `DH_check`'s.
+const dhInvalid = () => cerr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid DH parameters");
+class DiffieHellman {
+  constructor(sizeOrKey, generator, named) {
+    const g = typeof generator === "number" ? generator : bigOf(bytes(generator));
+    if (g < 2) { throw osslErrors["bad generator"](); }
+    this.g = typeof generator === "number" ? toBytes(BigInt(generator)) : Uint8Array.from(bytes(generator));
+    if (typeof sizeOrKey === "number") {
+      if (sizeOrKey < 2) { throw osslErrors["modulus too small"](); }
+      if (sizeOrKey < 512) { throw dhInvalid(); }
+      this.p = __crypto("dh_prime", sizeOrKey, Number(g), seed());
+      this.made = true;
+    } else {
+      this.p = Uint8Array.from(bytes(sizeOrKey));
+      if (this.p.length === 0) { throw dhInvalid(); }
+    }
+    this.verifyError = named ? 0 : __crypto("dh_check", this.p, this.g, seed());
+  }
+  generateKeys() {
+    const r = __crypto("dh_keys", this.p, this.g, this.priv, this.made ? "made" : "", seed());
+    if (!ok(r)) { throw cerr(Error, "ERR_CRYPTO_OPERATION_FAILED", "Key generation failed"); }
+    [this.priv, this.pub] = r;
+    return own(this.pub);
+  }
+  computeSecret(key) {
+    const r = __crypto("dh_compute", this.p, this.priv ?? new Uint8Array(0), bytes(key));
+    if (!ok(r)) { throw r.err === "too small" ? cerr(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Supplied key is too small") : cerr(RangeError, "ERR_CRYPTO_INVALID_KEYTYPE", "Unspecified validation error"); }
+    return own(r);
+  }
+  getPrime() { return own(this.p); }
+  getGenerator() { return own(this.g); }
+  getPublicKey() { if (this.pub === undefined) { throw cerr(Error, "ERR_CRYPTO_INVALID_STATE", "No public key - did you forget to generate one?"); } return own(this.pub); }
+  getPrivateKey() { if (this.priv === undefined) { throw cerr(Error, "ERR_CRYPTO_INVALID_STATE", "No private key - did you forget to generate one?"); } return own(this.priv); }
+  setPublicKey(key) { this.pub = Uint8Array.from(bytes(key)); }
+  setPrivateKey(key) { this.priv = Uint8Array.from(bytes(key)); }
+}
+class DiffieHellmanGroup extends DiffieHellman {
+  constructor(name) {
+    const p = __crypto("dh_group", String(name));
+    if (!ok(p)) { throw cerr(Error, "ERR_CRYPTO_UNKNOWN_DH_GROUP", "Unknown DH group"); }
+    super(p, 2, true);
+  }
+}
 
 // ── Certificates ──
 class X509Handle {
@@ -701,12 +798,13 @@ const cipherNames = Object.keys(ciphers).sort();
 const hashNames = ["RSA-MD5", "RSA-SHA1", "RSA-SHA1-2", "RSA-SHA224", "RSA-SHA256", "RSA-SHA384", "RSA-SHA512", "RSA-SHA512/224", "RSA-SHA512/256", "md5", "md5WithRSAEncryption", "sha1", "sha1WithRSAEncryption", "sha224", "sha224WithRSAEncryption", "sha256", "sha256WithRSAEncryption", "sha384", "sha384WithRSAEncryption", "sha512", "sha512-224", "sha512-224WithRSAEncryption", "sha512-256", "sha512-256WithRSAEncryption", "sha512WithRSAEncryption"];
 function getCachedAliases() { const out = { __proto__: null }; hashNames.forEach((n, i) => { out[n] = i; out[n.toLowerCase()] = i; }); return out; }
 
-function timingSafeEqual(a, b) {
-  const x = bytes(a), y = bytes(b);
+// (0034) node's binding's: of no name or parameters.
+const timingSafeEqual = [(...ab) => {
+  const x = bytes(ab[0]), y = bytes(ab[1]);
   let d = 0;
   for (let i = 0; i < x.length; i++) { d |= x[i] ^ y[i]; }
   return d === 0;
-}
+}][0];
 const unavailable = (name) => function () { throw new (__codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM)(`crypto.${name} is not available in scripts`); };
 
 module.exports = {
@@ -724,5 +822,8 @@ module.exports = {
   getCiphers: () => cipherNames.slice(), getHashes: () => hashNames.slice(), getCurves: () => curves.slice(), getCachedAliases,
   setEngine: unavailable("setEngine"), secureHeapUsed: () => ({ total: 0, min: 0, used: 0, utilization: 0 }), getOpenSSLSecLevelCrypto: () => 1,
   getFipsCrypto: () => 0, setFipsCrypto: unavailable("setFips"), timingSafeEqual, secureBuffer: (n) => new Uint8Array(n),
-  certExportChallenge: unavailable("Certificate.exportChallenge"), certExportPublicKey: unavailable("Certificate.exportPublicKey"), certVerifySpkac: unavailable("Certificate.verifySpkac"),
+  // (0034) SPKAC: what isn't one is `false`, or `""`.
+  certVerifySpkac: (b) => __crypto("spkac", "verify", bytes(b)) === true,
+  certExportPublicKey: (b) => { const r = __crypto("spkac", "key", bytes(b)); return ok(r) ? Buffer.from(r) : ""; },
+  certExportChallenge: (b) => { const r = __crypto("spkac", "challenge", bytes(b)); return ok(r) ? own(r) : ""; },
 };

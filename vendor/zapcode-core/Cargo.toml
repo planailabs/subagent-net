@@ -63,6 +63,10 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 scrypt = { version = "0.12", default-features = false }
 pkcs1 = "0.8"
 signature = "3"
+# (0034) node's Ed448 and X448 keys: RustCrypto's, whose 0.14 generation is a
+# pre-release yet (pinned).
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing", "alloc"] }
+x448 = { version = "=0.14.0-pre.12", default-features = false }
 # (0027) The search collations' baked data (src/intl/data/collation_search.rs.data).
 zerovec = "0.11"
 potential_utf = "0.1"

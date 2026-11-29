@@ -3194,7 +3194,7 @@ pub const ARRAY_GENERIC_PREFIX: &str = "\u{1}";
 /// (0028) The functions `src/vm/js/array_generic.js` has, in its order.
 pub const ARRAY_GENERIC: &[&str] = &[
     "push", "pop", "shift", "unshift", "splice", "reverse", "fill", "copyWithin", "sort", "forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight", "indexOf", "lastIndexOf", "includes", "at", "join", "typedMap", "typedFilter", "typedSlice",
-    "typedSubarray", "typedFrom", "typedOf",
+    "typedSubarray", "typedFrom", "typedOf", "toLocaleString", "sortCompareDefault",
 ];
 /// (0028) The array methods among them that only read: used for proxies
 /// alone (the VM reads other objects on a copy, which no trap tells apart).
@@ -3202,7 +3202,7 @@ pub const ARRAY_GENERIC_READERS: &[&str] = &["forEach", "map", "filter", "some",
 
 /// (0028) Whether `method` is an array method of `ARRAY_GENERIC`.
 pub fn is_array_generic(method: &str) -> bool {
-    ARRAY_GENERIC.contains(&method) && !method.starts_with("typed")
+    ARRAY_GENERIC.contains(&method) && !method.starts_with("typed") && method != "sortCompareDefault"
 }
 
 /// (0028) A program as a snapshot keeps it: without the generic array

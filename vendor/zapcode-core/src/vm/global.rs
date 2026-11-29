@@ -22,8 +22,14 @@ pub(crate) fn is_global(v: &Value) -> bool {
     matches!(v, Value::Object(_)) && builtins::builtin_name(v).as_deref() == Some("globalThis")
 }
 
-/// (0029) The globals node has as accessors of the global object.
-const ACCESSORS: [&str; 3] = ["performance", "navigator", "crypto"];
+/// (0029) The globals node has as accessors of the global object; (0034)
+/// `process` and `Buffer` too (node's `get`/`set`, a host's globals).
+const ACCESSORS: [&str; 5] = ["performance", "navigator", "crypto", "process", "Buffer"];
+
+/// (0034) node 22's own keys of the global object, in its order.
+const NODE_ORDER: &[&str] = &[
+    "Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "globalThis", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "console", "process", "global", "Buffer", "clearImmediate", "setImmediate", "URL", "URLSearchParams", "DOMException", "AbortController", "AbortSignal", "Event", "EventTarget", "TextEncoder", "TextDecoder", "TransformStream", "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController", "ByteLengthQueuingStrategy", "CountQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "BroadcastChannel", "MessageChannel", "MessagePort", "Blob", "File", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming", "performance", "fetch", "FormData", "Headers", "Request", "Response", "MessageEvent", "WebSocket", "Iterator", "SharedArrayBuffer", "WebAssembly", "Navigator", "navigator", "crypto", "Crypto", "CryptoKey", "SubtleCrypto", "CustomEvent",
+];
 
 /// A name `Object.keys(globalThis)` lists (not the host's internals).
 fn listed(name: &str) -> bool {
@@ -144,13 +150,19 @@ impl Vm {
         for (k, x) in listed_props {
             // (0029) node's accessors (`get performance`, …): what they
             // give is the global's (reads through it are the global's).
-            if ACCESSORS.contains(&k.as_ref()) && d.accessor(&k).is_none_or(|a| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__globalget__")) {
+            if ACCESSORS.contains(&k.as_ref()) && d.accessor(&k).is_none_or(|a| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if super::builtin_base(object_name) == "__globalget__")) {
                 if d.accessor(&k).is_none() {
                     let old = d.insert(k.clone(), Value::Undefined);
                     drop(old);
-                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalget__"), method_name: Arc::from(format!("get {k}").as_str()) }, false);
-                    if k.as_ref() == "performance" {
-                        d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalset__"), method_name: Arc::from(format!("set {k}").as_str()) }, true);
+                    // (0034) `process`'s and `Buffer`'s are named `get` and `set`.
+                    let plain = matches!(k.as_ref(), "process" | "Buffer");
+                    let (get, set) = if plain { (Arc::from(format!("__globalget__@{k}").as_str()), Arc::from(format!("__globalset__@{k}").as_str())) } else { (Arc::from("__globalget__"), Arc::from("__globalset__")) };
+                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: get, method_name: Arc::from(if plain { "get".to_string() } else { format!("get {k}") }.as_str()) }, false);
+                    if k.as_ref() == "performance" || plain {
+                        d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: set, method_name: Arc::from(if plain { "set".to_string() } else { format!("set {k}") }.as_str()) }, true);
+                    }
+                    if plain {
+                        d.hide(k.clone());
                     }
                 }
                 continue;
@@ -158,6 +170,9 @@ impl Vm {
             let old = d.insert(k, x);
             drop(old);
         }
+        // (0034) node's globals in node's order (`Reflect.ownKeys(globalThis)`),
+        // the host's and the script's own after them.
+        d.rank_keys(|k| NODE_ORDER.iter().position(|n| *n == k));
         drop(d);
         v
     }

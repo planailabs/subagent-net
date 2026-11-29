@@ -169,7 +169,10 @@ Object.assign(__EventEmitter.prototype, {
   eventNames() { return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : []; },
 });
 __EventEmitter.prototype[__kCapture] = false;
-for (const k of Reflect.ownKeys(__EventEmitter.prototype)) { if (k !== "constructor") { Object.defineProperty(__EventEmitter.prototype, k, { enumerable: false }); } }
+// (0034) As node's: `on` is `addListener`, `off` is `removeListener`, the
+// members enumerable (assigned).
+__EventEmitter.prototype.on = __EventEmitter.prototype.addListener;
+__EventEmitter.prototype.off = __EventEmitter.prototype.removeListener;
 // The streams the console writes to: `write` adds to the run's console.
 var __WriteStream = class Socket extends __EventEmitter {
   constructor(fd) { super(); this.fd = fd; this._type = "pipe"; this.writable = true; this.readable = false; }
@@ -240,6 +243,8 @@ function __sysError(syscall, code, errno, text, extra) {
 }
 var process = Object.create(Object.create(__EventEmitter.prototype, { constructor: { value: function process() {}, writable: true, enumerable: false, configurable: true } }));
 Object.defineProperty(Object.getPrototypeOf(process).constructor, "prototype", { value: Object.getPrototypeOf(process) });
+// (0034) The prelude's own reference (a script may assign `globalThis.process`).
+const __process = process;
 {
   const ro = (k, v) => Object.defineProperty(process, k, { value: v, writable: false, enumerable: true, configurable: true });
   ro("version", "v22.23.3");
@@ -368,40 +373,40 @@ function __noSideEffectsText(v) {
 var __fatal = function (err, origin, promise) {
   const hook = __fatal;
   __fatal = undefined;
-  if (origin === "unhandledRejection" && promise !== undefined && process.listenerCount("unhandledRejection") > 0) {
-    process.emit("unhandledRejection", err, promise);
+  if (origin === "unhandledRejection" && promise !== undefined && __process.listenerCount("unhandledRejection") > 0) {
+    __process.emit("unhandledRejection", err, promise);
     __fatal = hook;
     return;
   }
   const error = origin === "unhandledRejection" && !(typeof err === "object" && err !== null && Object.hasOwn(err, "stack")) ? new __UnhandledPromiseRejection(err) : err;
-  if (process.listenerCount("uncaughtException") > 0) {
-    process.emit("uncaughtExceptionMonitor", error, origin);
-    process.emit("uncaughtException", error, origin);
+  if (__process.listenerCount("uncaughtException") > 0) {
+    __process.emit("uncaughtExceptionMonitor", error, origin);
+    __process.emit("uncaughtException", error, origin);
     __fatal = hook;
     return;
   }
-  process.emit("uncaughtExceptionMonitor", error, origin);
-  if (!process._exiting) {
-    process._exiting = true;
-    process.exitCode = 1;
-    process.emit("exit", 1);
+  __process.emit("uncaughtExceptionMonitor", error, origin);
+  if (!__process._exiting) {
+    __process._exiting = true;
+    __process.exitCode = 1;
+    __process.emit("exit", 1);
   }
   throw err;
 };
 // The run's end, as node's process's: `beforeExit` while it schedules more,
 // then `exit`; an exit code that isn't 0 fails the run.
 async function __atExit() {
-  while (process.listenerCount("beforeExit") > 0) {
-    process.emit("beforeExit", Number(process.exitCode || 0));
+  while (__process.listenerCount("beforeExit") > 0) {
+    __process.emit("beforeExit", Number(__process.exitCode || 0));
     const more = __pending();
     await __idle();
     if (!more) { break; }
   }
-  if (!process._exiting) {
-    process._exiting = true;
-    process.emit("exit", Number(process.exitCode || 0));
+  if (!__process._exiting) {
+    __process._exiting = true;
+    __process.emit("exit", Number(__process.exitCode || 0));
   }
-  if (Number(process.exitCode || 0) !== 0) { __exit(Number(process.exitCode)); }
+  if (Number(__process.exitCode || 0) !== 0) { __exit(Number(__process.exitCode)); }
 }
 // node's `timers/promises` `setTimeout` and `setImmediate`: what
 // `setTimeout[util.promisify.custom]` gives (the interpreter's getter).

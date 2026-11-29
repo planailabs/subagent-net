@@ -47,9 +47,11 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     for name in ["performance", "crypto"] {
         let v = builtin(name, IndexMap::new());
         if let Value::Object(o) = &v {
-            let tag = if name == "crypto" { "Crypto" } else { "Performance" };
-            o.borrow_mut().set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from(tag)));
-            o.borrow_mut().hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
+            // (0034) `crypto`'s is its prototype's (`Crypto.prototype`'s).
+            if name != "crypto" {
+                o.borrow_mut().set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from("Performance")));
+                o.borrow_mut().hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
+            }
         }
         globals.insert(name.to_string(), v);
     }
@@ -84,7 +86,8 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
     math.insert(Arc::from("SQRT2"), Value::Float(std::f64::consts::SQRT_2));
     math.insert(
         Arc::from("SQRT1_2"),
-        Value::Float(1.0 / std::f64::consts::SQRT_2),
+        // (0034) V8's (the nearest double; `1 / SQRT_2` is one below it).
+        Value::Float(std::f64::consts::FRAC_1_SQRT_2),
     );
     // (0025) Its constants are not enumerable.
     let math = builtin("Math", math);
@@ -119,7 +122,9 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
     if ERRORS.contains(&name) {
         return error_class(name);
     }
-    if GLOBAL_FUNCTIONS.contains(&name) {
+    // (0034) And node's functions written in JavaScript (`setTimeout`,
+    // `setTimeout.prototype.constructor`).
+    if GLOBAL_FUNCTIONS.contains(&name) || matches!(name, "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone") {
         return Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) };
     }
     builtin_with(name, IndexMap::new())
@@ -310,6 +315,8 @@ pub(crate) fn proto_value(v: &Value) -> Value {
         // constructor inherit from `Function.prototype`.
         // (0031) A typed array constructor's is `%TypedArray%`.
         Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Builtin(n) if super::binary::is_typed(n)) && matches!(o.proto_of(), Proto::Default) => builtin_constructor("TypedArray"),
+        // (0034) The generator and async functions' constructors inherit `Function`.
+        Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Builtin(n) if matches!(n.as_ref(), "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction")) && matches!(o.proto_of(), Proto::Default) => builtin_constructor("Function"),
         // (0032) A built-in iterator's: its kind's prototype.
         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && o.borrow().is_iterator() && o.borrow().iterator().is_some_and(|it| it.tag_name() != "Object") => {
             builtin_proto(&format!("{}.prototype", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()))
@@ -414,6 +421,8 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                 return Some(Value::String(Arc::from(format!("[object {}]", p.trim_end_matches(".prototype")).as_str())));
             }
             Value::Object(o) if is_function_object(o) => "[object Function]",
+            // (0034) `crypto` before node's `Crypto.prototype` is its prototype.
+            Value::Object(o) if o.builtin_identity().as_deref() == Some("crypto") && o.borrow().proto.is_none() => "[object Crypto]",
             // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
             Value::Symbol(_) => "[object Symbol]",
             Value::BigInt(_) => "[object BigInt]",
@@ -1690,7 +1699,9 @@ pub(crate) fn number_static(name: &str) -> Value {
         "POSITIVE_INFINITY" => Value::Float(f64::INFINITY),
         "NEGATIVE_INFINITY" => Value::Float(f64::NEG_INFINITY),
         "NaN" => Value::Float(f64::NAN),
-        "isInteger" | "isSafeInteger" | "isFinite" | "isNaN" | "parseInt" | "parseFloat" => {
+        // (0034) node's `Number.parseInt` is the global `parseInt`.
+        "parseInt" | "parseFloat" => Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) },
+        "isInteger" | "isSafeInteger" | "isFinite" | "isNaN" => {
             Value::BuiltinMethod { object_name: Arc::from("__number__"), method_name: Arc::from(name) }
         }
         _ => Value::Undefined,
@@ -2094,7 +2105,9 @@ pub(crate) fn set_proto(obj: &ObjectRef, proto: &Value) -> Result<()> {
         Value::Null => None,
         _ => return Ok(()),
     };
-    if obj.builtin_identity().is_some() {
+    // (0034) node's `crypto` is an ordinary object (a `Crypto`): a host's
+    // `node:crypto` makes `Crypto.prototype` its prototype.
+    if obj.builtin_identity().is_some_and(|n| n.as_ref() != "crypto") {
         return Err(ZapcodeError::TypeError("a built-in object's prototype cannot be changed".to_string()));
     }
     if let Some(p) = &new {

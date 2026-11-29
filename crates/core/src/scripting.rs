@@ -185,8 +185,9 @@ timers, `AbortSignal.any`), `EventTarget`/`Event`/`CustomEvent` (`once`, `signal
 them, down to their prototypes' members), `performance` (`now()`, `timeOrigin`, `mark`/`measure`/`getEntries…`/`clearMarks`, \
 `timerify`, `eventLoopUtilization`, on the logged clock), `navigator`, `crypto.randomUUID()` and `crypto.getRandomValues()` \
 (on the logged randomness), `crypto.subtle` (node's SubtleCrypto: `digest`, `encrypt`/`decrypt` with AES-GCM/CBC/CTR and \
-RSA-OAEP, `sign`/`verify` with HMAC, RSASSA-PKCS1-v1_5, RSA-PSS, ECDSA (P-256, P-384) and Ed25519, `generateKey`, \
-`importKey`/`exportKey` (raw, pkcs8, spki, jwk), `deriveBits`/`deriveKey` with ECDH, X25519, HKDF and PBKDF2; `CryptoKey`), \
+RSA-OAEP, `sign`/`verify` with HMAC, RSASSA-PKCS1-v1_5, RSA-PSS, ECDSA (P-256, P-384), Ed25519 and Ed448, `wrapKey`/ \
+`unwrapKey` (AES-KW too), `generateKey`, `importKey`/`exportKey` (raw, pkcs8, spki, jwk), `deriveBits`/`deriveKey` with ECDH, \
+X25519, X448, HKDF and PBKDF2; `CryptoKey`; `crypto` a `Crypto`), \
 the web streams (`ReadableStream` with byte streams and BYOB readers, `WritableStream`, `TransformStream`, the queuing \
 strategies, `TextEncoderStream`/`TextDecoderStream`; node's own code), `MessageChannel`/`MessagePort`/`MessageEvent` \
 (messages cloned as `structuredClone` clones them, `transfer` moving buffers and ports, delivered on the event loop in \
@@ -247,16 +248,19 @@ never shows (a run replays alike anywhere).
 that would block blocks the run until its timeout, a durable sleep, `\"timed-out\"`; without a timeout for ever, as it blocks \
 node's main thread; `Atomics.waitAsync`'s promise is fulfilled by `Atomics.notify` or at its timeout if the run is still \
 going then), `ArrayBuffer`'s `transfer()` and `structuredClone`'s `transfer` (what they move is detached, as V8's). A sort's \
-comparator is called as V8 calls it (TimSort's order for arrays, the merge sort's for typed arrays). \
+comparator is called as V8 calls it (TimSort's order for arrays, the merge sort's for typed arrays), and without one an item \
+that converts by code of its own (a `toString`) is converted at each comparison, as V8 converts it. \
 node's modules are there: `import … from \"node:util\"` (or `\"util\"`) in a script agent's file, `await import(\"node:util\")` \
 anywhere (a static `import` in `scripting.run`'s code, a function's body, is a `SyntaxError`, as in node): `assert` and \
 `assert/strict` (node's own code and messages, diffs too), `buffer`, `console`, `crypto` (node's own code, on pure-Rust \
 primitives: `createHash`/`createHmac`/`hash` with md5, sha1, sha224, sha256, sha384, sha512 and its truncations; \
 `createCipheriv`/`createDecipheriv` with AES-128/192/256 in CBC, CTR, ECB and GCM and ChaCha20-Poly1305; `sign`/`verify` \
-and `createSign`/`createVerify` with RSA (PKCS#1 v1.5, PSS), ECDSA (P-256, P-384) and Ed25519; `publicEncrypt`/ \
-`privateDecrypt`/`privateEncrypt`/`publicDecrypt`; `generateKeyPair(Sync)` of rsa, ec, ed25519 and x25519 keys; \
-`createPublicKey`/`createPrivateKey`/`createSecretKey`/`KeyObject` with PEM, DER (pkcs1, pkcs8, spki, sec1, encrypted \
-pkcs8) and JWK; `createECDH`/`ECDH`, `diffieHellman`; `X509Certificate`; `pbkdf2`, `hkdf`, `scrypt`, `generatePrime`, \
+and `createSign`/`createVerify` with RSA (PKCS#1 v1.5, PSS), rsa-pss keys (and their restrictions), DSA, ECDSA (P-256, \
+P-384), Ed25519 and Ed448; `publicEncrypt`/`privateDecrypt`/`privateEncrypt`/`publicDecrypt`; `generateKeyPair(Sync)` of \
+rsa (from 512 bits), rsa-pss, dsa, dh, ec, ed25519, ed448, x25519 and x448 keys; `createPublicKey`/`createPrivateKey`/ \
+`createSecretKey`/`KeyObject` with PEM, DER (pkcs1, pkcs8, spki, sec1, encrypted pkcs8) and JWK; `createECDH`/`ECDH`, \
+`createDiffieHellman`/`getDiffieHellman` (the MODP groups), `diffieHellman` (EC, DH, X25519, X448); AES key wrap \
+(`id-aes128-wrap`, `…-wrap-pad`, crypto.subtle's AES-KW); `Certificate` (SPKAC); `X509Certificate`; `pbkdf2`, `hkdf`, `scrypt`, `generatePrime`, \
 `checkPrime`; `randomUUID`, `randomBytes`, `randomInt`, `getRandomValues` and every key pair's and signature's randomness on \
 the logged randomness; `getCiphers`/`getHashes`/`getCurves` list what there is; OpenSSL's errors as node words them), `events` (`EventEmitter`, `once`, `on`, `errorMonitor`, …), `os` (fixed figures: \
 `linux`, one CPU, `homedir()` `/`, no memory figures), `path` and `path/posix` (`path.win32` too), `perf_hooks`, \
@@ -265,7 +269,7 @@ the logged randomness; `getCiphers`/`getHashes`/`getCurves` list what there is; 
 and `stream/consumers` (and node's `_stream_*`), `string_decoder`, `timers` and `timers/promises` (`setInterval`'s async iterator, `scheduler`), \
 `url` (`parse`, `format`, `resolve`, `fileURLToPath`, …), `util` (`inspect`, `format`, `promisify`, `callbackify`, \
 `types`, `isDeepStrictEqual`, `deprecate`, `inherits`, `parseArgs`, `styleText`, `parseEnv`, `getCallSites`, \
-`formatWithOptions`, `inspect`'s `colors`/`compact`/`sorted`/`getters`/`numericSeparator` and `inspect.defaultOptions`, which \
+`formatWithOptions`, `MIMEType`/`MIMEParams`, `diff`, `inspect`'s `colors`/`compact`/`sorted`/`getters`/`numericSeparator` and `inspect.defaultOptions`, which \
 `console.log` follows, …) and `util/types`. A module's `import`s run before its body; `import.meta` is that of \
 `/script.mjs` (`url` `file:///script.mjs`, `dirname` `/`, `resolve`). A module that needs \
 a machine (`fs`, `child_process`, `net`, `http`, `worker_threads`, …) fails to import (`ERR_UNKNOWN_BUILTIN_MODULE`, saying \
@@ -296,9 +300,9 @@ objects' `asyncId`s count the run's own resources only (node's all of its proces
 `setTimeout` set together at the top level always run in one fixed order (the immediate first), where node's varies (and a 1 ms \
 `setTimeout` always before the messages of a `MessagePort`); there is no `WebAssembly` (scripts orchestrate tools, and a wasm \
 memory would swell every snapshot of a run); `crypto` has what node's has on the algorithms above only: its other ciphers, \
-digests and curves, DSA and finite-field Diffie-Hellman keys, rsa-pss, ed448 and x448 key types, RSA keys under 1024 bits, \
-AES-KW and the `Certificate` (SPKAC) functions throw (or are not listed), and a signature's randomness, an ECDSA signature's \
-nonce among it, is drawn from the logged randomness (signatures differ from node's as two of node's own do); there is no \
+digests and curves throw (or are not listed), and what needs randomness (a signature's, an ECDSA or DSA nonce, a PSS salt, \
+a key pair, a Diffie-Hellman prime) draws it from the logged randomness (signatures and keys differ from node's as two of \
+node's own do); there is no \
 zlib, so no `CompressionStream`/`DecompressionStream` (and `node:stream/web` has none); a web stream can't be transferred \
 through a `MessagePort`; a `MessagePort` moved in a `transfer` list may be nested in plain objects and arrays of the message \
 only.";
@@ -475,27 +479,28 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
          var console = {\n\
          \x20 log: (...xs) => __log(__consoleFormat(...xs)), info: (...xs) => __log(__consoleFormat(...xs)), debug: (...xs) => __log(__consoleFormat(...xs)),\n\
          \x20 warn: (...xs) => __log(__consoleFormat(...xs)), error: (...xs) => __log(__consoleFormat(...xs)),\n\
-         \x20 dir: (x, o) => __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2, { customInspect: false, ...o })),\n\
-         \x20 time: (label) => { const l = label === undefined ? \"default\" : String(label); if (!__timers.has(l)) { __timers.set(l, performance.now()); } },\n\
-         \x20 timeEnd: (label) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(l + \": \" + __elapsed(performance.now() - __timers.get(l))); __timers.delete(l); } },\n\
-         \x20 timeLog: (label, ...xs) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(__consoleFormat(l + \": \" + __elapsed(performance.now() - __timers.get(l)), ...xs)); } },\n\
+         \x20 dir: (...a) => { const [x, o] = a; __log(__inspect(x, o && o.depth !== undefined ? o.depth : 2, { customInspect: false, ...o })); },\n\
+         \x20 time: (label = undefined) => { const l = label === undefined ? \"default\" : String(label); if (!__timers.has(l)) { __timers.set(l, performance.now()); } },\n\
+         \x20 timeEnd: (label = undefined) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(l + \": \" + __elapsed(performance.now() - __timers.get(l))); __timers.delete(l); } },\n\
+         \x20 timeLog: (label = undefined, ...xs) => { const l = label === undefined ? \"default\" : String(label); if (__timers.has(l)) { __log(__consoleFormat(l + \": \" + __elapsed(performance.now() - __timers.get(l)), ...xs)); } },\n\
          \x20 trace: (...xs) => __log(\"Trace: \" + __consoleFormat(...xs)),\n\
-         \x20 assert: (ok, ...xs) => { if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __consoleFormat(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __consoleFormat(\"Assertion failed:\", ...xs)); } },\n\
+         \x20 assert: (...a) => { const [ok, ...xs] = a; if (!ok) { __log(xs.length === 0 ? \"Assertion failed\" : typeof xs[0] === \"string\" ? __consoleFormat(\"Assertion failed: \" + xs[0], ...xs.slice(1)) : __consoleFormat(\"Assertion failed:\", ...xs)); } },\n\
          \x20 clear: () => {},\n\
-         \x20 count: (label) => { const l = label === undefined ? \"default\" : String(label); const n = (__counts.get(l) || 0) + 1; __counts.set(l, n); __log(l + \": \" + n); },\n\
-         \x20 countReset: (label) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
+         \x20 count: (label = undefined) => { const l = label === undefined ? \"default\" : String(label); const n = (__counts.get(l) || 0) + 1; __counts.set(l, n); __log(l + \": \" + n); },\n\
+         \x20 countReset: (label = undefined) => { __counts.set(label === undefined ? \"default\" : String(label), 0); },\n\
          \x20 group: (...xs) => { if (xs.length > 0) { __log(__consoleFormat(...xs)); } __indent += \"  \"; },\n\
          \x20 groupEnd: () => { __indent = __indent.slice(2); },\n\
-         \x20 table: (x, props) => __log(__table(x, props)),\n\
+         \x20 table: (...a) => __log(__table(a[0], a[1])),\n\
          \x20 dirxml: (...xs) => __log(__consoleFormat(...xs)),\n\
          \x20 groupCollapsed: (...xs) => { if (xs.length > 0) { __log(__consoleFormat(...xs)); } __indent += \"  \"; },\n\
-         \x20 _stdoutErrorHandler: undefined, _stderrErrorHandler: undefined, _ignoreErrors: true, _times: undefined,\n\
+         \x20 _stdoutErrorHandler: (0, (err) => {}), _stderrErrorHandler: (0, (err) => {}), _ignoreErrors: true, _times: undefined,\n\
          \x20 Console: undefined,\n\
          \x20 profile: () => {}, profileEnd: () => {}, timeStamp: () => {},\n\
          \x20 context: (name) => ({ dir: console.dir, dirXml: console.dirxml, table: console.table, groupEnd: console.groupEnd, clear: console.clear, count: console.count, countReset: console.countReset, profile: console.profile, profileEnd: console.profileEnd, timeLog: console.timeLog, debug: console.debug, error: console.error, info: console.info, log: console.log, warn: console.warn, trace: console.trace, group: console.group, groupCollapsed: console.groupCollapsed, assert: console.assert, time: console.time, timeEnd: console.timeEnd, timeStamp: console.timeStamp }),\n\
-         \x20 createTask: (name) => ({ run: (f) => f() }),\n\
+         \x20 createTask: (...a) => ({ run: (f) => f() }),\n\
          \x20 _stdout: undefined, _stderr: undefined,\n\
          };\n\
+         Object.setPrototypeOf(console, {});\n\
          for (const k of [\"_stdoutErrorHandler\", \"_stderrErrorHandler\", \"_ignoreErrors\", \"_times\", \"_stdout\", \"_stderr\"]) { Object.defineProperty(console, k, { enumerable: false }); }\n\
          Object.defineProperty(console, Symbol.toStringTag, { value: \"console\", writable: false, enumerable: false, configurable: true });\n\
          const __timers = new Map();\n\
@@ -595,8 +600,11 @@ const MODULES: &str = include_str!("scripting_modules.js");
 /// frames' file `node:<id>`). Each is the module's body, its code on node's
 /// own lines and columns, so its frames read as node's
 /// (`at Object.join (node:path:1354:7)`).
-pub const NODE_MODULES: [(&str, &str); 75] = [
+pub const NODE_MODULES: [(&str, &str); 77] = [
     ("internal/validators", include_str!("scripting_node/validators.js")),
+    // (0034) What node's `util` loads when first asked for (`MIMEType`, `diff`).
+    ("internal/mime", include_str!("scripting_node/mime.js")),
+    ("internal/util/diff", include_str!("scripting_node/util_diff.js")),
     ("path", include_str!("scripting_node/path.js")),
     ("internal/deps/minimatch/index", include_str!("scripting_node/minimatch.js")),
     ("querystring", include_str!("scripting_node/querystring.js")),

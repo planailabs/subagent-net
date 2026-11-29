@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Sun, 29 Nov 2026 12:14:05 +0100
-Subject: [PATCH 32/33] a host's modules, compiled when first loaded;
+Subject: [PATCH 32/34] a host's modules, compiled when first loaded;
  functions' own properties, iterator and generator prototypes,
  SharedArrayBuffer and Atomics, detached buffers, inspect's options, node's
  loader frames

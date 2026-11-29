@@ -1058,3 +1058,109 @@ true 2abfac6a729e5abc c0b515908e61334c [ 'prime256v1', 'secp384r1' ]
 09b112bf7158df362422bbec53457bb66926 4bf5122f344554c5"#);
     assert_eq!(calls, 0);
 }
+
+// ── 0034: node:crypto's other key kinds (DSA, DH, Ed448/X448, rsa-pss), AES-KW, SPKAC, `Crypto`; node's shapes of the globals ──
+
+#[test]
+fn crypto_has_nodes_other_key_kinds() {
+    // (0034) DSA, finite-field Diffie-Hellman (groups, primes, key objects),
+    // Ed448 and X448, rsa-pss keys and their restrictions, RSA keys of 512
+    // bits, AES key wrap (node's ciphers and crypto.subtle's AES-KW), SPKAC,
+    // and the global `crypto` a `Crypto` (node's, once its module is
+    // loaded). (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const c = await import('node:crypto');
+const dsa = c.generateKeyPairSync('dsa', { modulusLength: 1024, divisorLength: 160 });
+const ds = c.sign('sha256', Buffer.from('m'), { key: dsa.privateKey, dsaEncoding: 'ieee-p1363' });
+console.log(dsa.privateKey.asymmetricKeyType, dsa.publicKey.asymmetricKeyDetails, ds.length, c.verify('sha256', Buffer.from('m'), { key: dsa.publicKey, dsaEncoding: 'ieee-p1363' }, ds), c.createPrivateKey(dsa.privateKey.export({ type: 'pkcs8', format: 'pem' })).equals(dsa.privateKey));
+try { c.generateKeyPairSync('dsa', { modulusLength: 512 }); } catch (e) { console.log(e.message); }
+const g = c.getDiffieHellman('modp14'), h = c.createDiffieHellman(g.getPrime(), 2);
+g.generateKeys(); h.generateKeys();
+console.log(g.verifyError, h.verifyError, g.computeSecret(h.getPublicKey()).equals(h.computeSecret(g.getPublicKey())), g.computeSecret(h.getPublicKey()).length);
+try { g.computeSecret(Buffer.from([1])); } catch (e) { console.log(e.name, e.code, e.message); }
+try { c.getDiffieHellman('modp3'); } catch (e) { console.log(e.code, e.message); }
+const k1 = c.generateKeyPairSync('dh', { group: 'modp5' }), k2 = c.generateKeyPairSync('dh', { group: 'modp5' });
+console.log(c.diffieHellman({ privateKey: k1.privateKey, publicKey: k2.publicKey }).equals(c.diffieHellman({ privateKey: k2.privateKey, publicKey: k1.publicKey })), k1.publicKey.asymmetricKeyType);
+for (const t of ['ed448', 'x448']) { const k = c.generateKeyPairSync(t); console.log(t, Object.keys(k.privateKey.export({ format: 'jwk' })), k.publicKey.export({ type: 'spki', format: 'der' }).length); }
+const ed = c.generateKeyPairSync('ed448'); const es = c.sign(null, Buffer.from('m'), ed.privateKey);
+console.log(es.length, c.verify(null, Buffer.from('m'), ed.publicKey, es));
+const pss = c.generateKeyPairSync('rsa-pss', { modulusLength: 1024, hashAlgorithm: 'sha256', saltLength: 20 });
+console.log(pss.privateKey.asymmetricKeyDetails, c.verify(undefined, Buffer.from('m'), pss.publicKey, c.sign(undefined, Buffer.from('m'), pss.privateKey)));
+try { c.sign('sha1', Buffer.from('m'), pss.privateKey); } catch (e) { console.log(e.code, e.message); }
+const small = c.generateKeyPairSync('rsa', { modulusLength: 512 });
+console.log(small.privateKey.asymmetricKeyDetails.modulusLength, c.privateDecrypt(small.privateKey, c.publicEncrypt(small.publicKey, Buffer.from('hi'))).toString());
+const kek = Buffer.from('000102030405060708090A0B0C0D0E0F', 'hex'), w = c.createCipheriv('id-aes128-wrap', kek, Buffer.from('A6A6A6A6A6A6A6A6', 'hex'));
+console.log(Buffer.concat([w.update(Buffer.from('00112233445566778899AABBCCDDEEFF', 'hex')), w.final()]).toString('hex'), c.getCipherInfo('aes256-wrap-pad'));
+const kk = await crypto.subtle.importKey('raw', kek, 'AES-KW', true, ['wrapKey', 'unwrapKey']);
+const hk = await crypto.subtle.importKey('raw', Buffer.alloc(16, 1), { name: 'HMAC', hash: 'SHA-256' }, true, ['sign']);
+console.log(Buffer.from(await crypto.subtle.wrapKey('raw', hk, kk, 'AES-KW')).toString('hex'));
+const spkac = 'MIIBTTCBtzCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEA6jyD5I1q8gmsqDaUzXpQ1q2ttslcunJgVylzw3WQQyY6nMcauZNVTP01PCyJjri8BMu35cMr0gow3Fjwi0FVTmBQIbfpUwjZ1L6Ak2Yv3ALUEOSaZ8KNbfct57Em4WkWJIQ0gFS7PojrBaxkLHAZwlOiKNlW/NUi4NVxzRcQ3RUCAwEAARYTdGhpcyBpcyBhIGNoYWxsZW5nZTANBgkqhkiG9w0BAQQFAAOBgQCr9VCrXXN/CLhA86Vtbuy731ru9tkJfMGqGqtHXMzYXkuPsuSCwsUe6O2R6+veetMYbHOv0e4GY4ryE8xghB4a4E+g10b12QWfo4aOQxnpHx1aAl180OwduWAExjnbZTkPLIY0eLJvf2frErg7flJTKbWWZS9xdjze4Cqn8pNT5g==';
+console.log(c.Certificate.verifySpkac(Buffer.from(spkac)), c.Certificate.exportChallenge(spkac).toString(), c.Certificate.exportPublicKey(spkac).toString().split('\n')[0], c.Certificate.verifySpkac(Buffer.from('x')));
+console.log(crypto instanceof Crypto, Object.getPrototypeOf(crypto) === Crypto.prototype, Reflect.ownKeys(crypto), c.webcrypto === crypto, crypto.getRandomValues === Crypto.prototype.getRandomValues, String(crypto));"#));
+    assert_eq!(done_console(&step), r#"dsa { modulusLength: 1024, divisorLength: 160 } 40 true true
+error:05000072:dsa routines::bad ffc parameters
+0 0 true 256
+RangeError ERR_CRYPTO_INVALID_KEYLEN Supplied key is too small
+ERR_CRYPTO_UNKNOWN_DH_GROUP Unknown DH group
+true dh
+ed448 [ 'crv', 'd', 'x', 'kty' ] 69
+x448 [ 'crv', 'd', 'x', 'kty' ] 68
+114 true
+{
+  modulusLength: 1024,
+  publicExponent: 65537n,
+  hashAlgorithm: 'sha256',
+  mgf1HashAlgorithm: 'sha256',
+  saltLength: 20
+} true
+ERR_OSSL_DIGEST_NOT_ALLOWED error:1C8000AE:Provider routines::digest not allowed
+512 hi
+1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5 {
+  mode: 'wrap',
+  name: 'id-aes256-wrap-pad',
+  nid: 903,
+  blockSize: 8,
+  ivLength: 4,
+  keyLength: 32
+}
+378817bed4f7362b20239e6fddd97c5117a75b873d31b600
+true this is a challenge -----BEGIN PUBLIC KEY----- false
+true true [] true true [object Crypto]"#);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn globals_have_nodes_shapes() {
+    // (0034) The global object's keys in node's order, `process` and
+    // `Buffer` node's accessors, the prelude's functions of node's lengths
+    // and names (`console`'s, `Date`'s, `Buffer`'s, the messaging's and
+    // performance's), EventEmitter's aliases. (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"console.log(Reflect.ownKeys(globalThis).slice(0, 12).join(), Object.keys(globalThis).filter((k) => k !== 'fetch').join());
+const d = Object.getOwnPropertyDescriptor(globalThis, 'process'); console.log(d.get.name, d.set.length, d.enumerable, Object.getOwnPropertyDescriptor(globalThis, 'Buffer').get.name);
+console.log(console.time.length, console.dir.length, console.table.length, console._stdoutErrorHandler.length, console._stdoutErrorHandler.name, typeof Object.getOwnPropertyDescriptor(console, '_stdout').get);
+const { EventEmitter } = await import('node:events'); const P = EventEmitter.prototype; console.log(P.on === P.addListener, P.off === P.removeListener, Object.keys(P).length);
+console.log(Date.length, Object.getOwnPropertyNames(Date).join(), Date.prototype.toGMTString === Date.prototype.toUTCString, Date.prototype.toJSON.length, Date.prototype.toLocaleString.length);
+console.log(Buffer.prototype.readFloatLE.name, Object.getOwnPropertyDescriptor(Buffer, Symbol.species).get.name, MessagePort.prototype.postMessage.length, PerformanceObserverEntryList.length);
+console.log(Object.getOwnPropertyNames(setTimeout.prototype), [1, new Date(0)].toLocaleString());"#));
+    assert_eq!(done_console(&step), r#"Object,Function,Array,Number,parseFloat,parseInt,Infinity,NaN,undefined,Boolean,String,Symbol global,clearImmediate,setImmediate,clearInterval,clearTimeout,setInterval,setTimeout,queueMicrotask,structuredClone,atob,btoa,performance,navigator,crypto
+get 1 false get
+0 0 0 1  function
+true true 18
+7 length,name,prototype,now,parse,UTC true 1 0
+readFloatForwards get 0 0
+[ 'constructor' ] 1,1/1/1970, 12:00:00 AM"#);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn util_has_mime_types_and_diff() {
+    // (0034) node's `util.MIMEType`/`MIMEParams` and `util.diff` (node's own
+    // code, loaded when first asked for), its lazy members data once read.
+    let (step, _) = on_tools(&prog(r#"const util = await import("node:util"), ns = util;
+const m = new util.MIMEType('text/html; charset="utf-8"; q=1');
+console.log(String(m), m.type, m.subtype, m.essence, m.params.get("charset"), [...m.params.keys()], m);
+try { new util.MIMEType("x"); } catch (e) { console.log(e.name, e.code, e.message); }
+console.log(util.diff(["a", "b", "c"], ["a", "c", "d"]), typeof ns.MIMEParams, Object.getOwnPropertyDescriptor(util, "MIMEType").writable, typeof ns.diff);"#));
+    assert_eq!(done_console(&step), r#"text/html;charset=utf-8;q=1 text html text/html utf-8 [ 'charset', 'q' ] MIMEType {}
+TypeError ERR_INVALID_MIME_SYNTAX The MIME syntax for a type in "x" is invalid
+[ [ 0, 'a' ], [ 1, 'b' ], [ 0, 'c' ], [ -1, 'd' ] ] function true function"#);
+}

@@ -1104,6 +1104,16 @@ impl ObjectData {
         self.props.contains_key(key)
     }
 
+    /// (0034) The own keys ranked by `rank` (those it ranks first, in its
+    /// order; the others after them, in their own), unless they already are.
+    pub fn rank_keys(&mut self, rank: impl Fn(&str) -> Option<usize>) {
+        let r = |k: &str| rank(k).unwrap_or(usize::MAX);
+        if self.props.keys().zip(self.props.keys().skip(1)).all(|(a, b)| r(a) <= r(b)) {
+            return;
+        }
+        self.props.sort_by(|a, _, b, _| r(a).cmp(&r(b)));
+    }
+
     /// Set (or add) a data property. A data property replaces an accessor
     /// of that key (as `Object.defineProperty` would).
     pub fn insert(&mut self, key: Arc<str>, v: Value) -> Option<Value> {

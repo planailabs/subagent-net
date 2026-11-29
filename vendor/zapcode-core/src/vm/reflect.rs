@@ -157,10 +157,18 @@ impl Vm {
     /// The own members of a built-in, in node's order.
     fn builtin_own(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
         let mut out: Vec<Own> = Vec::new();
+        // (0034) `crypto` has none of its own (they are `Crypto.prototype`'s).
+        if name == "crypto" {
+            return Ok(out);
+        }
         let table = members(name).unwrap_or_else(|| {
             // (0033) The global object is no function: none.
             if name == "globalThis" {
                 return Vec::new();
+            }
+            // (0034) A prototype of none of them (`setTimeout.prototype`): its `constructor`.
+            if name.ends_with(".prototype") {
+                return vec![Member { key: Value::String(Arc::from("constructor")), writable: true, enumerable: false, configurable: true, getter: false, setter: false }];
             }
             // A built-in function of none of node's tables: its `length` and `name`.
             ["length", "name"].iter().map(|k| Member { key: Value::String(Arc::from(*k)), writable: false, enumerable: false, configurable: true, getter: false, setter: false }).collect()
@@ -183,6 +191,13 @@ impl Vm {
                 };
                 let get = m.getter.then(|| super::builtin_method("__builtinget__", format!("get {shown}").trim_end()));
                 let set = m.setter.then(|| super::builtin_method("__builtinset__", &format!("set {shown}")));
+                // (0034) `Function.prototype`'s `arguments` and `caller`: V8's
+                // `%ThrowTypeError%` (no name), getter and setter both.
+                let (get, set) = if name == "Function.prototype" && matches!(&m.key, Value::String(k) if matches!(k.as_ref(), "arguments" | "caller")) {
+                    (Some(super::builtin_method("__thrower__", "")), Some(super::builtin_method("__thrower__", "")))
+                } else {
+                    (get, set)
+                };
                 out.push(Own { key: m.key, value: Value::Undefined, get, set, writable: false, enumerable: m.enumerable, configurable: c });
                 continue;
             }

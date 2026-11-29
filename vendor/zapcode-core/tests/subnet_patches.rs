@@ -7043,3 +7043,99 @@ const sig = __crypto('sign', a[0], 'sha256', un('01'), 1, undefined, true, seed)
 [cbc, hex(ct), tag, hex(a[1]) === hex(b[1]), sig.length, __crypto('verify', a[1], false, 'sha256', un('01'), sig, 1, undefined, true), __crypto('verify', a[1], false, 'sha256', un('02'), sig, 1, undefined, true)].join('|')"#;
     assert_eq!(text(code), "7649abac8119b246cee98e9b12e9197d|0388dace60b6a392f328c2b971b2fe78|ab6e47d42cec13bdf53a67b21257bddf|true|64|true|false");
 }
+
+// 0034
+
+#[test]
+fn built_in_functions_have_nodes_lengths_and_names() {
+    // (0034) node's `length` and `name` of the built-ins (a table made in
+    // node 22), the functions node has under two keys one function here too,
+    // `Boolean.prototype`'s and `Symbol.prototype`'s own methods, an array's
+    // `toLocaleString` of its elements', V8's `Math.SQRT1_2`.
+    let code = r#"[[URLSearchParams.prototype.set.length, URLSearchParams.prototype.sort.length, Array.prototype.sort.length, Error.length, TypeError.length, Map.length, Symbol.length, Symbol.for.length, Intl.DisplayNames.length, Intl.DateTimeFormat.prototype.formatRange.length, Uint8Array.length, DataView.length, RegExp.prototype[Symbol.replace].length, BigInt.asIntN.length, Proxy.revocable.length].join(","),
+[Set.prototype.keys === Set.prototype.values, Set.prototype.keys.name, [][Symbol.iterator] === [].values, Map.prototype[Symbol.iterator].name, "".trimLeft.name, Number.parseFloat === parseFloat, Uint8Array.prototype.toString === Array.prototype.toString, Math.SQRT1_2, new Uint8Array([1, 2]).toString()].join(","),
+[Boolean.prototype.toString.call(true), Symbol.prototype.toString.call(Symbol("a")), [1234.5, { toLocaleString() { return "x"; } }, null].toLocaleString()].join("|"),
+(() => { try { Boolean.prototype.valueOf.call(1); } catch (e) { return e.message; } })()].join("\n")"#;
+    assert_eq!(
+        text(code),
+        "2,0,1,1,1,0,0,1,2,2,3,1,2,2,2\ntrue,values,true,entries,trimStart,true,true,0.7071067811865476,1,2\ntrue|Symbol(a)|1,234.5,x,\nBoolean.prototype.valueOf requires that 'this' be a Boolean"
+    );
+}
+
+#[test]
+fn a_default_sort_converts_each_pair_through_bytes() {
+    // (0034) A sort without a comparator converts both items of a pair at
+    // each comparison, in TimSort's order, as V8's (a `toString` that calls
+    // a tool sees each); a symbol can't be converted. Every suspension goes
+    // through bytes. (node 22's output, with `ext(x)` x * 10.)
+    let (v, calls) = run_ext(
+        r#"
+        const log = [];
+        const mk = (n) => ({ n, toString() { log.push(ext(n)); return String(n); } });
+        const a = [5, 3, 9, 1, 7, 2, 8, 6, 4, 0].map(mk);
+        a.sort();
+        const b = [mk(2), undefined, mk(1), , mk(3)].toSorted();
+        let err; try { [1, Symbol('s')].sort(); } catch (e) { err = e.message; }
+        JSON.stringify([a.map((x) => x.n), b.map((x) => x === undefined ? null : x.n), log.length, log.slice(0, 12), err])
+"#,
+    );
+    assert_eq!((v.to_js_string(), calls), (r#"[[0,1,2,3,4,5,6,7,8,9],[1,2,3,null,null],52,[30,50,90,30,90,50,10,50,10,30,70,50],"Cannot convert a Symbol value to a string"]"#.to_string(), 52));
+}
+
+#[test]
+fn finite_field_and_448_primitives_are_the_rfcs() {
+    // (0034) `__crypto`: AES key wrap (RFC 3394 4.1) and with padding (RFC
+    // 5649), X448 (RFC 7748 6.2), Ed448 (RFC 8032 7.4, the empty message), a
+    // MODP group, DH's values and checks (OpenSSL's `DH_check` flags), and
+    // DSA keys made from a seed (the same twice) whose signatures verify.
+    let code = r#"const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const un = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
+const out = [];
+out.push(hex(__crypto('aes_kw', un('000102030405060708090a0b0c0d0e0f'), un('a6a6a6a6a6a6a6a6'), un('00112233445566778899aabbccddeeff'), true, false)));
+out.push(hex(__crypto('aes_kw', un('5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8'), un('a65959a6'), un('466f7250617369'), true, true)));
+out.push(hex(__crypto('aes_kw', un('5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8'), un('a65959a6'), un('afbeb0f07dfbf5419200f2ccb50bb24f'), false, true)));
+out.push(__crypto('aes_kw', un('000102030405060708090a0b0c0d0e0f'), un('a6a6a6a6a6a6a6a7'), un('1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5'), false, false).err);
+const x = __crypto('key_from_raw', 'x448', '', un('9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b'), true);
+const y = __crypto('key_from_raw', 'x448', '', un('3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609'), false);
+out.push(hex(__crypto('dh', x, y)));
+const e = __crypto('key_from_raw', 'ed448', '', un('6c82a562cb808d10d632be89c8513ebf6c929f34ddfa8c9f63c9960ef6e348a3528c8a3fcc2f044e39a3fc5b94492f8f032e7549a20098f95b'), true);
+const sig = __crypto('sign', e, '', new Uint8Array(0), -1, undefined, false, new Uint8Array(32));
+out.push(hex(sig).slice(0, 32), __crypto('verify', e, true, '', new Uint8Array(0), sig, -1, undefined, false), __crypto('verify', e, true, '', un('00'), sig, -1, undefined, false));
+const p = __crypto('dh_group', 'modp5');
+out.push(p.length, hex(p).slice(0, 16), hex(__crypto('dh_keys', p, un('02'), un('03'), '', new Uint8Array(32))[1]));
+const s = __crypto('dh_compute', p, un('02'), un('08'));
+out.push(s.length, s[s.length - 1], __crypto('dh_compute', p, un('02'), un('01')).err, __crypto('dh_check', un('17'), un('05'), new Uint8Array(32)), __crypto('dh_check', un('15'), un('02'), new Uint8Array(32)));
+const seed = new Uint8Array(32).fill(9);
+const d1 = __crypto('keygen', 'dsa', { modulusLength: 1024 }, seed), d2 = __crypto('keygen', 'dsa', { modulusLength: 1024 }, seed);
+const ds = __crypto('sign', d1[0], 'sha256', un('01'), -1, undefined, true, seed);
+out.push(hex(d1[1]) === hex(d2[1]), JSON.stringify(__crypto('key_details', d1[1], false)), ds.length, __crypto('verify', d1[1], false, 'sha256', un('01'), ds, -1, undefined, true), __crypto('verify', d1[1], false, 'sha256', un('02'), ds, -1, undefined, true));
+out.push(__crypto('keygen', 'dsa', { modulusLength: 512 }, seed).err, __crypto('keygen', 'rsa', { modulusLength: 256 }, seed).err);
+out.join('|')"#;
+    assert_eq!(
+        text(code),
+        "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5|afbeb0f07dfbf5419200f2ccb50bb24f|466f7250617369|wrap|07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282bb60c0b56fd2464c335543936521c24403085d59a449a5037514a879d|533a37f6bbe457251f023c0d88f976ae|true|false|192|ffffffffffffffff|08|192|64|too small|128|129|true|{\"modulusLength\":1024,\"divisorLength\":224}|56|true|false|bad ffc parameters|key size too small"
+    );
+}
+
+#[test]
+fn small_rsa_and_rsa_pss_keys_sign_as_openssl() {
+    // (0034) RSA keys under 1024 bits (OpenSSL's least is 512), PSS's
+    // encoding of the engine's own (any salt length, MGF1 of another
+    // digest), rsa-pss keys with their restrictions (RFC 4055's parameters).
+    let code = r#"const un = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
+const seed = new Uint8Array(32).fill(3), m = un('6d');
+const [priv, pub] = __crypto('keygen', 'rsa', { modulusLength: 512 }, seed);
+const out = [JSON.stringify(__crypto('key_details', pub, false).modulusLength)];
+for (const [pad, salt] of [[-1, undefined], [6, undefined], [6, 0], [6, 20]]) {
+  const s = __crypto('sign', priv, 'sha256', m, pad, salt, false, seed);
+  out.push(s.length, __crypto('verify', pub, false, 'sha256', m, s, pad, salt, false), __crypto('verify', pub, false, 'sha256', un('6e'), s, pad, salt, false));
+}
+out.push(__crypto('sign', priv, 'sha256', m, 6, -1, false, seed).err);
+const [pp, pq] = __crypto('keygen', 'rsa-pss', { modulusLength: 1024, hashAlgorithm: 'sha256', mgf1HashAlgorithm: 'sha512', saltLength: 16 }, seed);
+const d = __crypto('key_details', pq, false);
+out.push(d.hashAlgorithm, d.mgf1HashAlgorithm, d.saltLength);
+const ps = __crypto('sign', pp, '', m, -1, undefined, false, seed);
+out.push(__crypto('verify', pq, false, '', m, ps, -1, undefined, false), __crypto('sign', pp, 'sha1', m, -1, undefined, false, seed).err, __crypto('sign', pp, '', m, -1, 8, false, seed).err, __crypto('sign', pp, '', m, 1, undefined, false, seed).err, __crypto('rsa', pq, false, true, m, 1, 'sha1', undefined, seed).err);
+out.join('|')"#;
+    assert_eq!(text(code), "512|64|true|false|64|true|false|64|true|false|64|true|false|salt too large|sha256|sha512|16|true|digest not allowed|pss saltlen too small|illegal or unsupported padding mode|rsa-pss operation not supported");
+}

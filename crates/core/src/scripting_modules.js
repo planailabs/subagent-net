@@ -11,6 +11,8 @@
 function __uncurry(f) { return function (self, ...args) { return Reflect.apply(f, self, args); }; }
 const __primordialRoots = ["Uint8ClampedArray", "AggregateError", "BigUint64Array", "ReferenceError", "BigInt64Array", "Float32Array", "Float64Array", "ArrayBuffer", "SyntaxError", "Uint16Array", "Uint32Array", "Int16Array", "Int32Array", "RangeError", "TypedArray", "Uint8Array", "EvalError", "Int8Array", "TypeError", "DataView", "Function", "URIError", "Iterator", "Boolean", "Promise", "Reflect", "WeakMap", "WeakRef", "WeakSet", "BigInt", "Number", "Object", "RegExp", "String", "Symbol", "Array", "Error", "Proxy", "Date", "JSON", "Math", "Map", "Set"];
 const __primordialSpecial = {
+  // (0034) node's (internal/mime's).
+  SafeStringPrototypeSearch: (str, regexp) => { regexp.lastIndex = 0; const match = RegExp.prototype.exec.call(regexp, str); return match ? match.index : -1; },
   SafeMap: Map, SafeSet: Set, SafeWeakMap: WeakMap, SafeWeakSet: WeakSet, SafeWeakRef: WeakRef, SafeFinalizationRegistry: FinalizationRegistry,
   SafeArrayIterator: function SafeArrayIterator(a) { return a[Symbol.iterator](); },
   SafeStringIterator: function SafeStringIterator(s) { return s[Symbol.iterator](); },
@@ -211,6 +213,8 @@ const __errorMessages = {
   ERR_CRYPTO_INCOMPATIBLE_KEY: "Incompatible %s: %s",
   ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS: "The selected key encoding %s %s.",
   ERR_CRYPTO_INVALID_JWK: "Invalid JWK data",
+  ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE: "Unsupported JWK Key Type.",
+  ERR_INVALID_MIME_SYNTAX: (production, str, invalidIndex) => `The MIME syntax for a ${production} in "${str}" is invalid` + (invalidIndex !== -1 ? ` at ${invalidIndex}` : ""),
   ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE: "Invalid key object type %s, expected %s.",
   ERR_CRYPTO_INVALID_STATE: "Invalid state for operation %s",
   ERR_CRYPTO_SCRYPT_INVALID_PARAMETER: "Invalid scrypt parameter",
@@ -222,8 +226,8 @@ const __errorMessages = {
   ERR_MISSING_PASSPHRASE: "%s",
 };
 const __errorBases = { ERR_INVALID_ARG_TYPE: TypeError, ERR_INVALID_ARG_VALUE: TypeError, ERR_OUT_OF_RANGE: RangeError, ERR_MISSING_ARGS: TypeError, ERR_INVALID_THIS: TypeError, ERR_PARSE_ARGS_INVALID_OPTION_VALUE: TypeError, ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL: TypeError, ERR_PARSE_ARGS_UNKNOWN_OPTION: TypeError, ERR_INVALID_URL: TypeError, ERR_AMBIGUOUS_ARGUMENT: TypeError, ERR_INVALID_URI: URIError, ERR_INVALID_RETURN_VALUE: TypeError, ERR_INVALID_STATE: Error, ERR_UNHANDLED_ERROR: Error, ERR_INVALID_FILE_URL_PATH: TypeError, ERR_INVALID_FILE_URL_HOST: TypeError, ERR_INVALID_URL_SCHEME: TypeError, ERR_FALSY_VALUE_REJECTION: Error, ERR_UNKNOWN_ENCODING: TypeError, ERR_METHOD_NOT_IMPLEMENTED: Error, ERR_UNKNOWN_SIGNAL: TypeError, ERR_ILLEGAL_CONSTRUCTOR: TypeError, ERR_CONSTRUCT_CALL_REQUIRED: TypeError, ERR_SOCKET_BAD_PORT: RangeError, ERR_INVALID_BUFFER_SIZE: RangeError, ERR_UNKNOWN_BUILTIN_MODULE: Error, ERR_MODULE_NOT_FOUND: Error, ERR_CRYPTO_HASH_FINALIZED: Error, ERR_CRYPTO_HASH_UPDATE_FAILED: Error, ERR_CRYPTO_INVALID_DIGEST: TypeError, ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: TypeError };
-Object.assign(__errorBases, { ERR_ARG_NOT_ITERABLE: TypeError, ERR_MISSING_OPTION: TypeError, ERR_STREAM_NULL_VALUES: TypeError, ERR_INVALID_TUPLE: TypeError, ERR_MISSING_PASSPHRASE: TypeError, ERR_CRYPTO_ECDH_INVALID_FORMAT: TypeError, ERR_CRYPTO_INVALID_JWK: TypeError, ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE: TypeError, ERR_INCOMPATIBLE_OPTION_PAIR: TypeError, ERR_WORKER_UNSUPPORTED_OPERATION: TypeError });
-function __formatMessage(msg, args) { let i = 0; return msg.replace(/%[sdj%]/g, (m) => (m === "%%" ? "%" : String(args[i++]))); }
+Object.assign(__errorBases, { ERR_ARG_NOT_ITERABLE: TypeError, ERR_MISSING_OPTION: TypeError, ERR_STREAM_NULL_VALUES: TypeError, ERR_INVALID_TUPLE: TypeError, ERR_MISSING_PASSPHRASE: TypeError, ERR_CRYPTO_ECDH_INVALID_FORMAT: TypeError, ERR_CRYPTO_INVALID_JWK: TypeError, ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE: TypeError, ERR_INVALID_MIME_SYNTAX: TypeError, ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE: TypeError, ERR_INCOMPATIBLE_OPTION_PAIR: TypeError, ERR_WORKER_UNSUPPORTED_OPERATION: TypeError });
+function __formatMessage(msg, args) { if (typeof msg === "function") { return msg(...args); } let i = 0; return msg.replace(/%[sdj%]/g, (m) => (m === "%%" ? "%" : String(args[i++]))); }
 // A node error of `code`: `new codes.ERR_X(...args)` (with `RangeError`
 // & co. as `codes.ERR_X.RangeError` for codes of several kinds).
 // node's errors of a code (`codes.ERR_X`), as node 22 makes them: a class
@@ -314,14 +318,21 @@ const __internalUtil = {
   SideEffectFreeRegExpPrototypeSymbolReplace: (re, s, r) => s.replace(re, r),
   SideEffectFreeRegExpPrototypeSymbolSplit: (re, s, l) => s.split(re, l),
   spliceOne(list, index) { for (; index + 1 < list.length; index++) { list[index] = list[index + 1]; } list.pop(); },
-  promisify: (f) => __nodeRequire("util").promisify(f),
+  // (0034) With node's `custom` (streams' `pipeline` and `finished` have theirs).
+  promisify: Object.assign((f) => __nodeRequire("util").promisify(f), { custom: Symbol.for("nodejs.util.promisify.custom") }),
   deprecate: (f, m, c) => __nodeRequire("util").deprecate(f, m, c),
   lazyDOMException: (m, n) => new DOMException(m, n),
   defineLazyProperties() {},
   join: (a, s) => a.join(s),
   once(callback) { let called = false; return function (...args) { if (called) { return; } called = true; return Reflect.apply(callback, this, args); }; },
   kEmitter: Symbol("kEmitter"),
-  emitExperimentalWarning() {},
+  // (0034) node's: once per feature.
+  emitExperimentalWarning(feature, messagePrefix) {
+    const seen = (__internalUtil.experimentalWarnings ??= new Set());
+    if (seen.has(feature)) { return; }
+    seen.add(feature);
+    process.emitWarning(`${messagePrefix ?? ""}${feature} is an experimental feature and might change at any time`, "ExperimentalWarning");
+  },
   getConstructorOf(obj) { while (obj) { const d = Object.getOwnPropertyDescriptor(obj, "constructor"); if (d !== undefined && typeof d.value === "function" && d.value.name !== "") { return d.value; } obj = Object.getPrototypeOf(obj); } return null; },
   isError: (e) => e instanceof Error,
   normalizeEncoding: (e) => { const n = __normEncoding(e); return n === "utf16le" ? "utf16le" : n; },
@@ -354,7 +365,8 @@ const __types = {
   isWeakSet: (v) => v instanceof WeakSet,
   isAnyArrayBuffer: (v) => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer,
   isBoxedPrimitive: (v) => v instanceof Number || v instanceof String || v instanceof Boolean || ((typeof v === "object" && v !== null) && ["[object Symbol]", "[object BigInt]"].includes(Object.prototype.toString.call(v))),
-  isArrayBufferView: (v) => ArrayBuffer.isView(v),
+  // (0034) node's is `ArrayBuffer.isView` itself.
+  isArrayBufferView: ArrayBuffer.isView,
   isTypedArray: (v) => ArrayBuffer.isView(v) && !(v instanceof DataView),
   isUint8Array: (v) => v instanceof Uint8Array,
   isUint8ClampedArray: (v) => v instanceof Uint8ClampedArray,
@@ -606,14 +618,12 @@ Object.assign(__internalUtil, {
   getSystemErrorMap() { return new Map(__uvErrors.map(([n, name, m]) => [n, [name, m]])); },
   getSystemErrorName(err) { const e = __uvErrors.find((x) => x[0] === err); return e ? e[1] : `Unknown system error ${err}`; },
   getSystemErrorMessage(err) { const e = __uvErrors.find((x) => x[0] === err); return e ? e[2] : `Unknown system error ${err}`; },
+  // (0034) node's: once read (or set), a data property of the value.
   defineLazyProperties(target, id, keys, enumerable = true) {
     for (const key of keys) {
-      let value, has = false;
-      Object.defineProperty(target, key, {
-        enumerable, configurable: true,
-        get: { [`get ${key}`]() { if (!has) { value = __nodeRequire(id)[key]; has = true; } return value; } }[`get ${key}`],
-        set: { [`set ${key}`](v) { value = v; has = true; } }[`set ${key}`],
-      });
+      const set = { [`set ${key}`](value) { Object.defineProperty(target, key, { writable: true, value }); } }[`set ${key}`];
+      const get = { [`get ${key}`]() { const value = __nodeRequire(id)[key]; set(value); return value; } }[`get ${key}`];
+      Object.defineProperty(target, key, { enumerable, configurable: true, get, set });
     }
   },
   setOwnProperty(obj, key, value) { return Object.defineProperty(obj, key, { configurable: true, enumerable: true, value, writable: true }); },
@@ -701,9 +711,8 @@ __defineModule("internal/fixed_queue", (module) => {
 __defineModule("internal/event_target", (module) => { module.exports = { isEventTarget: __isEventTarget, kEvents: __kEvents, kResistStopPropagation: __kResistStopPropagation, kWeakHandler: __kWeakHandler, Event, EventTarget }; });
 __defineModule("internal/events/symbols", (module) => { module.exports = { kFirstEventParam: Symbol("nodejs.kFirstEventParam") }; });
 __defineModule("internal/encoding", (module) => { module.exports = { TextEncoder, TextDecoder }; });
-__defineModule("internal/mime", (module) => { module.exports = {}; });
-__defineModule("internal/util/diff", (module) => { module.exports = {}; });
-__defineModule("internal/util/trace_sigint", (module) => { module.exports = { setTraceSigInt() {} }; });
+// (0034) `internal/mime` and `internal/util/diff` are node's own (host modules).
+__defineModule("internal/util/trace_sigint", (module) => { module.exports = { setTraceSigInt: { setTraceSigInt(enable) {} }.setTraceSigInt }; });
 __defineModule("internal/assert", (module) => {
   function assert(value, message) { if (!value) { throw new __codes.ERR_INTERNAL_ASSERTION(message); } }
   assert.fail = (message) => { throw new __codes.ERR_INTERNAL_ASSERTION(message); };
@@ -899,9 +908,13 @@ __defineModule("path/posix", (module) => { module.exports = __nodeRequire("path"
 // node's `console.Console`: a console writing to the streams it is given
 // (`process.stdout`'s writes are the run's console).
 console._times = __timers;
-console._stdout = process.stdout;
-console._stderr = process.stderr;
-console.Console = function Console(stdout, stderr, ignoreErrors) {
+// (0034) node's accessors.
+for (const [k, s] of [["_stdout", process.stdout], ["_stderr", process.stderr]]) {
+  let v = s;
+  Object.defineProperty(console, k, { get() { return v; }, set(x) { v = x; }, enumerable: false, configurable: true });
+}
+console.Console = function Console(stdout) {
+  const stderr = arguments[1], ignoreErrors = arguments[2];
   if (!new.target) { return Reflect.construct(Console, [stdout, stderr, ignoreErrors]); }
   let options = stdout;
   if (options === null || typeof options !== "object" || typeof options.write === "function") { options = { stdout, stderr, ignoreErrors }; }
@@ -937,7 +950,7 @@ console.Console = function Console(stdout, stderr, ignoreErrors) {
 };
 Object.defineProperty(console.Console.prototype, Symbol.toStringTag, { value: "console", writable: false, enumerable: false, configurable: true });
 // node's console's own symbols (its internals', none of them used here).
-for (const [k, v] of [["kBindStreamsEager", () => {}], ["kBindStreamsLazy", () => {}], ["kBindProperties", () => {}], ["kWriteToConsole", () => {}], ["kGetInspectOptions", () => {}], ["kFormatForStdout", (args) => __consoleFormat(...args)], ["kFormatForStderr", (args) => __consoleFormat(...args)], ["counts", __counts], ["kColorMode", "auto"], ["kIsConsole", true], ["kGroupIndentWidth", 2], ["kGroupIndentationString", ""]]) {
+for (const [k, v] of [["kBindStreamsEager", { value(stdout, stderr) {} }.value], ["kBindStreamsLazy", { value(object) {} }.value], ["kBindProperties", { value(ignoreErrors, colorMode) {} }.value], ["kWriteToConsole", { value(streamSymbol, string) {} }.value], ["kGetInspectOptions", { value(stream) {} }.value], ["kFormatForStdout", { value(args) { return __consoleFormat(...args); } }.value], ["kFormatForStderr", { value(args) { return __consoleFormat(...args); } }.value], ["counts", __counts], ["kColorMode", "auto"], ["kIsConsole", true], ["kGroupIndentWidth", 2], ["kGroupIndentationString", ""]]) {
   Object.defineProperty(console, Symbol(k), { value: v, writable: true, enumerable: false, configurable: true });
 }
 { const t = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag); delete console[Symbol.toStringTag]; Object.defineProperty(console, Symbol.toStringTag, t); }
@@ -955,5 +968,8 @@ for (const [id, names] of [
 ]) {
   for (const n of names) { __lazyGlobal(n, function () { const v = __nodeRequire(id)[n]; globalThis[n] = v; return v; }); }
 }
+// (0034) The engine's logged randomness, for node's crypto binding (node's
+// `Crypto.prototype` becomes `crypto`'s once its module is loaded).
+const __cryptoRandom = crypto.getRandomValues;
 // (0033) `crypto.subtle`: node's SubtleCrypto (its module loaded when first asked for).
 function __subtle() { return __nodeRequire("internal/crypto/webcrypto").crypto.subtle; }

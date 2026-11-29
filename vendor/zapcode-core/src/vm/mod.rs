@@ -39,6 +39,7 @@ mod reflect;
 pub mod hostmod;
 mod timsort;
 mod crypto;
+mod ffc;
 
 pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
 use tasks::{Pending, Task};
@@ -1196,6 +1197,10 @@ impl Vm {
         let at = positions.partition_point(|(p, _)| *p <= ip);
         let offset = at.checked_sub(1).map(|k| positions[k].1);
         let generic = frame.func_index.and_then(|i| self.program.functions.get(i)).and_then(|f| f.name.as_deref()).is_some_and(|n| n.starts_with('\u{1}'));
+        // (0034) V8's default comparison is no frame of its own (its sort's is).
+        if frame.func_index.and_then(|i| self.program.functions.get(i)).and_then(|f| f.name.as_deref()) == Some("\u{1}sortCompareDefault") {
+            return None;
+        }
         let defined_here = match frame.func_index.and_then(|i| self.program.functions.get(i)) {
             Some(f) if f.span != (0, 0) => self.in_code(f.span.0).unwrap_or(true),
             Some(_) => generic,
@@ -1395,8 +1400,19 @@ impl Vm {
             if lines.len() >= 10 {
                 break;
             }
-            // (0028) The host's frames aren't shown.
-            let Some(line) = self.shown_frame(f) else { continue };
+            // (0028) The host's frames aren't shown. (0034) V8's default
+            // comparison isn't, but its sort is (`at Array.sort`).
+            let Some(line) = self.shown_frame(f) else {
+                if f.func_index.and_then(|i| self.program.functions.get(i)).and_then(|g| g.name.as_deref()) == Some("\u{1}sortCompareDefault") {
+                    if let Some(b) = self.continuations.iter().find_map(|c| match c {
+                        Continuation::Task { task, callback_frame_index, .. } if callback_frame_index == k => task.shown(),
+                        _ => None,
+                    }) {
+                        lines.push(format!("{b} (<anonymous>)"));
+                    }
+                }
+                continue;
+            };
             lines.push(line);
             // (0032) node's module loader below the module's first turn.
             if !self.top_awaited && self.program.origin.is_some() && self.program.var_names.iter().any(|n| n == crate::parser::IMPORT) && self.shown_as_top(f) {
@@ -2303,7 +2319,16 @@ impl Vm {
         if reversed {
             arr.reverse();
         }
-        let callback = all_args.first().cloned().unwrap_or(Value::Undefined);
+        let mut callback = all_args.first().cloned().unwrap_or(Value::Undefined);
+        // (0034) Items that convert by code of their own (a `toString`) or
+        // can't (symbols): V8's default comparison, which converts both of
+        // a pair at each comparison, in TimSort's order.
+        if method == "sort" && matches!(callback, Value::Undefined) && arr.iter().any(|v| needs_prim(v) || matches!(v, Value::Symbol(_))) {
+            let full = format!("{}sortCompareDefault", crate::compiler::ARRAY_GENERIC_PREFIX);
+            if let Some(idx) = self.program.functions.iter().position(|f| f.name.as_deref() == Some(full.as_str())) {
+                callback = Value::function(Closure::new(FunctionId(idx), Vec::new()));
+            }
+        }
         // (0025) The default order: as strings, by UTF-16 units (stable),
         // `undefined`s then holes last.
         if method == "sort" && matches!(callback, Value::Undefined) {
@@ -4158,7 +4183,7 @@ impl Vm {
                 let receiver = self.last_receiver.take();
                 // (0027) A wrapper's value is `this` for its primitive's methods.
                 let receiver = match receiver {
-                    Some(r) if matches!(object_name.as_ref(), "__string__" | "__numproto__" | "__bigintproto__" | "__symbol__") => Some(builtins::unboxed(&r).unwrap_or(r)),
+                    Some(r) if matches!(builtin_base(&object_name), "__string__" | "__numproto__" | "__bigintproto__" | "__symbol__") => Some(builtins::unboxed(&r).unwrap_or(r)),
                     r => r,
                 };
                 // (0028) For the error when it can't take it.
@@ -4331,7 +4356,7 @@ impl Vm {
                     }
                     return Ok(None);
                 }
-                let result = match object_name.as_ref() {
+                let result = match builtin_base(object_name.as_ref()) {
                     // (0026) `join` of elements with a `toString` of their own: called.
                     "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(r @ Value::Array(_)) if array_needs_prim(r, &mut std::collections::HashSet::new())) => {
                         let Some(Value::Array(a)) = &receiver else { unreachable!() };
@@ -4362,6 +4387,16 @@ impl Vm {
                     // the VM's (a proxy, an array-like, a wrapper): as the specification
                     // has it, each read, write, `in` and `delete` an operation on it (so
                     // a proxy's traps see each, in JavaScript's order).
+                    // (0034) `Array.prototype.toString` of a typed array (which
+                    // `%TypedArray%.prototype.toString` is): its `join`.
+                    "__array__" if method_name.as_ref() == "toString" && matches!(&receiver, Some(r) if binary::view_of(r).is_some_and(|(k, ..)| k.as_ref() != "DataView")) => {
+                        self.last_receiver = receiver;
+                        return self.call_value(builtin_method("__ext__@TypedArray.prototype", "join"), Vec::new());
+                    }
+                    // (0034) Each element's own `toLocaleString(locales, options)`.
+                    "__array__" if method_name.as_ref() == "toLocaleString" && receiver.is_some() => {
+                        return self.array_generic(&method_name, receiver.unwrap_or_default(), args);
+                    }
                     "__array__"
                         if crate::compiler::is_array_generic(&method_name)
                             && matches!(&receiver, Some(Value::Object(_) | Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Function(_)))
@@ -4734,6 +4769,10 @@ impl Vm {
                         let x = receiver.as_ref().map_or(f64::NAN, Value::to_number);
                         Some(Value::String(Arc::from(self.number_locale(x, &args)?.as_str())))
                     }
+                    // (0034) `Boolean.prototype`'s own, of booleans only.
+                    "__numproto__" if object_name.ends_with("@Boolean.prototype") && !matches!(&receiver, Some(Value::Bool(_))) => {
+                        return Err(ZapcodeError::TypeError(format!("Boolean.prototype.{method_name} requires that 'this' be a Boolean")));
+                    }
                     "__numproto__" => match &receiver {
                         Some(r) => builtins::call_number_method(r, &method_name, &args)?,
                         None => None,
@@ -5088,14 +5127,14 @@ impl Vm {
                         }
                     }
                     // (0029) The global object's accessors (`get performance`).
-                    "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
+                    "__globalget__" => self.global_get(object_name.split_once('@').map_or(method_name.trim_start_matches("get "), |(_, k)| k)),
                     // (0033) A lazy global assigned: now a data property.
                     "__lazyset__" => {
                         self.lazy_settle(&method_name, args.into_iter().next().unwrap_or_default());
                         Some(Value::Undefined)
                     }
                     "__globalset__" => {
-                        self.globals.insert(method_name.trim_start_matches("set ").to_string(), args.into_iter().next().unwrap_or_default());
+                        self.globals.insert(object_name.split_once('@').map_or(method_name.trim_start_matches("set "), |(_, k)| k).to_string(), args.into_iter().next().unwrap_or_default());
                         Some(Value::Undefined)
                     }
                     "__inspect__" => Some(match args.into_iter().next() {
@@ -6256,7 +6295,14 @@ impl Vm {
                     if k == "prototype" && !class {
                         continue;
                     }
+                    // (0034) One of its own (`Object.defineProperty(C, "name", …)`)
+                    // where V8 lists it, as it is.
                     if o.borrow().has_own(k) {
+                        if o.borrow().accessor(k).is_some() || o.borrow().is_enumerable(k) {
+                            continue;
+                        }
+                        let b = o.borrow();
+                        out.push((s(k), b.get(k).cloned().unwrap_or_default(), b.is_writable(k, false), b.is_configurable(k, false)));
                         continue;
                     }
                     let x = match self.get_property(v, k)? {
@@ -7484,6 +7530,8 @@ impl Vm {
                         "length" => {
                             return Ok(Got::Value(Value::Int(match &c.constructor {
                                 Value::Function(f) => self.program.functions[f.func_id().0].params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count() as i64,
+                                // (0034) A built-in error class's, node's.
+                                Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__error__" && method_name.as_ref() == c.name.as_ref() => builtin_length("__global__", method_name),
                                 _ => 0,
                             })))
                         }
@@ -7525,7 +7573,8 @@ impl Vm {
                     if global_name.ends_with(".prototype") {
                         return Ok(Got::Value(Value::Undefined));
                     }
-                    if global_name.as_ref() == "Symbol" {
+                    // (0034) Its `length` and `name` as any constructor's.
+                    if global_name.as_ref() == "Symbol" && !matches!(name, "length" | "name") {
                         // (0025) `Symbol.for`, `Symbol.keyFor`, the other
                         // well-known symbols.
                         return Ok(Got::Value(match name {
@@ -7541,7 +7590,8 @@ impl Vm {
                 if let Some(n) = builtins::builtin_name(obj).filter(|n| value::is_builtin_function(n) || builtins::ERRORS.contains(&n.as_ref())) {
                     match name {
                         "name" => return Ok(Got::Value(Value::String(Arc::from(n.rsplit('.').next().unwrap_or(&n))))),
-                        "length" => return Ok(Got::Value(Value::Int(if matches!(n.as_ref(), "Symbol" | "Proxy" | "DataView" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Object" | "Array" | "Function") { if matches!(n.as_ref(), "Proxy" | "DataView") { 2 } else { 1 } } else { 0 }))),
+                        // (0034) node's.
+                        "length" => return Ok(Got::Value(Value::Int(node_fn(&n, "").map_or(0, |x| x.0)))),
                         _ => {}
                     }
                 }
@@ -7555,6 +7605,9 @@ impl Vm {
                 match builtins::builtin_name(obj).as_deref() {
                     Some("performance") => return Ok(webapi::performance_member(name).unwrap_or(Got::Value(Value::Undefined))),
                     // (0033) A host's `crypto.subtle` (`__subtle()`, its getter).
+                    // (0034) Once it has a prototype of its own (node's
+                    // `Crypto.prototype`), its members are that's.
+                    Some("crypto") if map.borrow().proto.is_some() => {}
                     Some("crypto") if name == "subtle" && self.hook("__subtle").is_some() => return Ok(Got::Getter(self.hook("__subtle").expect("the hook"))),
                     Some(o @ ("crypto" | "crypto.subtle")) => return Ok(webapi::crypto_member(o, name).unwrap_or(Got::Value(Value::Undefined))),
                     _ => {}
@@ -7600,10 +7653,7 @@ impl Vm {
             Value::String(s) => match name {
                 "length" => Value::Int(crate::utf16::len(s) as i64),
                 "constructor" => builtins::builtin_constructor("String"),
-                _ if is_string_method(name) => Value::BuiltinMethod {
-                    object_name: Arc::from("__string__"),
-                    method_name: Arc::from(name),
-                },
+                _ if is_string_method(name) => builtin_method("__string__", name),
                 _ => match name.parse::<usize>() {
                     Ok(i) if value::is_index_key(name) && i < crate::utf16::len(s) => Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())),
                     Ok(_) if value::is_index_key(name) => Value::Undefined,
@@ -7627,10 +7677,7 @@ impl Vm {
             Value::Map(m) => match name {
                 "size" => Value::Int(m.borrow().len() as i64),
                 "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
-                _ if is_collection_method(name, m.borrow().is_set) => Value::BuiltinMethod {
-                    object_name: Arc::from(coll_object(m.borrow().is_set, false)),
-                    method_name: Arc::from(name),
-                },
+                _ if is_collection_method(name, m.borrow().is_set) => builtin_method(coll_object(m.borrow().is_set, false), name),
                 _ => inherited(name),
             },
             // (0033) An async generator's own property.
@@ -7680,7 +7727,7 @@ impl Vm {
             Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
             // (0024) `Number.prototype`'s methods, a boolean's `toString`/`valueOf`.
             Value::Int(_) | Value::Float(_) if matches!(name, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => builtin_method("__numproto__", name),
-            Value::Bool(_) if matches!(name, "toString" | "valueOf") => builtin_method("__numproto__", name),
+            Value::Bool(_) if matches!(name, "toString" | "valueOf") => builtin_method("__numproto__@Boolean.prototype", name),
             Value::Function(closure) => {
                 // (0032) Its own object's, data or accessor; once its
                 // `length`, `name` and `prototype` are that object's, what
@@ -8174,6 +8221,18 @@ fn has_private(v: &Value, sym: &str) -> bool {
 }
 
 fn builtin_method(object: &str, method: &str) -> Value {
+    // (0034) What node has as one function under two keys is one here too
+    // (`Array.prototype[Symbol.iterator]` is `values`, `Set.prototype.keys`
+    // is `values`).
+    let (object, method) = match (object, method) {
+        ("__array__", "@@iterator") | ("__setcoll__", "keys" | "@@iterator") => (object, "values"),
+        ("__collection__", "@@iterator") => (object, "entries"),
+        ("__string__", "trimLeft") => (object, "trimStart"),
+        ("__string__", "trimRight") => (object, "trimEnd"),
+        // (`%TypedArray%.prototype.toString` is `Array.prototype.toString`.)
+        ("__ext__@TypedArray.prototype", "toString") => ("__array__", "toString"),
+        _ => (object, method),
+    };
     Value::BuiltinMethod { object_name: Arc::from(object), method_name: Arc::from(method) }
 }
 
@@ -8209,6 +8268,9 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         "WeakSet.prototype" if matches!(key, "add" | "has" | "delete") => Some(builtin_method("__weakset__", key)),
         "String.prototype" if is_string_method(key) => Some(builtin_method("__string__", key)),
         "Number.prototype" if matches!(key, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__numproto__", key)),
+        // (0034) Theirs, not `Object.prototype`'s.
+        "Boolean.prototype" if matches!(key, "toString" | "valueOf") => Some(builtin_method("__numproto__@Boolean.prototype", key)),
+        "Symbol.prototype" if matches!(key, "toString" | "valueOf") => Some(builtin_method("__symbol__", key)),
         "Promise.prototype" if is_promise_method(key) => Some(builtin_method("__promise__", key)),
         "RegExp.prototype" if matches!(key, "exec" | "test" | "toString" | "compile") => Some(builtin_method("__regexp__", key)),
         // (0031) A typed array's element size, on its prototype too.
@@ -8216,9 +8278,10 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         // (0031) The newer kinds' prototypes: the methods node lists for
         // them, as their instances have them (for `.call`); a typed array's
         // `%TypedArray%.prototype`'s.
-        p if p.starts_with("Intl.") && reflect::member_function(p, key) => Some(builtin_method("__intl__", key)),
-        p if p.strip_suffix(".prototype").is_some_and(|c| ext::is_ext_constructor(c) && c != "Proxy") && reflect::member_function(p, key) => Some(builtin_method("__ext__", key)),
-        "TypedArray.prototype" if reflect::member_function("TypedArray.prototype", key) => Some(builtin_method("__ext__", key)),
+        // (0034) Each qualified by its owner (its own function, of node's `length`).
+        p if p.starts_with("Intl.") && reflect::member_function(p, key) => Some(builtin_method(&format!("__intl__@{p}"), key)),
+        p if p.strip_suffix(".prototype").is_some_and(|c| ext::is_ext_constructor(c) && c != "Proxy") && reflect::member_function(p, key) => Some(builtin_method(&format!("__ext__@{p}"), key)),
+        "TypedArray.prototype" if reflect::member_function("TypedArray.prototype", key) => Some(builtin_method("__ext__@TypedArray.prototype", key)),
         "BigInt.prototype" if matches!(key, "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__bigintproto__", key)),
         // (0027)
         "Iterator.prototype" if iterhelp::METHODS.contains(&key) => Some(builtin_method("__iterproto__", key)),
@@ -8282,8 +8345,8 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
         // (0031) The regexps' methods the string methods call.
         "RegExp.prototype" if matches!(sym, "Symbol.match" | "Symbol.matchAll" | "Symbol.replace" | "Symbol.search" | "Symbol.split") => Some(builtin_method("__regexp__", &format!("@@{}", &sym[7..]))),
         "String.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__string__", "@@iterator")),
-        "TypedArray.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__", "values")),
-        "URLSearchParams.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__", "entries")),
+        "TypedArray.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@TypedArray.prototype", "values")),
+        "URLSearchParams.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@URLSearchParams.prototype", "entries")),
         // (0031) `Function.prototype[Symbol.hasInstance]`: `instanceof`'s own.
         "Function.prototype" if sym == "Symbol.hasInstance" => Some(builtin_method("__fn__", "@@hasInstance")),
         // (0031) `Symbol.prototype[Symbol.toPrimitive]`: the symbol.
@@ -8294,7 +8357,7 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
         // (0032) A prototype's own tag (`Array Iterator`, `Generator`).
         p if sym == value::TO_STRING_TAG && (builtins::ITERATOR_PROTOS.contains(&p) || matches!(p, "Generator.prototype" | "AsyncGenerator.prototype" | "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype")) => Some(Value::String(Arc::from(&p[..p.len() - ".prototype".len()]))),
         // (0032) node's own inspections of these (theirs, written in JavaScript).
-        "URL.prototype" | "URLSearchParams.prototype" | "TextEncoder.prototype" | "TextDecoder.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method("__ext__", "@@inspect")),
+        "URL.prototype" | "URLSearchParams.prototype" | "TextEncoder.prototype" | "TextDecoder.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method(&format!("__ext__@{proto}"), "@@inspect")),
         // (0032) An async iterator, its own async iterable.
         "AsyncIterator.prototype" if sym == builtins::ASYNC_ITERATOR => Some(builtin_method("__iterator__", "@@asyncIterator")),
         "Iterator.prototype" if sym == value::TO_STRING_TAG => Some(Value::String(Arc::from("Iterator"))),
@@ -8641,6 +8704,8 @@ fn is_array_method(name: &str) -> bool {
             | "keys"
             | "values"
             | "toString"
+            // (0034)
+            | "toLocaleString"
             // (0024)
             | "findLast"
             | "findLastIndex"
@@ -8791,7 +8856,7 @@ fn is_callable(v: &Value) -> bool {
         Value::Function(_) => true,
         // (0024) And the built-in globals' functions (`xs.flatMap(Object.keys)`,
         // `xs.map(Math.abs)`), which need no `this`.
-        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
+        Value::BuiltinMethod { object_name, .. } => matches!(builtin_base(object_name), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
         Value::Object(o) => o.borrow().bound().is_some(),
         _ => false,
     }
@@ -9195,12 +9260,93 @@ fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option
     (None, None)
 }
 
+/// (0034) node's own `length` and `name` of its built-in functions
+/// (`js/lengths.txt`, made by `js/lengths.js` in node 22): by owner (a node
+/// path, `Map.prototype`) and key (`""` the owner itself, `@@iterator`,
+/// `get:size`), the length and the name where it is not the key's (an
+/// alias's: `Set.prototype.keys` is `values`).
+const LENGTHS: &str = include_str!("js/lengths.txt");
+
+pub(crate) fn node_fn(owner: &str, key: &str) -> Option<(i64, Option<&'static str>)> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    type Table = HashMap<(&'static str, &'static str), (i64, Option<&'static str>)>;
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = HashMap::new();
+        for line in LENGTHS.lines() {
+            let Some((o, rows)) = line.split_once('|') else { continue };
+            for r in rows.split(' ') {
+                let Some((k, v)) = r.split_once('=') else { continue };
+                let (n, name) = match v.split_once('/') {
+                    Some((n, name)) => (n, Some(name)),
+                    None => (v, None),
+                };
+                if let Ok(n) = n.parse() {
+                    t.insert((o, k), (n, name));
+                }
+            }
+        }
+        t
+    });
+    t.get(&(owner, key)).copied()
+}
+
+/// (0034) A built-in method's kind without the owner it is qualified by
+/// (`__ext__@URLSearchParams.prototype` is an `__ext__` method).
+pub(crate) fn builtin_base(object: &str) -> &str {
+    object.split_once('@').map_or(object, |(b, _)| b)
+}
+
+/// (0034) The node path of what has the VM's built-in method of `object`.
+fn node_owner(object: &str) -> Option<&str> {
+    if let Some((_, owner)) = object.split_once('@') {
+        return Some(owner);
+    }
+    Some(match object {
+        "__global__" => "globalThis",
+        "__array__" => "Array.prototype",
+        "__string__" => "String.prototype",
+        "__number__" => "Number",
+        "__promise__" => "Promise.prototype",
+        "__numproto__" => "Number.prototype",
+        "__fn__" => "Function.prototype",
+        "__regexp__" => "RegExp.prototype",
+        "__iterproto__" => "Iterator.prototype",
+        "__string_static__" => "String",
+        "__collection__" => "Map.prototype",
+        "__setcoll__" => "Set.prototype",
+        "__weakmap__" => "WeakMap.prototype",
+        "__weakset__" => "WeakSet.prototype",
+        "__symbolstatic__" => "Symbol",
+        "__symbol__" => "Symbol.prototype",
+        "__bigint__" => "BigInt",
+        "__bigintproto__" => "BigInt.prototype",
+        "__generator__" => "Generator.prototype",
+        "__errorstatic__" => "Error",
+        o => o,
+    })
+}
+
+/// (0034) node's `length` of the VM's built-in method `object.method`.
+fn node_length(object: &str, method: &str) -> Option<i64> {
+    let key = match method {
+        "@@inspect" => "@@for:nodejs.util.inspect.custom",
+        m => m,
+    };
+    node_fn(node_owner(object)?, key).map(|x| x.0)
+}
+
 /// (0028) The `length` V8 gives a built-in function (its declared
-/// parameters), by where the VM keeps it.
+/// parameters), by where the VM keeps it; (0034) node's own, where its
+/// table has it.
 fn builtin_length(object: &str, method: &str) -> i64 {
-    match object {
+    if let Some(n) = node_length(object, method) {
+        return n;
+    }
+    match builtin_base(object) {
         "__builtinget__" => 0,
-        "__builtinset__" => 1,
+        "__builtinset__" | "__globalset__" => 1,
         "__array__" => match method { "at" => 1, "concat" => 1, "copyWithin" => 2, "fill" => 1, "find" => 1, "findIndex" => 1, "findLast" => 1, "findLastIndex" => 1, "lastIndexOf" => 1, "push" => 1, "unshift" => 1, "slice" => 2, "sort" => 1, "splice" => 2, "includes" => 1, "indexOf" => 1, "join" => 1, "forEach" => 1, "filter" => 1, "flatMap" => 1, "map" => 1, "every" => 1, "some" => 1, "reduce" => 1, "reduceRight" => 1, "toSorted" => 1, "toSpliced" => 2, "with" => 2, _ => 0 },
         "__string__" => match method { "anchor" => 1, "at" => 1, "charAt" => 1, "charCodeAt" => 1, "codePointAt" => 1, "concat" => 1, "endsWith" => 1, "fontcolor" => 1, "fontsize" => 1, "includes" => 1, "indexOf" => 1, "lastIndexOf" => 1, "link" => 1, "localeCompare" => 1, "match" => 1, "matchAll" => 1, "padEnd" => 1, "padStart" => 1, "repeat" => 1, "replace" => 2, "replaceAll" => 2, "search" => 1, "slice" => 2, "split" => 2, "substr" => 2, "substring" => 2, "startsWith" => 1, _ => 0 },
         "Math" => match method { "abs" => 1, "acos" => 1, "acosh" => 1, "asin" => 1, "asinh" => 1, "atan" => 1, "atanh" => 1, "atan2" => 2, "ceil" => 1, "cbrt" => 1, "expm1" => 1, "clz32" => 1, "cos" => 1, "cosh" => 1, "exp" => 1, "floor" => 1, "fround" => 1, "hypot" => 2, "imul" => 2, "log" => 1, "log1p" => 1, "log2" => 1, "log10" => 1, "max" => 2, "min" => 2, "pow" => 2, "round" => 1, "sign" => 1, "sin" => 1, "sinh" => 1, "sqrt" => 1, "tan" => 1, "tanh" => 1, "trunc" => 1, _ => 0 },

@@ -443,8 +443,9 @@ pub(crate) enum Called {
     Started,
 }
 
-fn ext_method(name: &str) -> super::Got {
-    super::Got::Value(super::builtin_method("__ext__", name))
+/// (0034) A method of `owner`'s (a node path: `URLSearchParams.prototype`).
+fn ext_method(owner: &str, name: &str) -> super::Got {
+    super::Got::Value(super::builtin_method(&format!("__ext__@{owner}"), name))
 }
 
 fn s(v: impl AsRef<str>) -> Value {
@@ -471,12 +472,12 @@ impl Vm {
                 }
             }
             Ext::WeakRef(_) => match name {
-                "deref" => Ok(Some(ext_method(name))),
+                "deref" => Ok(Some(ext_method("WeakRef.prototype", name))),
                 "constructor" => ctor("WeakRef"),
                 _ => Ok(None),
             },
             Ext::Registry(_) => match name {
-                "register" | "unregister" => Ok(Some(ext_method(name))),
+                "register" | "unregister" => Ok(Some(ext_method("FinalizationRegistry.prototype", name))),
                 "constructor" => ctor("FinalizationRegistry"),
                 _ => Ok(None),
             },
@@ -487,7 +488,7 @@ impl Vm {
                     "byteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
                     "maxByteLength" => Ok(Some(super::Got::Value(if matches!(max, Value::Int(_)) { max } else { Value::Int(b.len() as i64) }))),
                     "growable" => Ok(Some(super::Got::Value(Value::Bool(matches!(max, Value::Int(_)))))),
-                    "slice" | "grow" => Ok(Some(ext_method(name))),
+                    "slice" | "grow" => Ok(Some(ext_method("SharedArrayBuffer.prototype", name))),
                     "constructor" => ctor("SharedArrayBuffer"),
                     _ => Ok(None),
                 }
@@ -502,7 +503,7 @@ impl Vm {
                 "resizable" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::RESIZABLE).is_some())))),
                 // (0032) Whether it was transferred.
                 "detached" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::DETACHED).is_some())))),
-                "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method(name))),
+                "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method("ArrayBuffer.prototype", name))),
                 "constructor" => ctor("ArrayBuffer"),
                 _ => Ok(None),
             },
@@ -530,14 +531,14 @@ impl Vm {
                     "BYTES_PER_ELEMENT" if !dv => Ok(Some(super::Got::Value(Value::Int(n as i64)))),
                     "constructor" => ctor(kind),
                     _ if !dv && is_index_key(name) => Ok(Some(super::Got::Value(super::binary::get_elem(&Value::Object(o.clone()), name.parse().unwrap_or(usize::MAX)).unwrap_or_default()))),
-                    _ if dv && (name.starts_with("get") || name.starts_with("set")) => Ok(Some(ext_method(name))),
-                    _ if !dv && (super::is_array_method(name) || matches!(name, "set" | "subarray" | "toLocaleString")) => Ok(Some(ext_method(name))),
+                    _ if dv && (name.starts_with("get") || name.starts_with("set")) => Ok(Some(ext_method("DataView.prototype", name))),
+                    _ if !dv && (super::is_array_method(name) || matches!(name, "set" | "subarray" | "toLocaleString")) => Ok(Some(ext_method("TypedArray.prototype", name))),
                     _ => Ok(None),
                 }
             }
             Ext::Encoder => match name {
                 "encoding" => Ok(Some(super::Got::Value(s("utf-8")))),
-                "encode" | "encodeInto" => Ok(Some(ext_method(name))),
+                "encode" | "encodeInto" => Ok(Some(ext_method("TextEncoder.prototype", name))),
                 "constructor" => ctor("TextEncoder"),
                 _ => Ok(None),
             },
@@ -545,19 +546,19 @@ impl Vm {
                 "encoding" => Ok(Some(super::Got::Value(s("utf-8")))),
                 "fatal" => Ok(Some(super::Got::Value(Value::Bool(*fatal)))),
                 "ignoreBOM" => Ok(Some(super::Got::Value(Value::Bool(*ignore_bom)))),
-                "decode" => Ok(Some(ext_method(name))),
+                "decode" => Ok(Some(ext_method("TextDecoder.prototype", name))),
                 "constructor" => ctor("TextDecoder"),
                 _ => Ok(None),
             },
             Ext::Url { .. } => match name {
                 "searchParams" => Ok(Some(super::Got::Value(super::web::url_params(o)))),
-                "toString" | "toJSON" => Ok(Some(ext_method(name))),
+                "toString" | "toJSON" => Ok(Some(ext_method("URL.prototype", name))),
                 "constructor" => ctor("URL"),
                 _ => Ok(super::web::url_get(o, name).map(super::Got::Value)),
             },
             Ext::Params { pairs, .. } => match name {
                 "size" => Ok(Some(super::Got::Value(Value::Int(pairs.len() as i64)))),
-                "get" | "getAll" | "has" | "append" | "set" | "delete" | "sort" | "toString" | "keys" | "values" | "entries" | "forEach" => Ok(Some(ext_method(name))),
+                "get" | "getAll" | "has" | "append" | "set" | "delete" | "sort" | "toString" | "keys" | "values" | "entries" | "forEach" => Ok(Some(ext_method("URLSearchParams.prototype", name))),
                 "constructor" => ctor("URLSearchParams"),
                 _ => Ok(None),
             },
@@ -565,8 +566,8 @@ impl Vm {
             // and methods (called with the value as `this`), its string's
             // characters by index.
             Ext::Boxed(v) => match name {
-                "valueOf" => Ok(Some(ext_method(name))),
-                "toString" if !matches!(v, Value::Int(_) | Value::Float(_)) => Ok(Some(ext_method(name))),
+                "valueOf" => Ok(Some(ext_method("Boxed", name))),
+                "toString" if !matches!(v, Value::Int(_) | Value::Float(_)) => Ok(Some(ext_method("Boxed", name))),
                 "length" if matches!(v, Value::String(_)) => Ok(Some(super::Got::Value(Value::Int(crate::utf16::len(&v.to_js_string()) as i64)))),
                 "constructor" => ctor(super::builtins::boxed_kind(v)),
                 k if matches!(v, Value::String(_)) && crate::value::is_index_key(k) => {
@@ -590,8 +591,8 @@ impl Vm {
             },
             // (0026) A timer's methods.
             Ext::Timer { kind, .. } => match name {
-                "ref" | "unref" | "hasRef" => Ok(Some(ext_method(name))),
-                "refresh" | "close" if *kind != super::timers::Kind::Immediate => Ok(Some(ext_method(name))),
+                "ref" | "unref" | "hasRef" => Ok(Some(ext_method("Timeout.prototype", name))),
+                "refresh" | "close" if *kind != super::timers::Kind::Immediate => Ok(Some(ext_method("Timeout.prototype", name))),
                 _ => Ok(None),
             },
         }

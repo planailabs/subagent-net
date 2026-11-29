@@ -35,7 +35,9 @@ class MessageEvent extends Event {
     this.#data = data; this.#origin = `${origin}`; this.#lastEventId = `${lastEventId}`; this.#source = source; this.#ports = [...ports];
   }
 }
-for (const k of ["data", "origin", "lastEventId", "source", "ports"]) { Object.defineProperty(MessageEvent.prototype, k, { enumerable: true }); }
+for (const k of ["data", "origin", "lastEventId", "source", "ports", "initMessageEvent"]) { Object.defineProperty(MessageEvent.prototype, k, { enumerable: true }); }
+// (0034) node's own tag.
+Object.defineProperty(MessageEvent.prototype, Symbol.toStringTag, { value: "MessageEvent", configurable: true });
 
 // What a channel's ends share.
 function entangle(a, b) { a[kState].peer = b; b[kState].peer = a; }
@@ -171,7 +173,9 @@ class MessagePort extends NodeEventTarget {
   [__kRemoveListener](size, type, listener, capture) {
     if (type === "message" && this[kState] !== undefined && messageListeners(this) === 0) { setRef(this, false); }
   }
-  postMessage(message, transfer = undefined) {
+  // (0034) node's lengths.
+  postMessage(...args) {
+    const [message, transfer] = args;
     if (!(this instanceof MessagePort)) { throw new ERR_INVALID_THIS("MessagePort"); }
     if (arguments.length === 0) { throw new ERR_MISSING_ARGS("message"); }
     const st = this[kState];
@@ -182,7 +186,7 @@ class MessagePort extends NodeEventTarget {
     if (peer[kState].started) { __poll(deliver, peer); }
   }
   start() { start(this); }
-  close() {
+  close(callback) {
     const st = this[kState];
     if (st.closed) { return; }
     for (const p of [this, st.peer]) {
@@ -199,7 +203,8 @@ class MessagePort extends NodeEventTarget {
   set onmessage(value) { setHandler(this, "message", value); }
   get onmessageerror() { return this[kHandlers]?.get("messageerror")?.handler ?? null; }
   set onmessageerror(value) { setHandler(this, "messageerror", value); }
-  [__custom](depth, options, inspect) {
+  [__custom](depth, options) {
+    const inspect = arguments[2];
     if (depth < 0) { return "[MessagePort [EventTarget]]"; }
     const m = new MirrorPort();
     m.active = !this[kState].closed;
@@ -260,7 +265,8 @@ class BroadcastChannel extends EventTarget {
     set.add(this);
     this.ref();
   }
-  [__custom](depth, options, inspect) {
+  [__custom](depth, options) {
+    const inspect = arguments[2];
     if (!(this instanceof BroadcastChannel)) { throw new ERR_INVALID_THIS("BroadcastChannel"); }
     if (depth < 0) { return "BroadcastChannel"; }
     const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
@@ -291,8 +297,9 @@ class BroadcastChannel extends EventTarget {
   get onmessageerror() { return this[kHandlers]?.get("messageerror")?.handler ?? null; }
   set onmessageerror(value) { setHandler(this, "messageerror", value); }
 }
-for (const k of ["name", "close", "postMessage", "ref", "unref", "onmessage", "onmessageerror"]) { Object.defineProperty(BroadcastChannel.prototype, k, { enumerable: true }); }
-Object.defineProperty(BroadcastChannel.prototype, Symbol.toStringTag, { value: "BroadcastChannel", configurable: true });
+for (const k of ["name", "close", "postMessage", "onmessage", "onmessageerror"]) { Object.defineProperty(BroadcastChannel.prototype, k, { enumerable: true }); }
 
+// (0034) node's own inspection of a port: a function `inspect`, fixed.
+{ const f = MessagePort.prototype[__custom]; Object.defineProperty(MessagePort.prototype, __custom, { value: { inspect(...a) { return Reflect.apply(f, this, a); } }.inspect, writable: false, enumerable: false, configurable: false }); }
 for (const C of [MessageEvent, MessagePort, MessageChannel, BroadcastChannel]) { __nativeAll(C); }
 module.exports = { MessageChannel, MessagePort, MessageEvent, BroadcastChannel, kIncrementsPortRef: Symbol("kIncrementsPortRef") };

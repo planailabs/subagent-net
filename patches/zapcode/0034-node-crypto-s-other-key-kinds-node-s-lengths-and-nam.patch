@@ -1,0 +1,3014 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Sun, 29 Nov 2026 23:50:17 +0100
+Subject: [PATCH 34/34] node crypto's other key kinds, node's lengths and names
+ of the built-ins, the global object's order, V8's default sort comparison
+
+`__crypto` gives a host's `node:crypto` the rest of node 22's key kinds:
+DSA (FIPS 186's signatures, DER or P1363; parameters made for the sizes
+OpenSSL takes, at least 1024 bits rounded to 64, a divisor of 160, 224
+or 256; PKCS#8, SPKI and OpenSSL's own `DSA PRIVATE KEY`) and
+finite-field Diffie-Hellman (RFC 2409's and 3526's MODP groups, safe
+primes made as OpenSSL makes them, `DH_check`'s flags, its private
+values' lengths, a public value's checks, PKCS#8 and SPKI keys) on
+num-bigint (`vm/ffc.rs`), Ed448 and X448 (RustCrypto's
+`ed448-goldilocks` and `x448`, whose 0.14 generation is a pre-release
+yet: pinned), rsa-pss keys (RFC 4055's parameters and the restrictions
+they make; PSS's encoding the engine's own, for any salt length and an
+MGF1 of another digest, as OpenSSL's), RSA keys from 512 bits (the rsa
+crate's checks of 1024 bits left out), AES key wrap (RFC 3394, and RFC
+5649's with padding), and SPKAC.
+
+node's `length` and `name` of every built-in function, from a table made
+in node 22 (`js/lengths.txt`, by `js/lengths.js`): a newer kind's method
+is qualified by its owner (`__ext__@URLSearchParams.prototype`), so
+`URLSearchParams.prototype.set` is 2 and `TypedArray.prototype.set` 1.
+What node has as one function under two keys is one here too
+(`Set.prototype.keys` is `values`, `Array.prototype[Symbol.iterator]`
+`values`, `Number.parseFloat` `parseFloat`). `Boolean.prototype` and
+`Symbol.prototype` have their own `toString`/`valueOf`, an array's
+`toLocaleString` is its elements', `Function.prototype.arguments` and
+`caller` are V8's `%ThrowTypeError%`, the generator and async functions'
+constructors inherit `Function`, a class's own `name` is listed where
+V8 lists it, `Math.SQRT1_2` is V8's.
+
+The global object's keys are in node's order (the host's and the
+script's after them), `process` and `Buffer` its accessors as node's
+(`get`/`set`). `crypto` is an ordinary object (no own members) whose
+prototype a host may make node's `Crypto.prototype`; snapshots keep it.
+
+A sort without a comparator of items that convert by code of their own
+(or can't: symbols) converts both items of a pair at each comparison, in
+TimSort's order, as V8's `SortCompareDefault` (a generic function in
+`js/array_generic.js`, no frame of its own: its sort's is).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MjW6vZJmRytRd7nmKJvPc6
+---
+ crates/zapcode-core/Cargo.toml                |   4 +
+ crates/zapcode-core/src/compiler/mod.rs       |   4 +-
+ crates/zapcode-core/src/snapshot.rs           |   3 +-
+ crates/zapcode-core/src/value.rs              |  10 +
+ crates/zapcode-core/src/vm/builtins.rs        |  27 +-
+ crates/zapcode-core/src/vm/crypto.rs          | 915 ++++++++++++++++--
+ crates/zapcode-core/src/vm/ext.rs             |  33 +-
+ crates/zapcode-core/src/vm/ffc.rs             | 650 +++++++++++++
+ crates/zapcode-core/src/vm/ffc_groups.in      |  11 +
+ crates/zapcode-core/src/vm/global.rs          |  27 +-
+ crates/zapcode-core/src/vm/intl_vm.rs         |   4 +-
+ .../zapcode-core/src/vm/js/array_generic.js   |  25 +
+ crates/zapcode-core/src/vm/js/lengths.js      |  24 +
+ crates/zapcode-core/src/vm/js/lengths.txt     | 138 +++
+ crates/zapcode-core/src/vm/mod.rs             | 202 +++-
+ crates/zapcode-core/src/vm/reflect.rs         |  15 +
+ crates/zapcode-core/src/vm/show.rs            |   4 +-
+ crates/zapcode-core/src/vm/tasks.rs           |   2 +-
+ crates/zapcode-core/tests/subnet_patches.rs   |  96 ++
+ 19 files changed, 2054 insertions(+), 140 deletions(-)
+ create mode 100644 crates/zapcode-core/src/vm/ffc.rs
+ create mode 100644 crates/zapcode-core/src/vm/ffc_groups.in
+ create mode 100644 crates/zapcode-core/src/vm/js/lengths.js
+ create mode 100644 crates/zapcode-core/src/vm/js/lengths.txt
+
+diff --git a/crates/zapcode-core/Cargo.toml b/crates/zapcode-core/Cargo.toml
+index 4a37636..513c9f7 100644
+--- a/crates/zapcode-core/Cargo.toml
++++ b/crates/zapcode-core/Cargo.toml
+@@ -63,6 +63,10 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+ scrypt = { version = "0.12", default-features = false }
+ pkcs1 = "0.8"
+ signature = "3"
++# (0034) node's Ed448 and X448 keys: RustCrypto's, whose 0.14 generation is a
++# pre-release yet (pinned).
++ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing", "alloc"] }
++x448 = { version = "=0.14.0-pre.12", default-features = false }
+ # (0027) The search collations' baked data (src/intl/data/collation_search.rs.data).
+ zerovec = "0.11"
+ potential_utf = "0.1"
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 142a7de..7289182 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -3194,7 +3194,7 @@ pub const ARRAY_GENERIC_PREFIX: &str = "\u{1}";
+ /// (0028) The functions `src/vm/js/array_generic.js` has, in its order.
+ pub const ARRAY_GENERIC: &[&str] = &[
+     "push", "pop", "shift", "unshift", "splice", "reverse", "fill", "copyWithin", "sort", "forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight", "indexOf", "lastIndexOf", "includes", "at", "join", "typedMap", "typedFilter", "typedSlice",
+-    "typedSubarray", "typedFrom", "typedOf",
++    "typedSubarray", "typedFrom", "typedOf", "toLocaleString", "sortCompareDefault",
+ ];
+ /// (0028) The array methods among them that only read: used for proxies
+ /// alone (the VM reads other objects on a copy, which no trap tells apart).
+@@ -3202,7 +3202,7 @@ pub const ARRAY_GENERIC_READERS: &[&str] = &["forEach", "map", "filter", "some",
+ 
+ /// (0028) Whether `method` is an array method of `ARRAY_GENERIC`.
+ pub fn is_array_generic(method: &str) -> bool {
+-    ARRAY_GENERIC.contains(&method) && !method.starts_with("typed")
++    ARRAY_GENERIC.contains(&method) && !method.starts_with("typed") && method != "sortCompareDefault"
+ }
+ 
+ /// (0028) A program as a snapshot keeps it: without the generic array
+diff --git a/crates/zapcode-core/src/snapshot.rs b/crates/zapcode-core/src/snapshot.rs
+index d9ee0fb..51be502 100644
+--- a/crates/zapcode-core/src/snapshot.rs
++++ b/crates/zapcode-core/src/snapshot.rs
+@@ -112,7 +112,8 @@ impl ZapcodeSnapshot {
+         let user_globals: Vec<(String, Value)> = vm
+             .globals
+             .iter()
+-            .filter(|(k, v)| !(builtin_names.contains(k.as_str()) && crate::vm::is_builtin_global(v)))
++            // (0034) `crypto` with node's `Crypto.prototype` (a host's) is kept.
++            .filter(|(k, v)| !(builtin_names.contains(k.as_str()) && crate::vm::is_builtin_global(v)) || matches!(v, Value::Object(o) if o.builtin_identity().as_deref() == Some("crypto") && o.borrow().proto.is_some()))
+             .map(|(k, v)| (k.clone(), v.clone()))
+             .collect();
+ 
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 464dac7..f8301de 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -1104,6 +1104,16 @@ impl ObjectData {
+         self.props.contains_key(key)
+     }
+ 
++    /// (0034) The own keys ranked by `rank` (those it ranks first, in its
++    /// order; the others after them, in their own), unless they already are.
++    pub fn rank_keys(&mut self, rank: impl Fn(&str) -> Option<usize>) {
++        let r = |k: &str| rank(k).unwrap_or(usize::MAX);
++        if self.props.keys().zip(self.props.keys().skip(1)).all(|(a, b)| r(a) <= r(b)) {
++            return;
++        }
++        self.props.sort_by(|a, _, b, _| r(a).cmp(&r(b)));
++    }
++
+     /// Set (or add) a data property. A data property replaces an accessor
+     /// of that key (as `Object.defineProperty` would).
+     pub fn insert(&mut self, key: Arc<str>, v: Value) -> Option<Value> {
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index 60b9cf9..616758d 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -47,9 +47,11 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     for name in ["performance", "crypto"] {
+         let v = builtin(name, IndexMap::new());
+         if let Value::Object(o) = &v {
+-            let tag = if name == "crypto" { "Crypto" } else { "Performance" };
+-            o.borrow_mut().set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from(tag)));
+-            o.borrow_mut().hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
++            // (0034) `crypto`'s is its prototype's (`Crypto.prototype`'s).
++            if name != "crypto" {
++                o.borrow_mut().set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from("Performance")));
++                o.borrow_mut().hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
++            }
+         }
+         globals.insert(name.to_string(), v);
+     }
+@@ -84,7 +86,8 @@ pub fn register_globals(globals: &mut HashMap<String, Value>) {
+     math.insert(Arc::from("SQRT2"), Value::Float(std::f64::consts::SQRT_2));
+     math.insert(
+         Arc::from("SQRT1_2"),
+-        Value::Float(1.0 / std::f64::consts::SQRT_2),
++        // (0034) V8's (the nearest double; `1 / SQRT_2` is one below it).
++        Value::Float(std::f64::consts::FRAC_1_SQRT_2),
+     );
+     // (0025) Its constants are not enumerable.
+     let math = builtin("Math", math);
+@@ -119,7 +122,9 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
+     if ERRORS.contains(&name) {
+         return error_class(name);
+     }
+-    if GLOBAL_FUNCTIONS.contains(&name) {
++    // (0034) And node's functions written in JavaScript (`setTimeout`,
++    // `setTimeout.prototype.constructor`).
++    if GLOBAL_FUNCTIONS.contains(&name) || matches!(name, "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone") {
+         return Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) };
+     }
+     builtin_with(name, IndexMap::new())
+@@ -310,6 +315,8 @@ pub(crate) fn proto_value(v: &Value) -> Value {
+         // constructor inherit from `Function.prototype`.
+         // (0031) A typed array constructor's is `%TypedArray%`.
+         Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Builtin(n) if super::binary::is_typed(n)) && matches!(o.proto_of(), Proto::Default) => builtin_constructor("TypedArray"),
++        // (0034) The generator and async functions' constructors inherit `Function`.
++        Value::Object(o) if matches!(o.borrow().kind(), ObjectKind::Builtin(n) if matches!(n.as_ref(), "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction")) && matches!(o.proto_of(), Proto::Default) => builtin_constructor("Function"),
+         // (0032) A built-in iterator's: its kind's prototype.
+         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && o.borrow().is_iterator() && o.borrow().iterator().is_some_and(|it| it.tag_name() != "Object") => {
+             builtin_proto(&format!("{}.prototype", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()))
+@@ -414,6 +421,8 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
+                 return Some(Value::String(Arc::from(format!("[object {}]", p.trim_end_matches(".prototype")).as_str())));
+             }
+             Value::Object(o) if is_function_object(o) => "[object Function]",
++            // (0034) `crypto` before node's `Crypto.prototype` is its prototype.
++            Value::Object(o) if o.builtin_identity().as_deref() == Some("crypto") && o.borrow().proto.is_none() => "[object Crypto]",
+             // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
+             Value::Symbol(_) => "[object Symbol]",
+             Value::BigInt(_) => "[object BigInt]",
+@@ -1690,7 +1699,9 @@ pub(crate) fn number_static(name: &str) -> Value {
+         "POSITIVE_INFINITY" => Value::Float(f64::INFINITY),
+         "NEGATIVE_INFINITY" => Value::Float(f64::NEG_INFINITY),
+         "NaN" => Value::Float(f64::NAN),
+-        "isInteger" | "isSafeInteger" | "isFinite" | "isNaN" | "parseInt" | "parseFloat" => {
++        // (0034) node's `Number.parseInt` is the global `parseInt`.
++        "parseInt" | "parseFloat" => Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) },
++        "isInteger" | "isSafeInteger" | "isFinite" | "isNaN" => {
+             Value::BuiltinMethod { object_name: Arc::from("__number__"), method_name: Arc::from(name) }
+         }
+         _ => Value::Undefined,
+@@ -2094,7 +2105,9 @@ pub(crate) fn set_proto(obj: &ObjectRef, proto: &Value) -> Result<()> {
+         Value::Null => None,
+         _ => return Ok(()),
+     };
+-    if obj.builtin_identity().is_some() {
++    // (0034) node's `crypto` is an ordinary object (a `Crypto`): a host's
++    // `node:crypto` makes `Crypto.prototype` its prototype.
++    if obj.builtin_identity().is_some_and(|n| n.as_ref() != "crypto") {
+         return Err(ZapcodeError::TypeError("a built-in object's prototype cannot be changed".to_string()));
+     }
+     if let Some(p) = &new {
+diff --git a/crates/zapcode-core/src/vm/crypto.rs b/crates/zapcode-core/src/vm/crypto.rs
+index 3843781..08845c2 100644
+--- a/crates/zapcode-core/src/vm/crypto.rs
++++ b/crates/zapcode-core/src/vm/crypto.rs
+@@ -14,6 +14,7 @@ use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+ use indexmap::IndexMap;
+ use rand_core::SeedableRng;
+ 
++use super::ffc;
+ use super::Vm;
+ use crate::error::{Result, ZapcodeError};
+ use crate::value::Value;
+@@ -236,6 +237,10 @@ const OID_EC: &str = "1.2.840.10045.2.1";
+ const OID_ED25519: &str = "1.3.101.112";
+ const OID_X25519: &str = "1.3.101.110";
+ const OID_P256: &str = "1.2.840.10045.3.1.7";
++// (0034)
++const OID_RSA_PSS: &str = "1.2.840.113549.1.1.10";
++const OID_ED448: &str = "1.3.101.113";
++const OID_X448: &str = "1.3.101.111";
+ const OID_P384: &str = "1.3.132.0.34";
+ 
+ const ED_PKCS8: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+@@ -283,6 +288,12 @@ fn pkcs8_parts(der: &[u8]) -> Option<(String, Option<String>, Vec<u8>)> {
+ fn kind_of(oid: &str, param: Option<&str>) -> Option<(&'static str, Option<&'static str>)> {
+     Some(match oid {
+         OID_RSA => ("rsa", None),
++        // (0034)
++        OID_RSA_PSS => ("rsa-pss", None),
++        ffc::OID_DSA => ("dsa", None),
++        ffc::OID_DH => ("dh", None),
++        OID_ED448 => ("ed448", None),
++        OID_X448 => ("x448", None),
+         OID_ED25519 => ("ed25519", None),
+         OID_X25519 => ("x25519", None),
+         OID_EC => (
+@@ -308,38 +319,51 @@ impl Key {
+         let (asym, curve) = kind_of(&oid, param.as_deref())?;
+         Some(Key { asym, curve, private: false, der })
+     }
++    /// (0034) Of an rsa-pss key too, and of fewer than 1024 bits (node's 512).
+     fn rsa_private(&self) -> Option<rsa::PrivateKey> {
+-        use pkcs8::DecodePrivateKey;
+-        rsa::PrivateKey::from_pkcs8_der(&self.der).ok()
++        use pkcs1::DecodeRsaPrivateKey;
++        let (_, _, inner) = ffc::pkcs8_split(&self.der)?;
++        rsa::PrivateKey::from_pkcs1_der(inner).ok()
+     }
+     fn rsa_public(&self) -> Option<rsa::PublicKey> {
+-        use pkcs8::DecodePublicKey;
+         if self.private {
+             return self.rsa_private().map(|k| k.to_public_key());
+         }
+-        rsa::PublicKey::from_public_key_der(&self.der).ok()
++        let (_, _, raw) = ffc::spki_split(&self.der)?;
++        rsa_public_pkcs1(raw)
+     }
+-    /// The raw private key bytes of an Ed25519/X25519 key (its seed).
+-    fn okp_private(&self) -> Option<[u8; 32]> {
++    /// (0034) An rsa-pss key's restrictions (`None`: none; an rsa key's too).
++    fn pss(&self) -> Option<Pss> {
++        if self.asym != "rsa-pss" {
++            return None;
++        }
++        let params = if self.private { ffc::pkcs8_split(&self.der)?.1 } else { ffc::spki_split(&self.der)?.1 };
++        Pss::parse(params?)
++    }
++    /// The raw private key bytes of an Ed25519/X25519 (32), Ed448 (57) or
++    /// X448 (56) key.
++    fn okp_private_bytes(&self) -> Option<Vec<u8>> {
+         let (_, _, inner) = pkcs8_parts(&self.der)?;
+-        // An OCTET STRING of 32 bytes.
+-        if inner.len() == 34 && inner[0] == 0x04 && inner[1] == 0x20 {
+-            let mut k = [0u8; 32];
+-            k.copy_from_slice(&inner[2..]);
+-            return Some(k);
++        let n = okp_len(self.asym)?;
++        // An OCTET STRING of its length.
++        if inner.len() == n + 2 && inner[0] == 0x04 && inner[1] as usize == n {
++            return Some(inner[2..].to_vec());
+         }
+         None
+     }
+-    fn okp_public(&self) -> Option<[u8; 32]> {
++    fn okp_public_bytes(&self) -> Option<Vec<u8>> {
+         if self.private {
+-            let k = self.okp_private()?;
+-            return Some(match self.asym {
+-                "ed25519" => ed25519_dalek::SigningKey::from_bytes(&k).verifying_key().to_bytes(),
+-                _ => x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(k)).to_bytes(),
+-            });
++            let k = self.okp_private_bytes()?;
++            return okp_public_of(self.asym, &k);
+         }
+         let (_, _, raw) = spki_parts(&self.der)?;
+-        raw.try_into().ok()
++        (raw.len() == okp_len(self.asym)?).then_some(raw)
++    }
++    fn okp_private(&self) -> Option<[u8; 32]> {
++        self.okp_private_bytes()?.try_into().ok()
++    }
++    fn okp_public(&self) -> Option<[u8; 32]> {
++        self.okp_public_bytes()?.try_into().ok()
+     }
+     /// The public key's SPKI.
+     fn spki(&self) -> Option<Vec<u8>> {
+@@ -353,11 +377,172 @@ impl Key {
+             ("ec", Some("secp384r1")) => p384::SecretKey::from_pkcs8_der(&self.der).ok()?.public_key().to_public_key_der().ok()?.as_bytes().to_vec(),
+             ("ed25519", _) => x_spki(0x70, &self.okp_public()?),
+             ("x25519", _) => x_spki(0x6e, &self.okp_public()?),
++            // (0034)
++            ("ed448" | "x448", _) => okp_spki(self.asym, &self.okp_public_bytes()?),
++            ("rsa-pss", _) => {
++                use pkcs1::EncodeRsaPublicKey;
++                let (_, params, _) = ffc::pkcs8_split(&self.der)?;
++                let alg = pss_alg(params);
++                ffc::spki_of(&alg, self.rsa_public()?.to_pkcs1_der().ok()?.as_bytes())
++            }
++            ("dsa", _) => ffc::Dsa::from_pkcs8(&self.der)?.public().spki(),
++            ("dh", _) => ffc::Dh::from_pkcs8(&self.der)?.public().spki(),
+             _ => return None,
+         })
+     }
+ }
+ 
++// ── (0034) Keys of node's other kinds ──
++
++/// An RSA public key of PKCS#1 DER, of any size (node takes 512 bits).
++fn rsa_public_pkcs1(der: &[u8]) -> Option<rsa::PublicKey> {
++    let mut d = ffc::Der(ffc::Der(der).expect(0x30)?);
++    let (n, e) = (d.expect(0x02)?, d.expect(0x02)?);
++    rsa_public_ne(n, e)
++}
++
++fn rsa_public_ne(n: &[u8], e: &[u8]) -> Option<rsa::PublicKey> {
++    let strip = |b: &[u8]| b.iter().copied().skip_while(|x| *x == 0).collect::<Vec<u8>>();
++    let (n, e) = (strip(n), strip(e));
++    if n.is_empty() || e.is_empty() || n[n.len() - 1] & 1 == 0 || e[e.len() - 1] & 1 == 0 {
++        return None;
++    }
++    let bits = (n.len() * 8) as u32;
++    let n = rsa::BoxedUint::from_be_slice(&n, bits).ok()?;
++    let e = rsa::BoxedUint::from_be_slice(&e, (e.len() * 8) as u32).ok()?;
++    Some(rsa::PublicKey::new_unchecked(n, e))
++}
++
++/// The length of an Ed25519/X25519/Ed448/X448 key's raw bytes.
++fn okp_len(asym: &str) -> Option<usize> {
++    Some(match asym {
++        "ed25519" | "x25519" => 32,
++        "ed448" => 57,
++        "x448" => 56,
++        _ => return None,
++    })
++}
++
++fn okp_oid(asym: &str) -> &'static str {
++    match asym {
++        "ed25519" => OID_ED25519,
++        "x25519" => OID_X25519,
++        "ed448" => OID_ED448,
++        _ => OID_X448,
++    }
++}
++
++fn okp_pkcs8(asym: &str, k: &[u8]) -> Vec<u8> {
++    ffc::pkcs8_of(&ffc::seq(&[ffc::oid(okp_oid(asym))]), &ffc::tlv(0x04, k))
++}
++
++fn okp_spki(asym: &str, k: &[u8]) -> Vec<u8> {
++    ffc::spki_of(&ffc::seq(&[ffc::oid(okp_oid(asym))]), k)
++}
++
++fn okp_public_of(asym: &str, k: &[u8]) -> Option<Vec<u8>> {
++    Some(match asym {
++        "ed25519" => ed25519_dalek::SigningKey::from_bytes(&k.try_into().ok()?).verifying_key().to_bytes().to_vec(),
++        "x25519" => x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(k).ok()?)).to_bytes().to_vec(),
++        "ed448" => ed448_goldilocks::SigningKey::try_from(k).ok()?.verifying_key().to_bytes().to_vec(),
++        "x448" => x448::x448(k.try_into().ok()?, x448::X448_BASEPOINT_BYTES)?.to_vec(),
++        _ => return None,
++    })
++}
++
++/// An rsa-pss key's RSASSA-PSS-params: its digest, MGF1's and the least salt.
++#[derive(Clone)]
++struct Pss {
++    hash: &'static str,
++    mgf1: &'static str,
++    salt: usize,
++}
++
++const HASH_OIDS: [(&str, &str); 8] = [
++    ("sha1", "1.3.14.3.2.26"),
++    ("sha224", "2.16.840.1.101.3.4.2.4"),
++    ("sha256", "2.16.840.1.101.3.4.2.1"),
++    ("sha384", "2.16.840.1.101.3.4.2.2"),
++    ("sha512", "2.16.840.1.101.3.4.2.3"),
++    ("sha512-224", "2.16.840.1.101.3.4.2.5"),
++    ("sha512-256", "2.16.840.1.101.3.4.2.6"),
++    ("md5", "1.2.840.113549.2.5"),
++];
++const OID_MGF1: &str = "1.2.840.113549.1.1.8";
++
++fn hash_of_oid(o: &str) -> Option<&'static str> {
++    HASH_OIDS.iter().find(|(_, x)| *x == o).map(|(n, _)| *n)
++}
++
++/// A digest's name as node's options give it (`sha512-256`, `SHA256`, …).
++fn hash_name(n: &str) -> Option<&'static str> {
++    let n = n.to_ascii_lowercase().replace('_', "-");
++    let n = match n.as_str() {
++        "sha-1" => "sha1",
++        "sha-224" => "sha224",
++        "sha-256" => "sha256",
++        "sha-384" => "sha384",
++        "sha-512" => "sha512",
++        "sha512/224" | "sha-512/224" => "sha512-224",
++        "sha512/256" | "sha-512/256" => "sha512-256",
++        x => x,
++    }
++    .to_string();
++    HASH_OIDS.iter().find(|(x, _)| *x == n).map(|(x, _)| *x)
++}
++
++impl Pss {
++    fn parse(der: &[u8]) -> Option<Pss> {
++        let mut outer = ffc::Der(der);
++        let mut d = ffc::Der(outer.expect(0x30)?);
++        let mut p = Pss { hash: "sha1", mgf1: "sha1", salt: 20 };
++        let alg = |c: &[u8]| -> Option<&'static str> {
++            let mut a = ffc::Der(ffc::Der(c).expect(0x30)?);
++            hash_of_oid(&ffc::oid_text(a.expect(0x06)?))
++        };
++        while let Some((tag, c, _)) = d.next() {
++            match tag {
++                0xa0 => p.hash = alg(c)?,
++                0xa1 => {
++                    let mut m = ffc::Der(ffc::Der(c).expect(0x30)?);
++                    if ffc::oid_text(m.expect(0x06)?) != OID_MGF1 {
++                        return None;
++                    }
++                    let (_, _, whole) = m.next()?;
++                    p.mgf1 = alg(whole)?;
++                }
++                0xa2 => p.salt = ffc::Der(c).uint()?.to_u64_digits().first().copied().unwrap_or(0) as usize,
++                _ => {}
++            }
++        }
++        Some(p)
++    }
++    /// Its DER (what is the default left out, as OpenSSL writes it).
++    fn der(&self) -> Vec<u8> {
++        let alg = |h: &str| ffc::seq(&[ffc::oid(HASH_OIDS.iter().find(|(n, _)| *n == h).map_or("1.3.14.3.2.26", |(_, o)| o)), vec![0x05, 0x00]]);
++        let mut parts = Vec::new();
++        if self.hash != "sha1" {
++            parts.push(ffc::tlv(0xa0, &alg(self.hash)));
++        }
++        if self.mgf1 != "sha1" {
++            parts.push(ffc::tlv(0xa1, &ffc::seq(&[ffc::oid(OID_MGF1), alg(self.mgf1)])));
++        }
++        if self.salt != 20 {
++            parts.push(ffc::tlv(0xa2, &ffc::small_int(self.salt as u64)));
++        }
++        ffc::seq(&parts)
++    }
++}
++
++/// An rsa-pss key's AlgorithmIdentifier (its parameters as given, if any).
++fn pss_alg(params: Option<&[u8]>) -> Vec<u8> {
++    let mut parts = vec![ffc::oid(OID_RSA_PSS)];
++    if let Some(p) = params {
++        parts.push(p.to_vec());
++    }
++    ffc::seq(&parts)
++}
++
+ use pkcs8::DecodePrivateKey as _;
+ 
+ /// A key from PEM text, DER (`type` saying which), or JWK (JSON).
+@@ -375,6 +560,8 @@ fn parse_key(want_private: bool, format: &str, ty: &str, data: &[u8], passphrase
+         (
+             match ty {
+                 "pkcs1" if want_private => "RSA PRIVATE KEY".to_string(),
++                // (0034) A DER private key of no type said: PKCS#8, or OpenSSL's DSA form.
++                "" if want_private && pkcs8::PrivateKeyInfoRef::from_der(data).is_err() && ffc::Dsa::from_traditional(data).is_some() => "DSA PRIVATE KEY".to_string(),
+                 "pkcs1" => "RSA PUBLIC KEY".to_string(),
+                 "sec1" => "EC PRIVATE KEY".to_string(),
+                 "pkcs8" => if passphrase.is_some() && pkcs8::EncryptedPrivateKeyInfoRef::from_der(data).is_ok() { "ENCRYPTED PRIVATE KEY".to_string() } else { "PRIVATE KEY".to_string() },
+@@ -398,11 +585,12 @@ fn parse_key(want_private: bool, format: &str, ty: &str, data: &[u8], passphrase
+             Key { asym: "rsa", curve: None, private: true, der: k.to_pkcs8_der().map_err(|_| "decode")?.as_bytes().to_vec() }
+         }
+         "RSA PUBLIC KEY" => {
+-            use pkcs1::DecodeRsaPublicKey;
+             use pkcs8::EncodePublicKey;
+-            let k = rsa::PublicKey::from_pkcs1_der(&der).map_err(|_| "decode")?;
++            let k = rsa_public_pkcs1(&der).ok_or("decode")?;
+             Key { asym: "rsa", curve: None, private: false, der: k.to_public_key_der().map_err(|_| "decode")?.as_bytes().to_vec() }
+         }
++        // (0034) OpenSSL's own form of a DSA key.
++        "DSA PRIVATE KEY" => Key { asym: "dsa", curve: None, private: true, der: ffc::Dsa::from_traditional(&der).and_then(|k| k.pkcs8()).ok_or("decode")? },
+         "EC PRIVATE KEY" => {
+             use pkcs8::EncodePrivateKey;
+             if let Ok(k) = p256::SecretKey::from_sec1_der(&der) {
+@@ -488,12 +676,12 @@ fn jwk_of(k: &Key) -> Option<String> {
+                 m.push(("d".into(), b64url(&d)));
+             }
+         }
+-        (a @ ("ed25519" | "x25519"), _) => {
+-            m.push(("crv".into(), if a == "ed25519" { "Ed25519" } else { "X25519" }.into()));
++        (a @ ("ed25519" | "x25519" | "ed448" | "x448"), _) => {
++            m.push(("crv".into(), match a { "ed25519" => "Ed25519", "x25519" => "X25519", "ed448" => "Ed448", _ => "X448" }.into()));
+             if k.private {
+-                m.push(("d".into(), b64url(&k.okp_private()?)));
++                m.push(("d".into(), b64url(&k.okp_private_bytes()?)));
+             }
+-            m.push(("x".into(), b64url(&k.okp_public()?)));
++            m.push(("x".into(), b64url(&k.okp_public_bytes()?)));
+             m.push(("kty".into(), "OKP".into()));
+         }
+         _ => return None,
+@@ -555,7 +743,8 @@ fn key_from_jwk(json: &str, want_private: bool) -> std::result::Result<Key, &'st
+                 let k = rsa::PrivateKey::from_p_q(big("p")?, big("q")?, big("e")?).map_err(|_| "jwk")?;
+                 Key { asym: "rsa", curve: None, private: true, der: k.to_pkcs8_der().map_err(|_| "jwk")?.as_bytes().to_vec() }
+             } else {
+-                let k = rsa::PublicKey::new(big("n")?, big("e")?).map_err(|_| "jwk")?;
++                // (0034) Of any size.
++                let k = rsa_public_ne(&bytes("n")?, &bytes("e")?).ok_or("jwk")?;
+                 Key { asym: "rsa", curve: None, private: false, der: k.to_public_key_der().map_err(|_| "jwk")?.as_bytes().to_vec() }
+             }
+         }
+@@ -575,16 +764,26 @@ fn key_from_jwk(json: &str, want_private: bool) -> std::result::Result<Key, &'st
+         }
+         "OKP" => {
+             let crv = f("crv").ok_or("jwk")?;
+-            let last = match crv.as_str() {
+-                "Ed25519" => 0x70,
+-                "X25519" => 0x6e,
++            let asym = match crv.as_str() {
++                "Ed25519" => "ed25519",
++                "X25519" => "x25519",
++                "Ed448" => "ed448",
++                "X448" => "x448",
+                 _ => return Err("curve"),
+             };
+-            let asym = if last == 0x70 { "ed25519" } else { "x25519" };
++            let n = okp_len(asym).ok_or("curve")?;
+             if private {
+-                Key { asym, curve: None, private: true, der: x_pkcs8(last, &bytes("d")?) }
++                let d = bytes("d")?;
++                if d.len() != n {
++                    return Err("jwk");
++                }
++                Key { asym, curve: None, private: true, der: okp_pkcs8(asym, &d) }
+             } else {
+-                Key { asym, curve: None, private: false, der: x_spki(last, &bytes("x")?) }
++                let x = bytes("x")?;
++                if x.len() != n {
++                    return Err("jwk");
++                }
++                Key { asym, curve: None, private: false, der: okp_spki(asym, &x) }
+             }
+         }
+         _ => return Err("jwk"),
+@@ -593,11 +792,21 @@ fn key_from_jwk(json: &str, want_private: bool) -> std::result::Result<Key, &'st
+ 
+ fn details(k: &Key) -> Value {
+     match (k.asym, k.curve) {
+-        ("rsa", _) => {
++        ("rsa" | "rsa-pss", _) => {
+             use rsa::traits::PublicKeyParts;
+             let Some(p) = k.rsa_public() else { return obj(vec![]) };
+             let e = p.e().to_be_bytes_trimmed_vartime().to_vec();
+-            obj(vec![("modulusLength", Value::Int(p.n().bit_width() as i64)), ("publicExponent", u8a(e))])
++            let mut d = vec![("modulusLength", Value::Int(p.n().bit_width() as i64)), ("publicExponent", u8a(e))];
++            // (0034) An rsa-pss key's restrictions.
++            if let Some(pss) = k.pss() {
++                d.extend([("hashAlgorithm", s(pss.hash)), ("mgf1HashAlgorithm", s(pss.mgf1)), ("saltLength", Value::Int(pss.salt as i64))]);
++            }
++            obj(d)
++        }
++        ("dsa", _) => {
++            let d = if k.private { ffc::Dsa::from_pkcs8(&k.der) } else { ffc::Dsa::from_spki(&k.der) };
++            let Some(d) = d else { return obj(vec![]) };
++            obj(vec![("modulusLength", Value::Int(d.p.bits() as i64)), ("divisorLength", Value::Int(d.q.bits() as i64))])
+         }
+         ("ec", Some(c)) => obj(vec![("namedCurve", s(c))]),
+         _ => obj(vec![]),
+@@ -633,60 +842,329 @@ fn export(k: &Key, ty: &str, format: &str, cipher: Option<&str>, pass: Option<&[
+     Some(if format == "pem" { s(&pem(label, &der)) } else { u8a(der) })
+ }
+ 
+-fn keygen(asym: &str, opts: &Value, seed: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
++/// A key pair (`Err` OpenSSL's reason): its PKCS#8 and SPKI.
++fn keygen(asym: &str, opts: &Value, seed: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), &'static str> {
++    let r = keygen_of(asym, opts, seed)?;
++    let spki = r.spki().ok_or("keygen")?;
++    Ok((r.der, spki))
++}
++
++fn keygen_of(asym: &str, opts: &Value, seed: &[u8]) -> std::result::Result<Key, &'static str> {
+     use pkcs8::EncodePrivateKey;
+     let get = |k: &str| match opts {
+         Value::Object(o) => o.borrow().get(k).cloned().unwrap_or_default(),
+         _ => Value::Undefined,
+     };
+     let mut rng = rng_of(seed);
+-    let k = match asym {
+-        "rsa" => {
++    let fail = "keygen";
++    Ok(match asym {
++        "rsa" | "rsa-pss" => {
+             let bits = get("modulusLength").to_number() as usize;
++            // (0034) OpenSSL's least, not the rsa crate's 1024.
++            if bits < 512 {
++                return Err("key size too small");
++            }
+             let e = match get("publicExponent") {
+                 Value::Undefined => 65537u64,
+                 v => v.to_number() as u64,
+             };
+-            let key = rsa::PrivateKey::new_with_exp_unchecked(&mut rng, bits, rsa::BoxedUint::from(e)).ok()?;
+-            Key { asym: "rsa", curve: None, private: true, der: key.to_pkcs8_der().ok()?.as_bytes().to_vec() }
++            let key = rsa::PrivateKey::new_with_exp_unchecked(&mut rng, bits, rsa::BoxedUint::from(e)).map_err(|_| fail)?;
++            if asym == "rsa-pss" {
++                use pkcs1::EncodeRsaPrivateKey;
++                // Its restrictions, if any were asked for (OpenSSL's defaults
++                // for the others: MGF1 of the digest, a salt of its length).
++                let name = |k: &str| match get(k) {
++                    Value::String(n) => hash_name(&n).ok_or("invalid digest").map(Some),
++                    _ => Ok(None),
++                };
++                let (hash, mgf1) = (name("hashAlgorithm")?, name("mgf1HashAlgorithm")?);
++                let salt = match get("saltLength") {
++                    Value::Undefined | Value::Null => None,
++                    v => Some(v.to_number() as usize),
++                };
++                let params = (hash.is_some() || mgf1.is_some() || salt.is_some()).then(|| {
++                    let h = hash.unwrap_or("sha1");
++                    let len = digest(h, b"").map_or(20, |d| d.len());
++                    Pss { hash: h, mgf1: mgf1.unwrap_or(h), salt: salt.unwrap_or(len) }.der()
++                });
++                let pkcs1 = key.to_pkcs1_der().map_err(|_| fail)?;
++                Key { asym: "rsa-pss", curve: None, private: true, der: ffc::pkcs8_of(&pss_alg(params.as_deref()), pkcs1.as_bytes()) }
++            } else {
++                Key { asym: "rsa", curve: None, private: true, der: key.to_pkcs8_der().map_err(|_| fail)?.as_bytes().to_vec() }
++            }
++        }
++        // (0034) DSA: an `l`-bit prime (`modulusLength`), an `n`-bit one (`divisorLength`, 224 if none).
++        "dsa" => {
++            let l = get("modulusLength").to_number() as u64;
++            let n = match get("divisorLength") {
++                Value::Undefined | Value::Null => 224,
++                v => v.to_number() as u64,
++            };
++            let mut r = ffc::Rng::from_seed(rng_seed(seed));
++            let k = ffc::dsa_keygen(l, n, &mut r)?;
++            Key { asym: "dsa", curve: None, private: true, der: k.pkcs8().ok_or(fail)? }
++        }
++        // (0034) DH: of a group (`group`), a prime (`prime`, `generator`) or a new one (`primeLength`).
++        "dh" => {
++            let mut r = ffc::Rng::from_seed(rng_seed(seed));
++            let g = match get("generator") {
++                Value::Undefined | Value::Null => 2u64,
++                v => v.to_number() as u64,
++            };
++            let (p, len) = match (get("group"), get("prime")) {
++                (Value::String(name), _) => {
++                    let (p, below) = ffc::group(&name).ok_or("unknown group")?;
++                    let len = below.map_or(ffc::PrivLen::Exactly(p.bits() - 2), ffc::PrivLen::Below);
++                    (p, len)
++                }
++                (_, prime @ Value::Object(_)) => {
++                    let p = num_bigint::BigUint::from_bytes_be(&bytes_of(&prime).unwrap_or_default());
++                    let len = ffc::known(&p).map_or(ffc::PrivLen::Exactly(p.bits().saturating_sub(2).max(1)), ffc::PrivLen::Below);
++                    (p, len)
++                }
++                _ => {
++                    let bits = get("primeLength").to_number() as u64;
++                    if bits < 512 {
++                        return Err("modulus too small");
++                    }
++                    (ffc::safe_prime(bits, g, &mut r), ffc::PrivLen::Exactly(ffc::made_len(bits)))
++                }
++            };
++            if p.bits() < 512 {
++                return Err("modulus too small");
++            }
++            let k = ffc::dh_keygen(p, num_bigint::BigUint::from(g), len, &mut r);
++            Key { asym: "dh", curve: None, private: true, der: k.pkcs8().ok_or(fail)? }
++        }
++        "ed448" | "x448" => {
++            let mut k = vec![0u8; okp_len(asym).unwrap_or(56)];
++            rand_core::Rng::fill_bytes(&mut rng, &mut k);
++            Key { asym: if asym == "ed448" { "ed448" } else { "x448" }, curve: None, private: true, der: okp_pkcs8(asym, &k) }
+         }
+         "ec" => match get("namedCurve").to_js_string().as_str() {
+-            "prime256v1" | "P-256" => Key { asym: "ec", curve: Some("prime256v1"), private: true, der: <p256::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_pkcs8_der().ok()?.as_bytes().to_vec() },
+-            "secp384r1" | "P-384" => Key { asym: "ec", curve: Some("secp384r1"), private: true, der: <p384::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_pkcs8_der().ok()?.as_bytes().to_vec() },
+-            _ => return None,
++            "prime256v1" | "P-256" => Key { asym: "ec", curve: Some("prime256v1"), private: true, der: <p256::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_pkcs8_der().map_err(|_| fail)?.as_bytes().to_vec() },
++            "secp384r1" | "P-384" => Key { asym: "ec", curve: Some("secp384r1"), private: true, der: <p384::SecretKey as rsa::Generate>::generate_from_rng(&mut rng).to_pkcs8_der().map_err(|_| fail)?.as_bytes().to_vec() },
++            _ => return Err(fail),
+         },
+         "ed25519" | "x25519" => {
+             let mut k = [0u8; 32];
+             rand_core::Rng::fill_bytes(&mut rng, &mut k);
+             Key { asym: if asym == "ed25519" { "ed25519" } else { "x25519" }, curve: None, private: true, der: x_pkcs8(if asym == "ed25519" { 0x70 } else { 0x6e }, &k) }
+         }
+-        _ => return None,
+-    };
+-    let spki = k.spki()?;
+-    Some((k.der, spki))
++        _ => return Err(fail),
++    })
++}
++
++/// (0034) A seed for the finite-field module's stream (as `rng_of` folds one).
++fn rng_seed(seed: &[u8]) -> [u8; 32] {
++    let mut k = [0u8; 32];
++    for (i, b) in seed.iter().enumerate() {
++        k[i % 32] ^= *b;
++    }
++    k
+ }
+ 
+ // ── Signatures ──
+ 
+-fn sign(k: &Key, alg: Option<&str>, data: &[u8], padding: i64, salt: Option<usize>, p1363: bool, seed: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
++/// (0034) A digest's bytes by node's name (`sha512-224`, the host's `sha512_224`).
++fn hash_bytes(alg: &str, data: &[u8]) -> Option<Vec<u8>> {
++    digest(&alg.replace("sha512-", "sha512_"), data)
++}
++
++fn hash_canon(alg: &str) -> String {
++    alg.replace("sha512_", "sha512-")
++}
++
++/// PKCS#1's DigestInfo of a hash.
++fn digest_info(alg: &str, hash: &[u8]) -> Option<Vec<u8>> {
++    let o = HASH_OIDS.iter().find(|(n, _)| *n == hash_canon(alg))?.1;
++    Some(ffc::seq(&[ffc::seq(&[ffc::oid(o), vec![0x05, 0x00]]), ffc::tlv(0x04, hash)]))
++}
++
++fn mgf1(alg: &str, seed: &[u8], len: usize) -> Option<Vec<u8>> {
++    let mut out = Vec::with_capacity(len);
++    let mut c: u32 = 0;
++    while out.len() < len {
++        out.extend(hash_bytes(alg, &[seed, &c.to_be_bytes()].concat())?);
++        c += 1;
++    }
++    out.truncate(len);
++    Some(out)
++}
++
++/// The RSA private operation of `em` (as long as the modulus).
++fn rsa_private_op(key: &rsa::PrivateKey, em: &[u8], rng: &mut Rng) -> std::result::Result<Vec<u8>, &'static str> {
++    use rsa::traits::PublicKeyParts;
++    let prec = key.n().as_ref().bits_precision();
++    let c = rsa::BoxedUint::from_be_slice(em, prec).map_err(|_| "data too large for key size")?;
++    if &c >= key.n().as_ref() {
++        return Err("data too large for key size");
++    }
++    let m = rsa::hazmat::rsa_decrypt_and_check(key, Some(rng), &c).map_err(|_| "sign")?;
++    let mut out = m.to_be_bytes_trimmed_vartime().to_vec();
++    while out.len() < key.size() {
++        out.insert(0, 0);
++    }
++    Ok(out)
++}
++
++/// The RSA public operation of `sig` (`None` if it is no number below the modulus).
++fn rsa_public_op(key: &rsa::PublicKey, sig: &[u8]) -> Option<Vec<u8>> {
++    use rsa::traits::PublicKeyParts;
++    if sig.len() != key.size() {
++        return None;
++    }
++    let c = rsa::BoxedUint::from_be_slice(sig, key.n().as_ref().bits_precision()).ok()?;
++    if &c >= key.n().as_ref() {
++        return None;
++    }
++    let m = rsa::hazmat::rsa_encrypt(key, &c).ok()?;
++    let mut out = m.to_be_bytes_trimmed_vartime().to_vec();
++    while out.len() < key.size() {
++        out.insert(0, 0);
++    }
++    Some(out)
++}
++
++fn modulus_bits(key: &rsa::PublicKey) -> usize {
++    use rsa::traits::PublicKeyParts;
++    key.n().bit_width() as usize
++}
++
++/// EMSA-PSS's encoding of a hash, of `em_bits` bits.
++fn pss_encode(alg: &str, mgf: &str, mhash: &[u8], em_bits: usize, salt: &[u8]) -> Option<Vec<u8>> {
++    let em_len = em_bits.div_ceil(8);
++    let h_len = mhash.len();
++    if em_len < h_len + salt.len() + 2 {
++        return None;
++    }
++    let h = hash_bytes(alg, &[&[0u8; 8][..], mhash, salt].concat())?;
++    let mut db = vec![0u8; em_len - salt.len() - h_len - 2];
++    db.push(1);
++    db.extend_from_slice(salt);
++    let mask = mgf1(mgf, &h, em_len - h_len - 1)?;
++    for (d, m) in db.iter_mut().zip(mask) {
++        *d ^= m;
++    }
++    db[0] &= 0xff >> (8 * em_len - em_bits);
++    Some([db, h, vec![0xbc]].concat())
++}
++
++/// EMSA-PSS's check: the salt's length if `em` encodes `mhash` (a salt of
++/// `salt` bytes, or of any length).
++fn pss_check(alg: &str, mgf: &str, mhash: &[u8], em: &[u8], em_bits: usize, salt: Option<usize>) -> Option<usize> {
++    let em_len = em_bits.div_ceil(8);
++    let h_len = mhash.len();
++    let em = if em.len() > em_len {
++        if em[..em.len() - em_len].iter().any(|x| *x != 0) {
++            return None;
++        }
++        &em[em.len() - em_len..]
++    } else {
++        em
++    };
++    if em.len() != em_len || em_len < h_len + 2 || em[em_len - 1] != 0xbc {
++        return None;
++    }
++    let (masked, h) = (&em[..em_len - h_len - 1], &em[em_len - h_len - 1..em_len - 1]);
++    let top = 0xffu8 << (8 - (8 * em_len - em_bits)).min(8) as u32;
++    if 8 * em_len > em_bits && masked[0] & top != 0 {
++        return None;
++    }
++    let mask = mgf1(mgf, h, masked.len())?;
++    let mut db: Vec<u8> = masked.iter().zip(mask).map(|(a, b)| a ^ b).collect();
++    db[0] &= 0xff >> (8 * em_len - em_bits);
++    let one = db.iter().position(|x| *x != 0)?;
++    if db[one] != 1 {
++        return None;
++    }
++    let s = &db[one + 1..];
++    if salt.is_some_and(|n| n != s.len()) {
++        return None;
++    }
++    let h2 = hash_bytes(alg, &[&[0u8; 8][..], mhash, s].concat())?;
++    (h2 == h).then_some(s.len())
++}
++
++/// The digest of a signature with an RSA key: the one asked for, an rsa-pss
++/// key's own (no other allowed), else SHA-256.
++fn rsa_digest(k: &Key, alg: Option<&str>) -> std::result::Result<String, &'static str> {
++    let pss = k.pss();
++    Ok(match (alg, &pss) {
++        (Some(a), Some(p)) if hash_canon(a) != p.hash => return Err("digest not allowed"),
++        (Some(a), _) => hash_canon(a),
++        (None, Some(p)) => p.hash.to_string(),
++        (None, None) => "sha256".to_string(),
++    })
++}
++
++/// Whether an RSA signature is PSS's: an rsa-pss key's always (`-1` no
++/// padding asked for), an rsa key's with `RSA_PKCS1_PSS_PADDING`.
++fn rsa_is_pss(k: &Key, padding: i64) -> std::result::Result<bool, &'static str> {
++    Ok(match (k.asym, padding) {
++        ("rsa-pss", -1 | 6) => true,
++        ("rsa-pss", _) => return Err("illegal or unsupported padding mode"),
++        (_, 6) => true,
++        (_, -1 | 1) => false,
++        _ => return Err("illegal or unsupported padding mode"),
++    })
++}
++
++/// The salt's length of a PSS signature: asked for (`-1` the digest's, `-2`
++/// the largest), else the largest; at least an rsa-pss key's least.
++fn pss_salt(k: &Key, salt: Option<i64>, h_len: usize, max: usize) -> std::result::Result<usize, &'static str> {
++    let n = match salt {
++        None | Some(-2) => max,
++        Some(-1) => h_len,
++        Some(n) if n < 0 => return Err("invalid salt length"),
++        Some(n) => n as usize,
++    };
++    if let Some(p) = k.pss() {
++        if n < p.salt {
++            return Err("pss saltlen too small");
++        }
++    }
++    if n > max {
++        return Err("salt too large");
++    }
++    Ok(n)
++}
++
++fn sign(k: &Key, alg: Option<&str>, data: &[u8], padding: i64, salt: Option<i64>, p1363: bool, seed: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
+     use signature::hazmat::RandomizedPrehashSigner;
+     let mut rng = rng_of(seed);
+     match (k.asym, k.curve) {
+-        ("rsa", _) => {
+-            let alg = alg.unwrap_or("sha256");
++        ("rsa" | "rsa-pss", _) => {
++            let alg = rsa_digest(k, alg)?;
++            let is_pss = rsa_is_pss(k, padding)?;
+             let key = k.rsa_private().ok_or("decode")?;
+-            let hash = digest(alg, data).ok_or("digest")?;
+-            by_digest!(alg, D => {
+-                if padding == 6 {
+-                    let len = salt.unwrap_or(hash.len());
+-                    key.sign_with_rng(&mut rng, rsa::pss::Pss::<D>::new_with_salt(len), &hash).map_err(|_| "sign")
+-                } else {
+-                    key.sign_with_rng(&mut rng, rsa::Pkcs1v15Sign::new::<D>(), &hash).map_err(|_| "sign")
++            let hash = hash_bytes(&alg, data).ok_or("digest")?;
++            let pubk = key.to_public_key();
++            if is_pss {
++                let em_bits = modulus_bits(&pubk) - 1;
++                let max = em_bits.div_ceil(8).checked_sub(hash.len() + 2).ok_or("data too large for key size")?;
++                let n = pss_salt(k, salt, hash.len(), max)?;
++                let mut s = vec![0u8; n];
++                rand_core::Rng::fill_bytes(&mut rng, &mut s);
++                let mgf = k.pss().map_or(alg.clone(), |p| p.mgf1.to_string());
++                let em = pss_encode(&alg, &mgf, &hash, em_bits, &s).ok_or("data too large for key size")?;
++                rsa_private_op(&key, &em, &mut rng)
++            } else {
++                use rsa::traits::PublicKeyParts;
++                let t = digest_info(&alg, &hash).ok_or("digest")?;
++                let k_len = key.size();
++                if k_len < t.len() + 11 {
++                    return Err("digest too big for rsa key");
+                 }
+-            }, Err("digest"))
++                let mut em = vec![0u8, 1];
++                em.extend(std::iter::repeat_n(0xff, k_len - t.len() - 3));
++                em.push(0);
++                em.extend(t);
++                rsa_private_op(&key, &em, &mut rng)
++            }
+         }
+         ("ec", Some(c)) => {
+-            let hash = digest(alg.unwrap_or("sha256"), data).ok_or("digest")?;
++            let hash = hash_bytes(alg.unwrap_or("sha256"), data).ok_or("digest")?;
+             if c == "prime256v1" {
+                 let sk = p256::ecdsa::SigningKey::from(p256::SecretKey::from_pkcs8_der(&k.der).map_err(|_| "decode")?);
+                 let sig: p256::ecdsa::Signature = sk.sign_prehash_with_rng(&mut rng, &hash).map_err(|_| "sign")?;
+@@ -697,33 +1175,69 @@ fn sign(k: &Key, alg: Option<&str>, data: &[u8], padding: i64, salt: Option<usiz
+                 Ok(if p1363 { sig.to_bytes().to_vec() } else { sig.to_der().as_bytes().to_vec() })
+             }
+         }
++        // (0034)
++        ("dsa", _) => {
++            let hash = hash_bytes(alg.unwrap_or("sha256"), data).ok_or("digest")?;
++            let d = ffc::Dsa::from_pkcs8(&k.der).ok_or("decode")?;
++            let mut r = ffc::Rng::from_seed(rng_seed(seed));
++            ffc::dsa_sign(&d, &hash, p1363, &mut r).ok_or("sign")
++        }
+         ("ed25519", _) => {
+             use ed25519_dalek::Signer;
++            if alg.is_some() {
++                return Err("invalid digest");
++            }
+             let sk = ed25519_dalek::SigningKey::from_bytes(&k.okp_private().ok_or("decode")?);
+             Ok(sk.sign(data).to_bytes().to_vec())
+         }
++        ("ed448", _) => {
++            if alg.is_some() {
++                return Err("invalid digest");
++            }
++            let sk = ed448_goldilocks::SigningKey::try_from(k.okp_private_bytes().ok_or("decode")?.as_slice()).map_err(|_| "decode")?;
++            Ok(sk.sign_raw(data).to_bytes().to_vec())
++        }
+         _ => Err("operation not supported for this keytype"),
+     }
+ }
+ 
+-fn verify(k: &Key, alg: Option<&str>, data: &[u8], sig: &[u8], padding: i64, salt: Option<usize>, p1363: bool) -> std::result::Result<bool, &'static str> {
++fn verify(k: &Key, alg: Option<&str>, data: &[u8], sig: &[u8], padding: i64, salt: Option<i64>, p1363: bool) -> std::result::Result<bool, &'static str> {
+     use signature::hazmat::PrehashVerifier;
+     match (k.asym, k.curve) {
+-        ("rsa", _) => {
+-            let alg = alg.unwrap_or("sha256");
++        ("rsa" | "rsa-pss", _) => {
++            let alg = rsa_digest(k, alg)?;
++            let is_pss = rsa_is_pss(k, padding)?;
+             let key = k.rsa_public().ok_or("decode")?;
+-            let hash = digest(alg, data).ok_or("digest")?;
+-            by_digest!(alg, D => {
+-                Ok(if padding == 6 {
+-                    let scheme = rsa::pss::Pss::<D> { blinded: false, digest: <D as sha2::digest::Digest>::new(), salt_len: salt };
+-                    key.verify(scheme, &hash, sig).is_ok()
+-                } else {
+-                    key.verify(rsa::Pkcs1v15Sign::new::<D>(), &hash, sig).is_ok()
+-                })
+-            }, Err("digest"))
++            let hash = hash_bytes(&alg, data).ok_or("digest")?;
++            let Some(em) = rsa_public_op(&key, sig) else { return Ok(false) };
++            if is_pss {
++                let want = match salt {
++                    None | Some(-2) => None,
++                    Some(-1) => Some(hash.len()),
++                    Some(n) if n < 0 => return Err("invalid salt length"),
++                    Some(n) => Some(n as usize),
++                };
++                let least = k.pss().map_or(0, |p| p.salt);
++                if want.is_some_and(|n| n < least) {
++                    return Err("pss saltlen too small");
++                }
++                let mgf = k.pss().map_or(alg.clone(), |p| p.mgf1.to_string());
++                Ok(pss_check(&alg, &mgf, &hash, &em, modulus_bits(&key) - 1, want).is_some_and(|n| n >= least))
++            } else {
++                let Some(t) = digest_info(&alg, &hash) else { return Err("digest") };
++                let k_len = em.len();
++                if k_len < t.len() + 11 {
++                    return Ok(false);
++                }
++                let mut want = vec![0u8, 1];
++                want.extend(std::iter::repeat_n(0xff, k_len - t.len() - 3));
++                want.push(0);
++                want.extend(t);
++                Ok(em == want)
++            }
+         }
+         ("ec", Some(c)) => {
+-            let hash = digest(alg.unwrap_or("sha256"), data).ok_or("digest")?;
++            let hash = hash_bytes(alg.unwrap_or("sha256"), data).ok_or("digest")?;
+             let pubk = k.spki().ok_or("decode")?;
+             use pkcs8::DecodePublicKey;
+             if c == "prime256v1" {
+@@ -736,11 +1250,29 @@ fn verify(k: &Key, alg: Option<&str>, data: &[u8], sig: &[u8], padding: i64, sal
+                 Ok(sig.is_ok_and(|s| vk.verify_prehash(&hash, &s).is_ok()))
+             }
+         }
++        // (0034)
++        ("dsa", _) => {
++            let hash = hash_bytes(alg.unwrap_or("sha256"), data).ok_or("digest")?;
++            let d = if k.private { ffc::Dsa::from_pkcs8(&k.der).map(|d| d.public()) } else { ffc::Dsa::from_spki(&k.der) };
++            Ok(ffc::dsa_verify(&d.ok_or("decode")?, &hash, sig, p1363))
++        }
+         ("ed25519", _) => {
++            if alg.is_some() {
++                return Err("invalid digest");
++            }
+             let vk = ed25519_dalek::VerifyingKey::from_bytes(&k.okp_public().ok_or("decode")?).map_err(|_| "decode")?;
+             let Ok(sig) = <[u8; 64]>::try_from(sig) else { return Ok(false) };
+             Ok(vk.verify_strict(data, &ed25519_dalek::Signature::from_bytes(&sig)).is_ok())
+         }
++        ("ed448", _) => {
++            if alg.is_some() {
++                return Err("invalid digest");
++            }
++            let pk: [u8; 57] = k.okp_public_bytes().ok_or("decode")?.try_into().map_err(|_| "decode")?;
++            let Ok(vk) = ed448_goldilocks::VerifyingKey::from_bytes(&pk.into()) else { return Ok(false) };
++            let Ok(sig) = ed448_goldilocks::Signature::try_from(sig) else { return Ok(false) };
++            Ok(vk.verify_raw(&sig, data).is_ok())
++        }
+         _ => Err("operation not supported for this keytype"),
+     }
+ }
+@@ -1002,6 +1534,139 @@ fn x509_verify(der: &[u8], issuer_spki: &[u8]) -> Option<bool> {
+     verify(&k, if alg.is_empty() { None } else { Some(alg) }, &tbs, sig, 1, None, p1363).ok()
+ }
+ 
++/// (0034) AES key wrap: RFC 3394's (`iv` its 8-byte integrity value) or,
++/// `pad`, RFC 5649's (`iv` its 4 bytes); `None` what OpenSSL refuses (too
++/// short, not of whole blocks, a value that doesn't check).
++fn aes_kw(aes: &Aes, iv: &[u8], data: &[u8], enc: bool, pad: bool) -> Option<Vec<u8>> {
++    let step = |a: [u8; 8], r: [u8; 8], t: u64| -> ([u8; 8], [u8; 8]) {
++        let mut b = [0u8; 16];
++        b[..8].copy_from_slice(&a);
++        b[8..].copy_from_slice(&r);
++        aes.enc(&mut b);
++        let mut a2 = [0u8; 8];
++        a2.copy_from_slice(&b[..8]);
++        for (x, y) in a2.iter_mut().zip(t.to_be_bytes()) {
++            *x ^= y;
++        }
++        (a2, b[8..].try_into().unwrap_or_default())
++    };
++    let unstep = |a: [u8; 8], r: [u8; 8], t: u64| -> ([u8; 8], [u8; 8]) {
++        let mut b = [0u8; 16];
++        b[..8].copy_from_slice(&a);
++        for (x, y) in b[..8].iter_mut().zip(t.to_be_bytes()) {
++            *x ^= y;
++        }
++        b[8..].copy_from_slice(&r);
++        aes.dec(&mut b);
++        (b[..8].try_into().unwrap_or_default(), b[8..].try_into().unwrap_or_default())
++    };
++    let wrap = |a: [u8; 8], p: &[u8]| -> Vec<u8> {
++        let n = p.len() / 8;
++        let mut r: Vec<[u8; 8]> = p.chunks(8).map(|c| c.try_into().unwrap_or_default()).collect();
++        let mut a = a;
++        for j in 0..6 {
++            for i in 0..n {
++                let (a2, r2) = step(a, r[i], (n * j + i + 1) as u64);
++                a = a2;
++                r[i] = r2;
++            }
++        }
++        let mut out = a.to_vec();
++        for x in r {
++            out.extend(x);
++        }
++        out
++    };
++    let unwrap = |c: &[u8]| -> ([u8; 8], Vec<u8>) {
++        let n = c.len() / 8 - 1;
++        let mut a: [u8; 8] = c[..8].try_into().unwrap_or_default();
++        let mut r: Vec<[u8; 8]> = c[8..].chunks(8).map(|x| x.try_into().unwrap_or_default()).collect();
++        for j in (0..6).rev() {
++            for i in (0..n).rev() {
++                let (a2, r2) = unstep(a, r[i], (n * j + i + 1) as u64);
++                a = a2;
++                r[i] = r2;
++            }
++        }
++        (a, r.concat())
++    };
++    if !pad {
++        let iv: [u8; 8] = iv.try_into().ok()?;
++        if data.len() % 8 != 0 || data.len() < if enc { 16 } else { 24 } {
++            return None;
++        }
++        if enc {
++            return Some(wrap(iv, data));
++        }
++        let (a, p) = unwrap(data);
++        return (a == iv).then_some(p);
++    }
++    let iv: [u8; 4] = iv.try_into().ok()?;
++    if enc {
++        if data.is_empty() {
++            return None;
++        }
++        let mut a = [0u8; 8];
++        a[..4].copy_from_slice(&iv);
++        a[4..].copy_from_slice(&(data.len() as u32).to_be_bytes());
++        let mut p = data.to_vec();
++        p.resize(data.len().div_ceil(8) * 8, 0);
++        if p.len() == 8 {
++            let mut b = [0u8; 16];
++            b[..8].copy_from_slice(&a);
++            b[8..].copy_from_slice(&p);
++            aes.enc(&mut b);
++            return Some(b.to_vec());
++        }
++        return Some(wrap(a, &p));
++    }
++    if data.len() % 8 != 0 || data.len() < 16 {
++        return None;
++    }
++    let (a, p) = if data.len() == 16 {
++        let mut b: [u8; 16] = data.try_into().ok()?;
++        aes.dec(&mut b);
++        (b[..8].try_into().ok()?, b[8..].to_vec())
++    } else {
++        unwrap(data)
++    };
++    if a[..4] != iv {
++        return None;
++    }
++    let len = u32::from_be_bytes(a[4..].try_into().ok()?) as usize;
++    if len > p.len() || len + 8 <= p.len() || p[len..].iter().any(|x| *x != 0) {
++        return None;
++    }
++    Some(p[..len].to_vec())
++}
++
++/// (0034) A SPKAC (base64, as node's `Certificate` takes it): its SPKI, its
++/// challenge, what is signed (the DER of both), the signature's digest and
++/// the signature.
++fn spkac(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, Option<&'static str>, Vec<u8>)> {
++    let t: String = std::str::from_utf8(text).ok()?.chars().filter(|c| !c.is_whitespace()).collect();
++    let der = super::binary::bytes_of(&t, "base64")?;
++    let mut outer = ffc::Der(ffc::Der(&der).expect(0x30)?);
++    let (_, pkac, signed) = outer.next()?;
++    let mut alg = ffc::Der(outer.expect(0x30)?);
++    let sig_oid = ffc::oid_text(alg.expect(0x06)?);
++    let sig = outer.expect(0x03)?.get(1..)?.to_vec();
++    let mut p = ffc::Der(pkac);
++    let (_, _, spki) = p.next()?;
++    let challenge = p.expect(0x16)?.to_vec();
++    let h = match sig_oid.as_str() {
++        "1.2.840.113549.1.1.4" => Some("md5"),
++        "1.2.840.113549.1.1.5" | "1.2.840.10045.4.1" | "1.2.840.10040.4.3" => Some("sha1"),
++        "1.2.840.113549.1.1.14" | "1.2.840.10045.4.3.1" => Some("sha224"),
++        "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" | "2.16.840.1.101.3.4.3.2" => Some("sha256"),
++        "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Some("sha384"),
++        "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => Some("sha512"),
++        OID_ED25519 | OID_ED448 => None,
++        _ => return None,
++    };
++    Some((spki.to_vec(), challenge, signed.to_vec(), h, sig))
++}
++
+ impl Vm {
+     /// `__crypto(op, ...args)`.
+     pub(crate) fn crypto_call(&mut self, args: &[Value]) -> Result<Value> {
+@@ -1140,8 +1805,8 @@ impl Vm {
+             },
+             "key_raw" => match key_of(0, arg(1).is_truthy()) {
+                 Some(k) => match (k.asym, k.curve) {
+-                    ("ed25519" | "x25519", _) => match if k.private { k.okp_private() } else { k.okp_public() } {
+-                        Some(r) => u8a(r.to_vec()),
++                    ("ed25519" | "x25519" | "ed448" | "x448", _) => match if k.private { k.okp_private_bytes() } else { k.okp_public_bytes() } {
++                        Some(r) => u8a(r),
+                         None => fail("decode"),
+                     },
+                     ("ec", Some(c)) => match ec_points(&k, c) {
+@@ -1160,6 +1825,9 @@ impl Vm {
+                     ("ed25519", _, false) => Some(x_spki(0x70, &raw)),
+                     ("x25519", _, true) => Some(x_pkcs8(0x6e, &raw)),
+                     ("x25519", _, false) => Some(x_spki(0x6e, &raw)),
++                    // (0034)
++                    (a @ ("ed448" | "x448"), _, true) if okp_len(a) == Some(raw.len()) => Some(okp_pkcs8(a, &raw)),
++                    (a @ ("ed448" | "x448"), _, false) if okp_len(a) == Some(raw.len()) => Some(okp_spki(a, &raw)),
+                     ("ec", "prime256v1", true) => p256::SecretKey::from_slice(&raw).ok().and_then(|k| k.to_pkcs8_der().ok()).map(|d| d.as_bytes().to_vec()),
+                     ("ec", "prime256v1", false) => p256::PublicKey::from_sec1_bytes(&raw).ok().and_then(|k| k.to_public_key_der().ok()).map(|d| d.as_bytes().to_vec()),
+                     ("ec", "secp384r1", true) => p384::SecretKey::from_slice(&raw).ok().and_then(|k| k.to_pkcs8_der().ok()).map(|d| d.as_bytes().to_vec()),
+@@ -1172,8 +1840,8 @@ impl Vm {
+                 }
+             }
+             "keygen" => match keygen(&st(0), &arg(1), &b(2)) {
+-                Some((private, public)) => Value::array(vec![u8a(private), u8a(public)]),
+-                None => fail("keygen"),
++                Ok((private, public)) => Value::array(vec![u8a(private), u8a(public)]),
++                Err(e) => fail(e),
+             },
+             // Signatures: `sign(der, digest, data, padding, saltLength,
+             // p1363, seed)` with a private key (PKCS#8), `verify(der,
+@@ -1183,7 +1851,7 @@ impl Vm {
+                 let alg = st(1);
+                 let salt = match arg(4) {
+                     Value::Undefined | Value::Null => None,
+-                    v => Some(v.to_number().max(0.0) as usize),
++                    v => Some(v.to_number() as i64),
+                 };
+                 match sign(&k, if alg.is_empty() { None } else { Some(&alg) }, &b(2), n(3) as i64, salt, arg(5).is_truthy(), &b(6)) {
+                     Ok(sig) => u8a(sig),
+@@ -1195,7 +1863,7 @@ impl Vm {
+                 let alg = st(2);
+                 let salt = match arg(6) {
+                     Value::Undefined | Value::Null => None,
+-                    v => Some(v.to_number().max(0.0) as usize),
++                    v => Some(v.to_number() as i64),
+                 };
+                 match verify(&k, if alg.is_empty() { None } else { Some(&alg) }, &b(3), &b(4), n(5) as i64, salt, arg(7).is_truthy()) {
+                     Ok(ok) => Value::Bool(ok),
+@@ -1206,7 +1874,14 @@ impl Vm {
+             // oaepHash, label, seed)`.
+             "rsa" => {
+                 let private = arg(1).is_truthy();
+-                let Some(k) = key_of(0, private).filter(|k| k.asym == "rsa") else { return Ok(fail("decode")) };
++                let Some(k) = key_of(0, private) else { return Ok(fail("decode")) };
++                if k.asym != "rsa" && k.asym != "rsa-pss" {
++                    return Ok(fail("operation not supported for this keytype"));
++                }
++                // (0034) An rsa-pss key signs only.
++                if k.asym == "rsa-pss" {
++                    return Ok(fail("rsa-pss operation not supported"));
++                }
+                 let oaep = st(5);
+                 match rsa_crypt(&k, arg(2).is_truthy(), private, &b(3), n(4) as i64, if oaep.is_empty() { "sha1" } else { &oaep }, ob(6), &b(7)) {
+                     Ok(out) => u8a(out),
+@@ -1249,6 +1924,25 @@ impl Vm {
+                         let (Some(s), Some(p)) = (sk.okp_private(), pk.okp_public()) else { return Ok(fail("decode")) };
+                         u8a(x25519_dalek::StaticSecret::from(s).diffie_hellman(&x25519_dalek::PublicKey::from(p)).to_bytes().to_vec())
+                     }
++                    // (0034)
++                    ("x448", _) => {
++                        let (Some(s), Some(p)) = (sk.okp_private_bytes(), pk.okp_public_bytes()) else { return Ok(fail("decode")) };
++                        match (<[u8; 56]>::try_from(s.as_slice()), <[u8; 56]>::try_from(p.as_slice())) {
++                            (Ok(s), Ok(p)) => x448::x448(s, p).map_or_else(|| fail("derive"), |x| u8a(x.to_vec())),
++                            _ => fail("decode"),
++                        }
++                    }
++                    ("dh", _) => {
++                        let (Some(a), Some(b)) = (ffc::Dh::from_pkcs8(&sk.der), ffc::Dh::from_spki(&pk.der)) else { return Ok(fail("decode")) };
++                        if a.p != b.p || a.g != b.g {
++                            return Ok(fail("mismatching domain parameters"));
++                        }
++                        let Some(x) = a.x.as_ref() else { return Ok(fail("decode")) };
++                        match ffc::dh_check_public(&a.p, &b.y, ffc::known(&a.p).is_some()) {
++                            Ok(()) => u8a(ffc::dh_secret(&a.p, x, &b.y)),
++                            Err(_) => fail("invalid public key"),
++                        }
++                    }
+                     ("ec", Some(c)) => {
+                         let (Some((_, _, Some(d))), Some((_, pt, _))) = (ec_points(&sk, c), ec_points(&pk, c)) else { return Ok(fail("decode")) };
+                         match ec_secret(c, &d, &pt) {
+@@ -1259,6 +1953,73 @@ impl Vm {
+                     _ => fail("operation not supported for this keytype"),
+                 }
+             }
++            // (0034) Finite-field Diffie-Hellman's own (`createDiffieHellman`):
++            // a group's prime, a new safe prime, `DH_check`'s flags, a key
++            // pair (the private value kept if given), the shared secret.
++            "dh_group" => match ffc::group(&st(0)) {
++                Some((p, _)) => u8a(p.to_bytes_be()),
++                None => fail("unknown group"),
++            },
++            "dh_prime" => {
++                let mut r = ffc::Rng::from_seed(rng_seed(&b(2)));
++                u8a(ffc::safe_prime(n(0) as u64, n(1) as u64, &mut r).to_bytes_be())
++            }
++            "dh_check" => {
++                let mut r = ffc::Rng::from_seed(rng_seed(&b(2)));
++                let (p, g) = (num_bigint::BigUint::from_bytes_be(&b(0)), num_bigint::BigUint::from_bytes_be(&b(1)));
++                Value::Int(ffc::dh_check(&p, &g, &mut r))
++            }
++            // `dh_keys(p, g, private?, "made" | "", seed)`.
++            "dh_keys" => {
++                let (p, g) = (num_bigint::BigUint::from_bytes_be(&b(0)), num_bigint::BigUint::from_bytes_be(&b(1)));
++                if p.bits() < 512 || p.bits() > 10000 {
++                    return Ok(fail("keygen"));
++                }
++                let mut r = ffc::Rng::from_seed(rng_seed(&b(4)));
++                let x = match ob(2) {
++                    Some(x) => num_bigint::BigUint::from_bytes_be(&x),
++                    None => {
++                        let len = match (ffc::known(&p), st(3).as_str()) {
++                            (Some(n), _) => ffc::PrivLen::Below(n),
++                            (None, "made") => ffc::PrivLen::Exactly(ffc::made_len(p.bits())),
++                            (None, _) => ffc::PrivLen::Exactly(p.bits() - 2),
++                        };
++                        ffc::dh_private(&p, len, &mut r)
++                    }
++                };
++                let y = g.modpow(&x, &p);
++                Value::array(vec![u8a(x.to_bytes_be()), u8a(y.to_bytes_be())])
++            }
++            "dh_compute" => {
++                let (p, x, y) = (num_bigint::BigUint::from_bytes_be(&b(0)), num_bigint::BigUint::from_bytes_be(&b(1)), num_bigint::BigUint::from_bytes_be(&b(2)));
++                match ffc::dh_check_public(&p, &y, ffc::known(&p).is_some()) {
++                    Ok(()) => u8a(ffc::dh_secret(&p, &x, &y)),
++                    Err(e) => fail(e),
++                }
++            }
++            // (0034) AES key wrap (RFC 3394), with padding (RFC 5649):
++            // `aes_kw(key, iv, data, encrypt?, pad?)`.
++            "aes_kw" => {
++                let Some(aes) = Aes::new(&b(0)) else { return Ok(fail("key")) };
++                match aes_kw(&aes, &b(1), &b(2), arg(3).is_truthy(), arg(4).is_truthy()) {
++                    Some(out) => u8a(out),
++                    None => fail("wrap"),
++                }
++            }
++            // (0034) Netscape's SPKAC (`Certificate`): `spkac(op, bytes)`,
++            // `op` `verify` (a boolean), `key` (its SPKI as PEM) or
++            // `challenge`; what isn't one is `{ err }`.
++            "spkac" => match spkac(&b(1)) {
++                Some((spki, challenge, signed, alg, sig)) => match st(0).as_str() {
++                    "verify" => Value::Bool(Key::public(spki.clone()).is_some_and(|k| {
++                        let (h, p1363) = (alg, false);
++                        verify(&k, h, &signed, &sig, -1, None, p1363).unwrap_or(false)
++                    })),
++                    "key" => s(&pem("PUBLIC KEY", &spki)),
++                    _ => u8a(challenge),
++                },
++                None => fail("spkac"),
++            },
+             // Key derivation: PBKDF2, HKDF, scrypt.
+             "pbkdf2" => {
+                 let (alg, pass, salt, iter, len) = (st(0), b(1), b(2), n(3) as u32, n(4) as usize);
+diff --git a/crates/zapcode-core/src/vm/ext.rs b/crates/zapcode-core/src/vm/ext.rs
+index 3bbed2f..47a7902 100644
+--- a/crates/zapcode-core/src/vm/ext.rs
++++ b/crates/zapcode-core/src/vm/ext.rs
+@@ -443,8 +443,9 @@ pub(crate) enum Called {
+     Started,
+ }
+ 
+-fn ext_method(name: &str) -> super::Got {
+-    super::Got::Value(super::builtin_method("__ext__", name))
++/// (0034) A method of `owner`'s (a node path: `URLSearchParams.prototype`).
++fn ext_method(owner: &str, name: &str) -> super::Got {
++    super::Got::Value(super::builtin_method(&format!("__ext__@{owner}"), name))
+ }
+ 
+ fn s(v: impl AsRef<str>) -> Value {
+@@ -471,12 +472,12 @@ impl Vm {
+                 }
+             }
+             Ext::WeakRef(_) => match name {
+-                "deref" => Ok(Some(ext_method(name))),
++                "deref" => Ok(Some(ext_method("WeakRef.prototype", name))),
+                 "constructor" => ctor("WeakRef"),
+                 _ => Ok(None),
+             },
+             Ext::Registry(_) => match name {
+-                "register" | "unregister" => Ok(Some(ext_method(name))),
++                "register" | "unregister" => Ok(Some(ext_method("FinalizationRegistry.prototype", name))),
+                 "constructor" => ctor("FinalizationRegistry"),
+                 _ => Ok(None),
+             },
+@@ -487,7 +488,7 @@ impl Vm {
+                     "byteLength" => Ok(Some(super::Got::Value(Value::Int(b.len() as i64)))),
+                     "maxByteLength" => Ok(Some(super::Got::Value(if matches!(max, Value::Int(_)) { max } else { Value::Int(b.len() as i64) }))),
+                     "growable" => Ok(Some(super::Got::Value(Value::Bool(matches!(max, Value::Int(_)))))),
+-                    "slice" | "grow" => Ok(Some(ext_method(name))),
++                    "slice" | "grow" => Ok(Some(ext_method("SharedArrayBuffer.prototype", name))),
+                     "constructor" => ctor("SharedArrayBuffer"),
+                     _ => Ok(None),
+                 }
+@@ -502,7 +503,7 @@ impl Vm {
+                 "resizable" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::RESIZABLE).is_some())))),
+                 // (0032) Whether it was transferred.
+                 "detached" => Ok(Some(super::Got::Value(Value::Bool(o.borrow().symbol(crate::value::DETACHED).is_some())))),
+-                "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method(name))),
++                "slice" | "resize" | "transfer" | "transferToFixedLength" => Ok(Some(ext_method("ArrayBuffer.prototype", name))),
+                 "constructor" => ctor("ArrayBuffer"),
+                 _ => Ok(None),
+             },
+@@ -530,14 +531,14 @@ impl Vm {
+                     "BYTES_PER_ELEMENT" if !dv => Ok(Some(super::Got::Value(Value::Int(n as i64)))),
+                     "constructor" => ctor(kind),
+                     _ if !dv && is_index_key(name) => Ok(Some(super::Got::Value(super::binary::get_elem(&Value::Object(o.clone()), name.parse().unwrap_or(usize::MAX)).unwrap_or_default()))),
+-                    _ if dv && (name.starts_with("get") || name.starts_with("set")) => Ok(Some(ext_method(name))),
+-                    _ if !dv && (super::is_array_method(name) || matches!(name, "set" | "subarray" | "toLocaleString")) => Ok(Some(ext_method(name))),
++                    _ if dv && (name.starts_with("get") || name.starts_with("set")) => Ok(Some(ext_method("DataView.prototype", name))),
++                    _ if !dv && (super::is_array_method(name) || matches!(name, "set" | "subarray" | "toLocaleString")) => Ok(Some(ext_method("TypedArray.prototype", name))),
+                     _ => Ok(None),
+                 }
+             }
+             Ext::Encoder => match name {
+                 "encoding" => Ok(Some(super::Got::Value(s("utf-8")))),
+-                "encode" | "encodeInto" => Ok(Some(ext_method(name))),
++                "encode" | "encodeInto" => Ok(Some(ext_method("TextEncoder.prototype", name))),
+                 "constructor" => ctor("TextEncoder"),
+                 _ => Ok(None),
+             },
+@@ -545,19 +546,19 @@ impl Vm {
+                 "encoding" => Ok(Some(super::Got::Value(s("utf-8")))),
+                 "fatal" => Ok(Some(super::Got::Value(Value::Bool(*fatal)))),
+                 "ignoreBOM" => Ok(Some(super::Got::Value(Value::Bool(*ignore_bom)))),
+-                "decode" => Ok(Some(ext_method(name))),
++                "decode" => Ok(Some(ext_method("TextDecoder.prototype", name))),
+                 "constructor" => ctor("TextDecoder"),
+                 _ => Ok(None),
+             },
+             Ext::Url { .. } => match name {
+                 "searchParams" => Ok(Some(super::Got::Value(super::web::url_params(o)))),
+-                "toString" | "toJSON" => Ok(Some(ext_method(name))),
++                "toString" | "toJSON" => Ok(Some(ext_method("URL.prototype", name))),
+                 "constructor" => ctor("URL"),
+                 _ => Ok(super::web::url_get(o, name).map(super::Got::Value)),
+             },
+             Ext::Params { pairs, .. } => match name {
+                 "size" => Ok(Some(super::Got::Value(Value::Int(pairs.len() as i64)))),
+-                "get" | "getAll" | "has" | "append" | "set" | "delete" | "sort" | "toString" | "keys" | "values" | "entries" | "forEach" => Ok(Some(ext_method(name))),
++                "get" | "getAll" | "has" | "append" | "set" | "delete" | "sort" | "toString" | "keys" | "values" | "entries" | "forEach" => Ok(Some(ext_method("URLSearchParams.prototype", name))),
+                 "constructor" => ctor("URLSearchParams"),
+                 _ => Ok(None),
+             },
+@@ -565,8 +566,8 @@ impl Vm {
+             // and methods (called with the value as `this`), its string's
+             // characters by index.
+             Ext::Boxed(v) => match name {
+-                "valueOf" => Ok(Some(ext_method(name))),
+-                "toString" if !matches!(v, Value::Int(_) | Value::Float(_)) => Ok(Some(ext_method(name))),
++                "valueOf" => Ok(Some(ext_method("Boxed", name))),
++                "toString" if !matches!(v, Value::Int(_) | Value::Float(_)) => Ok(Some(ext_method("Boxed", name))),
+                 "length" if matches!(v, Value::String(_)) => Ok(Some(super::Got::Value(Value::Int(crate::utf16::len(&v.to_js_string()) as i64)))),
+                 "constructor" => ctor(super::builtins::boxed_kind(v)),
+                 k if matches!(v, Value::String(_)) && crate::value::is_index_key(k) => {
+@@ -590,8 +591,8 @@ impl Vm {
+             },
+             // (0026) A timer's methods.
+             Ext::Timer { kind, .. } => match name {
+-                "ref" | "unref" | "hasRef" => Ok(Some(ext_method(name))),
+-                "refresh" | "close" if *kind != super::timers::Kind::Immediate => Ok(Some(ext_method(name))),
++                "ref" | "unref" | "hasRef" => Ok(Some(ext_method("Timeout.prototype", name))),
++                "refresh" | "close" if *kind != super::timers::Kind::Immediate => Ok(Some(ext_method("Timeout.prototype", name))),
+                 _ => Ok(None),
+             },
+         }
+diff --git a/crates/zapcode-core/src/vm/ffc.rs b/crates/zapcode-core/src/vm/ffc.rs
+new file mode 100644
+index 0000000..7370eca
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/ffc.rs
+@@ -0,0 +1,650 @@
++//! (0034) Finite-field cryptography for `__crypto`, on num-bigint: DSA
++//! (FIPS 186's signatures; parameters made for the sizes OpenSSL accepts)
++//! and Diffie-Hellman (RFC 2409's and 3526's MODP groups, safe primes made
++//! as OpenSSL makes them, its checks and its private values' lengths), their
++//! keys' DER (PKCS#8, SPKI), and the little DER the module needs to read and
++//! write. Randomness is the caller's seeded stream.
++
++use num_bigint::BigUint;
++use num_integer::Integer;
++use num_traits::{One, Zero};
++
++pub(super) type Rng = chacha20::ChaCha20Rng;
++
++pub(super) const OID_DSA: &str = "1.2.840.10040.4.1";
++pub(super) const OID_DH: &str = "1.2.840.113549.1.3.1";
++
++// ── DER ──
++
++/// A TLV.
++pub(super) fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
++    let mut v = vec![tag];
++    let n = content.len();
++    if n < 0x80 {
++        v.push(n as u8);
++    } else {
++        let b = n.to_be_bytes();
++        let b: Vec<u8> = b.iter().copied().skip_while(|x| *x == 0).collect();
++        v.push(0x80 | b.len() as u8);
++        v.extend(b);
++    }
++    v.extend_from_slice(content);
++    v
++}
++
++pub(super) fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
++    tlv(0x30, &parts.concat())
++}
++
++/// An INTEGER (unsigned).
++pub(super) fn int(x: &BigUint) -> Vec<u8> {
++    let mut b = x.to_bytes_be();
++    if b[0] & 0x80 != 0 {
++        b.insert(0, 0);
++    }
++    tlv(0x02, &b)
++}
++
++pub(super) fn small_int(n: u64) -> Vec<u8> {
++    int(&BigUint::from(n))
++}
++
++/// An OBJECT IDENTIFIER from its dotted form.
++pub(super) fn oid(dotted: &str) -> Vec<u8> {
++    let arcs: Vec<u64> = dotted.split('.').filter_map(|a| a.parse().ok()).collect();
++    let mut out = vec![(arcs[0] * 40 + arcs[1]) as u8];
++    for &a in &arcs[2..] {
++        let mut tmp = vec![(a & 0x7f) as u8];
++        let mut x = a >> 7;
++        while x > 0 {
++            tmp.push(0x80 | (x & 0x7f) as u8);
++            x >>= 7;
++        }
++        tmp.reverse();
++        out.extend(tmp);
++    }
++    tlv(0x06, &out)
++}
++
++pub(super) fn oid_text(content: &[u8]) -> String {
++    if content.is_empty() {
++        return String::new();
++    }
++    let mut arcs = vec![u64::from(content[0] / 40), u64::from(content[0] % 40)];
++    let mut x = 0u64;
++    for &b in &content[1..] {
++        x = (x << 7) | u64::from(b & 0x7f);
++        if b & 0x80 == 0 {
++            arcs.push(x);
++            x = 0;
++        }
++    }
++    arcs.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
++}
++
++/// A reader of DER: one TLV after another.
++pub(super) struct Der<'a>(pub(super) &'a [u8]);
++
++impl<'a> Der<'a> {
++    /// The next TLV: its tag, its content and the whole of it.
++    pub(super) fn next(&mut self) -> Option<(u8, &'a [u8], &'a [u8])> {
++        let b = self.0;
++        if b.len() < 2 {
++            return None;
++        }
++        let tag = b[0];
++        let (len, head) = if b[1] < 0x80 {
++            (b[1] as usize, 2)
++        } else {
++            let n = (b[1] & 0x7f) as usize;
++            if n == 0 || n > 4 || b.len() < 2 + n {
++                return None;
++            }
++            (b[2..2 + n].iter().fold(0usize, |a, x| (a << 8) | *x as usize), 2 + n)
++        };
++        if b.len() < head + len {
++            return None;
++        }
++        self.0 = &b[head + len..];
++        Some((tag, &b[head..head + len], &b[..head + len]))
++    }
++    pub(super) fn expect(&mut self, tag: u8) -> Option<&'a [u8]> {
++        match self.next()? {
++            (t, c, _) if t == tag => Some(c),
++            _ => None,
++        }
++    }
++    pub(super) fn uint(&mut self) -> Option<BigUint> {
++        self.expect(0x02).map(BigUint::from_bytes_be)
++    }
++    pub(super) fn done(&self) -> bool {
++        self.0.is_empty()
++    }
++}
++
++/// A PKCS#8's algorithm OID, its parameters (their DER) and its private key's octets.
++pub(super) fn pkcs8_split(der: &[u8]) -> Option<(String, Option<&[u8]>, &[u8])> {
++    let mut d = Der(Der(der).expect(0x30)?);
++    d.expect(0x02)?;
++    let mut alg = Der(d.expect(0x30)?);
++    let o = oid_text(alg.expect(0x06)?);
++    let params = alg.next().map(|(_, _, whole)| whole);
++    Some((o, params, d.expect(0x04)?))
++}
++
++/// An SPKI's algorithm OID, its parameters (their DER) and its key's bits (unused-bits octet left out).
++pub(super) fn spki_split(der: &[u8]) -> Option<(String, Option<&[u8]>, &[u8])> {
++    let mut d = Der(Der(der).expect(0x30)?);
++    let mut alg = Der(d.expect(0x30)?);
++    let o = oid_text(alg.expect(0x06)?);
++    let params = alg.next().map(|(_, _, whole)| whole);
++    let bits = d.expect(0x03)?;
++    Some((o, params, bits.get(1..)?))
++}
++
++pub(super) fn pkcs8_of(alg: &[u8], private: &[u8]) -> Vec<u8> {
++    seq(&[small_int(0), alg.to_vec(), tlv(0x04, private)])
++}
++
++pub(super) fn spki_of(alg: &[u8], public: &[u8]) -> Vec<u8> {
++    let mut bits = vec![0u8];
++    bits.extend_from_slice(public);
++    seq(&[alg.to_vec(), tlv(0x03, &bits)])
++}
++
++// ── Numbers ──
++
++fn fill(rng: &mut Rng, out: &mut [u8]) {
++    rand_core::Rng::fill_bytes(rng, out);
++}
++
++/// A random number of at most `bits` bits.
++fn rand_bits(rng: &mut Rng, bits: u64) -> BigUint {
++    let mut b = vec![0u8; bits.div_ceil(8) as usize];
++    fill(rng, &mut b);
++    let extra = b.len() as u64 * 8 - bits;
++    if extra > 0 {
++        b[0] &= 0xff >> extra;
++    }
++    BigUint::from_bytes_be(&b)
++}
++
++/// A random number in `[1, n)`.
++fn rand_below(rng: &mut Rng, n: &BigUint) -> BigUint {
++    loop {
++        let x = rand_bits(rng, n.bits());
++        if !x.is_zero() && &x < n {
++            return x;
++        }
++    }
++}
++
++fn small_primes() -> &'static [u32] {
++    static P: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
++    P.get_or_init(|| {
++        let n = 1 << 14;
++        let mut sieve = vec![true; n];
++        let mut out = Vec::new();
++        for i in 2..n {
++            if sieve[i] {
++                out.push(i as u32);
++                let mut j = i * i;
++                while j < n {
++                    sieve[j] = false;
++                    j += i;
++                }
++            }
++        }
++        out
++    })
++}
++
++/// Miller-Rabin with `rounds` random bases (after trial division).
++pub(super) fn is_prime(n: &BigUint, rounds: usize, rng: &mut Rng) -> bool {
++    let two = BigUint::from(2u32);
++    if n < &two {
++        return false;
++    }
++    for &p in small_primes().iter().take(256) {
++        let p = BigUint::from(p);
++        if n == &p {
++            return true;
++        }
++        if (n % &p).is_zero() {
++            return false;
++        }
++    }
++    miller_rabin(n, rounds, rng)
++}
++
++fn miller_rabin(n: &BigUint, rounds: usize, rng: &mut Rng) -> bool {
++    let one = BigUint::one();
++    let nm1 = n - &one;
++    let s = nm1.trailing_zeros().unwrap_or(0);
++    let d = &nm1 >> s;
++    let three = BigUint::from(3u32);
++    for i in 0..rounds {
++        let a = if i == 0 { BigUint::from(2u32) } else { BigUint::from(2u32) + rand_below(rng, &(n - &three)) };
++        let mut x = a.modpow(&d, n);
++        if x == one || x == nm1 {
++            continue;
++        }
++        let mut composite = true;
++        for _ in 1..s {
++            x = (&x * &x) % n;
++            if x == nm1 {
++                composite = false;
++                break;
++            }
++        }
++        if composite {
++            return false;
++        }
++    }
++    true
++}
++
++/// The Miller-Rabin rounds after a candidate passed one (its chance of
++/// being composite then far below 2^-80 for these sizes).
++fn rounds_for(bits: u64) -> usize {
++    if bits >= 1024 { 6 } else { 12 }
++}
++
++/// The first prime from `start` on in steps of `step` (both even-adjusted by
++/// the caller), `(p - 1) / 2` prime too if `safe`; candidates of other than
++/// `bits` bits are stepped over (and the search starts again from `restart`).
++fn search(mut p: BigUint, step: &BigUint, bits: u64, safe: bool, rng: &mut Rng, restart: &mut dyn FnMut(&mut Rng) -> BigUint) -> BigUint {
++    let primes = &small_primes()[1..];
++    let one = BigUint::one();
++    loop {
++        // Residues of the candidate (and of its half) by the small primes, stepped.
++        let rs: Vec<u32> = primes.iter().map(|&q| (&p % q).to_u32_digits().first().copied().unwrap_or(0)).collect();
++        let ss: Vec<u32> = primes.iter().map(|&q| (step % q).to_u32_digits().first().copied().unwrap_or(0)).collect();
++        let mut k: u64 = 0;
++        let found = loop {
++            if k > 1 << 20 {
++                break None;
++            }
++            let ok = primes.iter().enumerate().all(|(i, &q)| {
++                let r = ((u64::from(rs[i]) + k % u64::from(q) * u64::from(ss[i])) % u64::from(q)) as u32;
++                // p divisible by q, or (p - 1) / 2 is (2·half + 1 ≡ 0 ⇔ p ≡ 1 when q is odd: half ≡ 0 ⇔ p ≡ 1).
++                r != 0 && !(safe && r == 1)
++            });
++            if ok {
++                let c = &p + step * k;
++                if c.bits() != bits {
++                    break None;
++                }
++                let r = rounds_for(bits);
++                if safe {
++                    let h = (&c - &one) >> 1u32;
++                    if miller_rabin(&h, 1, rng) && miller_rabin(&c, 1, rng) && miller_rabin(&h, r, rng) && miller_rabin(&c, r, rng) {
++                        break Some(c);
++                    }
++                } else if miller_rabin(&c, r, rng) {
++                    break Some(c);
++                }
++            }
++            k += 1;
++        };
++        match found {
++            Some(c) => return c,
++            None => p = restart(rng),
++        }
++    }
++}
++
++// ── DSA ──
++
++/// A DSA key: its domain parameters and its values (`x` a private one's).
++pub(super) struct Dsa {
++    pub(super) p: BigUint,
++    pub(super) q: BigUint,
++    pub(super) g: BigUint,
++    pub(super) y: BigUint,
++    pub(super) x: Option<BigUint>,
++}
++
++impl Dsa {
++    fn alg(&self) -> Vec<u8> {
++        seq(&[oid(OID_DSA), seq(&[int(&self.p), int(&self.q), int(&self.g)])])
++    }
++    pub(super) fn pkcs8(&self) -> Option<Vec<u8>> {
++        Some(pkcs8_of(&self.alg(), &int(self.x.as_ref()?)))
++    }
++    pub(super) fn spki(&self) -> Vec<u8> {
++        spki_of(&self.alg(), &int(&self.y))
++    }
++    fn params(der: &[u8]) -> Option<(BigUint, BigUint, BigUint)> {
++        let mut d = Der(Der(der).expect(0x30)?);
++        Some((d.uint()?, d.uint()?, d.uint()?))
++    }
++    pub(super) fn from_pkcs8(der: &[u8]) -> Option<Dsa> {
++        let (o, params, private) = pkcs8_split(der)?;
++        if o != OID_DSA {
++            return None;
++        }
++        let (p, q, g) = Self::params(params?)?;
++        let x = Der(private).uint()?;
++        let y = g.modpow(&x, &p);
++        Some(Dsa { p, q, g, y, x: Some(x) })
++    }
++    pub(super) fn from_spki(der: &[u8]) -> Option<Dsa> {
++        let (o, params, public) = spki_split(der)?;
++        if o != OID_DSA {
++            return None;
++        }
++        let (p, q, g) = Self::params(params?)?;
++        Some(Dsa { p, q, g, y: Der(public).uint()?, x: None })
++    }
++    /// OpenSSL's own form (`DSA PRIVATE KEY`): `0, p, q, g, y, x`.
++    pub(super) fn from_traditional(der: &[u8]) -> Option<Dsa> {
++        let mut d = Der(Der(der).expect(0x30)?);
++        d.uint()?;
++        let (p, q, g, y, x) = (d.uint()?, d.uint()?, d.uint()?, d.uint()?, d.uint()?);
++        Some(Dsa { p, q, g, y, x: Some(x) })
++    }
++    pub(super) fn public(&self) -> Dsa {
++        Dsa { p: self.p.clone(), q: self.q.clone(), g: self.g.clone(), y: self.y.clone(), x: None }
++    }
++}
++
++/// A DSA key pair of an `l`-bit `p` and an `n`-bit `q` (OpenSSL's sizes: `l`
++/// at least 1024, rounded up to 64 bits; `n` 160, 224 or 256).
++pub(super) fn dsa_keygen(l: u64, n: u64, rng: &mut Rng) -> std::result::Result<Dsa, &'static str> {
++    if l < 1024 {
++        return Err("bad ffc parameters");
++    }
++    if !matches!(n, 160 | 224 | 256) || n >= l {
++        return Err("keygen failed");
++    }
++    let l = l.div_ceil(64) * 64;
++    let one = BigUint::one();
++    // q: an n-bit prime.
++    let mut fresh_q = |rng: &mut Rng| {
++        let mut x = rand_bits(rng, n);
++        x.set_bit(n - 1, true);
++        x.set_bit(0, true);
++        x
++    };
++    let start = fresh_q(rng);
++    let q = search(start, &BigUint::from(2u32), n, false, rng, &mut fresh_q);
++    // p: an l-bit prime ≡ 1 (mod 2q).
++    let two_q = &q << 1u32;
++    let mut fresh_p = |rng: &mut Rng| {
++        let mut x = rand_bits(rng, l);
++        x.set_bit(l - 1, true);
++        let c = &x % &two_q;
++        let p = x - c + &one;
++        if p.bits() == l { p } else { p + &two_q }
++    };
++    let start = fresh_p(rng);
++    let p = search(start, &two_q, l, false, rng, &mut fresh_p);
++    let e = (&p - &one) / &q;
++    let mut h = BigUint::from(2u32);
++    let g = loop {
++        let g = h.modpow(&e, &p);
++        if g > one {
++            break g;
++        }
++        h += 1u32;
++    };
++    let x = rand_below(rng, &q);
++    let y = g.modpow(&x, &p);
++    Ok(Dsa { p, q, g, y, x: Some(x) })
++}
++
++/// The leftmost `min(N, outlen)` bits of a hash, as a number.
++fn dsa_z(hash: &[u8], q: &BigUint) -> BigUint {
++    let n = q.bits() as usize;
++    let z = BigUint::from_bytes_be(hash);
++    if hash.len() * 8 > n { z >> (hash.len() * 8 - n) } else { z }
++}
++
++fn pad(x: &BigUint, len: usize) -> Vec<u8> {
++    let b = x.to_bytes_be();
++    let mut v = vec![0u8; len.saturating_sub(b.len())];
++    v.extend(b);
++    v
++}
++
++pub(super) fn dsa_sign(k: &Dsa, hash: &[u8], p1363: bool, rng: &mut Rng) -> Option<Vec<u8>> {
++    let x = k.x.as_ref()?;
++    let z = dsa_z(hash, &k.q);
++    let two = BigUint::from(2u32);
++    let (r, s) = loop {
++        let n = rand_below(rng, &k.q);
++        let r = k.g.modpow(&n, &k.p) % &k.q;
++        if r.is_zero() {
++            continue;
++        }
++        let ninv = n.modpow(&(&k.q - &two), &k.q);
++        let s = (ninv * ((&z + x * &r) % &k.q)) % &k.q;
++        if !s.is_zero() {
++            break (r, s);
++        }
++    };
++    Some(if p1363 {
++        let len = (k.q.bits() as usize).div_ceil(8);
++        [pad(&r, len), pad(&s, len)].concat()
++    } else {
++        seq(&[int(&r), int(&s)])
++    })
++}
++
++pub(super) fn dsa_verify(k: &Dsa, hash: &[u8], sig: &[u8], p1363: bool) -> bool {
++    let (r, s) = if p1363 {
++        let len = (k.q.bits() as usize).div_ceil(8);
++        if sig.len() != 2 * len {
++            return false;
++        }
++        (BigUint::from_bytes_be(&sig[..len]), BigUint::from_bytes_be(&sig[len..]))
++    } else {
++        let mut outer = Der(sig);
++        let Some(inner) = outer.expect(0x30) else { return false };
++        if !outer.done() {
++            return false;
++        }
++        let mut d = Der(inner);
++        match (d.uint(), d.uint()) {
++            (Some(r), Some(s)) if d.done() => (r, s),
++            _ => return false,
++        }
++    };
++    if r.is_zero() || s.is_zero() || r >= k.q || s >= k.q {
++        return false;
++    }
++    let w = s.modpow(&(&k.q - BigUint::from(2u32)), &k.q);
++    let z = dsa_z(hash, &k.q);
++    let u1 = (&z * &w) % &k.q;
++    let u2 = (&r * &w) % &k.q;
++    let v = ((k.g.modpow(&u1, &k.p) * k.y.modpow(&u2, &k.p)) % &k.p) % &k.q;
++    v == r
++}
++
++// ── Diffie-Hellman ──
++
++/// RFC 2409's and RFC 3526's MODP groups (node's `getDiffieHellman` names),
++/// their generator 2.
++const GROUPS: [(&str, &str); 8] = include!("ffc_groups.in");
++
++/// How long a private value is made (OpenSSL's choices): of a group it knows
++/// (RFC 3526's), below `2^n`; of parameters it made, exactly `n` bits; of
++/// any other prime, exactly two bits shorter than it.
++#[derive(Clone, Copy)]
++pub(super) enum PrivLen {
++    Below(u64),
++    Exactly(u64),
++}
++
++/// A group's prime and how its private values are made, by node's name.
++pub(super) fn group(name: &str) -> Option<(BigUint, Option<u64>)> {
++    let (_, hex) = GROUPS.iter().find(|(n, _)| *n == name)?;
++    let p = BigUint::parse_bytes(hex.as_bytes(), 16)?;
++    // OpenSSL's named groups and the lengths of their private values.
++    let below = match name {
++        "modp5" => Some(200),
++        "modp14" => Some(225),
++        "modp15" => Some(275),
++        "modp16" => Some(325),
++        "modp17" => Some(375),
++        "modp18" => Some(400),
++        _ => None,
++    };
++    Some((p, below))
++}
++
++/// The group (named by OpenSSL) whose prime `p` is, if any: its private
++/// values' length.
++pub(super) fn known(p: &BigUint) -> Option<u64> {
++    let hex = format!("{p:x}");
++    let (name, _) = GROUPS.iter().find(|(_, h)| *h == hex)?;
++    group(name).and_then(|(_, n)| n)
++}
++
++/// The private values' length of parameters OpenSSL made of `bits`.
++pub(super) fn made_len(bits: u64) -> u64 {
++    match bits {
++        ..=512 => 125,
++        ..=768 => 150,
++        ..=1024 => 175,
++        ..=1536 => 200,
++        ..=2048 => 225,
++        ..=3072 => 275,
++        ..=4096 => 325,
++        ..=6144 => 375,
++        _ => 400,
++    }
++}
++
++/// A safe prime of `bits` bits for generator `g`, as OpenSSL makes one
++/// (`p ≡ 23 (mod 24)` for 2, `59 (mod 60)` for 5, `11 (mod 12)` else).
++pub(super) fn safe_prime(bits: u64, g: u64, rng: &mut Rng) -> BigUint {
++    let (add, rem) = match g {
++        2 => (24u32, 23u32),
++        5 => (60, 59),
++        _ => (12, 11),
++    };
++    let add = BigUint::from(add);
++    let mut fresh = |rng: &mut Rng| {
++        let mut x = rand_bits(rng, bits);
++        x.set_bit(bits - 1, true);
++        x.set_bit(bits - 2, true);
++        let c = &x % &add;
++        x - c + BigUint::from(rem)
++    };
++    let start = fresh(rng);
++    search(start, &add, bits, true, rng, &mut fresh)
++}
++
++/// OpenSSL's `DH_check` of parameters without `q` (node's `verifyError`).
++pub(super) fn dh_check(p: &BigUint, g: &BigUint, rng: &mut Rng) -> i64 {
++    let one = BigUint::one();
++    let mut ret = 0;
++    if p.is_even() {
++        ret |= 0x01;
++    }
++    if g <= &one || g >= &(p - &one) {
++        ret |= 0x08;
++    }
++    if p.bits() < 512 {
++        ret |= 0x80;
++    }
++    if p.bits() > 10000 {
++        ret |= 0x100;
++    }
++    if !is_prime(p, rounds_for(p.bits()), rng) {
++        ret |= 0x01;
++    } else if !is_prime(&((p - &one) >> 1u32), rounds_for(p.bits()), rng) {
++        ret |= 0x02;
++    }
++    ret
++}
++
++/// A private value for `p`.
++pub(super) fn dh_private(p: &BigUint, len: PrivLen, rng: &mut Rng) -> BigUint {
++    match len {
++        PrivLen::Below(n) => loop {
++            let x = rand_bits(rng, n);
++            if !x.is_zero() {
++                break x;
++            }
++        },
++        PrivLen::Exactly(n) => {
++            let n = n.min(p.bits() - 1);
++            let mut x = rand_bits(rng, n);
++            x.set_bit(n - 1, true);
++            x
++        }
++    }
++}
++
++/// Whether `y` is a public value for `p` (node's words for why not).
++pub(super) fn dh_check_public(p: &BigUint, y: &BigUint, named: bool) -> std::result::Result<(), &'static str> {
++    let one = BigUint::one();
++    if y <= &one {
++        return Err("too small");
++    }
++    if y >= &(p - &one) {
++        return Err("invalid");
++    }
++    if named && y.modpow(&((p - &one) >> 1u32), p) != one {
++        return Err("invalid");
++    }
++    Ok(())
++}
++
++/// The shared secret, as long as the prime.
++pub(super) fn dh_secret(p: &BigUint, x: &BigUint, y: &BigUint) -> Vec<u8> {
++    pad(&y.modpow(x, p), (p.bits() as usize).div_ceil(8))
++}
++
++/// A DH key (its parameters, values).
++pub(super) struct Dh {
++    pub(super) p: BigUint,
++    pub(super) g: BigUint,
++    pub(super) y: BigUint,
++    pub(super) x: Option<BigUint>,
++}
++
++impl Dh {
++    fn alg(&self) -> Vec<u8> {
++        seq(&[oid(OID_DH), seq(&[int(&self.p), int(&self.g)])])
++    }
++    pub(super) fn pkcs8(&self) -> Option<Vec<u8>> {
++        Some(pkcs8_of(&self.alg(), &int(self.x.as_ref()?)))
++    }
++    pub(super) fn spki(&self) -> Vec<u8> {
++        spki_of(&self.alg(), &int(&self.y))
++    }
++    fn params(der: &[u8]) -> Option<(BigUint, BigUint)> {
++        let mut d = Der(Der(der).expect(0x30)?);
++        Some((d.uint()?, d.uint()?))
++    }
++    pub(super) fn from_pkcs8(der: &[u8]) -> Option<Dh> {
++        let (o, params, private) = pkcs8_split(der)?;
++        if o != OID_DH {
++            return None;
++        }
++        let (p, g) = Self::params(params?)?;
++        let x = Der(private).uint()?;
++        Some(Dh { y: g.modpow(&x, &p), p, g, x: Some(x) })
++    }
++    pub(super) fn from_spki(der: &[u8]) -> Option<Dh> {
++        let (o, params, public) = spki_split(der)?;
++        if o != OID_DH {
++            return None;
++        }
++        let (p, g) = Self::params(params?)?;
++        Some(Dh { p, g, y: Der(public).uint()?, x: None })
++    }
++    pub(super) fn public(&self) -> Dh {
++        Dh { p: self.p.clone(), g: self.g.clone(), y: self.y.clone(), x: None }
++    }
++}
++
++/// A DH key pair of `p` and `g`, its private value made as `len` says.
++pub(super) fn dh_keygen(p: BigUint, g: BigUint, len: PrivLen, rng: &mut Rng) -> Dh {
++    let x = dh_private(&p, len, rng);
++    Dh { y: g.modpow(&x, &p), p, g, x: Some(x) }
++}
+diff --git a/crates/zapcode-core/src/vm/ffc_groups.in b/crates/zapcode-core/src/vm/ffc_groups.in
+new file mode 100644
+index 0000000..5a419cf
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/ffc_groups.in
+@@ -0,0 +1,11 @@
++// (0034) node 22's MODP groups' primes (getDiffieHellman(name).getPrime('hex')).
++[
++    ("modp1", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a63a3620ffffffffffffffff"),
++    ("modp2", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff"),
++    ("modp5", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca237327ffffffffffffffff"),
++    ("modp14", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aacaa68ffffffffffffffff"),
++    ("modp15", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff"),
++    ("modp16", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c934063199ffffffffffffffff"),
++    ("modp17", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dcc4024ffffffffffffffff"),
++    ("modp18", "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dbe115974a3926f12fee5e438777cb6a932df8cd8bec4d073b931ba3bc832b68d9dd300741fa7bf8afc47ed2576f6936ba424663aab639c5ae4f5683423b4742bf1c978238f16cbe39d652de3fdb8befc848ad922222e04a4037c0713eb57a81a23f0c73473fc646cea306b4bcbc8862f8385ddfa9d4b7fa2c087e879683303ed5bdd3a062b3cf5b3a278a66d2a13f83f44f82ddf310ee074ab6a364597e899a0255dc164f31cc50846851df9ab48195ded7ea1b1d510bd7ee74d73faf36bc31ecfa268359046f4eb879f924009438b481c6cd7889a002ed5ee382bc9190da6fc026e479558e4475677e9aa9e3050e2765694dfc81f56e880b96e7160c980dd98edd3dfffffffffffffffff"),
++]
+diff --git a/crates/zapcode-core/src/vm/global.rs b/crates/zapcode-core/src/vm/global.rs
+index 493d257..6256d4f 100644
+--- a/crates/zapcode-core/src/vm/global.rs
++++ b/crates/zapcode-core/src/vm/global.rs
+@@ -22,8 +22,14 @@ pub(crate) fn is_global(v: &Value) -> bool {
+     matches!(v, Value::Object(_)) && builtins::builtin_name(v).as_deref() == Some("globalThis")
+ }
+ 
+-/// (0029) The globals node has as accessors of the global object.
+-const ACCESSORS: [&str; 3] = ["performance", "navigator", "crypto"];
++/// (0029) The globals node has as accessors of the global object; (0034)
++/// `process` and `Buffer` too (node's `get`/`set`, a host's globals).
++const ACCESSORS: [&str; 5] = ["performance", "navigator", "crypto", "process", "Buffer"];
++
++/// (0034) node 22's own keys of the global object, in its order.
++const NODE_ORDER: &[&str] = &[
++    "Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "globalThis", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "console", "process", "global", "Buffer", "clearImmediate", "setImmediate", "URL", "URLSearchParams", "DOMException", "AbortController", "AbortSignal", "Event", "EventTarget", "TextEncoder", "TextDecoder", "TransformStream", "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController", "ByteLengthQueuingStrategy", "CountQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "BroadcastChannel", "MessageChannel", "MessagePort", "Blob", "File", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming", "performance", "fetch", "FormData", "Headers", "Request", "Response", "MessageEvent", "WebSocket", "Iterator", "SharedArrayBuffer", "WebAssembly", "Navigator", "navigator", "crypto", "Crypto", "CryptoKey", "SubtleCrypto", "CustomEvent",
++];
+ 
+ /// A name `Object.keys(globalThis)` lists (not the host's internals).
+ fn listed(name: &str) -> bool {
+@@ -144,13 +150,19 @@ impl Vm {
+         for (k, x) in listed_props {
+             // (0029) node's accessors (`get performance`, …): what they
+             // give is the global's (reads through it are the global's).
+-            if ACCESSORS.contains(&k.as_ref()) && d.accessor(&k).is_none_or(|a| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if object_name.as_ref() == "__globalget__")) {
++            if ACCESSORS.contains(&k.as_ref()) && d.accessor(&k).is_none_or(|a| matches!(&a.get, Some(Value::BuiltinMethod { object_name, .. }) if super::builtin_base(object_name) == "__globalget__")) {
+                 if d.accessor(&k).is_none() {
+                     let old = d.insert(k.clone(), Value::Undefined);
+                     drop(old);
+-                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalget__"), method_name: Arc::from(format!("get {k}").as_str()) }, false);
+-                    if k.as_ref() == "performance" {
+-                        d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: Arc::from("__globalset__"), method_name: Arc::from(format!("set {k}").as_str()) }, true);
++                    // (0034) `process`'s and `Buffer`'s are named `get` and `set`.
++                    let plain = matches!(k.as_ref(), "process" | "Buffer");
++                    let (get, set) = if plain { (Arc::from(format!("__globalget__@{k}").as_str()), Arc::from(format!("__globalset__@{k}").as_str())) } else { (Arc::from("__globalget__"), Arc::from("__globalset__")) };
++                    d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: get, method_name: Arc::from(if plain { "get".to_string() } else { format!("get {k}") }.as_str()) }, false);
++                    if k.as_ref() == "performance" || plain {
++                        d.define_accessor(k.clone(), Value::BuiltinMethod { object_name: set, method_name: Arc::from(if plain { "set".to_string() } else { format!("set {k}") }.as_str()) }, true);
++                    }
++                    if plain {
++                        d.hide(k.clone());
+                     }
+                 }
+                 continue;
+@@ -158,6 +170,9 @@ impl Vm {
+             let old = d.insert(k, x);
+             drop(old);
+         }
++        // (0034) node's globals in node's order (`Reflect.ownKeys(globalThis)`),
++        // the host's and the script's own after them.
++        d.rank_keys(|k| NODE_ORDER.iter().position(|n| *n == k));
+         drop(d);
+         v
+     }
+diff --git a/crates/zapcode-core/src/vm/intl_vm.rs b/crates/zapcode-core/src/vm/intl_vm.rs
+index 1824ee1..03a5b1e 100644
+--- a/crates/zapcode-core/src/vm/intl_vm.rs
++++ b/crates/zapcode-core/src/vm/intl_vm.rs
+@@ -214,7 +214,9 @@ impl Vm {
+     /// A property of an `Intl` object (`format` and `compare` are bound).
+     pub(super) fn intl_get(&mut self, o: &ObjectRef, x: &IntlObject, name: &str) -> Option<Value> {
+         let method = |n: &str| Value::Object(ObjectRef::new(ObjectData::with_kind(IndexMap::new(), ObjectKind::Bound(Box::new(crate::value::Bound::new(super::builtin_method("__intl__", n), Value::Object(o.clone()), Vec::new()))))));
+-        let plain = |n: &str| super::builtin_method("__intl__", n);
++        // (0034) Its kind's prototype's own.
++        let owner = format!("__intl__@Intl.{}.prototype", x.kind_name());
++        let plain = |n: &str| super::builtin_method(&owner, n);
+         Some(match (x, name) {
+             (_, "resolvedOptions") => plain(name),
+             (_, "constructor") => super::builtins::builtin_constructor(&format!("Intl.{}", x.kind_name())),
+diff --git a/crates/zapcode-core/src/vm/js/array_generic.js b/crates/zapcode-core/src/vm/js/array_generic.js
+index f7b4163..000d147 100644
+--- a/crates/zapcode-core/src/vm/js/array_generic.js
++++ b/crates/zapcode-core/src/vm/js/array_generic.js
+@@ -538,3 +538,28 @@ function typedOf(O, a, E) {
+   return A;
+ }
+ 0;
++// (0034) Each element's `toLocaleString(locales, options)`, as ECMA-402 has it.
++function toLocaleString(O, a, E) {
++  let len = +O.length;
++  if (!(len > 0)) len = 0;
++  len = len - (len % 1);
++  let R = "";
++  for (let k = 0; k !== len; k++) {
++    if (k !== 0) R += ",";
++    const x = O["" + k];
++    if (x !== undefined && x !== null) R += `${x.toLocaleString(a[0], a[1])}`;
++  }
++  return R;
++}
++// (0034) V8's `SortCompareDefault`: both converted to strings at each
++// comparison (a sort's comparator when none is given and an item converts
++// by code of its own), compared by UTF-16 units.
++function sortCompareDefault(x, y) {
++  const a = `${x}`;
++  const b = `${y}`;
++  if (a === b) return 0;
++  if (a < b) {
++    return -1;
++  }
++  return 1;
++}
+diff --git a/crates/zapcode-core/src/vm/js/lengths.js b/crates/zapcode-core/src/vm/js/lengths.js
+new file mode 100644
+index 0000000..ca5de0a
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/js/lengths.js
+@@ -0,0 +1,24 @@
++// (0034) node's built-in functions' `length` (and `name`, where it is not the
++// key's: an alias such as `Set.prototype.keys`, which is `values`): rows
++// `owner|key=length[/name] …` of the objects `members.js` lists and of the
++// global object's own functions (`globalThis`), a key `@@x` being `Symbol.x`
++// and `get:x`/`set:x` an accessor's; `=length` is the function itself's.
++// Run in node 22: `node lengths.js > lengths.txt`.
++const src = require("fs").readFileSync(__dirname + "/members.js", "utf8");
++const objs = new Function(src.slice(0, src.indexOf("const out = [];")) + "\nreturn objs;")();
++objs.push(["globalThis", Object.fromEntries(Object.getOwnPropertyNames(globalThis).filter((k) => typeof Object.getOwnPropertyDescriptor(globalThis, k).value === "function").map((k) => [k, globalThis[k]]))]);
++const out = [];
++const keyOf = (k) => typeof k !== "symbol" ? k : Symbol.keyFor(k) !== undefined ? "@@for:" + Symbol.keyFor(k) : "@@" + k.description.replace(/^Symbol\./, "");
++const shown = (k) => typeof k !== "symbol" ? k : `[${k.description}]`;
++for (const [n, o] of objs) {
++  const rows = [];
++  if (typeof o === "function") rows.push(`=${o.length}`);
++  for (const k of Reflect.ownKeys(o)) {
++    const d = Object.getOwnPropertyDescriptor(o, k);
++    const one = (f, key, want) => { if (typeof f !== "function") return; rows.push(`${key}=${f.length}${f.name !== want ? "/" + f.name : ""}`); };
++    if ("value" in d) one(d.value, keyOf(k), shown(k));
++    else { one(d.get, "get:" + keyOf(k), "get " + shown(k)); one(d.set, "set:" + keyOf(k), "set " + shown(k)); }
++  }
++  out.push(n + "|" + rows.join(" "));
++}
++console.log(out.join("\n"));
+diff --git a/crates/zapcode-core/src/vm/js/lengths.txt b/crates/zapcode-core/src/vm/js/lengths.txt
+new file mode 100644
+index 0000000..8a49b1b
+--- /dev/null
++++ b/crates/zapcode-core/src/vm/js/lengths.txt
+@@ -0,0 +1,138 @@
++Object|=1 assign=2 getOwnPropertyDescriptor=2 getOwnPropertyDescriptors=1 getOwnPropertyNames=1 getOwnPropertySymbols=1 hasOwn=2 is=2 preventExtensions=1 seal=1 create=2 defineProperties=2 defineProperty=3 freeze=1 getPrototypeOf=1 setPrototypeOf=2 isExtensible=1 isFrozen=1 isSealed=1 keys=1 entries=1 fromEntries=1 values=1 groupBy=2
++Object.prototype|constructor=1/Object __defineGetter__=2 __defineSetter__=2 hasOwnProperty=1 __lookupGetter__=1 __lookupSetter__=1 isPrototypeOf=1 propertyIsEnumerable=1 toString=0 valueOf=0 get:__proto__=0 set:__proto__=1 toLocaleString=0
++Function|=1 prototype=0/
++Function.prototype|=0 get:arguments=0/ set:arguments=0/ get:caller=0/ set:caller=0/ constructor=1/Function apply=2 bind=1 call=1 toString=0 @@hasInstance=1
++Array|=1 isArray=1 from=1 of=0 fromAsync=1 get:@@species=0
++Array.prototype|constructor=1/Array at=1 concat=1 copyWithin=2 fill=1 find=1 findIndex=1 findLast=1 findLastIndex=1 lastIndexOf=1 pop=0 push=1 reverse=0 shift=0 unshift=1 slice=2 sort=1 splice=2 includes=1 indexOf=1 join=1 keys=0 entries=0 values=0 forEach=1 filter=1 flat=0 flatMap=1 map=1 every=1 some=1 reduce=1 reduceRight=1 toReversed=0 toSorted=1 toSpliced=2 with=2 toLocaleString=0 toString=0 @@iterator=0/values
++Number|=1 isFinite=1 isInteger=1 isNaN=1 isSafeInteger=1 parseFloat=1 parseInt=2
++Number.prototype|constructor=1/Number toExponential=1 toFixed=1 toPrecision=1 toString=1 valueOf=0 toLocaleString=0
++Boolean|=1
++Boolean.prototype|constructor=1/Boolean toString=0 valueOf=0
++String|=1 fromCharCode=1 fromCodePoint=1 raw=1
++String.prototype|constructor=1/String anchor=1 at=1 big=0 blink=0 bold=0 charAt=1 charCodeAt=1 codePointAt=1 concat=1 endsWith=1 fontcolor=1 fontsize=1 fixed=0 includes=1 indexOf=1 isWellFormed=0 italics=0 lastIndexOf=1 link=1 localeCompare=1 match=1 matchAll=1 normalize=0 padEnd=1 padStart=1 repeat=1 replace=2 replaceAll=2 search=1 slice=2 small=0 split=2 strike=0 sub=0 substr=2 substring=2 sup=0 startsWith=1 toString=0 toWellFormed=0 trim=0 trimStart=0 trimLeft=0/trimStart trimEnd=0 trimRight=0/trimEnd toLocaleLowerCase=0 toLocaleUpperCase=0 toLowerCase=0 toUpperCase=0 valueOf=0 @@iterator=0
++Symbol|=0 for=1 keyFor=1
++Symbol.prototype|constructor=0/Symbol toString=0 valueOf=0 get:description=0 @@toPrimitive=1
++BigInt|=1 asUintN=2 asIntN=2
++BigInt.prototype|constructor=1/BigInt toLocaleString=0 toString=0 valueOf=0
++JSON|parse=2 stringify=3 rawJSON=1 isRawJSON=1
++Reflect|defineProperty=3 deleteProperty=2 apply=3 construct=2 get=2 getOwnPropertyDescriptor=2 getPrototypeOf=1 has=2 isExtensible=1 ownKeys=1 preventExtensions=1 set=3 setPrototypeOf=2
++Promise|=1 all=1 allSettled=1 any=1 race=1 resolve=1 reject=1 withResolvers=0 get:@@species=0
++Promise.prototype|constructor=1/Promise then=2 catch=1 finally=1
++Map|=0 groupBy=2 get:@@species=0
++Map.prototype|constructor=0/Map get=1 set=2 has=1 delete=1 clear=0 entries=0 forEach=1 keys=0 get:size=0 values=0 @@iterator=0/entries
++Set|=0 get:@@species=0
++Set.prototype|constructor=0/Set has=1 add=1 delete=1 clear=0 entries=0 forEach=1 get:size=0 values=0 keys=0/values union=1 intersection=1 difference=1 symmetricDifference=1 isSubsetOf=1 isSupersetOf=1 isDisjointFrom=1 @@iterator=0/values
++WeakMap|=0
++WeakMap.prototype|constructor=0/WeakMap delete=1 get=1 set=2 has=1
++WeakSet|=0
++WeakSet.prototype|constructor=0/WeakSet delete=1 has=1 add=1
++WeakRef|=1
++WeakRef.prototype|constructor=1/WeakRef deref=0
++FinalizationRegistry|=1
++FinalizationRegistry.prototype|constructor=1/FinalizationRegistry register=2 unregister=1
++RegExp|=2 get:input=0 set:input=1 get:$_=0 set:$_=1 get:lastMatch=0 set:lastMatch=1 get:$&=0 set:$&=1 get:lastParen=0 set:lastParen=1 get:$+=0 set:$+=1 get:leftContext=0 set:leftContext=1 get:$`=0 set:$`=1 get:rightContext=0 set:rightContext=1 get:$'=0 set:$'=1 get:$1=0 set:$1=1 get:$2=0 set:$2=1 get:$3=0 set:$3=1 get:$4=0 set:$4=1 get:$5=0 set:$5=1 get:$6=0 set:$6=1 get:$7=0 set:$7=1 get:$8=0 set:$8=1 get:$9=0 set:$9=1 get:@@species=0
++RegExp.prototype|constructor=2/RegExp exec=1 get:dotAll=0 get:flags=0 get:global=0 get:hasIndices=0 get:ignoreCase=0 get:multiline=0 get:source=0 get:sticky=0 get:unicode=0 compile=2 toString=0 test=1 get:unicodeSets=0 @@match=1 @@matchAll=1 @@replace=2 @@search=1 @@split=2
++Error|=1 captureStackTrace=2 prepareStackTrace=2/ErrorPrepareStackTrace
++Error.prototype|constructor=1/Error toString=0
++TypeError|=1
++TypeError.prototype|constructor=1/TypeError
++RangeError|=1
++RangeError.prototype|constructor=1/RangeError
++SyntaxError|=1
++SyntaxError.prototype|constructor=1/SyntaxError
++ReferenceError|=1
++ReferenceError.prototype|constructor=1/ReferenceError
++EvalError|=1
++EvalError.prototype|constructor=1/EvalError
++URIError|=1
++URIError.prototype|constructor=1/URIError
++AggregateError|=2
++AggregateError.prototype|constructor=2/AggregateError
++ArrayBuffer|=1 isView=1 get:@@species=0
++ArrayBuffer.prototype|constructor=1/ArrayBuffer get:byteLength=0 slice=2 get:maxByteLength=0 get:resizable=0 resize=1 transfer=0 transferToFixedLength=0 get:detached=0
++SharedArrayBuffer|=1 get:@@species=0
++SharedArrayBuffer.prototype|constructor=1/SharedArrayBuffer get:byteLength=0 slice=2 get:maxByteLength=0 get:growable=0 grow=1
++DataView|=1
++DataView.prototype|constructor=1/DataView get:buffer=0 get:byteLength=0 get:byteOffset=0 getInt8=1 setInt8=2 getUint8=1 setUint8=2 getInt16=1 setInt16=2 getUint16=1 setUint16=2 getInt32=1 setInt32=2 getUint32=1 setUint32=2 getFloat32=1 setFloat32=2 getFloat64=1 setFloat64=2 getBigInt64=1 setBigInt64=2 getBigUint64=1 setBigUint64=2
++Int8Array|=3
++Int8Array.prototype|constructor=3/Int8Array
++Uint8Array|=3
++Uint8Array.prototype|constructor=3/Uint8Array
++Uint8ClampedArray|=3
++Uint8ClampedArray.prototype|constructor=3/Uint8ClampedArray
++Int16Array|=3
++Int16Array.prototype|constructor=3/Int16Array
++Uint16Array|=3
++Uint16Array.prototype|constructor=3/Uint16Array
++Int32Array|=3
++Int32Array.prototype|constructor=3/Int32Array
++Uint32Array|=3
++Uint32Array.prototype|constructor=3/Uint32Array
++Float32Array|=3
++Float32Array.prototype|constructor=3/Float32Array
++Float64Array|=3
++Float64Array.prototype|constructor=3/Float64Array
++BigInt64Array|=3
++BigInt64Array.prototype|constructor=3/BigInt64Array
++BigUint64Array|=3
++BigUint64Array.prototype|constructor=3/BigUint64Array
++Iterator|=0 from=1
++Iterator.prototype|get:constructor=0 set:constructor=1 reduce=1 toArray=0 forEach=1 some=1 every=1 find=1 map=1 filter=1 take=1 drop=1 flatMap=1 @@iterator=0 get:@@toStringTag=0 set:@@toStringTag=1
++Proxy|=2 revocable=2
++Atomics|load=2 store=3 add=3 sub=3 and=3 or=3 xor=3 exchange=3 compareExchange=4 isLockFree=1 wait=4 waitAsync=4 notify=3
++Intl|getCanonicalLocales=1 supportedValuesOf=1 DateTimeFormat=0 NumberFormat=0 Collator=0 PluralRules=0 RelativeTimeFormat=0 ListFormat=0 Locale=1 DisplayNames=2 Segmenter=0
++URL|=1 parse=1 canParse=1 createObjectURL=1 revokeObjectURL=1
++URL.prototype|constructor=1/URL toString=0 get:href=0 set:href=1 get:origin=0 get:protocol=0 set:protocol=1 get:username=0 set:username=1 get:password=0 set:password=1 get:host=0 set:host=1 get:hostname=0 set:hostname=1 get:port=0 set:port=1 get:pathname=0 set:pathname=1 get:search=0 set:search=1 get:searchParams=0 get:hash=0 set:hash=1 toJSON=0 @@for:nodejs.util.inspect.custom=2
++URLSearchParams|=0
++URLSearchParams.prototype|constructor=0/URLSearchParams get:size=0 append=2 delete=1 get=1 getAll=1 has=1 set=2 sort=0 entries=0 forEach=1 keys=0 values=0 toString=0 @@for:nodejs.util.inspect.custom=2 @@iterator=0/entries
++TextEncoder|=0
++TextEncoder.prototype|constructor=0/TextEncoder get:encoding=0 encode=0 encodeInto=2 @@for:nodejs.util.inspect.custom=2
++TextDecoder|=0
++TextDecoder.prototype|constructor=0/TextDecoder decode=0 get:encoding=0 get:fatal=0 get:ignoreBOM=0 @@for:nodejs.util.inspect.custom=2
++Math|abs=1 acos=1 acosh=1 asin=1 asinh=1 atan=1 atanh=1 atan2=2 ceil=1 cbrt=1 expm1=1 clz32=1 cos=1 cosh=1 exp=1 floor=1 fround=1 hypot=2 imul=2 log=1 log1p=1 log2=1 log10=1 max=2 min=2 pow=2 random=0 round=1 sign=1 sin=1 sinh=1 sqrt=1 tan=1 tanh=1 trunc=1
++TypedArray|=0 of=0 from=1 get:@@species=0
++TypedArray.prototype|constructor=0/TypedArray get:buffer=0 get:byteLength=0 get:byteOffset=0 get:length=0 entries=0 keys=0 values=0 at=1 copyWithin=2 every=1 fill=1 filter=1 find=1 findIndex=1 findLast=1 findLastIndex=1 forEach=1 includes=1 indexOf=1 join=1 lastIndexOf=1 map=1 reverse=0 reduce=1 reduceRight=1 set=1 slice=2 some=1 sort=1 subarray=2 toReversed=0 toSorted=1 with=2 toLocaleString=0 toString=0 get:@@toStringTag=0 @@iterator=0/values
++setTimeout|=2 get:@@for:nodejs.util.promisify.custom=0/get
++setImmediate|=1 get:@@for:nodejs.util.promisify.custom=0/get
++setInterval|=2
++clearTimeout|=1
++clearInterval|=1
++clearImmediate|=1
++queueMicrotask|=1
++structuredClone|=2
++atob|=1
++btoa|=1
++Intl.NumberFormat|=0 supportedLocalesOf=1
++Intl.NumberFormat.prototype|constructor=0/NumberFormat resolvedOptions=0 formatToParts=1 get:format=0 formatRange=2 formatRangeToParts=2
++Intl.DateTimeFormat|=0 supportedLocalesOf=1
++Intl.DateTimeFormat.prototype|constructor=0/DateTimeFormat resolvedOptions=0 formatToParts=1 get:format=0 formatRange=2 formatRangeToParts=2
++Intl.PluralRules|=0 supportedLocalesOf=1
++Intl.PluralRules.prototype|constructor=0/PluralRules resolvedOptions=0 select=1 selectRange=2
++Intl.RelativeTimeFormat|=0 supportedLocalesOf=1
++Intl.RelativeTimeFormat.prototype|constructor=0/RelativeTimeFormat resolvedOptions=0 format=2 formatToParts=2
++Intl.ListFormat|=0 supportedLocalesOf=1
++Intl.ListFormat.prototype|constructor=0/ListFormat resolvedOptions=0 format=1 formatToParts=1
++Intl.Collator|=0 supportedLocalesOf=1
++Intl.Collator.prototype|constructor=0/Collator resolvedOptions=0 get:compare=0
++Intl.DisplayNames|=2 supportedLocalesOf=1
++Intl.DisplayNames.prototype|constructor=2/DisplayNames resolvedOptions=0 of=1
++Intl.Segmenter|=0 supportedLocalesOf=1
++Intl.Segmenter.prototype|constructor=0/Segmenter resolvedOptions=0 segment=1
++Intl.Locale|=1
++Intl.Locale.prototype|constructor=1/Locale toString=0 maximize=0 minimize=0 get:language=0 get:script=0 get:region=0 get:baseName=0 get:calendar=0 get:caseFirst=0 get:collation=0 get:hourCycle=0 get:numeric=0 get:numberingSystem=0 get:calendars=0 get:collations=0 get:hourCycles=0 get:numberingSystems=0 get:textInfo=0 get:timeZones=0 get:weekInfo=0
++Generator.prototype|next=1 return=1 throw=1
++AsyncGenerator.prototype|next=1 return=1 throw=1
++AsyncIterator.prototype|@@asyncIterator=0
++GeneratorFunction|=1
++GeneratorFunction.prototype|constructor=1/GeneratorFunction
++AsyncGeneratorFunction|=1
++AsyncGeneratorFunction.prototype|constructor=1/AsyncGeneratorFunction
++AsyncFunction|=1
++AsyncFunction.prototype|constructor=1/AsyncFunction
++Array Iterator.prototype|next=0
++Map Iterator.prototype|next=0
++Set Iterator.prototype|next=0
++String Iterator.prototype|next=0
++RegExp String Iterator.prototype|next=0
++Iterator Helper.prototype|next=0 return=0
++globalThis|Object=1 Function=1 Array=1 Number=1 parseFloat=1 parseInt=2 Boolean=1 String=1 Symbol=0 Date=7 Promise=1 RegExp=2 Error=1 AggregateError=2 EvalError=1 RangeError=1 ReferenceError=1 SyntaxError=1 TypeError=1 URIError=1 ArrayBuffer=1 Uint8Array=3 Int8Array=3 Uint16Array=3 Int16Array=3 Uint32Array=3 Int32Array=3 Float32Array=3 Float64Array=3 Uint8ClampedArray=3 BigUint64Array=3 BigInt64Array=3 DataView=1 Map=0 BigInt=1 Set=0 WeakMap=0 WeakSet=0 Proxy=2 FinalizationRegistry=1 WeakRef=1 decodeURI=1 decodeURIComponent=1 encodeURI=1 encodeURIComponent=1 escape=1 unescape=1 eval=1 isFinite=1 isNaN=1 clearImmediate=1 setImmediate=1 URL=1 URLSearchParams=0 DOMException=0 AbortController=0 AbortSignal=0 Event=1 EventTarget=0 TextEncoder=0 TextDecoder=0 TransformStream=0 TransformStreamDefaultController=0 WritableStream=0 WritableStreamDefaultController=0 WritableStreamDefaultWriter=1 ReadableStream=0 ReadableStreamDefaultReader=1 ReadableStreamBYOBReader=1 ReadableStreamBYOBRequest=0 ReadableByteStreamController=0 ReadableStreamDefaultController=0 ByteLengthQueuingStrategy=1 CountQueuingStrategy=1 TextEncoderStream=0 TextDecoderStream=0 CompressionStream=1 DecompressionStream=1 clearInterval=1 clearTimeout=1 setInterval=2 setTimeout=2 queueMicrotask=1 structuredClone=2 atob=1 btoa=1 BroadcastChannel=1 MessageChannel=0 MessagePort=0 Blob=0 File=2 Performance=0 PerformanceEntry=0 PerformanceMark=1 PerformanceMeasure=0 PerformanceObserver=1 PerformanceObserverEntryList=0 PerformanceResourceTiming=0 fetch=1 FormData=1 Headers=0 Request=1 Response=0 MessageEvent=1 WebSocket=1 Iterator=0 SharedArrayBuffer=1 Navigator=0 Crypto=0 CryptoKey=0 SubtleCrypto=0 CustomEvent=1
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index 57315f0..5edfcbe 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -39,6 +39,7 @@ mod reflect;
+ pub mod hostmod;
+ mod timsort;
+ mod crypto;
++mod ffc;
+ 
+ pub(crate) use jobs::{AsyncRequest, Idle, Job, Reaction};
+ use tasks::{Pending, Task};
+@@ -1196,6 +1197,10 @@ impl Vm {
+         let at = positions.partition_point(|(p, _)| *p <= ip);
+         let offset = at.checked_sub(1).map(|k| positions[k].1);
+         let generic = frame.func_index.and_then(|i| self.program.functions.get(i)).and_then(|f| f.name.as_deref()).is_some_and(|n| n.starts_with('\u{1}'));
++        // (0034) V8's default comparison is no frame of its own (its sort's is).
++        if frame.func_index.and_then(|i| self.program.functions.get(i)).and_then(|f| f.name.as_deref()) == Some("\u{1}sortCompareDefault") {
++            return None;
++        }
+         let defined_here = match frame.func_index.and_then(|i| self.program.functions.get(i)) {
+             Some(f) if f.span != (0, 0) => self.in_code(f.span.0).unwrap_or(true),
+             Some(_) => generic,
+@@ -1395,8 +1400,19 @@ impl Vm {
+             if lines.len() >= 10 {
+                 break;
+             }
+-            // (0028) The host's frames aren't shown.
+-            let Some(line) = self.shown_frame(f) else { continue };
++            // (0028) The host's frames aren't shown. (0034) V8's default
++            // comparison isn't, but its sort is (`at Array.sort`).
++            let Some(line) = self.shown_frame(f) else {
++                if f.func_index.and_then(|i| self.program.functions.get(i)).and_then(|g| g.name.as_deref()) == Some("\u{1}sortCompareDefault") {
++                    if let Some(b) = self.continuations.iter().find_map(|c| match c {
++                        Continuation::Task { task, callback_frame_index, .. } if callback_frame_index == k => task.shown(),
++                        _ => None,
++                    }) {
++                        lines.push(format!("{b} (<anonymous>)"));
++                    }
++                }
++                continue;
++            };
+             lines.push(line);
+             // (0032) node's module loader below the module's first turn.
+             if !self.top_awaited && self.program.origin.is_some() && self.program.var_names.iter().any(|n| n == crate::parser::IMPORT) && self.shown_as_top(f) {
+@@ -2303,7 +2319,16 @@ impl Vm {
+         if reversed {
+             arr.reverse();
+         }
+-        let callback = all_args.first().cloned().unwrap_or(Value::Undefined);
++        let mut callback = all_args.first().cloned().unwrap_or(Value::Undefined);
++        // (0034) Items that convert by code of their own (a `toString`) or
++        // can't (symbols): V8's default comparison, which converts both of
++        // a pair at each comparison, in TimSort's order.
++        if method == "sort" && matches!(callback, Value::Undefined) && arr.iter().any(|v| needs_prim(v) || matches!(v, Value::Symbol(_))) {
++            let full = format!("{}sortCompareDefault", crate::compiler::ARRAY_GENERIC_PREFIX);
++            if let Some(idx) = self.program.functions.iter().position(|f| f.name.as_deref() == Some(full.as_str())) {
++                callback = Value::function(Closure::new(FunctionId(idx), Vec::new()));
++            }
++        }
+         // (0025) The default order: as strings, by UTF-16 units (stable),
+         // `undefined`s then holes last.
+         if method == "sort" && matches!(callback, Value::Undefined) {
+@@ -4158,7 +4183,7 @@ impl Vm {
+                 let receiver = self.last_receiver.take();
+                 // (0027) A wrapper's value is `this` for its primitive's methods.
+                 let receiver = match receiver {
+-                    Some(r) if matches!(object_name.as_ref(), "__string__" | "__numproto__" | "__bigintproto__" | "__symbol__") => Some(builtins::unboxed(&r).unwrap_or(r)),
++                    Some(r) if matches!(builtin_base(&object_name), "__string__" | "__numproto__" | "__bigintproto__" | "__symbol__") => Some(builtins::unboxed(&r).unwrap_or(r)),
+                     r => r,
+                 };
+                 // (0028) For the error when it can't take it.
+@@ -4331,7 +4356,7 @@ impl Vm {
+                     }
+                     return Ok(None);
+                 }
+-                let result = match object_name.as_ref() {
++                let result = match builtin_base(object_name.as_ref()) {
+                     // (0026) `join` of elements with a `toString` of their own: called.
+                     "__array__" if matches!(method_name.as_ref(), "join" | "toString") && matches!(&receiver, Some(r @ Value::Array(_)) if array_needs_prim(r, &mut std::collections::HashSet::new())) => {
+                         let Some(Value::Array(a)) = &receiver else { unreachable!() };
+@@ -4362,6 +4387,16 @@ impl Vm {
+                     // the VM's (a proxy, an array-like, a wrapper): as the specification
+                     // has it, each read, write, `in` and `delete` an operation on it (so
+                     // a proxy's traps see each, in JavaScript's order).
++                    // (0034) `Array.prototype.toString` of a typed array (which
++                    // `%TypedArray%.prototype.toString` is): its `join`.
++                    "__array__" if method_name.as_ref() == "toString" && matches!(&receiver, Some(r) if binary::view_of(r).is_some_and(|(k, ..)| k.as_ref() != "DataView")) => {
++                        self.last_receiver = receiver;
++                        return self.call_value(builtin_method("__ext__@TypedArray.prototype", "join"), Vec::new());
++                    }
++                    // (0034) Each element's own `toLocaleString(locales, options)`.
++                    "__array__" if method_name.as_ref() == "toLocaleString" && receiver.is_some() => {
++                        return self.array_generic(&method_name, receiver.unwrap_or_default(), args);
++                    }
+                     "__array__"
+                         if crate::compiler::is_array_generic(&method_name)
+                             && matches!(&receiver, Some(Value::Object(_) | Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Function(_)))
+@@ -4734,6 +4769,10 @@ impl Vm {
+                         let x = receiver.as_ref().map_or(f64::NAN, Value::to_number);
+                         Some(Value::String(Arc::from(self.number_locale(x, &args)?.as_str())))
+                     }
++                    // (0034) `Boolean.prototype`'s own, of booleans only.
++                    "__numproto__" if object_name.ends_with("@Boolean.prototype") && !matches!(&receiver, Some(Value::Bool(_))) => {
++                        return Err(ZapcodeError::TypeError(format!("Boolean.prototype.{method_name} requires that 'this' be a Boolean")));
++                    }
+                     "__numproto__" => match &receiver {
+                         Some(r) => builtins::call_number_method(r, &method_name, &args)?,
+                         None => None,
+@@ -5088,14 +5127,14 @@ impl Vm {
+                         }
+                     }
+                     // (0029) The global object's accessors (`get performance`).
+-                    "__globalget__" => self.global_get(method_name.trim_start_matches("get ")),
++                    "__globalget__" => self.global_get(object_name.split_once('@').map_or(method_name.trim_start_matches("get "), |(_, k)| k)),
+                     // (0033) A lazy global assigned: now a data property.
+                     "__lazyset__" => {
+                         self.lazy_settle(&method_name, args.into_iter().next().unwrap_or_default());
+                         Some(Value::Undefined)
+                     }
+                     "__globalset__" => {
+-                        self.globals.insert(method_name.trim_start_matches("set ").to_string(), args.into_iter().next().unwrap_or_default());
++                        self.globals.insert(object_name.split_once('@').map_or(method_name.trim_start_matches("set "), |(_, k)| k).to_string(), args.into_iter().next().unwrap_or_default());
+                         Some(Value::Undefined)
+                     }
+                     "__inspect__" => Some(match args.into_iter().next() {
+@@ -6256,7 +6295,14 @@ impl Vm {
+                     if k == "prototype" && !class {
+                         continue;
+                     }
++                    // (0034) One of its own (`Object.defineProperty(C, "name", …)`)
++                    // where V8 lists it, as it is.
+                     if o.borrow().has_own(k) {
++                        if o.borrow().accessor(k).is_some() || o.borrow().is_enumerable(k) {
++                            continue;
++                        }
++                        let b = o.borrow();
++                        out.push((s(k), b.get(k).cloned().unwrap_or_default(), b.is_writable(k, false), b.is_configurable(k, false)));
+                         continue;
+                     }
+                     let x = match self.get_property(v, k)? {
+@@ -7484,6 +7530,8 @@ impl Vm {
+                         "length" => {
+                             return Ok(Got::Value(Value::Int(match &c.constructor {
+                                 Value::Function(f) => self.program.functions[f.func_id().0].params.iter().take_while(|p| matches!(p, ParamPattern::Ident(_) | ParamPattern::ObjectDestructure(_) | ParamPattern::ArrayDestructure(_))).count() as i64,
++                                // (0034) A built-in error class's, node's.
++                                Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__error__" && method_name.as_ref() == c.name.as_ref() => builtin_length("__global__", method_name),
+                                 _ => 0,
+                             })))
+                         }
+@@ -7525,7 +7573,8 @@ impl Vm {
+                     if global_name.ends_with(".prototype") {
+                         return Ok(Got::Value(Value::Undefined));
+                     }
+-                    if global_name.as_ref() == "Symbol" {
++                    // (0034) Its `length` and `name` as any constructor's.
++                    if global_name.as_ref() == "Symbol" && !matches!(name, "length" | "name") {
+                         // (0025) `Symbol.for`, `Symbol.keyFor`, the other
+                         // well-known symbols.
+                         return Ok(Got::Value(match name {
+@@ -7541,7 +7590,8 @@ impl Vm {
+                 if let Some(n) = builtins::builtin_name(obj).filter(|n| value::is_builtin_function(n) || builtins::ERRORS.contains(&n.as_ref())) {
+                     match name {
+                         "name" => return Ok(Got::Value(Value::String(Arc::from(n.rsplit('.').next().unwrap_or(&n))))),
+-                        "length" => return Ok(Got::Value(Value::Int(if matches!(n.as_ref(), "Symbol" | "Proxy" | "DataView" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Object" | "Array" | "Function") { if matches!(n.as_ref(), "Proxy" | "DataView") { 2 } else { 1 } } else { 0 }))),
++                        // (0034) node's.
++                        "length" => return Ok(Got::Value(Value::Int(node_fn(&n, "").map_or(0, |x| x.0)))),
+                         _ => {}
+                     }
+                 }
+@@ -7555,6 +7605,9 @@ impl Vm {
+                 match builtins::builtin_name(obj).as_deref() {
+                     Some("performance") => return Ok(webapi::performance_member(name).unwrap_or(Got::Value(Value::Undefined))),
+                     // (0033) A host's `crypto.subtle` (`__subtle()`, its getter).
++                    // (0034) Once it has a prototype of its own (node's
++                    // `Crypto.prototype`), its members are that's.
++                    Some("crypto") if map.borrow().proto.is_some() => {}
+                     Some("crypto") if name == "subtle" && self.hook("__subtle").is_some() => return Ok(Got::Getter(self.hook("__subtle").expect("the hook"))),
+                     Some(o @ ("crypto" | "crypto.subtle")) => return Ok(webapi::crypto_member(o, name).unwrap_or(Got::Value(Value::Undefined))),
+                     _ => {}
+@@ -7600,10 +7653,7 @@ impl Vm {
+             Value::String(s) => match name {
+                 "length" => Value::Int(crate::utf16::len(s) as i64),
+                 "constructor" => builtins::builtin_constructor("String"),
+-                _ if is_string_method(name) => Value::BuiltinMethod {
+-                    object_name: Arc::from("__string__"),
+-                    method_name: Arc::from(name),
+-                },
++                _ if is_string_method(name) => builtin_method("__string__", name),
+                 _ => match name.parse::<usize>() {
+                     Ok(i) if value::is_index_key(name) && i < crate::utf16::len(s) => Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())),
+                     Ok(_) if value::is_index_key(name) => Value::Undefined,
+@@ -7627,10 +7677,7 @@ impl Vm {
+             Value::Map(m) => match name {
+                 "size" => Value::Int(m.borrow().len() as i64),
+                 "constructor" => builtins::builtin_constructor(if m.borrow().is_set { "Set" } else { "Map" }),
+-                _ if is_collection_method(name, m.borrow().is_set) => Value::BuiltinMethod {
+-                    object_name: Arc::from(coll_object(m.borrow().is_set, false)),
+-                    method_name: Arc::from(name),
+-                },
++                _ if is_collection_method(name, m.borrow().is_set) => builtin_method(coll_object(m.borrow().is_set, false), name),
+                 _ => inherited(name),
+             },
+             // (0033) An async generator's own property.
+@@ -7680,7 +7727,7 @@ impl Vm {
+             Value::Bool(_) if name == "constructor" => builtins::builtin_constructor("Boolean"),
+             // (0024) `Number.prototype`'s methods, a boolean's `toString`/`valueOf`.
+             Value::Int(_) | Value::Float(_) if matches!(name, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => builtin_method("__numproto__", name),
+-            Value::Bool(_) if matches!(name, "toString" | "valueOf") => builtin_method("__numproto__", name),
++            Value::Bool(_) if matches!(name, "toString" | "valueOf") => builtin_method("__numproto__@Boolean.prototype", name),
+             Value::Function(closure) => {
+                 // (0032) Its own object's, data or accessor; once its
+                 // `length`, `name` and `prototype` are that object's, what
+@@ -8174,6 +8221,18 @@ fn has_private(v: &Value, sym: &str) -> bool {
+ }
+ 
+ fn builtin_method(object: &str, method: &str) -> Value {
++    // (0034) What node has as one function under two keys is one here too
++    // (`Array.prototype[Symbol.iterator]` is `values`, `Set.prototype.keys`
++    // is `values`).
++    let (object, method) = match (object, method) {
++        ("__array__", "@@iterator") | ("__setcoll__", "keys" | "@@iterator") => (object, "values"),
++        ("__collection__", "@@iterator") => (object, "entries"),
++        ("__string__", "trimLeft") => (object, "trimStart"),
++        ("__string__", "trimRight") => (object, "trimEnd"),
++        // (`%TypedArray%.prototype.toString` is `Array.prototype.toString`.)
++        ("__ext__@TypedArray.prototype", "toString") => ("__array__", "toString"),
++        _ => (object, method),
++    };
+     Value::BuiltinMethod { object_name: Arc::from(object), method_name: Arc::from(method) }
+ }
+ 
+@@ -8209,6 +8268,9 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+         "WeakSet.prototype" if matches!(key, "add" | "has" | "delete") => Some(builtin_method("__weakset__", key)),
+         "String.prototype" if is_string_method(key) => Some(builtin_method("__string__", key)),
+         "Number.prototype" if matches!(key, "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__numproto__", key)),
++        // (0034) Theirs, not `Object.prototype`'s.
++        "Boolean.prototype" if matches!(key, "toString" | "valueOf") => Some(builtin_method("__numproto__@Boolean.prototype", key)),
++        "Symbol.prototype" if matches!(key, "toString" | "valueOf") => Some(builtin_method("__symbol__", key)),
+         "Promise.prototype" if is_promise_method(key) => Some(builtin_method("__promise__", key)),
+         "RegExp.prototype" if matches!(key, "exec" | "test" | "toString" | "compile") => Some(builtin_method("__regexp__", key)),
+         // (0031) A typed array's element size, on its prototype too.
+@@ -8216,9 +8278,10 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+         // (0031) The newer kinds' prototypes: the methods node lists for
+         // them, as their instances have them (for `.call`); a typed array's
+         // `%TypedArray%.prototype`'s.
+-        p if p.starts_with("Intl.") && reflect::member_function(p, key) => Some(builtin_method("__intl__", key)),
+-        p if p.strip_suffix(".prototype").is_some_and(|c| ext::is_ext_constructor(c) && c != "Proxy") && reflect::member_function(p, key) => Some(builtin_method("__ext__", key)),
+-        "TypedArray.prototype" if reflect::member_function("TypedArray.prototype", key) => Some(builtin_method("__ext__", key)),
++        // (0034) Each qualified by its owner (its own function, of node's `length`).
++        p if p.starts_with("Intl.") && reflect::member_function(p, key) => Some(builtin_method(&format!("__intl__@{p}"), key)),
++        p if p.strip_suffix(".prototype").is_some_and(|c| ext::is_ext_constructor(c) && c != "Proxy") && reflect::member_function(p, key) => Some(builtin_method(&format!("__ext__@{p}"), key)),
++        "TypedArray.prototype" if reflect::member_function("TypedArray.prototype", key) => Some(builtin_method("__ext__@TypedArray.prototype", key)),
+         "BigInt.prototype" if matches!(key, "toString" | "toLocaleString" | "valueOf") => Some(builtin_method("__bigintproto__", key)),
+         // (0027)
+         "Iterator.prototype" if iterhelp::METHODS.contains(&key) => Some(builtin_method("__iterproto__", key)),
+@@ -8282,8 +8345,8 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
+         // (0031) The regexps' methods the string methods call.
+         "RegExp.prototype" if matches!(sym, "Symbol.match" | "Symbol.matchAll" | "Symbol.replace" | "Symbol.search" | "Symbol.split") => Some(builtin_method("__regexp__", &format!("@@{}", &sym[7..]))),
+         "String.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__string__", "@@iterator")),
+-        "TypedArray.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__", "values")),
+-        "URLSearchParams.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__", "entries")),
++        "TypedArray.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@TypedArray.prototype", "values")),
++        "URLSearchParams.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@URLSearchParams.prototype", "entries")),
+         // (0031) `Function.prototype[Symbol.hasInstance]`: `instanceof`'s own.
+         "Function.prototype" if sym == "Symbol.hasInstance" => Some(builtin_method("__fn__", "@@hasInstance")),
+         // (0031) `Symbol.prototype[Symbol.toPrimitive]`: the symbol.
+@@ -8294,7 +8357,7 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
+         // (0032) A prototype's own tag (`Array Iterator`, `Generator`).
+         p if sym == value::TO_STRING_TAG && (builtins::ITERATOR_PROTOS.contains(&p) || matches!(p, "Generator.prototype" | "AsyncGenerator.prototype" | "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype")) => Some(Value::String(Arc::from(&p[..p.len() - ".prototype".len()]))),
+         // (0032) node's own inspections of these (theirs, written in JavaScript).
+-        "URL.prototype" | "URLSearchParams.prototype" | "TextEncoder.prototype" | "TextDecoder.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method("__ext__", "@@inspect")),
++        "URL.prototype" | "URLSearchParams.prototype" | "TextEncoder.prototype" | "TextDecoder.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method(&format!("__ext__@{proto}"), "@@inspect")),
+         // (0032) An async iterator, its own async iterable.
+         "AsyncIterator.prototype" if sym == builtins::ASYNC_ITERATOR => Some(builtin_method("__iterator__", "@@asyncIterator")),
+         "Iterator.prototype" if sym == value::TO_STRING_TAG => Some(Value::String(Arc::from("Iterator"))),
+@@ -8641,6 +8704,8 @@ fn is_array_method(name: &str) -> bool {
+             | "keys"
+             | "values"
+             | "toString"
++            // (0034)
++            | "toLocaleString"
+             // (0024)
+             | "findLast"
+             | "findLastIndex"
+@@ -8791,7 +8856,7 @@ fn is_callable(v: &Value) -> bool {
+         Value::Function(_) => true,
+         // (0024) And the built-in globals' functions (`xs.flatMap(Object.keys)`,
+         // `xs.map(Math.abs)`), which need no `this`.
+-        Value::BuiltinMethod { object_name, .. } => matches!(object_name.as_ref(), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
++        Value::BuiltinMethod { object_name, .. } => matches!(builtin_base(object_name), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
+         Value::Object(o) => o.borrow().bound().is_some(),
+         _ => false,
+     }
+@@ -9195,12 +9260,93 @@ fn own_or_inherited_constructor(class_obj: &ObjectRef) -> (Option<Value>, Option
+     (None, None)
+ }
+ 
++/// (0034) node's own `length` and `name` of its built-in functions
++/// (`js/lengths.txt`, made by `js/lengths.js` in node 22): by owner (a node
++/// path, `Map.prototype`) and key (`""` the owner itself, `@@iterator`,
++/// `get:size`), the length and the name where it is not the key's (an
++/// alias's: `Set.prototype.keys` is `values`).
++const LENGTHS: &str = include_str!("js/lengths.txt");
++
++pub(crate) fn node_fn(owner: &str, key: &str) -> Option<(i64, Option<&'static str>)> {
++    use std::collections::HashMap;
++    use std::sync::OnceLock;
++    type Table = HashMap<(&'static str, &'static str), (i64, Option<&'static str>)>;
++    static TABLE: OnceLock<Table> = OnceLock::new();
++    let t = TABLE.get_or_init(|| {
++        let mut t = HashMap::new();
++        for line in LENGTHS.lines() {
++            let Some((o, rows)) = line.split_once('|') else { continue };
++            for r in rows.split(' ') {
++                let Some((k, v)) = r.split_once('=') else { continue };
++                let (n, name) = match v.split_once('/') {
++                    Some((n, name)) => (n, Some(name)),
++                    None => (v, None),
++                };
++                if let Ok(n) = n.parse() {
++                    t.insert((o, k), (n, name));
++                }
++            }
++        }
++        t
++    });
++    t.get(&(owner, key)).copied()
++}
++
++/// (0034) A built-in method's kind without the owner it is qualified by
++/// (`__ext__@URLSearchParams.prototype` is an `__ext__` method).
++pub(crate) fn builtin_base(object: &str) -> &str {
++    object.split_once('@').map_or(object, |(b, _)| b)
++}
++
++/// (0034) The node path of what has the VM's built-in method of `object`.
++fn node_owner(object: &str) -> Option<&str> {
++    if let Some((_, owner)) = object.split_once('@') {
++        return Some(owner);
++    }
++    Some(match object {
++        "__global__" => "globalThis",
++        "__array__" => "Array.prototype",
++        "__string__" => "String.prototype",
++        "__number__" => "Number",
++        "__promise__" => "Promise.prototype",
++        "__numproto__" => "Number.prototype",
++        "__fn__" => "Function.prototype",
++        "__regexp__" => "RegExp.prototype",
++        "__iterproto__" => "Iterator.prototype",
++        "__string_static__" => "String",
++        "__collection__" => "Map.prototype",
++        "__setcoll__" => "Set.prototype",
++        "__weakmap__" => "WeakMap.prototype",
++        "__weakset__" => "WeakSet.prototype",
++        "__symbolstatic__" => "Symbol",
++        "__symbol__" => "Symbol.prototype",
++        "__bigint__" => "BigInt",
++        "__bigintproto__" => "BigInt.prototype",
++        "__generator__" => "Generator.prototype",
++        "__errorstatic__" => "Error",
++        o => o,
++    })
++}
++
++/// (0034) node's `length` of the VM's built-in method `object.method`.
++fn node_length(object: &str, method: &str) -> Option<i64> {
++    let key = match method {
++        "@@inspect" => "@@for:nodejs.util.inspect.custom",
++        m => m,
++    };
++    node_fn(node_owner(object)?, key).map(|x| x.0)
++}
++
+ /// (0028) The `length` V8 gives a built-in function (its declared
+-/// parameters), by where the VM keeps it.
++/// parameters), by where the VM keeps it; (0034) node's own, where its
++/// table has it.
+ fn builtin_length(object: &str, method: &str) -> i64 {
+-    match object {
++    if let Some(n) = node_length(object, method) {
++        return n;
++    }
++    match builtin_base(object) {
+         "__builtinget__" => 0,
+-        "__builtinset__" => 1,
++        "__builtinset__" | "__globalset__" => 1,
+         "__array__" => match method { "at" => 1, "concat" => 1, "copyWithin" => 2, "fill" => 1, "find" => 1, "findIndex" => 1, "findLast" => 1, "findLastIndex" => 1, "lastIndexOf" => 1, "push" => 1, "unshift" => 1, "slice" => 2, "sort" => 1, "splice" => 2, "includes" => 1, "indexOf" => 1, "join" => 1, "forEach" => 1, "filter" => 1, "flatMap" => 1, "map" => 1, "every" => 1, "some" => 1, "reduce" => 1, "reduceRight" => 1, "toSorted" => 1, "toSpliced" => 2, "with" => 2, _ => 0 },
+         "__string__" => match method { "anchor" => 1, "at" => 1, "charAt" => 1, "charCodeAt" => 1, "codePointAt" => 1, "concat" => 1, "endsWith" => 1, "fontcolor" => 1, "fontsize" => 1, "includes" => 1, "indexOf" => 1, "lastIndexOf" => 1, "link" => 1, "localeCompare" => 1, "match" => 1, "matchAll" => 1, "padEnd" => 1, "padStart" => 1, "repeat" => 1, "replace" => 2, "replaceAll" => 2, "search" => 1, "slice" => 2, "split" => 2, "substr" => 2, "substring" => 2, "startsWith" => 1, _ => 0 },
+         "Math" => match method { "abs" => 1, "acos" => 1, "acosh" => 1, "asin" => 1, "asinh" => 1, "atan" => 1, "atanh" => 1, "atan2" => 2, "ceil" => 1, "cbrt" => 1, "expm1" => 1, "clz32" => 1, "cos" => 1, "cosh" => 1, "exp" => 1, "floor" => 1, "fround" => 1, "hypot" => 2, "imul" => 2, "log" => 1, "log1p" => 1, "log2" => 1, "log10" => 1, "max" => 2, "min" => 2, "pow" => 2, "round" => 1, "sign" => 1, "sin" => 1, "sinh" => 1, "sqrt" => 1, "tan" => 1, "tanh" => 1, "trunc" => 1, _ => 0 },
+diff --git a/crates/zapcode-core/src/vm/reflect.rs b/crates/zapcode-core/src/vm/reflect.rs
+index 4c92063..4f40030 100644
+--- a/crates/zapcode-core/src/vm/reflect.rs
++++ b/crates/zapcode-core/src/vm/reflect.rs
+@@ -157,11 +157,19 @@ impl Vm {
+     /// The own members of a built-in, in node's order.
+     fn builtin_own(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
+         let mut out: Vec<Own> = Vec::new();
++        // (0034) `crypto` has none of its own (they are `Crypto.prototype`'s).
++        if name == "crypto" {
++            return Ok(out);
++        }
+         let table = members(name).unwrap_or_else(|| {
+             // (0033) The global object is no function: none.
+             if name == "globalThis" {
+                 return Vec::new();
+             }
++            // (0034) A prototype of none of them (`setTimeout.prototype`): its `constructor`.
++            if name.ends_with(".prototype") {
++                return vec![Member { key: Value::String(Arc::from("constructor")), writable: true, enumerable: false, configurable: true, getter: false, setter: false }];
++            }
+             // A built-in function of none of node's tables: its `length` and `name`.
+             ["length", "name"].iter().map(|k| Member { key: Value::String(Arc::from(*k)), writable: false, enumerable: false, configurable: true, getter: false, setter: false }).collect()
+         });
+@@ -183,6 +191,13 @@ impl Vm {
+                 };
+                 let get = m.getter.then(|| super::builtin_method("__builtinget__", format!("get {shown}").trim_end()));
+                 let set = m.setter.then(|| super::builtin_method("__builtinset__", &format!("set {shown}")));
++                // (0034) `Function.prototype`'s `arguments` and `caller`: V8's
++                // `%ThrowTypeError%` (no name), getter and setter both.
++                let (get, set) = if name == "Function.prototype" && matches!(&m.key, Value::String(k) if matches!(k.as_ref(), "arguments" | "caller")) {
++                    (Some(super::builtin_method("__thrower__", "")), Some(super::builtin_method("__thrower__", "")))
++                } else {
++                    (get, set)
++                };
+                 out.push(Own { key: m.key, value: Value::Undefined, get, set, writable: false, enumerable: m.enumerable, configurable: c });
+                 continue;
+             }
+diff --git a/crates/zapcode-core/src/vm/show.rs b/crates/zapcode-core/src/vm/show.rs
+index e8f2db1..f03102c 100644
+--- a/crates/zapcode-core/src/vm/show.rs
++++ b/crates/zapcode-core/src/vm/show.rs
+@@ -344,7 +344,7 @@ impl Vm {
+             },
+             Found::Missing => return None,
+         };
+-        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if (object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") || (object_name.as_ref() == "__ext__" && method_name.as_ref() == "@@inspect")) {
++        if !(super::is_callable(&f) || matches!(&f, Value::Object(c) if c.borrow().class().is_some())) || matches!(&f, Value::BuiltinMethod { object_name, method_name } if (object_name.as_ref() == "__inspect__" && method_name.as_ref() == "inspect") || (super::builtin_base(object_name) == "__ext__" && method_name.as_ref() == "@@inspect")) {
+             return None;
+         }
+         // Not a prototype's own (`value.constructor.prototype === value`).
+@@ -748,6 +748,8 @@ impl Vm {
+             }
+             // (0029) The global object, as node shows it.
+             ObjectKind::Builtin(n) if n.as_ref() == "globalThis" => mk(Some("Object".to_string()), Some("global".to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
++            // (0034) `crypto`, a `Crypto` (its own members none).
++            ObjectKind::Builtin(n) if n.as_ref() == "crypto" => mk(Some("Crypto".to_string()), None, Kind::Plain, self.props_of(o, level, shallow, b, &[])),
+             // (0032) As node shows one: its constructor's name (a generator
+             // or async function's prototype is a `Function`'s), its tag if it
+             // has one, its enumerable members (`URL.prototype`'s).
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index d4b1754..b21e91a 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -1306,7 +1306,7 @@ enum JsonFrame {
+ fn to_json_fn(v: &Value) -> Option<Value> {
+     match v {
+         // (0025) A URL's `toJSON`.
+-        Value::Object(o) if matches!(o.borrow().ext(), Some(crate::value::Ext::Url { .. })) => Some(super::builtin_method("__ext__", "toJSON")),
++        Value::Object(o) if matches!(o.borrow().ext(), Some(crate::value::Ext::Url { .. })) => Some(super::builtin_method("__ext__@URL.prototype", "toJSON")),
+         Value::Object(o) => match super::lookup(o, "toJSON") {
+             super::Found::Data(f) if super::is_callable(&f) => Some(f),
+             _ => None,
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index 250c060..b144f4d 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -7043,3 +7043,99 @@ const sig = __crypto('sign', a[0], 'sha256', un('01'), 1, undefined, true, seed)
+ [cbc, hex(ct), tag, hex(a[1]) === hex(b[1]), sig.length, __crypto('verify', a[1], false, 'sha256', un('01'), sig, 1, undefined, true), __crypto('verify', a[1], false, 'sha256', un('02'), sig, 1, undefined, true)].join('|')"#;
+     assert_eq!(text(code), "7649abac8119b246cee98e9b12e9197d|0388dace60b6a392f328c2b971b2fe78|ab6e47d42cec13bdf53a67b21257bddf|true|64|true|false");
+ }
++
++// 0034
++
++#[test]
++fn built_in_functions_have_nodes_lengths_and_names() {
++    // (0034) node's `length` and `name` of the built-ins (a table made in
++    // node 22), the functions node has under two keys one function here too,
++    // `Boolean.prototype`'s and `Symbol.prototype`'s own methods, an array's
++    // `toLocaleString` of its elements', V8's `Math.SQRT1_2`.
++    let code = r#"[[URLSearchParams.prototype.set.length, URLSearchParams.prototype.sort.length, Array.prototype.sort.length, Error.length, TypeError.length, Map.length, Symbol.length, Symbol.for.length, Intl.DisplayNames.length, Intl.DateTimeFormat.prototype.formatRange.length, Uint8Array.length, DataView.length, RegExp.prototype[Symbol.replace].length, BigInt.asIntN.length, Proxy.revocable.length].join(","),
++[Set.prototype.keys === Set.prototype.values, Set.prototype.keys.name, [][Symbol.iterator] === [].values, Map.prototype[Symbol.iterator].name, "".trimLeft.name, Number.parseFloat === parseFloat, Uint8Array.prototype.toString === Array.prototype.toString, Math.SQRT1_2, new Uint8Array([1, 2]).toString()].join(","),
++[Boolean.prototype.toString.call(true), Symbol.prototype.toString.call(Symbol("a")), [1234.5, { toLocaleString() { return "x"; } }, null].toLocaleString()].join("|"),
++(() => { try { Boolean.prototype.valueOf.call(1); } catch (e) { return e.message; } })()].join("\n")"#;
++    assert_eq!(
++        text(code),
++        "2,0,1,1,1,0,0,1,2,2,3,1,2,2,2\ntrue,values,true,entries,trimStart,true,true,0.7071067811865476,1,2\ntrue|Symbol(a)|1,234.5,x,\nBoolean.prototype.valueOf requires that 'this' be a Boolean"
++    );
++}
++
++#[test]
++fn a_default_sort_converts_each_pair_through_bytes() {
++    // (0034) A sort without a comparator converts both items of a pair at
++    // each comparison, in TimSort's order, as V8's (a `toString` that calls
++    // a tool sees each); a symbol can't be converted. Every suspension goes
++    // through bytes. (node 22's output, with `ext(x)` x * 10.)
++    let (v, calls) = run_ext(
++        r#"
++        const log = [];
++        const mk = (n) => ({ n, toString() { log.push(ext(n)); return String(n); } });
++        const a = [5, 3, 9, 1, 7, 2, 8, 6, 4, 0].map(mk);
++        a.sort();
++        const b = [mk(2), undefined, mk(1), , mk(3)].toSorted();
++        let err; try { [1, Symbol('s')].sort(); } catch (e) { err = e.message; }
++        JSON.stringify([a.map((x) => x.n), b.map((x) => x === undefined ? null : x.n), log.length, log.slice(0, 12), err])
++"#,
++    );
++    assert_eq!((v.to_js_string(), calls), (r#"[[0,1,2,3,4,5,6,7,8,9],[1,2,3,null,null],52,[30,50,90,30,90,50,10,50,10,30,70,50],"Cannot convert a Symbol value to a string"]"#.to_string(), 52));
++}
++
++#[test]
++fn finite_field_and_448_primitives_are_the_rfcs() {
++    // (0034) `__crypto`: AES key wrap (RFC 3394 4.1) and with padding (RFC
++    // 5649), X448 (RFC 7748 6.2), Ed448 (RFC 8032 7.4, the empty message), a
++    // MODP group, DH's values and checks (OpenSSL's `DH_check` flags), and
++    // DSA keys made from a seed (the same twice) whose signatures verify.
++    let code = r#"const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
++const un = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
++const out = [];
++out.push(hex(__crypto('aes_kw', un('000102030405060708090a0b0c0d0e0f'), un('a6a6a6a6a6a6a6a6'), un('00112233445566778899aabbccddeeff'), true, false)));
++out.push(hex(__crypto('aes_kw', un('5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8'), un('a65959a6'), un('466f7250617369'), true, true)));
++out.push(hex(__crypto('aes_kw', un('5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8'), un('a65959a6'), un('afbeb0f07dfbf5419200f2ccb50bb24f'), false, true)));
++out.push(__crypto('aes_kw', un('000102030405060708090a0b0c0d0e0f'), un('a6a6a6a6a6a6a6a7'), un('1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5'), false, false).err);
++const x = __crypto('key_from_raw', 'x448', '', un('9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b'), true);
++const y = __crypto('key_from_raw', 'x448', '', un('3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609'), false);
++out.push(hex(__crypto('dh', x, y)));
++const e = __crypto('key_from_raw', 'ed448', '', un('6c82a562cb808d10d632be89c8513ebf6c929f34ddfa8c9f63c9960ef6e348a3528c8a3fcc2f044e39a3fc5b94492f8f032e7549a20098f95b'), true);
++const sig = __crypto('sign', e, '', new Uint8Array(0), -1, undefined, false, new Uint8Array(32));
++out.push(hex(sig).slice(0, 32), __crypto('verify', e, true, '', new Uint8Array(0), sig, -1, undefined, false), __crypto('verify', e, true, '', un('00'), sig, -1, undefined, false));
++const p = __crypto('dh_group', 'modp5');
++out.push(p.length, hex(p).slice(0, 16), hex(__crypto('dh_keys', p, un('02'), un('03'), '', new Uint8Array(32))[1]));
++const s = __crypto('dh_compute', p, un('02'), un('08'));
++out.push(s.length, s[s.length - 1], __crypto('dh_compute', p, un('02'), un('01')).err, __crypto('dh_check', un('17'), un('05'), new Uint8Array(32)), __crypto('dh_check', un('15'), un('02'), new Uint8Array(32)));
++const seed = new Uint8Array(32).fill(9);
++const d1 = __crypto('keygen', 'dsa', { modulusLength: 1024 }, seed), d2 = __crypto('keygen', 'dsa', { modulusLength: 1024 }, seed);
++const ds = __crypto('sign', d1[0], 'sha256', un('01'), -1, undefined, true, seed);
++out.push(hex(d1[1]) === hex(d2[1]), JSON.stringify(__crypto('key_details', d1[1], false)), ds.length, __crypto('verify', d1[1], false, 'sha256', un('01'), ds, -1, undefined, true), __crypto('verify', d1[1], false, 'sha256', un('02'), ds, -1, undefined, true));
++out.push(__crypto('keygen', 'dsa', { modulusLength: 512 }, seed).err, __crypto('keygen', 'rsa', { modulusLength: 256 }, seed).err);
++out.join('|')"#;
++    assert_eq!(
++        text(code),
++        "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5|afbeb0f07dfbf5419200f2ccb50bb24f|466f7250617369|wrap|07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282bb60c0b56fd2464c335543936521c24403085d59a449a5037514a879d|533a37f6bbe457251f023c0d88f976ae|true|false|192|ffffffffffffffff|08|192|64|too small|128|129|true|{\"modulusLength\":1024,\"divisorLength\":224}|56|true|false|bad ffc parameters|key size too small"
++    );
++}
++
++#[test]
++fn small_rsa_and_rsa_pss_keys_sign_as_openssl() {
++    // (0034) RSA keys under 1024 bits (OpenSSL's least is 512), PSS's
++    // encoding of the engine's own (any salt length, MGF1 of another
++    // digest), rsa-pss keys with their restrictions (RFC 4055's parameters).
++    let code = r#"const un = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
++const seed = new Uint8Array(32).fill(3), m = un('6d');
++const [priv, pub] = __crypto('keygen', 'rsa', { modulusLength: 512 }, seed);
++const out = [JSON.stringify(__crypto('key_details', pub, false).modulusLength)];
++for (const [pad, salt] of [[-1, undefined], [6, undefined], [6, 0], [6, 20]]) {
++  const s = __crypto('sign', priv, 'sha256', m, pad, salt, false, seed);
++  out.push(s.length, __crypto('verify', pub, false, 'sha256', m, s, pad, salt, false), __crypto('verify', pub, false, 'sha256', un('6e'), s, pad, salt, false));
++}
++out.push(__crypto('sign', priv, 'sha256', m, 6, -1, false, seed).err);
++const [pp, pq] = __crypto('keygen', 'rsa-pss', { modulusLength: 1024, hashAlgorithm: 'sha256', mgf1HashAlgorithm: 'sha512', saltLength: 16 }, seed);
++const d = __crypto('key_details', pq, false);
++out.push(d.hashAlgorithm, d.mgf1HashAlgorithm, d.saltLength);
++const ps = __crypto('sign', pp, '', m, -1, undefined, false, seed);
++out.push(__crypto('verify', pq, false, '', m, ps, -1, undefined, false), __crypto('sign', pp, 'sha1', m, -1, undefined, false, seed).err, __crypto('sign', pp, '', m, -1, 8, false, seed).err, __crypto('sign', pp, '', m, 1, undefined, false, seed).err, __crypto('rsa', pq, false, true, m, 1, 'sha1', undefined, seed).err);
++out.join('|')"#;
++    assert_eq!(text(code), "512|64|true|false|64|true|false|64|true|false|64|true|false|salt too large|sha256|sha512|16|true|digest not allowed|pss saltlen too small|illegal or unsupported padding mode|rsa-pss operation not supported");
++}

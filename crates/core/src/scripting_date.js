@@ -133,7 +133,9 @@ function __dset(d, changes) {
 }
 function __year4(y) { return y < 0 ? "-" + __pad(-y, 6) : __pad(y, 4); }
 var Date = class Date {
-  constructor(...a) {
+  // (0034) Seven parameters, as node's (its `length`).
+  constructor(year, monthIndex, day, hours, minutes, seconds, ms) {
+    const a = arguments;
     let t;
     if (a.length === 0) {
       t = __now();
@@ -219,16 +221,17 @@ var Date = class Date {
   valueOf() { return __tv(this); }
   getYear() { return this.getUTCFullYear() - 1900; }
   setYear(y) { return this.setUTCFullYear(__year(y)); }
-  toJSON() { return Number.isNaN(__tv(this)) ? null : this.toISOString(); }
-  toLocaleString(locales, options) { return __dateLocale(__tv(this), "any", locales, options); }
-  toLocaleDateString(locales, options) { return __dateLocale(__tv(this), "date", locales, options); }
-  toLocaleTimeString(locales, options) { return __dateLocale(__tv(this), "time", locales, options); }
+  toJSON(key) { return Number.isNaN(__tv(this)) ? null : this.toISOString(); }
+  toLocaleString(...a) { return __dateLocale(__tv(this), "any", a[0], a[1]); }
+  toLocaleDateString(...a) { return __dateLocale(__tv(this), "date", a[0], a[1]); }
+  toLocaleTimeString(...a) { return __dateLocale(__tv(this), "time", a[0], a[1]); }
   [Symbol.toPrimitive](hint) {
     if (hint === "number") return __tv(this);
     if (hint === "string" || hint === "default") return this.toString();
     throw new TypeError("Invalid hint: " + hint);
   }
 };
-Object.defineProperty(Date, "length", { value: 7, writable: false, enumerable: false, configurable: true });
+// (0034) node's `toGMTString` is `toUTCString`.
+Date.prototype.toGMTString = Date.prototype.toUTCString;
 // `Date()` called (not `new`ed): the time now, as text.
 __hostView(Date, function () { return new Date().toString(); });
