@@ -7139,3 +7139,76 @@ out.push(__crypto('verify', pq, false, '', m, ps, -1, undefined, false), __crypt
 out.join('|')"#;
     assert_eq!(text(code), "512|64|true|false|64|true|false|64|true|false|64|true|false|salt too large|sha256|sha512|16|true|digest not allowed|pss saltlen too small|illegal or unsupported padding mode|rsa-pss operation not supported");
 }
+
+// 0035
+
+#[test]
+fn function_prototype_is_a_function_and_the_global_object_inherits_nodes_object() {
+    // (0035) `Function.prototype` is callable (it gives `undefined`) and of
+    // type "function", inheriting `Object.prototype`, as V8's; the global
+    // object's prototype is node's object of its own (its `constructor`
+    // `Object`), which inherits `Object.prototype`. (node 22's output.)
+    let code = r#"const F = Function.prototype;
+const g = Object.getPrototypeOf(globalThis);
+let ne; try { new F(); } catch (e) { ne = e.constructor.name; }
+[[typeof F, F(), F(1, 2), F.call(1), F.bind(null)(), String(F), F.name, F.length, Object.prototype.toString.call(F), F instanceof Function, F instanceof Object, Object.getPrototypeOf(F) === Object.prototype, ne, [1, 2].map(F).length].join(","),
+ [Reflect.ownKeys(g).join(), g.constructor === Object, Object.getPrototypeOf(g) === Object.prototype, g === Object.getPrototypeOf(globalThis), Object.prototype.toString.call(g), globalThis instanceof Object, JSON.stringify(Object.keys(Object.getOwnPropertyDescriptor(g, "constructor")))].join(",")].join("\n")"#;
+    assert_eq!(text(code), "function,,,,,function () { [native code] },,0,[object Function],false,true,true,TypeError,2\nconstructor,true,true,true,[object Object],true,[\"value\",\"writable\",\"enumerable\",\"configurable\"]");
+}
+
+#[test]
+fn static_functions_node_writes_with_function_have_prototypes() {
+    // (0035) `URL.createObjectURL`, `URL.revokeObjectURL` and
+    // `Error.prepareStackTrace` have a `prototype` of their own, as node's;
+    // a host's stand-in for a native function lists its own `arguments` and
+    // `caller` before it, as V8 does (a script's own function after).
+    let code = r#"function sloppy() {}
+function own() {}
+__native(sloppy);
+for (const f of [sloppy, own]) { for (const k of ["arguments", "caller"]) { Object.defineProperty(f, k, { value: null, writable: false, enumerable: false, configurable: false }); } }
+[Reflect.ownKeys(sloppy).join(), Reflect.ownKeys(own).join(), Reflect.ownKeys(URL.createObjectURL).join(), typeof URL.createObjectURL.prototype, URL.createObjectURL.prototype.constructor === URL.createObjectURL, URL.revokeObjectURL.prototype === URL.revokeObjectURL.prototype, Reflect.ownKeys(Error.prepareStackTrace).join(), Error.prepareStackTrace.prototype.constructor === Error.prepareStackTrace].join("|")"#;
+    assert_eq!(text(code), "length,name,arguments,caller,prototype|length,name,prototype,arguments,caller|length,name,prototype|object|true|true|length,name,prototype|true");
+}
+
+#[test]
+fn a_named_function_last_with_a_ternary_parses() {
+    // (0035) A source that ends with a named function whose body has a `:`
+    // (a ternary) is no object literal to wrap: it parses as written; an
+    // object literal last is still the value.
+    assert!(eval_ts("function f(a, b) { return a < b ? -1 : 1; }").is_ok());
+    assert!(eval_ts("function clamp(x, len) { return x <= 0 ? 0 : x >= len ? len : x; }").is_ok());
+    assert_eq!(text("function f(a, b) { return a < b ? -1 : 1; }\nconst o = { a: f(1, 2), b: f(2, 1) };\nJSON.stringify(o)"), r#"{"a":-1,"b":1}"#);
+    let v = eval_ts("{ a: 1 }").unwrap();
+    assert!(matches!(v, Value::Object(_)), "{v:?}");
+}
+
+#[test]
+fn maps_functions_and_keys_reflect_as_v8() {
+    // (0035) A Map given a prototype of a script's (node's `SafeMap`'s), a
+    // Set subclass's own keys and symbols, its own `size` getter, a frozen
+    // one; a data property made an accessor keeps its place; a generator
+    // method's `prototype`; a class extending a function inherits it; a
+    // function's own `Symbol.toPrimitive` and `Symbol.hasInstance`; a
+    // function's prototype a built-in function. (node 22's output.)
+    let code = r#"const P = Object.freeze(Object.setPrototypeOf({ get: Map.prototype.get, set: Map.prototype.set, tag: "P" }, null));
+const m = new Map([[1, "a"]]); Object.setPrototypeOf(m, P);
+const k = Symbol("k");
+class S extends Set { constructor() { super(); this[k] = 1; this.x = 2; } get size() { return 42; } }
+const s = new S(); Object.freeze(s);
+const o = { a: 1, b: 2 }; Object.defineProperty(o, "a", { get() { return 3; } });
+const so = { [k]: 1, z: 2 }; const k2 = Symbol("k2"); so[k2] = 3; Object.defineProperty(so, k, { get() { return 4; } });
+class G { *gen() { yield 1; } }
+function F() {} F.st = 5; class A extends F {}
+function T() {} T[Symbol.toPrimitive] = (h) => h === "number" ? 7 : "tee";
+function H() {} Object.defineProperty(H, Symbol.hasInstance, { value: (x) => x === 1 });
+function W() {} Object.setPrototypeOf(W, Array.isArray);
+[[Object.getPrototypeOf(m) === P, m.get(1), m.tag, m instanceof Map].join(),
+ [Reflect.ownKeys(s).map(String).join(), Object.getOwnPropertySymbols(s).length, Object.getOwnPropertyNames(s).join(), s.size, Object.isFrozen(s), Object.isFrozen(new Set())].join(),
+ [Object.keys(o).join(), Reflect.ownKeys(so).map(String).join()].join("|"),
+ [typeof G.prototype.gen.prototype, Object.getPrototypeOf(G.prototype.gen.prototype) === Object.getPrototypeOf(function* () {}).prototype, Reflect.ownKeys(G.prototype.gen).join()].join(),
+ [Object.getPrototypeOf(A) === F, A.st].join(),
+ [`${T}`, +T, T + ""].join(),
+ [1 instanceof H, 2 instanceof H].join(),
+ [Object.getPrototypeOf(W) === Array.isArray].join()].join("\n")"#;
+    assert_eq!(text(code), "true,a,P,false\nx,Symbol(k),1,x,42,true,false\na,b|z,Symbol(k),Symbol(k2)\nobject,true,length,name,prototype\ntrue,5\ntee,7,tee\ntrue,false\ntrue");
+}

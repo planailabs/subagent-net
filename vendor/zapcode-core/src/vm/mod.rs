@@ -3222,6 +3222,13 @@ impl Vm {
                 let left = self.pop()?;
                 // (0031) A `[Symbol.hasInstance]` of its own (a class's static
                 // one, an object's): called, as JavaScript's `instanceof` does.
+                // (0035) A function's own too (node's `Console`'s).
+                if let Value::Function(f) = &right {
+                    if let Some(h) = f.props().and_then(|p| p.borrow().symbol("Symbol.hasInstance").cloned()).filter(is_callable) {
+                        self.drive_task(Task::Getter { call: Some(Box::new(Pending::new(h, right.clone(), vec![left]))), this: right }, None)?;
+                        return Ok(None);
+                    }
+                }
                 if matches!(&right, Value::Object(_)) {
                     let h = symbol_property(&right, "Symbol.hasInstance");
                     let default = matches!(&h, Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__fn__" && method_name.as_ref() == "@@hasInstance");
@@ -5312,6 +5319,12 @@ impl Vm {
             }
             // (subnet patch) `Function(source)` would be eval.
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function") => return Err(function_constructor()),
+            // (0035) `Function.prototype()`: V8's does nothing, gives `undefined`.
+            Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Function.prototype") => {
+                self.last_receiver = None;
+                self.last_receiver_source = None;
+                self.push(Value::Undefined)?;
+            }
             // (0024) `Array(n)`, `Array(a, b)`: as `new Array(…)`.
             Value::Object(_) if builtins::builtin_name(&callee).as_deref() == Some("Array") => {
                 self.last_receiver = None;
@@ -5913,7 +5926,7 @@ impl Vm {
             }
             if !own && !mine && k.as_ref() == "prototype" {
                 let func = &self.program.functions[f.func_id().0];
-                if !(func.is_arrow || func.is_method || (func.is_async && !func.is_generator)) {
+                if !(func.is_arrow || (func.is_method && !func.is_generator) || (func.is_async && !func.is_generator)) {
                     self.function_prototype(f)?;
                 }
             }
@@ -6272,7 +6285,8 @@ impl Vm {
             Value::Function(c) if c.props().is_some_and(|p| p.borrow().symbol(objects::FN_OWN).is_some()) => Vec::new(),
             Value::Function(c) => {
                 let func = &self.program.functions[c.func_id().0];
-                let has_proto = !(func.is_arrow || func.is_method || (func.is_async && !func.is_generator));
+                // (0035) A generator method has one too (its generators' prototype).
+                let has_proto = !(func.is_arrow || (func.is_method && !func.is_generator) || (func.is_async && !func.is_generator));
                 let len = match self.get_property(v, "length")? {
                     Got::Value(x) => x,
                     _ => Value::Int(0),
@@ -6282,6 +6296,17 @@ impl Vm {
                     _ => Value::String(s("")),
                 };
                 let mut out = vec![(s("length"), len, false, true), (s("name"), name, false, true)];
+                // (0035) A host's stand-in for one of node's sloppy or native
+                // functions (`__native`): its own `arguments` and `caller`
+                // where V8 lists them (a script's own are listed after).
+                if let Some(p) = c.props().filter(|_| c.borrow().native.is_some()) {
+                    let b = p.borrow();
+                    for k in ["arguments", "caller"] {
+                        if b.has_own(k) && b.accessor(k).is_none() && !b.is_enumerable(k) {
+                            out.push((s(k), b.get(k).cloned().unwrap_or_default(), b.is_writable(k, false), b.is_configurable(k, false)));
+                        }
+                    }
+                }
                 if has_proto {
                     let p = self.function_prototype(c)?;
                     out.push((s("prototype"), p, true, false));
@@ -6291,7 +6316,12 @@ impl Vm {
             Value::Object(o) if o.borrow().class().is_some() || o.borrow().bound().is_some() => {
                 let class = o.borrow().class().is_some();
                 let mut out = Vec::new();
-                for (k, w, c) in [("length", false, true), ("name", false, true), ("prototype", false, false)] {
+                for (k, w, c) in [("length", false, true), ("name", false, true), ("arguments", false, false), ("caller", false, false), ("prototype", false, false)] {
+                    // (0035) Its own `arguments` and `caller` (a host's class
+                    // standing in for one of node's sloppy functions) only.
+                    if matches!(k, "arguments" | "caller") && !(o.borrow().has_own(k) && o.borrow().accessor(k).is_none() && o.borrow().class().is_some_and(|cd| cd.span == (0, 0))) {
+                        continue;
+                    }
                     if k == "prototype" && !class {
                         continue;
                     }
@@ -7413,12 +7443,15 @@ impl Vm {
         }
         // (0026) A subclass's instance (an array, a Set or Map): its class's
         // members first.
+        // (0035) A `length` or `size` its class defines a getter of
+        // (node's `NodeEnvironmentFlagsSet`'s `size`) too.
         if let Some(p) = subclass::custom_proto(obj) {
-            if !value::is_index_key(name) && !matches!(name, "length" | "size") {
+            if !value::is_index_key(name) {
+                let own_kind = matches!(name, "length" | "size");
                 match lookup(&p, name) {
-                    Found::Data(v) => return Ok(Got::Value(v)),
-                    Found::Accessor(a) => return Ok(a.get.map_or(Got::Value(Value::Undefined), Got::Getter)),
-                    Found::Missing => {}
+                    Found::Data(v) if !own_kind => return Ok(Got::Value(v)),
+                    Found::Accessor(a) if !own_kind || matches!(a.get, Some(Value::Function(_))) => return Ok(a.get.map_or(Got::Value(Value::Undefined), Got::Getter)),
+                    _ => {}
                 }
             }
         }
@@ -7607,7 +7640,8 @@ impl Vm {
                     // (0033) A host's `crypto.subtle` (`__subtle()`, its getter).
                     // (0034) Once it has a prototype of its own (node's
                     // `Crypto.prototype`), its members are that's.
-                    Some("crypto") if map.borrow().proto.is_some() => {}
+                    // (0035) And what it hasn't is nothing (`crypto.foo`).
+                    Some("crypto") if map.borrow().proto.is_some() => return Ok(Got::Value(Value::Undefined)),
                     Some("crypto") if name == "subtle" && self.hook("__subtle").is_some() => return Ok(Got::Getter(self.hook("__subtle").expect("the hook"))),
                     Some(o @ ("crypto" | "crypto.subtle")) => return Ok(webapi::crypto_member(o, name).unwrap_or(Got::Value(Value::Undefined))),
                     _ => {}
@@ -7624,6 +7658,11 @@ impl Vm {
                         object_name: global_name,
                         method_name: Arc::from(name),
                     }));
+                }
+                // (0035) A class extending a function inherits its statics.
+                let parent = map.borrow().class().and_then(|c| c.parent.clone()).filter(|p| matches!(p, Value::Function(_)));
+                if let Some(parent) = parent {
+                    return self.get_property(&parent, name);
                 }
                 Value::Undefined
             }
@@ -7704,6 +7743,8 @@ impl Vm {
                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "String" | "Number" | "Boolean" | "BigInt") => builtins::builtin_proto(&format!("{method_name}.prototype")),
                 // (0030) node's functions written in JavaScript have one (`setTimeout.prototype`).
                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone" | "atob" | "btoa") => builtins::builtin_proto(&format!("{method_name}.prototype")),
+                // (0035) And a built-in's static function node writes so (`URL.createObjectURL`).
+                "prototype" if STATIC_FN_PROTOS.contains(&(object_name.as_ref(), method_name.as_ref())) => builtins::builtin_proto(&format!("{}.{method_name}.prototype", static_owner(object_name))),
                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
                 "asIntN" | "asUintN" if object_name.as_ref() == "__global__" && method_name.as_ref() == "BigInt" => builtin_method("__bigint__", name),
                 // (0024) `String.fromCharCode`, `String.fromCodePoint`.
@@ -7765,7 +7806,7 @@ impl Vm {
                     // (subnet patch) `prototype` is made the first time it
                     // is read, and kept: the same object every time. An
                     // arrow has none.
-                    "prototype" if func.is_arrow || func.is_method || (func.is_async && !func.is_generator) => Value::Undefined,
+                    "prototype" if func.is_arrow || (func.is_method && !func.is_generator) || (func.is_async && !func.is_generator) => Value::Undefined,
                     "prototype" => self.function_prototype(closure)?,
                     "name" => match closure.borrow().name.clone() {
                         Some(n) => Value::String(n),
@@ -8236,6 +8277,15 @@ fn builtin_method(object: &str, method: &str) -> Value {
     Value::BuiltinMethod { object_name: Arc::from(object), method_name: Arc::from(method) }
 }
 
+/// (0035) The built-ins' static functions that node writes with `function`
+/// (so they have a `prototype`): their handles' object and method.
+pub(crate) const STATIC_FN_PROTOS: [(&str, &str); 3] = [("URL", "createObjectURL"), ("URL", "revokeObjectURL"), ("__errorstatic__", "ErrorPrepareStackTrace")];
+
+/// (0035) The built-in a static function's handle is of (`__errorstatic__`: `Error`'s).
+pub(crate) fn static_owner(object: &str) -> &str {
+    if object == "__errorstatic__" { "Error" } else { object }
+}
+
 /// (subnet patch) What the built-in prototype `proto` has as `key`.
 fn intrinsic(proto: &str, key: &str) -> Option<Value> {
     match proto {
@@ -8249,6 +8299,12 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         "Generator.prototype" | "AsyncGenerator.prototype" if matches!(key, "next" | "return" | "throw") => Some(builtin_method("__generator__", key)),
         // (0032) A built-in iterator's `next`, its kind's.
         p if builtins::ITERATOR_PROTOS[..6].contains(&p) && key == "next" => Some(builtin_method(p, key)),
+        // (0035) The global object's prototype's is `Object`.
+        builtins::GLOBAL_PROTO if key == "constructor" => Some(builtins::builtin_constructor("Object")),
+        // (0035) A prototype of a built-in's static function's (`URL.createObjectURL.prototype`).
+        p if key == "constructor" && STATIC_FN_PROTOS.iter().any(|(o, m)| p.strip_suffix(".prototype") == Some(&format!("{}.{m}", static_owner(o)))) => {
+            STATIC_FN_PROTOS.iter().find(|(o, m)| p.strip_suffix(".prototype") == Some(&format!("{}.{m}", static_owner(o)))).map(|(o, m)| builtin_method(o, m))
+        }
         // (subnet patch) `Object.prototype.constructor` is `Object`, and so on.
         _ if key == "constructor" => proto.strip_suffix(".prototype").map(builtins::builtin_constructor),
         "Object.prototype" if matches!(key, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf" | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__") => {
@@ -8804,6 +8860,11 @@ fn needs_prim(v: &Value) -> bool {
     if let Value::Array(_) = v {
         return array_needs_prim(v, &mut std::collections::HashSet::new());
     }
+    // (0035) A function with conversions of its own (node's `os.freemem`
+    // and its `Symbol.toPrimitive`).
+    if let Value::Function(f) = v {
+        return f.props().is_some_and(|p| p.borrow().symbol(builtins::TO_PRIMITIVE).is_some_and(is_callable) || ["valueOf", "toString"].iter().any(|k| matches!(p.borrow().get(*k), Some(Value::Function(_)))));
+    }
     let Value::Object(o) = v else { return false };
     if lookup_symbol(o, builtins::TO_PRIMITIVE).is_some_and(|f| is_callable(&f)) {
         return true;
@@ -8857,7 +8918,8 @@ fn is_callable(v: &Value) -> bool {
         // (0024) And the built-in globals' functions (`xs.flatMap(Object.keys)`,
         // `xs.map(Math.abs)`), which need no `this`.
         Value::BuiltinMethod { object_name, .. } => matches!(builtin_base(object_name), "__global__" | "Object" | "Math" | "JSON" | "Array" | "Number" | "__number__" | "__string_static__" | "__inspect__" | "__ext__"),
-        Value::Object(o) => o.borrow().bound().is_some(),
+        // (0035) And `Function.prototype`, which does nothing.
+        Value::Object(o) => o.borrow().bound().is_some() || matches!(o.borrow().kind(), ObjectKind::Builtin(n) if n.as_ref() == "Function.prototype"),
         _ => false,
     }
 }
@@ -8940,6 +9002,19 @@ fn inherits_from(v: &Value, proto: &ObjectRef) -> bool {
 
 /// (subnet patch) `x instanceof Set` (`Map`, `Array`, `Object`).
 fn builtin_instanceof(v: &Value, name: &str) -> bool {
+    // (0035) A Set or Map given a prototype off its kind's chain (node's
+    // `SafeMap`'s) is none of its kind's.
+    if let (Value::Map(_), Some(p)) = (v, subclass::custom_proto(v)) {
+        let kind = format!("{name}.prototype");
+        let mut at = Value::Object(p);
+        for _ in 0..crate::sandbox::MAX_VALUE_DEPTH {
+            match &at {
+                Value::Object(o) if o.borrow().builtin_proto() == Some(kind.as_str()) => break,
+                Value::Object(_) => at = builtins::proto_value(&at),
+                _ => return false,
+            }
+        }
+    }
     match (name, v) {
         ("Set", Value::Map(m)) => m.borrow().is_set && !m.borrow().weak,
         ("Map", Value::Map(m)) => !m.borrow().is_set && !m.borrow().weak,

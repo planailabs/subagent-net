@@ -87,14 +87,14 @@ __EventEmitter.prototype._events = undefined;
 __EventEmitter.prototype._eventsCount = 0;
 __EventEmitter.prototype._maxListeners = undefined;
 Object.assign(__EventEmitter.prototype, {
-  setMaxListeners(n) {
+  setMaxListeners: function setMaxListeners(n) {
     if (typeof n !== "number") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "setMaxListeners" argument must be of type number. Received ' + __argType(n)); }
     if (n < 0 || Number.isNaN(n)) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "setMaxListeners" is out of range. It must be >= 0. Received ' + __inspect(n)); }
     this._maxListeners = n;
     return this;
   },
-  getMaxListeners() { return this._maxListeners === undefined ? __defaultMaxListeners : this._maxListeners; },
-  emit(type, ...args) {
+  getMaxListeners: function getMaxListeners() { return this._maxListeners === undefined ? __defaultMaxListeners : this._maxListeners; },
+  emit: function emit(type, ...args) {
     const events = this._events;
     if (type === "error" && events !== undefined && events[__kErrorMonitor] !== undefined) { this.emit(__kErrorMonitor, ...args); }
     if (type === "error" && (events === undefined || events.error === undefined)) {
@@ -114,12 +114,12 @@ Object.assign(__EventEmitter.prototype, {
     }
     return true;
   },
-  addListener(type, listener) { return __addListener(this, type, listener, false); },
-  on(type, listener) { return __addListener(this, type, listener, false); },
-  prependListener(type, listener) { return __addListener(this, type, listener, true); },
-  once(type, listener) { __checkListener(listener); this.on(type, __onceWrap(this, type, listener)); return this; },
-  prependOnceListener(type, listener) { __checkListener(listener); this.prependListener(type, __onceWrap(this, type, listener)); return this; },
-  removeListener(type, listener) {
+  addListener: function addListener(type, listener) { return __addListener(this, type, listener, false); },
+  on: function on(type, listener) { return __addListener(this, type, listener, false); },
+  prependListener: function prependListener(type, listener) { return __addListener(this, type, listener, true); },
+  once: function once(type, listener) { __checkListener(listener); this.on(type, __onceWrap(this, type, listener)); return this; },
+  prependOnceListener: function prependOnceListener(type, listener) { __checkListener(listener); this.prependListener(type, __onceWrap(this, type, listener)); return this; },
+  removeListener: function removeListener(type, listener) {
     __checkListener(listener);
     const events = this._events;
     if (events === undefined) { return this; }
@@ -141,8 +141,8 @@ Object.assign(__EventEmitter.prototype, {
     }
     return this;
   },
-  off(type, listener) { return this.removeListener(type, listener); },
-  removeAllListeners(type) {
+  off: function off(type, listener) { return this.removeListener(type, listener); },
+  removeAllListeners: function removeAllListeners(type) {
     const events = this._events;
     if (events === undefined) { return this; }
     if (arguments.length === 0) {
@@ -156,9 +156,9 @@ Object.assign(__EventEmitter.prototype, {
     if (typeof l === "function") { this.removeListener(type, l); } else if (l !== undefined) { for (let i = l.length - 1; i >= 0; i--) { this.removeListener(type, l[i]); } }
     return this;
   },
-  listeners(type) { return __listeners(this, type, true); },
-  rawListeners(type) { return __listeners(this, type, false); },
-  listenerCount(type, listener) {
+  listeners: function listeners(type) { return __listeners(this, type, true); },
+  rawListeners: function rawListeners(type) { return __listeners(this, type, false); },
+  listenerCount: function listenerCount(type, listener) {
     const events = this._events;
     if (events === undefined) { return 0; }
     const l = events[type];
@@ -166,55 +166,72 @@ Object.assign(__EventEmitter.prototype, {
     if (l === undefined) { return 0; }
     return listener == null ? l.length : l.filter((x) => x === listener || x.listener === listener).length;
   },
-  eventNames() { return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : []; },
+  eventNames: function eventNames() { return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : []; },
 });
-__EventEmitter.prototype[__kCapture] = false;
+Object.defineProperty(__EventEmitter.prototype, __kCapture, { value: false, writable: true, enumerable: false, configurable: false });
 // (0034) As node's: `on` is `addListener`, `off` is `removeListener`, the
 // members enumerable (assigned).
 __EventEmitter.prototype.on = __EventEmitter.prototype.addListener;
 __EventEmitter.prototype.off = __EventEmitter.prototype.removeListener;
-// The streams the console writes to: `write` adds to the run's console.
-var __WriteStream = class Socket extends __EventEmitter {
-  constructor(fd) { super(); this.fd = fd; this._type = "pipe"; this.writable = true; this.readable = false; }
-  cork() {}
-  uncork() {}
-  setDefaultEncoding(encoding) { return this; }
-  get writableLength() { return 0; }
-  get writableEnded() { return false; }
-  get writableHighWaterMark() { return 16384; }
-  destroy() { return this; }
-  write(chunk, encoding, cb) {
-    if (typeof chunk !== "string" && !(chunk instanceof Uint8Array)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + __argType(chunk)); }
-    __write(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
-    const done = typeof encoding === "function" ? encoding : cb;
-    if (typeof done === "function") { process.nextTick(done, null); }
-    return true;
-  }
-  end(chunk, encoding, cb) { if (chunk !== undefined && chunk !== null && typeof chunk !== "function") { this.write(chunk, encoding); } return this; }
+// (0035) `process.stdout`, `stderr` and `stdin`: node's streams (its
+// `Writable` and `Readable`, made when first asked for: a run that doesn't
+// touch them loads no stream), pipes as node's are for a pipe: what is
+// written to stdout and stderr goes to the run's console, stdin has nothing
+// in it (it ends in the poll phase, as a pipe's end comes).
+let __stdout, __stderr, __stdin;
+const __stdioDestroy = function dummyDestroy(err, cb) {
+  cb(err);
+  this._undestroy();
+  if (!this._writableState.emitClose) { process.nextTick(() => { this.emit("close"); }); }
 };
-// `process.stdin` as node has it for a pipe with nothing in it: a stream
-// that ends (`end`, then `close`) once read, giving nothing.
-var __ReadStream = class Socket extends __EventEmitter {
-  constructor() { super(); this.fd = 0; this._type = "pipe"; this.readable = true; this.writable = false; this.readableEnded = false; this.readableFlowing = null; this.readableEncoding = null; this.__ending = false; }
-  __end() {
-    if (this.__ending) { return; }
-    this.__ending = true;
-    setTimeout(() => { this.readable = false; this.readableEnded = true; this.emit("end"); setImmediate(() => this.emit("close")); }, 0);
+function __stdioWritable(fd) {
+  const { Writable } = __nodeRequire("stream");
+  const stream = new Writable({
+    decodeStrings: false,
+    write(chunk, encoding, cb) { __write(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)); cb(); },
+  });
+  stream.fd = fd;
+  stream._type = "pipe";
+  stream._isStdio = true;
+  stream.destroySoon = stream.destroy;
+  stream._destroy = __stdioDestroy;
+  return stream;
+}
+function __stdioReadable() {
+  const { Readable } = __nodeRequire("stream");
+  let ended = false;
+  // (Its handle closed after its end in the loop's turn of closes, as a pipe's.)
+  const stream = new Readable({ highWaterMark: 65536, read(size) { if (!ended) { ended = true; __poll(() => this.push(null)); } }, destroy(err, cb) { setImmediate(() => cb(err)); } });
+  stream.fd = 0;
+  stream._type = "pipe";
+  return stream;
+}
+// (0035) node's figures of itself (`process.config`, `moduleLoadList`,
+// `allowedNodeEnvironmentFlags`): their module loaded when first used
+// (`config` and `moduleLoadList` are data, so they are filled when first
+// looked at through a stand-in of themselves no script tells apart).
+function __lazyFixed(name, target) {
+  const fixed = () => __nodeRequire("internal/process/fixed");
+  if (target === undefined) { return fixed()[name](); }
+  let filled = false;
+  const fill = () => {
+    if (!filled) {
+      filled = true;
+      const v = fixed()[name];
+      if (Array.isArray(target)) { for (const x of v) { target.push(x); } } else { Object.assign(target, v); }
+    }
+    return target;
+  };
+  const handler = {};
+  for (const trap of ["getPrototypeOf", "setPrototypeOf", "isExtensible", "preventExtensions", "getOwnPropertyDescriptor", "defineProperty", "has", "get", "set", "deleteProperty", "ownKeys"]) {
+    handler[trap] = (t, ...args) => Reflect[trap](fill(), ...args);
   }
-  on(type, listener) { super.on(type, listener); if (type === "data") { this.readableFlowing = true; this.__end(); } else if (type === "readable" || type === "end") { this.__end(); } return this; }
-  addListener(type, listener) { return this.on(type, listener); }
-  once(type, listener) { super.once(type, listener); if (type === "data" || type === "readable" || type === "end") { this.__end(); } return this; }
-  read(size) { this.__end(); return null; }
-  setEncoding(encoding) { this.readableEncoding = encoding; return this; }
-  pause() { this.readableFlowing = false; return this; }
-  resume() { this.readableFlowing = true; this.__end(); return this; }
-  isPaused() { return this.readableFlowing === false; }
-  unref() { return this; }
-  ref() { return this; }
-  destroy() { this.readable = false; return this; }
-  pipe(destination) { this.__end(); return destination; }
-  async *[Symbol.asyncIterator]() { if (!this.readableEnded) { await new Promise((resolve) => { __EventEmitter.prototype.once.call(this, "end", resolve); this.__end(); }); } }
-};
+  return new Proxy(target, handler);
+}
+// (0035) node's `process.finalization` (its own code).
+function __finalization() { return __nodeRequire("internal/process/finalization").createFinalization(); }
+// (0035) `process.setUncaughtExceptionCaptureCallback`'s.
+let __captureCallback = () => null;
 let __warnedHelper = false;
 const __onWarning = function onWarning(warning) {
   if (!(warning instanceof Error)) { return; }
@@ -241,7 +258,8 @@ function __sysError(syscall, code, errno, text, extra) {
   Object.assign(e, { errno, code, syscall }, extra);
   return e;
 }
-var process = Object.create(Object.create(__EventEmitter.prototype, { constructor: { value: function process() {}, writable: true, enumerable: false, configurable: true } }));
+// (0035) Its constructor node's C++ function (its own `arguments` and `caller`).
+var process = Object.create(Object.create(__EventEmitter.prototype, { constructor: { value: __sloppy(__native(function process() {})), writable: true, enumerable: false, configurable: true } }));
 Object.defineProperty(Object.getPrototypeOf(process).constructor, "prototype", { value: Object.getPrototypeOf(process) });
 // (0034) The prelude's own reference (a script may assign `globalThis.process`).
 const __process = process;
@@ -252,6 +270,16 @@ const __process = process;
   ro("arch", "x64");
   ro("platform", "linux");
   ro("release", Object.freeze({ name: "node", lts: "Jod", sourceUrl: "https://nodejs.org/download/release/v22.23.3/node-v22.23.3.tar.gz", headersUrl: "https://nodejs.org/download/release/v22.23.3/node-v22.23.3-headers.tar.gz" }));
+  // (0035) node's members in its order: its own JavaScript as `function`s
+  // (with their prototypes), its C++'s as methods (none), the names it
+  // gives them; nothing of a machine's behind them.
+  const def = (k, v) => Object.defineProperty(process, k, { value: v, writable: true, enumerable: true, configurable: true });
+  const named = (name, f) => Object.defineProperty(f, "name", { value: name });
+  const eperm = (syscall) => { const e = new Error("EPERM, Operation not permitted"); Object.assign(e, { errno: 1, code: "EPERM", syscall }); return e; };
+  def("_rawDebug", function _rawDebug(...args) { __write(__consoleFormat(...args) + "\n"); });
+  ro("moduleLoadList", __lazyFixed("moduleLoadList", []));
+  def("binding", function binding(module) { module = String(module); throw new Error(`No such module: ${module}`); });
+  def("_linkedBinding", function _linkedBinding(module) { module = String(module); const e = new Error(`No such binding was linked: ${module}`); e.code = "ERR_INVALID_MODULE"; throw e; });
   process._events = { __proto__: null };
   process._eventsCount = 0;
   process._maxListeners = undefined;
@@ -259,91 +287,194 @@ const __process = process;
   let exiting = false;
   Object.defineProperty(process, "_exiting", { get() { return exiting; }, set(v) { exiting = !!v; }, enumerable: true, configurable: true });
   Object.defineProperty(process, "exitCode", { get() { return __exitCode; }, set(code) { __validCode(code); __exitCode = code; }, enumerable: true, configurable: false });
-  const methods = {
-    uptime() { return performance.now() / 1000; },
-    cpuUsage(prev) { return { user: 0, system: 0 }; },
-    resourceUsage() { return { userCPUTime: 0, systemCPUTime: 0, maxRSS: 0, sharedMemorySize: 0, unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0, swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0, voluntaryContextSwitches: 0, involuntaryContextSwitches: 0 }; },
-    memoryUsage() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; },
-    kill(pid, signal) {
-      if (typeof pid !== "number" || !Number.isInteger(pid)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "pid" argument must be of type number. Received ' + __argType(pid)); }
-      if (pid === process.pid && signal === 0) { return true; }
-      throw __sysError("kill", pid === process.pid ? "EPERM" : "ESRCH", pid === process.pid ? -1 : -3, pid === process.pid ? "kill EPERM" : "kill ESRCH");
-    },
-    exit(code) {
-      if (code !== undefined) { process.exitCode = code; }
-      if (!process._exiting) {
-        process._exiting = true;
-        process.emit("exit", process.exitCode || 0);
-      }
-      __exit(Number(process.exitCode || 0));
-    },
-    hrtime(time) {
-      const ns = __hrNs();
-      const s = Number(ns / 1000000000n), n = Number(ns % 1000000000n);
-      if (time !== undefined) {
-        if (!Array.isArray(time)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "time" argument must be an instance of Array. Received ' + __argType(time)); }
-        if (time.length !== 2) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "time" is out of range. It must be 2. Received ' + time.length); }
-        const sec = s - time[0], nsec = n - time[1];
-        return [nsec < 0 ? sec - 1 : sec, nsec < 0 ? nsec + 1e9 : nsec];
-      }
-      return [s, n];
-    },
-    emitWarning(warning, type, code, ctor) {
-      let detail;
-      if (type !== null && typeof type === "object" && !Array.isArray(type)) {
-        ctor = type.ctor; code = type.code;
-        if (typeof type.detail === "string") { detail = type.detail; }
-        type = type.type || "Warning";
-      } else if (typeof type === "function") {
-        ctor = type; code = undefined; type = "Warning";
-      }
-      if (type !== undefined && typeof type !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "type" argument must be of type string. Received ' + __argType(type)); }
-      if (typeof code === "function") { ctor = code; code = undefined; } else if (code !== undefined && typeof code !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "code" argument must be of type string. Received ' + __argType(code)); }
-      if (typeof warning === "string") {
-        const w = new Error(warning);
-        w.name = String(type || "Warning");
-        if (code !== undefined) { w.code = code; }
-        if (detail !== undefined) { w.detail = detail; }
-        warning = w;
-      } else if (!(warning instanceof Error)) {
-        throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "warning" argument must be of type string or an instance of Error. Received ' + __argType(warning));
-      }
-      process.nextTick((w) => process.emit("warning", w), warning);
-    },
-    nextTick(callback, ...args) {
-      if (typeof callback !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "callback" argument must be of type function. Received ' + __argType(callback)); }
-      if (process._exiting) { return; }
-      __nextTick(callback, ...args);
-    },
-    abort() { __exit(134); },
-    umask(mask) { return 0o22; },
-    chdir(directory) {
-      if (typeof directory !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "directory" argument must be of type string. Received ' + __argType(directory)); }
-      if (directory !== "/" && directory !== "." && directory !== "") { throw __sysError("chdir", "ENOENT", -2, `ENOENT: no such file or directory, chdir '/' -> '${directory}'`, { path: "/", dest: directory }); }
-    },
-    cwd() { return "/"; },
-  };
-  for (const k of Object.keys(methods)) { Object.defineProperty(process, k, { value: methods[k], writable: true, enumerable: true, configurable: true }); }
-  process.hrtime.bigint = function bigint() { return __hrNs(); };
-  process.memoryUsage.rss = function rss() { return 0; };
-  const streams = [["stdout", 1], ["stderr", 2]];
-  for (const [k, fd] of streams) { const s = new __WriteStream(fd); Object.defineProperty(process, k, { get() { return s; }, enumerable: true, configurable: true }); }
-  { let stdin; Object.defineProperty(process, "stdin", { get() { if (stdin === undefined) { stdin = new __ReadStream(); } return stdin; }, enumerable: true, configurable: true }); }
-  process.env = {};
+  ro("config", __lazyFixed("config", {}));
+  def("dlopen", { dlopen(module, filename) {
+    if (arguments.length < 2) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", "process.dlopen needs at least 2 arguments"); }
+    if (module === undefined || module === null || module.exports === undefined || module.exports === null) { throw new TypeError("Cannot convert undefined or null to object"); }
+    const e = new Error(`${filename}: cannot open shared object file: No such file or directory`); e.code = "ERR_DLOPEN_FAILED"; throw e;
+  } }.dlopen);
+  Object.defineProperty(process.dlopen, "length", { value: 0 });
+  def("uptime", { uptime() { return performance.now() / 1000; } }.uptime);
+  def("_getActiveRequests", { _getActiveRequests() { return []; } }._getActiveRequests);
+  def("_getActiveHandles", { _getActiveHandles() { return []; } }._getActiveHandles);
+  def("getActiveResourcesInfo", { getActiveResourcesInfo() { return []; } }.getActiveResourcesInfo);
+  def("reallyExit", { reallyExit(code) { __exit(Number(code) | 0); } }.reallyExit);
+  Object.defineProperty(process.reallyExit, "length", { value: 0 });
+  def("_kill", { _kill(pid, sig) { return pid === 1 || pid === 0 || pid === -1 ? (sig === 0 ? 0 : -1) : -3; } }._kill);
+  Object.defineProperty(process._kill, "length", { value: 0 });
+  def("loadEnvFile", function loadEnvFile(path = undefined) {
+    const p = path == null ? ".env" : `${path}`;
+    throw __sysError("open", "ENOENT", -2, `ENOENT: no such file or directory, open '${p}'`, { path: p });
+  });
+  def("cpuUsage", function cpuUsage(prevValue) { return { user: 0, system: 0 }; });
+  def("threadCpuUsage", function threadCpuUsage(prevValue) { return { user: 0, system: 0 }; });
+  def("resourceUsage", function resourceUsage() { return { userCPUTime: 0, systemCPUTime: 0, maxRSS: 0, sharedMemorySize: 0, unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0, swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0, voluntaryContextSwitches: 0, involuntaryContextSwitches: 0 }; });
+  def("memoryUsage", function memoryUsage() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; });
+  process.memoryUsage.rss = { rss() { return 0; } }.rss;
+  def("constrainedMemory", { constrainedMemory() { return 0; } }.constrainedMemory);
+  def("availableMemory", { availableMemory() { return 0; } }.availableMemory);
+  def("kill", function kill(pid, sig) {
+    if (typeof pid !== "number" || !Number.isInteger(pid)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "pid" argument must be of type number. Received ' + __argType(pid)); }
+    if (pid === process.pid && sig === 0) { return true; }
+    throw __sysError("kill", pid === process.pid ? "EPERM" : "ESRCH", pid === process.pid ? -1 : -3, pid === process.pid ? "kill EPERM" : "kill ESRCH");
+  });
+  def("exit", function exit(code) {
+    if (code !== undefined) { process.exitCode = code; }
+    if (!process._exiting) {
+      process._exiting = true;
+      process.emit("exit", process.exitCode || 0);
+    }
+    __exit(Number(process.exitCode || 0));
+  });
+  def("execve", function execve(execPath, args = [], env = process.env) {
+    __internalUtil.emitExperimentalWarning("process.execve");
+    const v = __nodeRequire("internal/validators");
+    v.validateString(execPath, "execPath");
+    v.validateArray(args, "args");
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (typeof arg !== "string" || arg.includes("\u0000")) { throw __nodeError(TypeError, "ERR_INVALID_ARG_VALUE", `The property 'args[${i}]' must be a string without null bytes. Received ${__inspect(arg)}`); }
+    }
+    v.validateObject(env, "env");
+    // There is no program to run in its place: node's failure (it aborts).
+    __write("process.execve failed with error code ENOENT\n");
+    __exit(134);
+  });
+  def("ref", function ref(maybeRefable) {
+    if (maybeRefable == null) { return; }
+    const fn = maybeRefable[Symbol.for("nodejs.ref")] || maybeRefable.ref;
+    if (typeof fn === "function") { fn.call(maybeRefable); }
+  });
+  def("unref", function unref(maybeRefable) {
+    if (maybeRefable == null) { return; }
+    const fn = maybeRefable[Symbol.for("nodejs.unref")] || maybeRefable.unref;
+    if (typeof fn === "function") { fn.call(maybeRefable); }
+  });
+  { let finalization; Object.defineProperty(process, "finalization", { get() { return (finalization ??= __finalization()); }, set(value) { finalization = value; }, enumerable: true, configurable: true }); }
+  def("hrtime", function hrtime(time) {
+    const ns = __hrNs();
+    const s = Number(ns / 1000000000n), n = Number(ns % 1000000000n);
+    if (time !== undefined) {
+      if (!Array.isArray(time)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "time" argument must be an instance of Array. Received ' + __argType(time)); }
+      if (time.length !== 2) { throw __nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "time" is out of range. It must be 2. Received ' + time.length); }
+      const sec = s - time[0], nsec = n - time[1];
+      return [nsec < 0 ? sec - 1 : sec, nsec < 0 ? nsec + 1e9 : nsec];
+    }
+    return [s, n];
+  });
+  process.hrtime.bigint = function hrtimeBigInt() { return __hrNs(); };
+  def("openStdin", (0, function () { process.stdin.resume(); return process.stdin; }));
+  for (const k of ["getuid", "geteuid", "getgid", "getegid"]) { def(k, { [k]() { return 1000; } }[k]); }
+  def("getgroups", { getgroups() { return [1000]; } }.getgroups);
+  Object.defineProperty(process, "allowedNodeEnvironmentFlags", { get() { const flags = __lazyFixed("allowedNodeEnvironmentFlags"); process.allowedNodeEnvironmentFlags = flags; return process.allowedNodeEnvironmentFlags; }, set(value) { Object.defineProperty(this, "allowedNodeEnvironmentFlags", { value, configurable: true, enumerable: true, writable: true }); }, enumerable: true, configurable: true });
+  {
+    // node's `deprecate(assert, …, "DEP0100")` (its `internal/util`'s, made later than this).
+    const assert = function assert(x, msg) { if (!x) { const e = new Error(msg || "assertion error"); e.code = "ERR_ASSERTION"; throw e; } };
+    let warned = false;
+    const deprecated = function deprecated(...args) {
+      if (!warned && !process.noDeprecation) { warned = true; process.emitWarning("process.assert() is deprecated. Please use the `assert` module instead.", "DeprecationWarning", "DEP0100", deprecated); }
+      return Reflect.apply(assert, this, args);
+    };
+    Object.setPrototypeOf(deprecated, assert);
+    deprecated.prototype = assert.prototype;
+    Object.defineProperty(deprecated, "length", { value: 2 });
+    def("assert", deprecated);
+  }
+  // node's, as it reports them (a script has no inspector, but node does).
+  {
+    const features = { inspector: true, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls_ocsp: true, tls: true, openssl_is_boringssl: false, get cached_builtins() { return true; }, get require_module() { return true; } };
+    Object.defineProperty(features, "typescript", { get: { get() { return "strip"; } }.get, enumerable: true, configurable: true });
+    Object.defineProperty(process, "features", { value: features, writable: false, enumerable: true, configurable: false });
+  }
+  def("_fatalException", named("", { _fatalException(er, fromPromise) { __fatal(er, fromPromise ? "unhandledRejection" : "uncaughtException", undefined); return true; } }._fatalException));
+  let captureCallback = null;
+  def("setUncaughtExceptionCaptureCallback", function setUncaughtExceptionCaptureCallback(fn) {
+    if (fn === null) { captureCallback = null; return; }
+    if (typeof fn !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "fn" argument must be of type function or null. Received ' + __argType(fn)); }
+    if (captureCallback !== null) { throw __nodeError(Error, "ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET", "`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active"); }
+    captureCallback = fn;
+  });
+  def("hasUncaughtExceptionCaptureCallback", function hasUncaughtExceptionCaptureCallback() { return captureCallback !== null; });
+  __captureCallback = () => captureCallback;
+  def("emitWarning", function emitWarning(warning, type, code, ctor) {
+    let detail;
+    if (type !== null && typeof type === "object" && !Array.isArray(type)) {
+      ctor = type.ctor; code = type.code;
+      if (typeof type.detail === "string") { detail = type.detail; }
+      type = type.type || "Warning";
+    } else if (typeof type === "function") {
+      ctor = type; code = undefined; type = "Warning";
+    }
+    if (type !== undefined && typeof type !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "type" argument must be of type string. Received ' + __argType(type)); }
+    if (typeof code === "function") { ctor = code; code = undefined; } else if (code !== undefined && typeof code !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "code" argument must be of type string. Received ' + __argType(code)); }
+    if (typeof warning === "string") {
+      const w = new Error(warning);
+      w.name = String(type || "Warning");
+      if (code !== undefined) { w.code = code; }
+      if (detail !== undefined) { w.detail = detail; }
+      warning = w;
+    } else if (!(warning instanceof Error)) {
+      throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "warning" argument must be of type string or an instance of Error. Received ' + __argType(warning));
+    }
+    process.nextTick((w) => process.emit("warning", w), warning);
+  });
+  def("nextTick", function nextTick(callback, ...args) {
+    if (typeof callback !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "callback" argument must be of type function. Received ' + __argType(callback)); }
+    if (process._exiting) { return; }
+    __nextTick(callback, ...args);
+  });
+  def("_tickCallback", function runNextTicks() {});
+  let sourceMaps = false;
+  Object.defineProperty(process, "sourceMapsEnabled", { get: { get() { return sourceMaps; } }.get, enumerable: true, configurable: true });
+  def("setSourceMapsEnabled", function setSourceMapsEnabled(val) { __nodeRequire("internal/validators").validateBoolean(val, "enabled"); sourceMaps = val; });
+  def("getBuiltinModule", function getBuiltinModule(id) {
+    __nodeRequire("internal/validators").validateString(id, "id");
+    const name = id.startsWith("node:") ? id.slice(5) : id;
+    if (__scriptModules.includes(name)) { return __nodeRequire(name); }
+    if (__builtinNames.includes(name)) { __resolveModule(id); }
+    return undefined;
+  });
+  def("_debugProcess", { _debugProcess(pid) { throw __sysError("kill", "ESRCH", -3, "kill ESRCH"); } }._debugProcess);
+  Object.defineProperty(process._debugProcess, "length", { value: 0 });
+  def("_debugEnd", { _debugEnd() {} }._debugEnd);
+  def("_startProfilerIdleNotifier", named("", { f() {} }.f));
+  def("_stopProfilerIdleNotifier", named("", { f() {} }.f));
+  Object.defineProperty(process, "stdout", { get: function getStdout() { return (__stdout ??= __stdioWritable(1)); }, enumerable: true, configurable: true });
+  Object.defineProperty(process, "stdin", { get: function getStdin() { return (__stdin ??= __stdioReadable()); }, enumerable: true, configurable: true });
+  Object.defineProperty(process, "stderr", { get: function getStderr() { return (__stderr ??= __stdioWritable(2)); }, enumerable: true, configurable: true });
+  def("abort", { abort() { __exit(134); } }.abort);
+  def("umask", function wrappedUmask(mask) { return 0o22; });
+  def("chdir", named("", function (directory) {
+    if (typeof directory !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "directory" argument must be of type string. Received ' + __argType(directory)); }
+    if (directory !== "/" && directory !== "." && directory !== "") { throw __sysError("chdir", "ENOENT", -2, `ENOENT: no such file or directory, chdir '/' -> '${directory}'`, { path: "/", dest: directory }); }
+  }));
+  def("cwd", function wrappedCwd() { return "/"; });
+  def("initgroups", function initgroups(user, extraGroup) { throw eperm("initgroups"); });
+  def("setgroups", function setgroups(groups) { throw eperm("setgroups"); });
+  for (const k of ["setegid", "seteuid", "setgid", "setuid"]) { def(k, named("", function (id) { throw eperm(k); })); }
+  // (0035) Of a prototype of its own, as node's.
+  {
+    const envProto = {};
+    Object.defineProperty(envProto, "constructor", { value: __native((0, function () {})), writable: true, enumerable: false, configurable: true });
+    process.env = Object.create(envProto);
+  }
   process.title = "node";
   process.argv = ["node", "script"];
   process.execArgv = [];
   Object.defineProperty(process, "pid", { value: 1, writable: false, enumerable: true, configurable: true });
   process.ppid = 0;
   process.execPath = "node";
+  process.debugPort = 9229;
   Object.defineProperty(process, "argv0", { value: "node", writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(process, "_preload_modules", { value: [], writable: false, enumerable: true, configurable: true });
+  Object.defineProperty(process, "report", { get: { get() { return __nodeRequire("internal/process/report").report; } }.get, enumerable: true, configurable: true });
   process[__kShapeMode] = false;
   process[__kCapture] = false;
   Object.defineProperty(process, Symbol.toStringTag, { value: "process", writable: true, enumerable: false, configurable: false });
   // node's own listeners: its signals' (none here) and its warnings' printer.
-  process.on("newListener", function () {});
+  process.on("newListener", (0, (event) => {}));
   process.on("newListener", function startListeningIfSignal(type) {});
-  process.on("removeListener", function () {});
+  process.on("removeListener", (0, (event) => {}));
   process.on("removeListener", function stopListeningIfSignal(type) {});
   process.on("warning", __onWarning);
 }
@@ -379,6 +510,13 @@ var __fatal = function (err, origin, promise) {
     return;
   }
   const error = origin === "unhandledRejection" && !(typeof err === "object" && err !== null && Object.hasOwn(err, "stack")) ? new __UnhandledPromiseRejection(err) : err;
+  // (0035) A capture callback takes it instead of the listeners.
+  const capture = __captureCallback();
+  if (capture !== null) {
+    capture(error);
+    __fatal = hook;
+    return;
+  }
   if (__process.listenerCount("uncaughtException") > 0) {
     __process.emit("uncaughtExceptionMonitor", error, origin);
     __process.emit("uncaughtException", error, origin);

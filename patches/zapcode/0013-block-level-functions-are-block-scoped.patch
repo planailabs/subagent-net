@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Fri, 27 Nov 2026 20:28:41 +0100
-Subject: [PATCH 13/34] block-level functions are block-scoped
+Subject: [PATCH 13/35] block-level functions are block-scoped
 
 A function declared inside a block (an if or else branch, a loop body, a
 bare block, try, catch or finally, a switch's cases) was made at the top

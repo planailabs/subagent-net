@@ -219,7 +219,7 @@ function __validateSize(size, frame) {
 }
 const __bufferStatics = {
   poolSize: 8192,
-  from(value, encodingOrOffset, length) {
+  from: function from(value, encodingOrOffset, length) {
     if (typeof value === "string") { return __fromString(value, encodingOrOffset); }
     if (typeof value === "object" && value !== null) {
       if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer)) {
@@ -253,7 +253,7 @@ const __bufferStatics = {
     }
     throw __nodeFramed(__nodeError(TypeError, "ERR_INVALID_ARG_TYPE", "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + __argType(value)), ["Function.from (node:buffer:328:9)"]);
   },
-  copyBytesFrom(view, offset, length) {
+  copyBytesFrom: function copyBytesFrom(view, offset, length) {
     if (!__isView(view) || view instanceof DataView) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "view" argument must be an instance of TypedArray. Received ' + __argType(view)); }
     const n = view.length;
     const start = offset === undefined ? 0 : offset;
@@ -265,22 +265,22 @@ const __bufferStatics = {
     return out;
   },
   of(...items) { const out = new FastBuffer(items.length); for (let k = 0; k < items.length; k++) { out[k] = items[k]; } return out; },
-  alloc(size, fill, encoding) {
+  alloc: function alloc(size, fill, encoding) {
     __validateSize(size, "Function.alloc (node:buffer:399:3)");
     const out = new FastBuffer(size);
     if (fill !== undefined && fill !== 0 && size > 0) { return out.fill(fill, encoding); }
     return out;
   },
-  allocUnsafe(size) { __validateSize(size, "Function.allocUnsafe (node:buffer:412:3)"); return __allocate(size); },
-  allocUnsafeSlow(size) { __validateSize(size, "Function.allocUnsafeSlow (node:buffer:422:3)"); return new FastBuffer(size); },
-  isBuffer(b) { return b instanceof Buffer; },
-  compare(buf1, buf2) {
+  allocUnsafe: function allocUnsafe(size) { __validateSize(size, "Function.allocUnsafe (node:buffer:412:3)"); return __allocate(size); },
+  allocUnsafeSlow: function allocUnsafeSlow(size) { __validateSize(size, "Function.allocUnsafeSlow (node:buffer:422:3)"); return new FastBuffer(size); },
+  isBuffer: function isBuffer(b) { return b instanceof Buffer; },
+  compare: function compare(buf1, buf2) {
     if (!__isUint8(buf1)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "buf1" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(buf1)); }
     if (!__isUint8(buf2)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "buf2" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(buf2)); }
     return __compareBytes(buf1, 0, buf1.length, buf2, 0, buf2.length);
   },
-  isEncoding(encoding) { return typeof encoding === "string" && encoding.length !== 0 && __normEncoding(encoding) !== undefined; },
-  concat(list, length) {
+  isEncoding: function isEncoding(encoding) { return typeof encoding === "string" && encoding.length !== 0 && __normEncoding(encoding) !== undefined; },
+  concat: function concat(list, length) {
     if (!Array.isArray(list)) { throw __nodeFramed(__nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "list" argument must be an instance of Array. Received ' + __argType(list)), ["Function.concat (node:buffer:583:3)"]); }
     if (list.length === 0) { return new FastBuffer(); }
     if (length === undefined) {
@@ -304,7 +304,7 @@ const __bufferStatics = {
     if (pos < length) { out.fill(0, pos, length); }
     return out;
   },
-  byteLength(string, encoding) {
+  byteLength: function byteLength(string, encoding) {
     if (typeof string !== "string") {
       if (__isView(string) || string instanceof ArrayBuffer) { return string.byteLength; }
       throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received ' + __argType(string));
@@ -403,35 +403,35 @@ const __bufferProto = {};
 for (const [name, n, signed] of [["UInt8", 1, false], ["UInt16", 2, false], ["UInt32", 4, false], ["Int8", 1, true], ["Int16", 2, true], ["Int32", 4, true]]) {
   for (const le of n === 1 ? [true] : [true, false]) {
     const suffix = n === 1 ? "" : le ? "LE" : "BE";
-    __bufferProto["read" + name + suffix] = { [`read${name}${suffix}`](offset = 0) { return signed ? __readInt(this, offset, n, le) : __readUInt(this, offset, n, le); } }[`read${name}${suffix}`];
-    __bufferProto["write" + name + suffix] = { [`write${name}${suffix}`](value, offset = 0) { return __writeInt(this, value, offset, n, le, signed); } }[`write${name}${suffix}`];
+    __bufferProto["read" + name + suffix] = { [`read${name}${suffix}`]: function (offset = 0) { return signed ? __readInt(this, offset, n, le) : __readUInt(this, offset, n, le); } }[`read${name}${suffix}`];
+    __bufferProto["write" + name + suffix] = { [`write${name}${suffix}`]: function (value, offset = 0) { return __writeInt(this, value, offset, n, le, signed); } }[`write${name}${suffix}`];
   }
 }
 Object.assign(__bufferProto, {
-  readBigUInt64LE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigUint64(offset, true); },
-  readBigUInt64BE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigUint64(offset, false); },
-  readBigInt64LE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigInt64(offset, true); },
-  readBigInt64BE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigInt64(offset, false); },
-  writeBigUInt64LE(value, offset = 0) { return __writeBig(this, value, offset, true, false); },
-  writeBigUInt64BE(value, offset = 0) { return __writeBig(this, value, offset, false, false); },
-  writeBigInt64LE(value, offset = 0) { return __writeBig(this, value, offset, true, true); },
-  writeBigInt64BE(value, offset = 0) { return __writeBig(this, value, offset, false, true); },
-  readUIntLE(offset, byteLength) { __checkByteLength(byteLength); return __readUInt(this, offset, byteLength, true); },
-  readUIntBE(offset, byteLength) { __checkByteLength(byteLength); return __readUInt(this, offset, byteLength, false); },
-  readIntLE(offset, byteLength) { __checkByteLength(byteLength); return __readInt(this, offset, byteLength, true); },
-  readIntBE(offset, byteLength) { __checkByteLength(byteLength); return __readInt(this, offset, byteLength, false); },
-  writeUIntLE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, true, false); },
-  writeUIntBE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, false, false); },
-  writeIntLE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, true, true); },
-  writeIntBE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, false, true); },
-  readFloatLE(offset = 0) { __checkOffset(this, offset, 4); return __view(this).getFloat32(offset, true); },
-  readFloatBE(offset = 0) { __checkOffset(this, offset, 4); return __view(this).getFloat32(offset, false); },
-  readDoubleLE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getFloat64(offset, true); },
-  readDoubleBE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getFloat64(offset, false); },
-  writeFloatLE(value, offset = 0) { value = +value; __checkOffset(this, offset, 4); __view(this).setFloat32(offset, value, true); return offset + 4; },
-  writeFloatBE(value, offset = 0) { value = +value; __checkOffset(this, offset, 4); __view(this).setFloat32(offset, value, false); return offset + 4; },
-  writeDoubleLE(value, offset = 0) { value = +value; __checkOffset(this, offset, 8); __view(this).setFloat64(offset, value, true); return offset + 8; },
-  writeDoubleBE(value, offset = 0) { value = +value; __checkOffset(this, offset, 8); __view(this).setFloat64(offset, value, false); return offset + 8; },
+  readBigUInt64LE: function readBigUInt64LE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigUint64(offset, true); },
+  readBigUInt64BE: function readBigUInt64BE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigUint64(offset, false); },
+  readBigInt64LE: function readBigInt64LE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigInt64(offset, true); },
+  readBigInt64BE: function readBigInt64BE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getBigInt64(offset, false); },
+  writeBigUInt64LE: function writeBigUInt64LE(value, offset = 0) { return __writeBig(this, value, offset, true, false); },
+  writeBigUInt64BE: function writeBigUInt64BE(value, offset = 0) { return __writeBig(this, value, offset, false, false); },
+  writeBigInt64LE: function writeBigInt64LE(value, offset = 0) { return __writeBig(this, value, offset, true, true); },
+  writeBigInt64BE: function writeBigInt64BE(value, offset = 0) { return __writeBig(this, value, offset, false, true); },
+  readUIntLE: function readUIntLE(offset, byteLength) { __checkByteLength(byteLength); return __readUInt(this, offset, byteLength, true); },
+  readUIntBE: function readUIntBE(offset, byteLength) { __checkByteLength(byteLength); return __readUInt(this, offset, byteLength, false); },
+  readIntLE: function readIntLE(offset, byteLength) { __checkByteLength(byteLength); return __readInt(this, offset, byteLength, true); },
+  readIntBE: function readIntBE(offset, byteLength) { __checkByteLength(byteLength); return __readInt(this, offset, byteLength, false); },
+  writeUIntLE: function writeUIntLE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, true, false); },
+  writeUIntBE: function writeUIntBE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, false, false); },
+  writeIntLE: function writeIntLE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, true, true); },
+  writeIntBE: function writeIntBE(value, offset, byteLength) { __checkByteLength(byteLength); return __writeInt(this, value, offset, byteLength, false, true); },
+  readFloatLE: function readFloatLE(offset = 0) { __checkOffset(this, offset, 4); return __view(this).getFloat32(offset, true); },
+  readFloatBE: function readFloatBE(offset = 0) { __checkOffset(this, offset, 4); return __view(this).getFloat32(offset, false); },
+  readDoubleLE: function readDoubleLE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getFloat64(offset, true); },
+  readDoubleBE: function readDoubleBE(offset = 0) { __checkOffset(this, offset, 8); return __view(this).getFloat64(offset, false); },
+  writeFloatLE: function writeFloatLE(value, offset = 0) { value = +value; __checkOffset(this, offset, 4); __view(this).setFloat32(offset, value, true); return offset + 4; },
+  writeFloatBE: function writeFloatBE(value, offset = 0) { value = +value; __checkOffset(this, offset, 4); __view(this).setFloat32(offset, value, false); return offset + 4; },
+  writeDoubleLE: function writeDoubleLE(value, offset = 0) { value = +value; __checkOffset(this, offset, 8); __view(this).setFloat64(offset, value, true); return offset + 8; },
+  writeDoubleBE: function writeDoubleBE(value, offset = 0) { value = +value; __checkOffset(this, offset, 8); __view(this).setFloat64(offset, value, false); return offset + 8; },
 });
 function __writeBig(buf, value, offset, le, signed) {
   if (typeof value !== "bigint") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "value" argument must be of type bigint. Received ' + __argType(value)); }
@@ -451,7 +451,8 @@ for (const enc of ["ascii", "base64", "base64url", "latin1", "hex", "ucs2", "utf
 }
 for (const enc of ["ascii", "base64", "base64url", "latin1", "hex", "ucs2", "utf8"]) {
   const e = enc === "ucs2" ? "utf16le" : enc;
-  __bp[enc + "Write"] = { [enc + "Write"](string, offset = 0, length = this.length - offset) { return __bufWrite(this, string, offset, length, e); } }[enc + "Write"];
+  // (0035) node's own JavaScript (`function`s) for these, its C++'s for the others.
+  __bp[enc + "Write"] = ["ascii", "latin1", "utf8"].includes(enc) ? { [enc + "Write"]: function (string, offset = 0, length = this.length - offset) { return __bufWrite(this, string, offset, length, e); } }[enc + "Write"] : { [enc + "Write"](string, offset = 0, length = this.length - offset) { return __bufWrite(this, string, offset, length, e); } }[enc + "Write"];
 }
 function __bufWrite(buf, string, offset, length, e) {
   if (offset < 0 || offset > buf.length) { throw __nodeError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"offset" is outside of buffer bounds'); }
@@ -473,7 +474,7 @@ Object.assign(Buffer.prototype, __bp);
 Object.defineProperty(Buffer.prototype, "parent", { get() { if (!(this instanceof Buffer)) { return undefined; } return this.buffer; }, enumerable: true, configurable: true });
 Object.defineProperty(Buffer.prototype, "offset", { get() { if (!(this instanceof Buffer)) { return undefined; } return this.byteOffset; }, enumerable: true, configurable: true });
 const __bufferMethods = {
-  copy(target, targetStart, sourceStart, sourceEnd) {
+  copy: function copy(target, targetStart, sourceStart, sourceEnd) {
     if (!__isUint8(target)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "target" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(target)); }
     targetStart = targetStart === undefined ? 0 : __toInteger(targetStart, 0);
     if (targetStart < 0) { throw __outOfRange("targetStart", ">= 0", targetStart); }
@@ -487,7 +488,7 @@ const __bufferMethods = {
     target.set(this.slice(sourceStart, sourceStart + n), targetStart);
     return n;
   },
-  toString(encoding, start, end) {
+  toString: function toString(encoding, start, end) {
     if (arguments.length === 0) { return __decode(this, "utf8", 0, this.length); }
     const len = this.length;
     if (start <= 0) { start = 0; } else if (start >= len) { return ""; } else { start = Math.trunc(start) || 0; }
@@ -496,12 +497,12 @@ const __bufferMethods = {
     if (encoding === undefined) { return __decode(this, "utf8", start, end); }
     return __decode(this, __encodingOf(encoding), start, end);
   },
-  equals(otherBuffer) {
+  equals: function equals(otherBuffer) {
     if (!__isUint8(otherBuffer)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "otherBuffer" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(otherBuffer)); }
     if (this === otherBuffer) { return true; }
     return this.byteLength === otherBuffer.byteLength && __compareBytes(this, 0, this.length, otherBuffer, 0, otherBuffer.length) === 0;
   },
-  inspect(recurseTimes, ctx) {
+  inspect: function inspect(recurseTimes, ctx) {
     const max = __INSPECT_MAX_BYTES;
     const actualMax = Math.min(max, this.length);
     const remaining = this.length - max;
@@ -522,7 +523,7 @@ const __bufferMethods = {
     }
     return `<${this.constructor.name} ${str}>`;
   },
-  compare(target, targetStart, targetEnd, sourceStart, sourceEnd) {
+  compare: function compare(target, targetStart, targetEnd, sourceStart, sourceEnd) {
     if (!__isUint8(target)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "target" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(target)); }
     if (arguments.length === 1) { return __compareBytes(this, 0, this.length, target, 0, target.length); }
     const ts = targetStart === undefined ? 0 : targetStart, te = targetEnd === undefined ? target.length : targetEnd;
@@ -535,11 +536,11 @@ const __bufferMethods = {
     if (ts >= te) { return 1; }
     return __compareBytes(this, ss, se, target, ts, te);
   },
-  indexOf(val, byteOffset, encoding) { return __indexOf(this, val, byteOffset, encoding, true); },
-  lastIndexOf(val, byteOffset, encoding) { return __indexOf(this, val, byteOffset, encoding, false); },
-  includes(val, byteOffset, encoding) { return this.indexOf(val, byteOffset, encoding) !== -1; },
-  fill(value, offset, end, encoding) { return __fill(this, value, offset, end, encoding); },
-  write(string, offset, length, encoding) {
+  indexOf: function indexOf(val, byteOffset, encoding) { return __indexOf(this, val, byteOffset, encoding, true); },
+  lastIndexOf: function lastIndexOf(val, byteOffset, encoding) { return __indexOf(this, val, byteOffset, encoding, false); },
+  includes: function includes(val, byteOffset, encoding) { return this.indexOf(val, byteOffset, encoding) !== -1; },
+  fill: function fill(value, offset, end, encoding) { return __fill(this, value, offset, end, encoding); },
+  write: function write(string, offset, length, encoding) {
     if (typeof string !== "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "string" argument must be of type string. Received ' + __argType(string)); }
     if (offset === undefined) { return __bufWrite(this, string, 0, this.length, "utf8"); }
     if (length === undefined && typeof offset === "string") { return __bufWrite(this, string, 0, this.length, __encodingOf(offset)); }
@@ -551,26 +552,29 @@ const __bufferMethods = {
     if (length > remaining) { length = remaining; }
     return __bufWrite(this, string, offset, length, __encodingOf(encoding));
   },
-  toJSON() {
+  toJSON: function toJSON() {
     return { type: "Buffer", data: Array.from(this) };
   },
-  subarray(start, end) {
+  subarray: function subarray(start, end) {
     const srcLength = this.length;
     start = __adjustOffset(start, srcLength);
     end = end !== undefined ? __adjustOffset(end, srcLength) : srcLength;
     const newLength = end > start ? end - start : 0;
     return new FastBuffer(this.buffer, this.byteOffset + start, newLength);
   },
-  slice(start, end) { return this.subarray(start, end); },
-  swap16() { return __swap(this, 2); },
-  swap32() { return __swap(this, 4); },
-  swap64() { return __swap(this, 8); },
+  slice: function slice(start, end) { return this.subarray(start, end); },
+  swap16: function swap16() { return __swap(this, 2); },
+  swap32: function swap32() { return __swap(this, 4); },
+  swap64: function swap64() { return __swap(this, 8); },
 };
 __bufferMethods.toLocaleString = __bufferMethods.toString;
 Object.assign(Buffer.prototype, __bufferMethods);
-Object.defineProperty(Buffer.prototype, __custom, { value: Buffer.prototype.inspect, writable: true, enumerable: false, configurable: true });
-const SlowBuffer = function SlowBuffer(size) { return Buffer.allocUnsafeSlow(size); };
+// (0035) Assigned, as node assigns it.
+Object.defineProperty(Buffer.prototype, __custom, { value: Buffer.prototype.inspect, writable: true, enumerable: true, configurable: true });
+const SlowBuffer = function SlowBuffer(size) { __validateSize(size, "SlowBuffer (node:buffer:429:3)"); return Buffer.allocUnsafeSlow(size); };
 Object.setPrototypeOf(SlowBuffer.prototype, Uint8Array.prototype);
+// (0035) As node's.
+Object.setPrototypeOf(SlowBuffer, Uint8Array);
 // node's `Blob` and `File` (globals, and `buffer`'s): their bytes kept
 // where no listing sees them, (0033) and their parts' lengths (`stream()`
 // gives a part at a time, as node's).
@@ -597,8 +601,9 @@ var Blob = class Blob {
     const type = options?.type === undefined ? "" : String(options.type);
     this[__kBlobType] = /[^ -~]/.test(type) ? "" : type.toLowerCase();
   }
-  get size() { return this[__kBlobBytes].length; }
+  // (0035) In node's order.
   get type() { return this[__kBlobType]; }
+  get size() { return this[__kBlobBytes].length; }
   slice(start = 0, end = this.size, contentType = "") {
     const n = this.size;
     const rel = (v) => { v = Math.trunc(Number(v)) || 0; return v < 0 ? Math.max(n + v, 0) : Math.min(v, n); };
@@ -612,8 +617,8 @@ var Blob = class Blob {
     b[__kBlobParts] = lengths;
     return b;
   }
-  text() { return Promise.resolve(new TextDecoder().decode(this[__kBlobBytes])); }
   arrayBuffer() { return Promise.resolve(this[__kBlobBytes].slice().buffer); }
+  text() { return Promise.resolve(new TextDecoder().decode(this[__kBlobBytes])); }
   bytes() { return Promise.resolve(this[__kBlobBytes].slice()); }
   // (0033) node's own (its reader's pull a part's bytes at a time).
   stream() {
@@ -658,6 +663,15 @@ var Blob = class Blob {
     if (depth < 0) { return this; }
     const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
     return `Blob ${inspect({ size: this.size, type: this.type }, opts)}`;
+  }
+  // (0035) node's: what a clone of it (a message's) carries.
+  [__kClone]() {
+    return { data: { handle: this[__kBlobBytes], type: this[__kBlobType], length: this[__kBlobParts] }, deserializeInfo: "internal/blob:ClonedBlob" };
+  }
+  [__kDeserialize]({ handle, type, length }) {
+    this[__kBlobBytes] = handle;
+    this[__kBlobType] = type;
+    this[__kBlobParts] = length;
   }
 };
 Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: "Blob", writable: false, enumerable: false, configurable: true });

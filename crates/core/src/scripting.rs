@@ -220,18 +220,27 @@ above the script's for node's errors of `atob`, `TextDecoder`, `URL`, `crypto.ge
 with V8's names (`at Object.f`, an arrow called as `o.f()` too, `at withRetry.retries` for a function assigned there, \
 `at Object.named [as m]`) and the `async` callers of a `.then` callback (what awaits its promise).
 
-`process` is there, a fixed and safe one: `platform` `linux`, `arch` `x64`, node 22's `version`/`versions`/`release`, \
-`pid` 1, `argv` `['node', 'script']`, an empty `env` of the run's own, `cwd()` `/`, `hrtime()`/`hrtime.bigint()`/`uptime()` \
+`process` is there, a fixed and safe one with every member node 22's has (in its order, its functions of node's names \
+and lengths): `platform` `linux`, `arch` `x64`, node 22's `version`/`versions`/`release`/`config`/`features`/ \
+`allowedNodeEnvironmentFlags`, `pid` 1, `getuid()`/`getgid()` (and the effective ones) 1000, `getgroups()` `[1000]`, `argv` \
+`['node', 'script']`, an empty `env` of the run's own, `cwd()` `/`, `hrtime()`/`hrtime.bigint()`/`uptime()` \
 on the logged clock, `nextTick` (in node's order: after the promise callbacks of the top level, first after a timer's \
-callback), `emitWarning` (printed as node prints it), `stdout.write`/`stderr.write` (into the console, without a line \
-break of their own; `stdout`/`stderr` are pipes: `isTTY` and `columns` undefined, a write's callback called), `stdin` a pipe \
-with nothing in it (it ends at once: `for await (const c of process.stdin)` reads nothing), node's EventEmitter methods \
+callback), `emitWarning` (printed as node prints it), `ref`/`unref`, `getBuiltinModule` (the modules below), \
+`setUncaughtExceptionCaptureCallback`, `finalization`, `report` (`getReport()` a report of these fixed figures), \
+`stdout`/`stderr`/`stdin` node's own streams (a `Writable` and a `Readable`, made when first used): what is written goes \
+into the console, without a line break of its own (they are pipes: `isTTY` and `columns` undefined, a write's callback \
+called after it), `stdin` a pipe with nothing in it (it ends in the loop's poll phase: `for await (const c of \
+process.stdin)` reads nothing), node's EventEmitter methods \
 (`on`, `once`, `off`, `emit`, …; `beforeExit` and `exit` are emitted at the end, `exit` with 1 on a failure), \
 `on('uncaughtException')`/`on('unhandledRejection')` (their listeners get what nothing caught, and the run goes on, as \
 node's), `exitCode`, and `exit(code)`: it ends the run at once (no timer, no `finally` runs), with what was logged; \
 `exit()`/`exit(0)` is a run that returned nothing, any other code (or an `exitCode` left at the end) fails the run. \
-There is nothing of the machine's behind it: `memoryUsage()` and `cpuUsage()` are zeros, `kill` finds no process, \
-`chdir` no directory, `abort()` is `exit(134)`.
+There is nothing of the machine's behind it: `memoryUsage()`, `cpuUsage()`, `resourceUsage()`, `constrainedMemory()` \
+and `availableMemory()` are zeros, `kill` finds no process, `chdir` no directory, `abort()` is `exit(134)`, \
+`binding`/`_linkedBinding`/`dlopen` find no binding or addon, `loadEnvFile` no file, the id setters fail with `EPERM`, \
+`execve` has no program to run (it fails, as node's does, ending the run with 134), `report.writeReport()` can't \
+write its file (as node on a read-only file system), `_getActiveHandles()`/`_getActiveRequests()`/ \
+`getActiveResourcesInfo()` are empty.
 
 A run that fails (an uncaught error, a rejection nothing handled, a limit) fails with the error as node prints it \
 (`Error: boom\n    at script:3:7 {\n  code: 'X'\n}`; a rejection of what is no error in node's `UnhandledPromiseRejection` \
@@ -287,8 +296,9 @@ a `replace` function, a `.then` callback, a getter, setter, `toString()` or `nex
 Intended differences from node (by design): the built-in prototypes, error classes and functions are frozen \
 (`Array.prototype.x = …` is a `TypeError`, and so is `Error.stackTraceLimit = n`; reflected, they list node's members but say so: \
 `Object.isFrozen(Array.prototype)`, their members neither writable nor configurable); `process` is the fixed one above \
-(its `pid`, `argv`, `env`, `execPath` `node`, `cwd()` and figures are no machine's, its signal and file-system calls fail; \
-`os` has the same fixed figures); node's modules are those above (no file system, network, processes or threads); \
+(its `pid`, ids, `argv`, `env`, `execPath` `node`, `cwd()`, handles and figures are no machine's, its signal, binding, \
+file-system and id calls fail; `moduleLoadList` is what node has loaded when a script starts; `stdout`, `stderr` and \
+`stdin` are node's `Writable` and `Readable`, not its `net.Socket`: no socket members; `os` has the same fixed figures); node's modules are those above (no file system, network, processes or threads); \
 what stands in for node's built-ins written in JavaScript (`setTimeout`, `EventTarget`, `process.nextTick`, …) writes as \
 native code (`String(f)`), not as node's source; a failed run's error is what node prints of it without the source line \
 and caret above it and node's version below; the code runs in strict mode; there is no `fetch` (the network is reached \
@@ -562,7 +572,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js += MODULES;
     // What stands in for node's built-ins writes as native code (`String(f)`).
     js += "function __nativeAll(x, mode) { if (typeof x === \"function\") { __native(x, mode); } for (const o of typeof x === \"function\" ? [x, x.prototype] : [x]) { if (o === undefined || o === null) { continue; } for (const k of Reflect.ownKeys(o)) { if (k === \"constructor\" || k === \"prototype\") { continue; } const d = Object.getOwnPropertyDescriptor(o, k); if (typeof d.value === \"function\") { __native(d.value); } if (d.get) { __native(d.get); } if (d.set) { __native(d.set); } } } }\n\
-           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, PerformanceObserver, PerformanceObserverEntryList, PerformanceResourceTiming, Blob, File, Navigator, __EventEmitter, __WriteStream, __ReadStream, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
+           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, PerformanceObserver, PerformanceObserverEntryList, PerformanceResourceTiming, Blob, File, Navigator, __EventEmitter, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
            __nativeAll(Date, \"function\");\n\
            __nativeAll(Buffer, \"function\");\n\
            __nativeAll(process);\n\
@@ -600,7 +610,7 @@ const MODULES: &str = include_str!("scripting_modules.js");
 /// frames' file `node:<id>`). Each is the module's body, its code on node's
 /// own lines and columns, so its frames read as node's
 /// (`at Object.join (node:path:1354:7)`).
-pub const NODE_MODULES: [(&str, &str); 77] = [
+pub const NODE_MODULES: [(&str, &str); 78] = [
     ("internal/validators", include_str!("scripting_node/validators.js")),
     // (0034) What node's `util` loads when first asked for (`MIMEType`, `diff`).
     ("internal/mime", include_str!("scripting_node/mime.js")),
@@ -680,6 +690,8 @@ pub const NODE_MODULES: [(&str, &str); 77] = [
     ("internal/crypto/certificate", include_str!("scripting_node/crypto_certificate.js")),
     ("internal/webidl", include_str!("scripting_node/webidl.js")),
     ("internal/streams/lazy_transform", include_str!("scripting_node/streams_lazy_transform.js")),
+    // (0035) `process.finalization`.
+    ("internal/process/finalization", include_str!("scripting_node/process_finalization.js")),
     // (0033) undici's Headers and FormData (the rest of it left out).
     ("internal/deps/undici/undici", include_str!("scripting_node/undici.js")),
 ];
@@ -688,7 +700,7 @@ pub const NODE_MODULES: [(&str, &str); 77] = [
 /// messaging, crypto's binding (`internalBinding('crypto')`), …), compiled
 /// as [`NODE_MODULES`] are, when first required;
 /// their frames are the prelude's (not shown).
-pub const SCRIPT_MODULES: [(&str, &str); 8] = [
+pub const SCRIPT_MODULES: [(&str, &str); 10] = [
     ("internal/messaging", include_str!("scripting_lib/messaging.js")),
     ("internal/crypto/binding", include_str!("scripting_lib/crypto_binding.js")),
     ("os", include_str!("scripting_lib/os.js")),
@@ -697,6 +709,9 @@ pub const SCRIPT_MODULES: [(&str, &str); 8] = [
     ("string_decoder", include_str!("scripting_lib/string_decoder.js")),
     ("internal/url", include_str!("scripting_lib/internal_url.js")),
     ("internal/errors/error_source", include_str!("scripting_lib/error_source.js")),
+    // (0035) node's figures of itself `process` has (`config`, …).
+    ("internal/process/fixed", include_str!("scripting_lib/process_fixed.js")),
+    ("internal/process/report", include_str!("scripting_lib/process_report.js")),
 ];
 
 /// The parameters each of [`NODE_MODULES`] is the body of a function of

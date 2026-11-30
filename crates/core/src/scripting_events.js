@@ -24,16 +24,30 @@ const __kNewListener = Symbol("kNewListener"), __kRemoveListener = Symbol("kRemo
 const __kTransferable = Symbol("kMakeTransferable"), __kTransfer = Symbol("messaging_transfer_symbol"), __kTransferList = Symbol("messaging_transfer_list_symbol"), __kDeserialize = Symbol("messaging_deserialize_symbol"), __kClone = Symbol("messaging_clone_symbol");
 // node's primordials' `SafeMap`, `SafeSet`, `SafeWeakRef`: their kind's
 // methods on a prototype of their own, off the kind's chain.
+// (0035) As node's `makeSafe`: the methods that make iterators its own
+// (unnamed) functions, the kind's statics copied, both frozen.
 function __makeSafe(unsafe, safe) {
   for (const k of Reflect.ownKeys(unsafe.prototype)) {
-    if (k !== "constructor" && !Object.getOwnPropertyDescriptor(safe.prototype, k)) { Object.defineProperty(safe.prototype, k, Object.getOwnPropertyDescriptor(unsafe.prototype, k)); }
+    if (k !== "constructor" && !Object.getOwnPropertyDescriptor(safe.prototype, k)) {
+      const desc = Object.getOwnPropertyDescriptor(unsafe.prototype, k);
+      if (typeof desc.value === "function" && desc.value.length === 0 && (k === Symbol.iterator || k === "entries" || k === "keys" || k === "values")) {
+        const make = desc.value;
+        desc.value = (0, function () { return Reflect.apply(make, this, []); });
+      }
+      Object.defineProperty(safe.prototype, k, desc);
+    }
+  }
+  for (const k of Object.getOwnPropertySymbols(unsafe)) {
+    if (!Object.getOwnPropertyDescriptor(safe, k)) { Object.defineProperty(safe, k, Object.getOwnPropertyDescriptor(unsafe, k)); }
   }
   Object.setPrototypeOf(safe.prototype, null);
+  Object.freeze(safe.prototype);
+  Object.freeze(safe);
   return safe;
 }
-const __SafeMap = __makeSafe(Map, class SafeMap extends Map { constructor(i) { super(i); } });
-const __SafeSet = __makeSafe(Set, class SafeSet extends Set { constructor(i) { super(i); } });
-const __SafeWeakRef = __makeSafe(WeakRef, class SafeWeakRef extends WeakRef { constructor(i) { super(i); } });
+const __SafeMap = __makeSafe(Map, class SafeMap extends Map { constructor(i = undefined) { super(i); } });
+const __SafeSet = __makeSafe(Set, class SafeSet extends Set { constructor(i = undefined) { super(i); } });
+const __SafeWeakRef = __makeSafe(WeakRef, class SafeWeakRef extends WeakRef { constructor(i = undefined) { super(i); } });
 // What node's `customInspect` of a host's object gives.
 function __customInspect(self, obj, depth, options, inspect) {
   if (depth < 0) { return self; }
@@ -45,6 +59,12 @@ function __invalidThis(type) { return __nodeError(TypeError, "ERR_INVALID_THIS",
 function __webidl(C, tag, names) {
   for (const k of names) { Object.defineProperty(C.prototype, k, { enumerable: true }); }
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, writable: false, enumerable: false, configurable: true });
+}
+// (0035) A stand-in for one of node's sloppy (or native) functions: its own
+// `arguments` and `caller`, `null`, as V8 has them.
+function __sloppy(f) {
+  for (const k of ["arguments", "caller"]) { Object.defineProperty(f, k, { value: null, writable: false, enumerable: false, configurable: false }); }
+  return f;
 }
 function __constants(o, list) { for (const [k, v] of list) { Object.defineProperty(o, k, { value: v, enumerable: true, writable: false, configurable: false }); } }
 const __domNames = [["IndexSizeError", "INDEX_SIZE_ERR"], ["DOMStringSizeError", "DOMSTRING_SIZE_ERR"], ["HierarchyRequestError", "HIERARCHY_REQUEST_ERR"], ["WrongDocumentError", "WRONG_DOCUMENT_ERR"], ["InvalidCharacterError", "INVALID_CHARACTER_ERR"], ["NoDataAllowedError", "NO_DATA_ALLOWED_ERR"], ["NoModificationAllowedError", "NO_MODIFICATION_ALLOWED_ERR"], ["NotFoundError", "NOT_FOUND_ERR"], ["NotSupportedError", "NOT_SUPPORTED_ERR"], ["InUseAttributeError", "INUSE_ATTRIBUTE_ERR"], ["InvalidStateError", "INVALID_STATE_ERR"], ["SyntaxError", "SYNTAX_ERR"], ["InvalidModificationError", "INVALID_MODIFICATION_ERR"], ["NamespaceError", "NAMESPACE_ERR"], ["InvalidAccessError", "INVALID_ACCESS_ERR"], ["ValidationError", "VALIDATION_ERR"], ["TypeMismatchError", "TYPE_MISMATCH_ERR"], ["SecurityError", "SECURITY_ERR"], ["NetworkError", "NETWORK_ERR"], ["AbortError", "ABORT_ERR"], ["URLMismatchError", "URL_MISMATCH_ERR"], ["QuotaExceededError", "QUOTA_EXCEEDED_ERR"], ["TimeoutError", "TIMEOUT_ERR"], ["InvalidNodeTypeError", "INVALID_NODE_TYPE_ERR"], ["DataCloneError", "DATA_CLONE_ERR"]];
@@ -499,10 +519,28 @@ var PerformanceMeasure = class PerformanceMeasure extends PerformanceEntry {
   toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this[__kEntryDetail] }; }
 };
 __webidl(PerformanceMeasure, "PerformanceMeasure", ["detail"]);
+// (0035) As node's: its figures its own (getters named as node's), its
+// prototype `PerformanceEntry.prototype`'s heir.
 const PerformanceNodeTiming = class PerformanceNodeTiming {
   constructor() {
     if (!__perfKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __perfKey = false;
+    const zero = { get() { return 0; } }.get;
+    Object.defineProperties(this, {
+      name: { enumerable: true, configurable: true, value: "node" },
+      entryType: { enumerable: true, configurable: true, value: "node" },
+      startTime: { enumerable: true, configurable: true, value: 0 },
+      duration: { enumerable: true, configurable: true, get: { now() { return __perfNow(); } }.now },
+      nodeStart: { enumerable: true, configurable: true, get: zero },
+      v8Start: { enumerable: true, configurable: true, get: { get() { return 0; } }.get },
+      environment: { enumerable: true, configurable: true, get: { get() { return 0; } }.get },
+      // -1 until the event loop has run (a timer's or immediate's turn), as node's.
+      loopStart: { enumerable: true, configurable: true, get: { get() { return __loopStarted() ? 0 : -1; } }.get },
+      loopExit: { enumerable: true, configurable: true, get: { get() { return -1; } }.get },
+      bootstrapComplete: { enumerable: true, configurable: true, get: { get() { return 0; } }.get },
+      idleTime: { enumerable: true, configurable: true, get: { loopIdleTime() { return 0; } }.loopIdleTime },
+      uvMetricsInfo: { enumerable: true, configurable: true, get: { get() { return { loopCount: __loopStarted() ? 1 : 0, events: 0, eventsWaiting: 0 }; } }.get },
+    });
   }
   [__custom](depth, options) {
     const inspect = arguments[2];
@@ -510,21 +548,9 @@ const PerformanceNodeTiming = class PerformanceNodeTiming {
     const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
     return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
   }
-  get name() { return "node"; }
-  get entryType() { return "node"; }
-  get startTime() { return 0; }
-  get duration() { return __perfNow(); }
-  get nodeStart() { return 0; }
-  get v8Start() { return 0; }
-  get environment() { return 0; }
-  get bootstrapComplete() { return 0; }
-  get idleTime() { return 0; }
-  // -1 until the event loop has run (a timer's or immediate's turn), as node's.
-  get loopStart() { return __loopStarted() ? 0 : -1; }
-  get loopExit() { return -1; }
   toJSON() { return { name: "node", entryType: "node", startTime: 0, duration: this.duration, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: this.loopStart, loopExit: -1, idleTime: 0 }; }
 };
-__webidl(PerformanceNodeTiming, "PerformanceNodeTiming", ["name", "entryType", "startTime", "duration", "nodeStart", "v8Start", "environment", "bootstrapComplete", "idleTime", "loopStart", "loopExit"]);
+Object.setPrototypeOf(PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
 // The clock read.
 function __perfNow() {
   return __perf.now();
@@ -548,58 +574,153 @@ function __perfAdd(e) {
 const __perfObservers = new Set();
 let __perfPending = false;
 function __perfNotify(e) {
-  for (const o of __perfObservers) { o[__kPerfQueue](e); }
+  for (const o of __perfObservers) { o[__kMaybeBuffer](e); }
 }
-const __kPerfQueue = Symbol("kQueue"), __kPerfBuffer = Symbol("kBuffer"), __kPerfCallback = Symbol("kCallback"), __kPerfTypes = Symbol("kEntryTypes");
-// (0034) A list made only by the observers (`__perfList`), its
-// constructor of node's length.
-let __perfList;
+// (0035) node's `PerformanceObserver` and `PerformanceObserverEntryList`
+// (its `internal/perf/observe`).
+const __kMaybeBuffer = Symbol("kMaybeBuffer"), __kDispatch = Symbol("kDispatch"), __kPerfBuffer = Symbol("kBuffer"), __kSkipThrow = Symbol("kSkipThrow");
+const __perfSupported = Object.freeze(["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]);
+const __perfPendings = new Set();
+const __perfThis = (o, C) => { if (o === null || typeof o !== "object" || !(__kPerfBuffer in o)) { throw __nodeError(TypeError, "ERR_INVALID_THIS", `Value of "this" must be of type ${C}`); } };
+function __perfQueuePending() {
+  if (__perfPending) { return; }
+  __perfPending = true;
+  setImmediate(() => {
+    __perfPending = false;
+    const pendings = Array.from(__perfPendings.values());
+    __perfPendings.clear();
+    for (const pending of pendings) { pending[__kDispatch](); }
+  });
+}
 var PerformanceObserverEntryList = class PerformanceObserverEntryList {
-  #entries;
-  constructor() { if (arguments[0] !== __kPerfBuffer) { throw new TypeError("Illegal constructor"); } this.#entries = []; }
-  static { __perfList = (entries) => { const l = new PerformanceObserverEntryList(__kPerfBuffer); l.#entries = entries; return l; }; }
-  getEntries() { return this.#entries.slice(); }
-  getEntriesByType(type) { return this.#entries.filter((e) => e.entryType === String(type)); }
-  getEntriesByName(name, type = undefined) { return this.#entries.filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); }
+  constructor(skipThrowSymbol = undefined, entries = []) {
+    if (skipThrowSymbol !== __kSkipThrow) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
+    this[__kPerfBuffer] = entries.sort((first, second) => first.startTime - second.startTime);
+  }
+  getEntries() { __perfThis(this, "PerformanceObserverEntryList"); return this[__kPerfBuffer].slice(); }
+  getEntriesByType(type) {
+    __perfThis(this, "PerformanceObserverEntryList");
+    if (arguments.length === 0) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "type" argument must be specified'); }
+    type = `${type}`;
+    return this[__kPerfBuffer].filter((entry) => entry.entryType === type);
+  }
+  getEntriesByName(name, type = undefined) {
+    __perfThis(this, "PerformanceObserverEntryList");
+    if (arguments.length === 0) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "name" argument must be specified'); }
+    name = `${name}`;
+    if (type != null) { return this[__kPerfBuffer].filter((entry) => entry.name === name && entry.entryType === type); }
+    return this[__kPerfBuffer].filter((entry) => entry.name === name);
+  }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `PerformanceObserverEntryList ${inspect(this[__kPerfBuffer], opts)}`;
+  }
 };
+__webidl(PerformanceObserverEntryList, "PerformanceObserverEntryList", ["getEntries", "getEntriesByType", "getEntriesByName"]);
 var PerformanceObserver = class PerformanceObserver {
+  #buffer = [];
+  #entryTypes = new Set();
+  #type;
+  #callback;
   constructor(callback) {
     if (typeof callback !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "callback" argument must be of type function. Received ' + __argType(callback)); }
-    this[__kPerfCallback] = callback;
-    this[__kPerfBuffer] = [];
-    this[__kPerfTypes] = new Set();
+    this.#callback = callback;
   }
   observe(options = {}) {
     if (options === null || typeof options !== "object") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object. Received ' + __argType(options)); }
-    const types = options.entryTypes !== undefined ? options.entryTypes : [options.type];
-    for (const t of types) { if (PerformanceObserver.supportedEntryTypes.includes(t)) { this[__kPerfTypes].add(t); } }
-    __perfObservers.add(this);
-    if (options.buffered && options.type !== undefined) { for (const e of __perfEntries) { this[__kPerfQueue](e); } }
-  }
-  disconnect() { __perfObservers.delete(this); this[__kPerfBuffer] = []; }
-  takeRecords() { const r = this[__kPerfBuffer]; this[__kPerfBuffer] = []; return r; }
-  [__kPerfQueue](e) {
-    if (!this[__kPerfTypes].has(e.entryType)) { return; }
-    this[__kPerfBuffer].push(e);
-    if (__perfPending) { return; }
-    __perfPending = true;
-    setImmediate(() => {
-      __perfPending = false;
-      for (const o of [...__perfObservers]) {
-        const list = o.takeRecords();
-        if (list.length > 0) { o[__kPerfCallback].call(o, __perfList(list), o); }
+    const { entryTypes, type, buffered } = { ...options };
+    if (entryTypes === undefined && type === undefined) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "options.entryTypes" or "options.type" argument must be specified'); }
+    if (entryTypes != null && type != null) { throw __nodeError(TypeError, "ERR_INVALID_ARG_VALUE", "The property 'options.entryTypes' options.entryTypes can not set with options.type together. Received " + __inspect(entryTypes)); }
+    switch (this.#type) {
+      case undefined:
+        if (entryTypes !== undefined) { this.#type = 1; }
+        if (type !== undefined) { this.#type = 0; }
+        break;
+      case 0:
+        if (entryTypes !== undefined) { throw new DOMException("PerformanceObserver can not change to multiple observations", "InvalidModificationError"); }
+        break;
+      case 1:
+        if (type !== undefined) { throw new DOMException("PerformanceObserver can not change to single observation", "InvalidModificationError"); }
+        break;
+    }
+    if (this.#type === 1) {
+      if (!Array.isArray(entryTypes)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.entryTypes" property must be an instance of string[]. Received ' + __argType(entryTypes)); }
+      this.#entryTypes.clear();
+      for (let n = 0; n < entryTypes.length; n++) { if (__perfSupported.includes(entryTypes[n])) { this.#entryTypes.add(entryTypes[n]); } }
+    } else {
+      if (!__perfSupported.includes(type)) { return; }
+      this.#entryTypes.add(type);
+      if (buffered) {
+        for (const e of __perfEntries) { if (e.entryType === type) { this.#buffer.push(e); } }
+        __perfPendings.add(this);
+        if (__perfPendings.size) { __perfQueuePending(); }
       }
-    });
+    }
+    if (this.#entryTypes.size) { __perfObservers.add(this); } else { this.disconnect(); }
   }
-  static get supportedEntryTypes() { return ["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]; }
+  disconnect() {
+    __perfObservers.delete(this);
+    __perfPendings.delete(this);
+    this.#buffer = [];
+    this.#entryTypes.clear();
+    this.#type = undefined;
+  }
+  takeRecords() {
+    const list = this.#buffer;
+    this.#buffer = [];
+    return list;
+  }
+  static get supportedEntryTypes() { return __perfSupported; }
+  [__kMaybeBuffer](entry) {
+    if (!this.#entryTypes.has(entry.entryType)) { return; }
+    this.#buffer.push(entry);
+    __perfPendings.add(this);
+    if (__perfPendings.size) { __perfQueuePending(); }
+  }
+  [__kDispatch]() {
+    const entryList = new PerformanceObserverEntryList(__kSkipThrow, this.takeRecords());
+    this.#callback(entryList, this);
+  }
+  [__custom](depth, options) {
+    const inspect = arguments[2];
+    if (depth < 0) { return this; }
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    return `PerformanceObserver ${inspect({ connected: __perfObservers.has(this), pending: __perfPendings.has(this), entryTypes: Array.from(this.#entryTypes), buffer: this.#buffer }, opts)}`;
+  }
 };
-// (0034) node's enumerable members.
-for (const [C, ks] of [[PerformanceObserver, ["observe", "disconnect", "takeRecords"]], [PerformanceObserverEntryList, ["getEntries", "getEntriesByType", "getEntriesByName"]]]) {
-  for (const k of ks) { Object.defineProperty(C.prototype, k, { enumerable: true }); }
-}
+__webidl(PerformanceObserver, "PerformanceObserver", ["observe", "disconnect", "takeRecords"]);
+// (0035) node's: none is ever made (a run fetches nothing).
 var PerformanceResourceTiming = class PerformanceResourceTiming extends PerformanceEntry {
-  constructor() { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
+  constructor(skipThrowSymbol = undefined, name = undefined, type = undefined) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
+  get name() { return __prtThis(); }
+  get startTime() { return __prtThis(); }
+  get duration() { return __prtThis(); }
+  get initiatorType() { return __prtThis(); }
+  get workerStart() { return __prtThis(); }
+  get redirectStart() { return __prtThis(); }
+  get redirectEnd() { return __prtThis(); }
+  get fetchStart() { return __prtThis(); }
+  get domainLookupStart() { return __prtThis(); }
+  get domainLookupEnd() { return __prtThis(); }
+  get connectStart() { return __prtThis(); }
+  get connectEnd() { return __prtThis(); }
+  get secureConnectionStart() { return __prtThis(); }
+  get nextHopProtocol() { return __prtThis(); }
+  get requestStart() { return __prtThis(); }
+  get responseStart() { return __prtThis(); }
+  get responseEnd() { return __prtThis(); }
+  get encodedBodySize() { return __prtThis(); }
+  get decodedBodySize() { return __prtThis(); }
+  get transferSize() { return __prtThis(); }
+  get deliveryType() { return __prtThis(); }
+  get responseStatus() { return __prtThis(); }
+  toJSON() { return __prtThis(); }
 };
+function __prtThis() { throw __nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type PerformanceResourceTiming'); }
+__webidl(PerformanceResourceTiming, "PerformanceResourceTiming", ["initiatorType", "workerStart", "redirectStart", "redirectEnd", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "secureConnectionStart", "nextHopProtocol", "requestStart", "responseStart", "responseEnd", "encodedBodySize", "decodedBodySize", "transferSize", "deliveryType", "responseStatus", "toJSON"]);
+{ const d = Object.getOwnPropertyDescriptor(PerformanceResourceTiming.prototype, Symbol.toStringTag); delete PerformanceResourceTiming.prototype[Symbol.toStringTag]; Object.defineProperty(PerformanceResourceTiming.prototype, Symbol.toStringTag, { ...d, writable: false }); }
 
 let __perfKeyMade = false;
 var Performance = class Performance extends EventTarget {
@@ -655,27 +776,31 @@ var Performance = class Performance extends EventTarget {
   setResourceTimingBufferSize(maxSize) {}
   get timeOrigin() { __perfNow(); return __perf.timeOrigin; }
   toJSON() { return { nodeTiming: this.nodeTiming, timeOrigin: this.timeOrigin, eventLoopUtilization: this.eventLoopUtilization() }; }
-  eventLoopUtilization(util1, util2) {
-    const now = __perfNow();
-    if (util1 === undefined) { return { idle: 0, active: now, utilization: now > 0 ? 1 : 0 }; }
-    const a = util2 === undefined ? now - util1.active : util1.active - util2.active;
-    return { idle: 0, active: a, utilization: a > 0 ? 1 : 0 };
-  }
-  markResourceTiming(timingInfo, requestedUrl, initiatorType, global, cacheMode, bodyInfo, responseStatus, deliveryType = undefined) {}
-  timerify(fn, options = {}) {
-    if (typeof fn !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "fn" argument must be of type function. Received ' + __argType(fn)); }
-    const timerified = function (...args) { return fn.apply(this, args); };
-    Object.defineProperty(timerified, "name", { value: "timerified " + fn.name, configurable: true });
-    Object.defineProperty(timerified, "length", { value: fn.length, configurable: true });
-    return timerified;
-  }
   get onresourcetimingbufferfull() { return this.#onfull; }
   set onresourcetimingbufferfull(f) { this.#onfull = f; }
 };
 __webidl(Performance, "Performance", ["clearMarks", "clearMeasures", "clearResourceTimings", "getEntries", "getEntriesByName", "getEntriesByType", "mark", "measure", "now", "setResourceTimingBufferSize", "timeOrigin", "toJSON", "onresourcetimingbufferfull"]);
 __perfKey = true;
 Object.defineProperty(Performance.prototype, "nodeTiming", { value: new PerformanceNodeTiming(), writable: true, enumerable: false, configurable: true });
-for (const k of ["eventLoopUtilization", "markResourceTiming", "timerify"]) { Object.defineProperty(Performance.prototype, k, { enumerable: false }); }
+// (0035) node's `function`s (their own prototypes).
+const __perfFns = (() => {
+function eventLoopUtilization(util1, util2) {
+  const now = __perfNow();
+  if (util1 === undefined) { return { idle: 0, active: now, utilization: now > 0 ? 1 : 0 }; }
+  const a = util2 === undefined ? now - util1.active : util1.active - util2.active;
+  return { idle: 0, active: a, utilization: a > 0 ? 1 : 0 };
+}
+function markResourceTiming(timingInfo, requestedUrl, initiatorType, global, cacheMode, bodyInfo, responseStatus, deliveryType = undefined) {}
+function timerify(fn, options = {}) {
+  if (typeof fn !== "function") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "fn" argument must be of type function. Received ' + __argType(fn)); }
+  const timerified = function (...args) { return fn.apply(this, args); };
+  Object.defineProperty(timerified, "name", { value: "timerified " + fn.name, configurable: true });
+  Object.defineProperty(timerified, "length", { value: fn.length, configurable: true });
+  return timerified;
+}
+return { eventLoopUtilization, markResourceTiming, timerify };
+})();
+for (const k of ["eventLoopUtilization", "markResourceTiming", "timerify"]) { Object.defineProperty(Performance.prototype, k, { value: __perfFns[k], writable: true, enumerable: false, configurable: true }); }
 // In node's order: `nodeTiming` and the rest after `toJSON`.
 for (const k of ["eventLoopUtilization", "nodeTiming", "markResourceTiming", "timerify", "onresourcetimingbufferfull"]) {
   const d = Object.getOwnPropertyDescriptor(Performance.prototype, k);

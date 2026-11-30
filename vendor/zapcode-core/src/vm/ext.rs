@@ -1200,10 +1200,19 @@ impl Vm {
                         k.extend(b.own_symbols().into_iter().map(Value::Symbol));
                         k
                     }
-                    v => match super::builtins::call_global_method("Object", "getOwnPropertyNames", &[v], &mut self.stdout, &self.tracker, &self.limits)? {
-                        Some(Value::Array(a)) => a.to_vec(),
-                        _ => Vec::new(),
-                    },
+                    v => {
+                        let mut k = match super::builtins::call_global_method("Object", "getOwnPropertyNames", &[v.clone()], &mut self.stdout, &self.tracker, &self.limits)? {
+                            Some(Value::Array(a)) => a.to_vec(),
+                            _ => Vec::new(),
+                        };
+                        // (0035) An array's, a Set's or Map's own symbols too.
+                        if matches!(v, Value::Map(_) | Value::Array(_)) {
+                            if let Some(h) = super::subclass::holder(&v, false) {
+                                k.extend(h.borrow().own_symbols().into_iter().map(Value::Symbol));
+                            }
+                        }
+                        k
+                    }
                 };
                 keys.dedup_by(|a, b| a.strict_eq(b));
                 Value::array(keys)

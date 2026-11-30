@@ -2603,6 +2603,8 @@ impl Prim {
                 Value::Object(o) if super::needs_prim(&v) => o.clone(),
                 // (0026) A subclass's array, Set or Map: its class's methods.
                 Value::Array(_) | Value::Map(_) if super::needs_prim(&v) => super::subclass::custom_proto(&v).expect("a subclass's"),
+                // (0035) A function's own (its own object's).
+                Value::Function(f) if super::needs_prim(&v) => f.props().expect("its own object"),
                 // Without methods of its own: as the VM writes it.
                 _ => {
                     self.done_with(Value::String(Arc::from(v.to_js_string().as_str())));

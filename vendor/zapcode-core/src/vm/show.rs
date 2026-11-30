@@ -746,6 +746,8 @@ impl Vm {
                 // (0029) `Intl.DateTimeFormat` by its own name (`DateTimeFormat`).
                 mk(Some("Function".to_string()), None, Kind::Function { name: n.trim_start_matches("Intl.").to_string(), class: false, extends: None, is_async: false, generator: false }, Vec::new())
             }
+            // (0035) `Function.prototype`, an unnamed function whose prototype is `Object.prototype`.
+            ObjectKind::Builtin(n) if n.as_ref() == "Function.prototype" => mk(Some("Object".to_string()), None, Kind::Function { name: String::new(), class: false, extends: None, is_async: false, generator: false }, Vec::new()),
             // (0029) The global object, as node shows it.
             ObjectKind::Builtin(n) if n.as_ref() == "globalThis" => mk(Some("Object".to_string()), Some("global".to_string()), Kind::Plain, self.props_of(o, level, shallow, b, &[])),
             // (0034) `crypto`, a `Crypto` (its own members none).
@@ -755,7 +757,10 @@ impl Vm {
             // has one, its enumerable members (`URL.prototype`'s).
             ObjectKind::Builtin(n) => {
                 let ctor = if matches!(n.as_ref(), "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype") { "Function" } else { "Object" };
-                let tag = (super::reflect::has_member(&n, "@@toStringTag") != Some(false)).then(|| n.trim_end_matches(".prototype").to_string());
+                // (0035) A function's prototype of none of node's tables
+                // (`setTimeout.prototype`, the global object's) has none.
+                let plain = super::reflect::has_member(&n, "@@toStringTag").is_none() && (n.as_ref() == super::builtins::GLOBAL_PROTO || n.strip_suffix(".prototype").is_some_and(|f| super::reflect::has_member(f, "prototype").is_some() || super::STATIC_FN_PROTOS.iter().any(|(o, m)| f == format!("{}.{m}", super::static_owner(o)))));
+                let tag = (!plain && super::reflect::has_member(&n, "@@toStringTag") != Some(false)).then(|| n.trim_end_matches(".prototype").to_string());
                 let mut props = self.props_of(o, level, shallow, b, &[]);
                 if !shallow {
                     for (k, acc) in super::reflect::enumerable_members(&n) {

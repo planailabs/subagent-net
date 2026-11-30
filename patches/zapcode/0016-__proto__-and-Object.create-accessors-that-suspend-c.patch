@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subnet <subnet@localhost>
 Date: Fri, 27 Nov 2026 21:31:54 +0100
-Subject: [PATCH 16/34] __proto__ and Object.create; accessors that suspend;
+Subject: [PATCH 16/35] __proto__ and Object.create; accessors that suspend;
  classes are functions; the temporal dead zone; iterators
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

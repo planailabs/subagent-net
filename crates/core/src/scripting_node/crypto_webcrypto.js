@@ -959,17 +959,11 @@ class SubtleCrypto {
 }
 const subtle = ReflectConstruct(function() {}, [], SubtleCrypto);
 
-class Crypto {
-  constructor() {
-    throw new ERR_ILLEGAL_CONSTRUCTOR();
-  }
-
-  get subtle() {
+const Crypto = __Crypto; ObjectDefineProperty(Crypto.prototype, 'subtle', { __proto__: null, get: { get subtle() {
     if (this !== crypto) throw new ERR_INVALID_THIS('Crypto');
     return subtle;
-  }
-}
-const crypto = globalThis.crypto; Object.setPrototypeOf(crypto, Crypto.prototype);
+  } }.__lookupGetter__('subtle') }); /* the prelude's class (`crypto`'s prototype from the start), this module's members */
+const crypto = __cryptoObject;
 
 function getRandomValues(array) {
   if (this !== crypto) throw new ERR_INVALID_THIS('Crypto');

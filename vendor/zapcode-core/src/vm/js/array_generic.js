@@ -537,12 +537,10 @@ function typedOf(O, a, E) {
   for (let k = 0; k < len; k++) A[k] = a[k];
   return A;
 }
-0;
 // (0034) Each element's `toLocaleString(locales, options)`, as ECMA-402 has it.
 function toLocaleString(O, a, E) {
   let len = +O.length;
-  if (!(len > 0)) len = 0;
-  len = len - (len % 1);
+  len = len !== len || len <= 0 ? 0 : len >= 9007199254740991 ? 9007199254740991 : len - (len % 1);
   let R = "";
   for (let k = 0; k !== len; k++) {
     if (k !== 0) R += ",";
@@ -558,8 +556,5 @@ function sortCompareDefault(x, y) {
   const a = `${x}`;
   const b = `${y}`;
   if (a === b) return 0;
-  if (a < b) {
-    return -1;
-  }
-  return 1;
+  return a < b ? -1 : 1;
 }

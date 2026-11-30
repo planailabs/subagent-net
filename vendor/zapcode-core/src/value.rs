@@ -3260,6 +3260,8 @@ impl Value {
                     _ => "object",
                 },
                 ObjectKind::Builtin(n) if is_builtin_function(n) => "function",
+                // (0035) `Function.prototype` is a function, as V8's.
+                ObjectKind::Builtin(n) if n.as_ref() == "Function.prototype" => "function",
                 _ => "object",
             },
             Value::Map(_) => "object",
@@ -3372,6 +3374,8 @@ impl Value {
                 // (0025) A class's source; a built-in constructor's.
                 ObjectKind::Class(c) => out.push_str(&source_slice(c.span).unwrap_or_else(|| native_source(&c.name))),
                 ObjectKind::Builtin(n) if is_builtin_function(n) => out.push_str(&native_source(n.rsplit('.').next().unwrap_or(n))),
+                // (0035) `Function.prototype`, an unnamed native function.
+                ObjectKind::Builtin(n) if n.as_ref() == "Function.prototype" => out.push_str(&native_source("")),
                 // (0025) The newer kinds as `String(x)` writes them.
                 ObjectKind::Ext(x) => out.push_str(&ext_text(x)),
                 // (subnet patch) An error reads as `Name: message`.

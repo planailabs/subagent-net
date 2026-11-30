@@ -18,6 +18,8 @@ objs.push(["Generator.prototype", Object.getPrototypeOf(gen()).__proto__], ["Asy
 const GF = Object.getPrototypeOf(gen), AGF = Object.getPrototypeOf(agen), AF = Object.getPrototypeOf(async function () {});
 objs.push(["AsyncIterator.prototype", Object.getPrototypeOf(Object.getPrototypeOf(agen.prototype))], ["GeneratorFunction", GF.constructor], ["GeneratorFunction.prototype", GF], ["AsyncGeneratorFunction", AGF.constructor], ["AsyncGeneratorFunction.prototype", AGF], ["AsyncFunction", AF.constructor], ["AsyncFunction.prototype", AF]);
 objs.push(["Array Iterator.prototype", Object.getPrototypeOf([][Symbol.iterator]())], ["Map Iterator.prototype", Object.getPrototypeOf(new Map()[Symbol.iterator]())], ["Set Iterator.prototype", Object.getPrototypeOf(new Set()[Symbol.iterator]())], ["String Iterator.prototype", Object.getPrototypeOf(""[Symbol.iterator]())], ["RegExp String Iterator.prototype", Object.getPrototypeOf(/a/[Symbol.matchAll](""))], ["Iterator Helper.prototype", Object.getPrototypeOf([].values().map((x) => x))]);
+// (0035) The built-ins' static functions node writes with `function` (a `prototype` of their own).
+objs.push(["URL.createObjectURL", URL.createObjectURL], ["URL.revokeObjectURL", URL.revokeObjectURL], ["Error.ErrorPrepareStackTrace", Error.prepareStackTrace]);
 const out = [];
 for (const [n, o] of objs) {
   const rows = [];

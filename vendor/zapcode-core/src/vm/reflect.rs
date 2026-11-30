@@ -109,6 +109,8 @@ fn builtin_subject(v: &Value) -> Option<(String, bool)> {
             None
         }
         Value::BuiltinMethod { object_name, method_name } if object_name.as_ref() == "__global__" => Some((method_name.to_string(), true)),
+        // (0035) A static function of node's tables (`URL.createObjectURL`).
+        Value::BuiltinMethod { object_name, method_name } if super::STATIC_FN_PROTOS.contains(&(object_name.as_ref(), method_name.as_ref())) => Some((format!("{}.{method_name}", super::static_owner(object_name)), true)),
         Value::BuiltinMethod { .. } => Some((String::new(), true)),
         _ => None,
     }

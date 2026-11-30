@@ -1164,3 +1164,144 @@ console.log(util.diff(["a", "b", "c"], ["a", "c", "d"]), typeof ns.MIMEParams, O
 TypeError ERR_INVALID_MIME_SYNTAX The MIME syntax for a type in "x" is invalid
 [ [ 0, 'a' ], [ 1, 'b' ], [ 0, 'c' ], [ -1, 'd' ] ] function true function"#);
 }
+
+// 0035
+
+#[test]
+fn process_has_every_member_of_nodes() {
+    // (0035) Every member node 22's `process` has, with fixed, safe figures:
+    // its bindings and native addons none (node's errors), no `.env` file,
+    // no other program, no ids to set; source maps, `features`, `config`,
+    // `allowedNodeEnvironmentFlags` and `report` as node's; `ref`/`unref`;
+    // node's names, lengths and prototypes of its functions; a capture
+    // callback takes what nothing caught. (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const t = (f) => { try { console.log("ok", f()); } catch (e) { console.log(e.name, e.code, e.message); } };
+t(() => process.binding("xyz")); t(() => process._linkedBinding("x")); t(() => process.dlopen()); t(() => process.dlopen({}, "/x.node")); t(() => process.dlopen({ exports: {} }, "/x.node"));
+t(() => process.loadEnvFile()); t(() => process.execve(1)); t(() => process.setuid(0)); t(() => process.setSourceMapsEnabled(1));
+t(() => process.getBuiltinModule("node:os").EOL === "\n"); t(() => process.getBuiltinModule("nope"));
+console.log(process.sourceMapsEnabled, process.debugPort, process._preload_modules, process.features.inspector, process.features.typescript, Object.keys(process.config), typeof process.report.getReport);
+const f = process.allowedNodeEnvironmentFlags; console.log(f.has("--max-old-space-size=4"), f.has("max_old_space_size"), f.has("--nope"), Object.isFrozen(f), Object.getOwnPropertyDescriptor(process, "allowedNodeEnvironmentFlags").writable);
+const o = { ref() { console.log("ref"); }, [Symbol.for("nodejs.unref")]() { console.log("unref sym"); } }; process.ref(o); process.unref(o);
+console.log([process.cwd, process.umask, process.chdir, process.hrtime.bigint, process.openStdin, process._tickCallback, process.setuid, process.uptime, process.memoryUsage.rss].map((g) => `${g.name}/${g.length}/${Object.hasOwn(g, "prototype")}`).join(" "));
+console.log(Object.getOwnPropertyDescriptor(process, "stdin").get.name, Object.getOwnPropertyDescriptor(process, "report").get.name, Reflect.ownKeys(process.constructor).join());
+process.setUncaughtExceptionCaptureCallback((e) => console.log("captured", e.message));
+setTimeout(() => { throw new Error("late"); }, 1);"#));
+    assert_eq!(done_console(&step), r#"Error undefined No such module: xyz
+Error ERR_INVALID_MODULE No such binding was linked: x
+TypeError ERR_MISSING_ARGS process.dlopen needs at least 2 arguments
+TypeError undefined Cannot convert undefined or null to object
+Error ERR_DLOPEN_FAILED /x.node: cannot open shared object file: No such file or directory
+Error ENOENT ENOENT: no such file or directory, open '.env'
+TypeError ERR_INVALID_ARG_TYPE The "execPath" argument must be of type string. Received type number (1)
+Error EPERM EPERM, Operation not permitted
+TypeError ERR_INVALID_ARG_TYPE The "enabled" argument must be of type boolean. Received type number (1)
+ok true
+ok undefined
+false 9229 [] true strip [ 'variables', 'target_defaults' ] function
+true true false true true
+ref
+unref sym
+wrappedCwd/0/true wrappedUmask/1/true /1/true hrtimeBigInt/0/true /0/true runNextTicks/0/true /1/true uptime/0/false rss/0/false
+getStdin get length,name,arguments,caller,prototype
+(node:1) ExperimentalWarning: process.execve is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+captured late"#);
+    assert_eq!(calls, 0);
+    // Its fixed figures (node's are the machine's): ids 1000, no handles,
+    // and a module node has but a script hasn't fails as its import does.
+    let (step, _) = on_tools(&prog(r#"let e; try { process.getBuiltinModule("node:fs"); } catch (err) { e = err.code; }
+console.log(process.getuid(), process.getegid(), process.getgroups(), process._getActiveHandles(), e, process.constrainedMemory(), process.moduleLoadList.length > 0);"#));
+    assert_eq!(done_console(&step), "1000 1000 [ 1000 ] [] ERR_UNKNOWN_BUILTIN_MODULE 0 true");
+}
+
+#[test]
+fn process_stdio_are_nodes_streams() {
+    // (0035) `process.stdout`, `stderr` and `stdin` are node's own streams
+    // (made when first asked for), pipes: writes go to the console, a
+    // write's callback after it, node's errors; stdin a pipe with nothing
+    // in it that ends in the poll phase, closed after the immediates.
+    // (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const { Writable, Readable } = await import("node:stream");
+process.stdout.write("a");
+process.stdout.write("b\n", (...a) => console.log("written", a.length));
+console.log(process.stdout instanceof Writable, process.stdin instanceof Readable, process.stdout.fd, process.stderr.fd, process.stdout._type, process.stdout.isTTY, process.stdout._isStdio, process.stdout._destroy.name);
+process.stderr.write(Buffer.from("buf\n"));
+try { process.stdout.write(1); } catch (e) { console.log(e.code); }
+process.stdin.on("data", (d) => console.log("data", d));
+process.stdin.on("end", () => console.log("end"));
+process.stdin.on("close", () => console.log("close"));
+setImmediate(() => console.log("immediate"));
+process.nextTick(() => console.log("tick"));
+console.log(console._stdout === process.stdout);"#));
+    assert_eq!(done_console(&step), r#"ab
+true true 1 2 pipe undefined true dummyDestroy
+buf
+ERR_INVALID_ARG_TYPE
+true
+written 1
+tick
+end
+immediate
+close"#);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn built_ins_have_nodes_shapes_and_prototypes() {
+    // (0035) `crypto` a `Crypto` from the start, `Function.prototype` a
+    // function, the global object's prototype node's, node's sloppy
+    // functions' `arguments` and `caller`, its `function`s' prototypes, its
+    // internals' symbols and member orders (MessagePort, NodeEventTarget,
+    // Blob, Console, the performance observers), `SafeMap`s, `os`'s checked
+    // and converting functions and null-prototype constants, `util.types`'
+    // unnamed functions, `timers`' deprecated ones. (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const util = await import("node:util"), os = await import("node:os"), timers = await import("node:timers"), perf = await import("node:perf_hooks");
+console.log(Object.getPrototypeOf(crypto) === Crypto.prototype, crypto.constructor === Crypto, crypto.foo, Reflect.ownKeys(Crypto.prototype).map(String).join());
+try { crypto.getRandomValues.call({}, new Uint8Array(1)); } catch (e) { console.log(e.code); }
+console.log(typeof Function.prototype, Function.prototype(), Object.prototype.toString.call(Function.prototype), Reflect.ownKeys(Object.getPrototypeOf(globalThis)).join(), Object.getPrototypeOf(Object.getPrototypeOf(globalThis)) === Object.prototype);
+console.log(Reflect.ownKeys(MessageChannel).join(), Reflect.ownKeys(MessagePort.prototype).map(String).join(), Object.keys(Object.getPrototypeOf(MessagePort.prototype)).join(), Object.getPrototypeOf(MessagePort.prototype).off.length);
+console.log(Reflect.ownKeys(URL.createObjectURL).join(), Reflect.ownKeys(Buffer.from).join(), Reflect.ownKeys(Buffer.of).join(), Reflect.ownKeys(Blob.prototype).map(String).join());
+console.log(console._times, Object.getPrototypeOf(console._times).constructor.name, Reflect.ownKeys(console.Console.prototype).length, console.Console.prototype.dirxml === console.Console.prototype.log, console instanceof console.Console, typeof console.Console[Symbol.hasInstance]);
+console.log(`${os.platform}`, `${os.arch}`, os.homedir.name, os.homedir.withoutStackTrace.name, Object.getPrototypeOf(os.constants), Object.isFrozen(os.constants.signals), os.constants.errno.EAFNOSUPPORT, os.availableParallelism.name);
+console.log(util.types.isDate.name, util.types.isDate.length, util.isDate.length, util.types.isUint8Array.name, util.types.isKeyObject.name, util.types.isKeyObject({}), typeof util.promisify.custom, Object.getPrototypeOf(util.isArray) === Array.isArray, util.setTraceSigInt.length);
+console.log(timers.active.name, Object.getPrototypeOf(timers.active).name, Object.getOwnPropertyDescriptor(timers.default, "promises").set, Object.keys(performance.nodeTiming).join(), Object.getPrototypeOf(Object.getPrototypeOf(performance.nodeTiming)) === PerformanceEntry.prototype);
+console.log(new PerformanceObserver(() => {}), Object.prototype.toString.call(PerformanceObserverEntryList.prototype), Reflect.ownKeys(PerformanceResourceTiming.prototype).length, Object.getOwnPropertyNames(perf.constants).length, Object.keys(perf.constants).length);
+console.log(Object.getPrototypeOf(process.env).constructor.name, (await import("node:buffer")).SlowBuffer.name, Object.keys(await import("node:buffer")).length);"#));
+    assert_eq!(done_console(&step), r#"true true undefined constructor,subtle,getRandomValues,randomUUID,Symbol(Symbol.toStringTag)
+ERR_INVALID_THIS
+function undefined [object Function] constructor true
+length,name,arguments,caller,prototype postMessage,start,constructor,ref,unref,hasRef,onmessage,onmessageerror,close,Symbol(kCreateEvent),Symbol(oninit),Symbol(handle_onclose),Symbol(nodejs.util.inspect.custom) setMaxListeners,getMaxListeners,eventNames,listenerCount,off,removeListener,on,addListener,emit,once,removeAllListeners 3
+length,name,prototype length,name,prototype length,name constructor,type,size,slice,arrayBuffer,text,bytes,stream,Symbol(nodejs.util.inspect.custom),Symbol(messaging_clone_symbol),Symbol(messaging_deserialize_symbol),Symbol(Symbol.toStringTag)
+SafeMap(0) {} SafeMap 27 true true function
+linux x64 wrappedFn checkError null true 97 
+ 0 0 isUint8Array value false symbol true 1
+deprecated active undefined name,entryType,startTime,duration,nodeStart,v8Start,environment,loopStart,loopExit,bootstrapComplete,idleTime,uvMetricsInfo true
+PerformanceObserver { connected: false, pending: false, entryTypes: [], buffer: [] } [object PerformanceObserverEntryList] 25 24 11
+ SlowBuffer 15"#);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn process_callbacks_call_tools_through_bytes() {
+    // (0035) What node calls back may call a tool: a performance observer
+    // (its own turn), a stdout write's callback, stdin's `end`, a
+    // finalization callback at the exit, an uncaught exception's capture
+    // callback; every suspension through bytes. (node 22's output.)
+    let (step, calls) = on_tools(&prog(r#"const log = [];
+new PerformanceObserver((list, obs) => { log.push(tools.web.fetch({ url: list.getEntries().map((e) => e.name).join() })); obs.disconnect(); }).observe({ type: "mark" });
+performance.mark("m1"); performance.mark("m2");
+process.stdout.write("x\n", () => log.push(tools.web.fetch({ url: "written" })));
+process.stdin.on("end", () => log.push(tools.web.fetch({ url: "stdin end" })));
+process.stdin.resume();
+const held = { name: "held" };
+process.finalization.register(held, (obj, event) => console.log(event, obj.name, tools.web.fetch({ url: "fin" })));
+process.setUncaughtExceptionCaptureCallback((e) => log.push(tools.web.fetch({ url: e.message })));
+setImmediate(() => { throw new Error("thrown"); });
+process.on("beforeExit", () => console.log(log));"#));
+    assert_eq!(done_console(&step), r#"x
+(node:1) ExperimentalWarning: process.finalization.register is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+[ 'page written', 'page stdin end', 'page m1,m2', 'page thrown' ]
+exit held page fin"#);
+    assert_eq!(calls, 5);
+}

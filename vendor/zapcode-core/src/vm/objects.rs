@@ -146,16 +146,18 @@ fn define_on_object(o: &ObjectRef, key: &Key, d: Desc) -> Result<()> {
     let configurable = d.configurable.unwrap_or(exists && cur_c);
     if accessor || (was_accessor && d.value.is_none() && d.writable.is_none()) {
         let keep = if sym { ob.symbol_accessor(&k).cloned() } else { ob.accessor(&k).cloned() }.unwrap_or_default();
-        if !was_accessor {
-            if sym { ob.remove_symbol(&k); } else { ob.remove(&k); }
-        }
         let get = d.get.or(keep.get).filter(|g| !matches!(g, Value::Undefined));
         let set = d.set.or(keep.set).filter(|s| !matches!(s, Value::Undefined));
+        // (0035) A data property made an accessor keeps its place among
+        // the keys, as V8's (its value let go).
         if sym {
-            ob.remove_symbol(&k);
-            ob.set_symbol(k.clone(), Value::Undefined);
-        } else if !ob.has_own(&k) {
-            ob.insert(k.clone(), Value::Undefined);
+            if exists && !was_accessor {
+                drop(ob.set_symbol(k.clone(), Value::Undefined));
+            } else if !exists {
+                ob.set_symbol(k.clone(), Value::Undefined);
+            }
+        } else {
+            drop(ob.insert(k.clone(), Value::Undefined));
         }
         for (f, is_setter) in [(get, false), (set, true)] {
             if let Some(f) = f {
@@ -439,6 +441,12 @@ pub(crate) fn close(target: &Value, level: u8) {
         // (0032) Its own object (the VM made its `length`, `name` and
         // `prototype` that object's first, for a seal or a freeze).
         Value::Function(f) => f.props_mut().borrow_mut().close(level),
+        // (0035) A Set's or Map's own properties (its entries stay its own to change).
+        Value::Map(_) => {
+            if let Some(h) = super::subclass::holder(target, true) {
+                h.borrow_mut().close(level);
+            }
+        }
         _ => {}
     }
 }
@@ -461,6 +469,8 @@ pub(crate) fn is_closed(target: &Value, level: u8) -> bool {
             let d = a.borrow();
             d.level >= level || (d.level >= 1 && level >= 2 && d.items.is_empty() && d.props.is_none())
         }
+        // (0035) A Set's or Map's, by its own properties' object.
+        Value::Map(_) => super::subclass::holder(target, false).is_some_and(|h| is_closed(&Value::Object(h), level)),
         // (0032) Its own object's, its `length` and `name` (configurable)
         // counting while they are the VM's.
         Value::Function(f) => match f.props() {
@@ -477,7 +487,7 @@ pub(crate) fn is_closed(target: &Value, level: u8) -> bool {
             }
             None => false,
         },
-        Value::Map(_) | Value::Generator(_) => false,
+        Value::Generator(_) => false,
         _ => true,
     }
 }

@@ -79,7 +79,9 @@ function __primordial(name) {
   } else if (rest in target) { key = rest; } else { key = lower(rest); }
   const v = target[key];
   if (proto && typeof v === "function") { return __uncurry(v); }
-  if (!proto && typeof v === "function" && C !== Math && C !== JSON && C !== Reflect) { return v.bind(C); }
+  // (0035) As node's: statics are the functions themselves (`ArrayIsArray`
+  // is `Array.isArray`), `Promise`'s bound to it.
+  if (!proto && typeof v === "function" && C === Promise) { return v.bind(C); }
   return v;
 }
 const __primordials = new Proxy({}, { get(t, k) { if (typeof k !== "string") { return undefined; } if (!Object.hasOwn(t, k)) { t[k] = __primordial(k); } return t[k]; } });
@@ -337,52 +339,57 @@ const __internalUtil = {
   isError: (e) => e instanceof Error,
   normalizeEncoding: (e) => { const n = __normEncoding(e); return n === "utf16le" ? "utf16le" : n; },
 };
+// (0035) As node's: its C++'s functions unnamed (of no arguments), its own
+// JavaScript's for the typed arrays, `isKeyObject` and `isCryptoKey` its
+// crypto's (none is made before that module is loaded).
 const __types = {
-  isArgumentsObject: (v) => Object.prototype.toString.call(v) === "[object Arguments]",
-  isArrayBuffer: (v) => v instanceof ArrayBuffer,
-  isAsyncFunction: (v) => typeof v === "function" && /^\[object Async(Generator)?Function\]$/.test(Object.prototype.toString.call(v)),
-  isBigIntObject: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object BigInt]",
-  isBooleanObject: (v) => v instanceof Boolean,
-  isDataView: (v) => v instanceof DataView,
-  isDate: (v) => v instanceof Date,
-  isExternal: (v) => false,
-  isGeneratorFunction: (v) => typeof v === "function" && /^\[object (Async)?GeneratorFunction\]$/.test(Object.prototype.toString.call(v)),
-  isGeneratorObject: (v) => typeof v === "object" && v !== null && /^\[object (Async)?Generator\]$/.test(Object.prototype.toString.call(v)),
-  isMap: (v) => v instanceof Map,
-  isMapIterator: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Map Iterator]",
-  isModuleNamespaceObject: (v) => typeof v === "object" && v !== null && Object.getPrototypeOf(v) === null && v[Symbol.toStringTag] === "Module" && !Object.isExtensible(v),
-  isNativeError: (v) => v instanceof Error,
-  isNumberObject: (v) => v instanceof Number,
-  isPromise: (v) => v instanceof Promise,
-  isProxy: (v) => false,
-  isRegExp: (v) => v instanceof RegExp,
-  isSet: (v) => v instanceof Set,
-  isSetIterator: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Set Iterator]",
-  isSharedArrayBuffer: (v) => v instanceof SharedArrayBuffer,
-  isStringObject: (v) => v instanceof String,
-  isSymbolObject: (v) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Symbol]",
-  isWeakMap: (v) => v instanceof WeakMap,
-  isWeakSet: (v) => v instanceof WeakSet,
-  isAnyArrayBuffer: (v) => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer,
-  isBoxedPrimitive: (v) => v instanceof Number || v instanceof String || v instanceof Boolean || ((typeof v === "object" && v !== null) && ["[object Symbol]", "[object BigInt]"].includes(Object.prototype.toString.call(v))),
+  isArgumentsObject: (0, (...a) => { const v = a[0]; return Object.prototype.toString.call(v) === "[object Arguments]"; }),
+  isArrayBuffer: (0, (...a) => { const v = a[0]; return v instanceof ArrayBuffer; }),
+  isAsyncFunction: (0, (...a) => { const v = a[0]; return typeof v === "function" && /^\[object Async(Generator)?Function\]$/.test(Object.prototype.toString.call(v)); }),
+  isBigIntObject: (0, (...a) => { const v = a[0]; return typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object BigInt]"; }),
+  isBooleanObject: (0, (...a) => { const v = a[0]; return v instanceof Boolean; }),
+  isDataView: (0, (...a) => { const v = a[0]; return v instanceof DataView; }),
+  isDate: (0, (...a) => { const v = a[0]; return v instanceof Date; }),
+  isExternal: (0, (...a) => { const v = a[0]; return false; }),
+  isGeneratorFunction: (0, (...a) => { const v = a[0]; return typeof v === "function" && /^\[object (Async)?GeneratorFunction\]$/.test(Object.prototype.toString.call(v)); }),
+  isGeneratorObject: (0, (...a) => { const v = a[0]; return typeof v === "object" && v !== null && /^\[object (Async)?Generator\]$/.test(Object.prototype.toString.call(v)); }),
+  isMap: (0, (...a) => { const v = a[0]; return v instanceof Map; }),
+  isMapIterator: (0, (...a) => { const v = a[0]; return typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Map Iterator]"; }),
+  isModuleNamespaceObject: (0, (...a) => { const v = a[0]; return typeof v === "object" && v !== null && Object.getPrototypeOf(v) === null && v[Symbol.toStringTag] === "Module" && !Object.isExtensible(v); }),
+  isNativeError: (0, (...a) => { const v = a[0]; return v instanceof Error; }),
+  isNumberObject: (0, (...a) => { const v = a[0]; return v instanceof Number; }),
+  isPromise: (0, (...a) => { const v = a[0]; return v instanceof Promise; }),
+  isProxy: (0, (...a) => { const v = a[0]; return false; }),
+  isRegExp: (0, (...a) => { const v = a[0]; return v instanceof RegExp; }),
+  isSet: (0, (...a) => { const v = a[0]; return v instanceof Set; }),
+  isSetIterator: (0, (...a) => { const v = a[0]; return typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Set Iterator]"; }),
+  isSharedArrayBuffer: (0, (...a) => { const v = a[0]; return v instanceof SharedArrayBuffer; }),
+  isStringObject: (0, (...a) => { const v = a[0]; return v instanceof String; }),
+  isSymbolObject: (0, (...a) => { const v = a[0]; return typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Symbol]"; }),
+  isWeakMap: (0, (...a) => { const v = a[0]; return v instanceof WeakMap; }),
+  isWeakSet: (0, (...a) => { const v = a[0]; return v instanceof WeakSet; }),
+  isAnyArrayBuffer: (0, (...a) => { const v = a[0]; return v instanceof ArrayBuffer || v instanceof SharedArrayBuffer; }),
+  isBoxedPrimitive: (0, (...a) => { const v = a[0]; return v instanceof Number || v instanceof String || v instanceof Boolean || ((typeof v === "object" && v !== null) && ["[object Symbol]", "[object BigInt]"].includes(Object.prototype.toString.call(v))); }),
   // (0034) node's is `ArrayBuffer.isView` itself.
   isArrayBufferView: ArrayBuffer.isView,
-  isTypedArray: (v) => ArrayBuffer.isView(v) && !(v instanceof DataView),
-  isUint8Array: (v) => v instanceof Uint8Array,
-  isUint8ClampedArray: (v) => v instanceof Uint8ClampedArray,
-  isUint16Array: (v) => v instanceof Uint16Array,
-  isUint32Array: (v) => v instanceof Uint32Array,
-  isInt8Array: (v) => v instanceof Int8Array,
-  isInt16Array: (v) => v instanceof Int16Array,
-  isInt32Array: (v) => v instanceof Int32Array,
-  isFloat16Array: (v) => false,
-  isFloat32Array: (v) => v instanceof Float32Array,
-  isFloat64Array: (v) => v instanceof Float64Array,
-  isBigInt64Array: (v) => v instanceof BigInt64Array,
-  isBigUint64Array: (v) => v instanceof BigUint64Array,
-  isKeyObject: (v) => false,
-  isCryptoKey: (v) => false,
+  isTypedArray: function isTypedArray(value) { const v = value; return ArrayBuffer.isView(v) && !(v instanceof DataView); },
+  isUint8Array: function isUint8Array(value) { const v = value; return v instanceof Uint8Array; },
+  isUint8ClampedArray: function isUint8ClampedArray(value) { const v = value; return v instanceof Uint8ClampedArray; },
+  isUint16Array: function isUint16Array(value) { const v = value; return v instanceof Uint16Array; },
+  isUint32Array: function isUint32Array(value) { const v = value; return v instanceof Uint32Array; },
+  isInt8Array: function isInt8Array(value) { const v = value; return v instanceof Int8Array; },
+  isInt16Array: function isInt16Array(value) { const v = value; return v instanceof Int16Array; },
+  isInt32Array: function isInt32Array(value) { const v = value; return v instanceof Int32Array; },
+  isFloat16Array: function isFloat16Array(value) { const v = value; return false; },
+  isFloat32Array: function isFloat32Array(value) { const v = value; return v instanceof Float32Array; },
+  isFloat64Array: function isFloat64Array(value) { const v = value; return v instanceof Float64Array; },
+  isBigInt64Array: function isBigInt64Array(value) { const v = value; return v instanceof BigInt64Array; },
+  isBigUint64Array: function isBigUint64Array(value) { const v = value; return v instanceof BigUint64Array; },
 };
+Object.defineProperties(__types, {
+  isKeyObject: { configurable: false, enumerable: true, writable: false, value: { value(obj) { const m = __moduleCache["internal/crypto/keys"]; return m !== undefined && m.exports.isKeyObject(obj); } }.value },
+  isCryptoKey: { configurable: false, enumerable: true, writable: false, value: { value(obj) { const m = __moduleCache["internal/crypto/keys"]; return m !== undefined && m.exports.isCryptoKey(obj); } }.value },
+});
 // node's own modules run on these (`require("internal/…")`).
 const __moduleDefs = { __proto__: null };
 const __moduleCache = { __proto__: null };
@@ -410,7 +417,8 @@ __defineModule("internal/util", (module) => { module.exports = __internalUtil; }
 __defineModule("internal/util/types", (module) => { module.exports = __types; });
 __defineModule("internal/util/colors", (module) => { module.exports = { blue: "", green: "", white: "", yellow: "", red: "", gray: "", clear: "", reset: "", hasColors: false, shouldColorize: () => false, refresh() {} }; });
 __defineModule("internal/constants", (module) => { module.exports = { CHAR_UPPERCASE_A: 65, CHAR_LOWERCASE_A: 97, CHAR_UPPERCASE_Z: 90, CHAR_LOWERCASE_Z: 122, CHAR_DOT: 46, CHAR_FORWARD_SLASH: 47, CHAR_BACKWARD_SLASH: 92, CHAR_COLON: 58, CHAR_QUESTION_MARK: 63, CHAR_UNDERSCORE: 95, CHAR_LINE_FEED: 10, CHAR_CARRIAGE_RETURN: 13, CHAR_TAB: 9, CHAR_FORM_FEED: 12, CHAR_EXCLAMATION_MARK: 33, CHAR_HASH: 35, CHAR_SPACE: 32, CHAR_NO_BREAK_SPACE: 160, CHAR_ZERO_WIDTH_NOBREAK_SPACE: 65279, CHAR_LEFT_SQUARE_BRACKET: 91, CHAR_RIGHT_SQUARE_BRACKET: 93, CHAR_LEFT_ANGLE_BRACKET: 60, CHAR_RIGHT_ANGLE_BRACKET: 62, CHAR_LEFT_CURLY_BRACKET: 123, CHAR_RIGHT_CURLY_BRACKET: 125, CHAR_HYPHEN_MINUS: 45, CHAR_PLUS: 43, CHAR_DOUBLE_QUOTE: 34, CHAR_SINGLE_QUOTE: 39, CHAR_PERCENT: 37, CHAR_SEMICOLON: 59, CHAR_CIRCUMFLEX_ACCENT: 94, CHAR_GRAVE_ACCENT: 96, CHAR_AT: 64, CHAR_AMPERSAND: 38, CHAR_EQUAL: 61, CHAR_0: 48, CHAR_9: 57 }; });
-__defineModule("internal/options", (module) => { module.exports = { getOptionValue: () => false }; });
+// (0035) node's default ciphers' list its option's value.
+__defineModule("internal/options", (module) => { module.exports = { getOptionValue: (option) => (option === "--tls-cipher-list" ? __cryptoConstants.defaultCoreCipherList : false) }; });
 // node's names of its modules (`import … from "node:x"`, `"x"`).
 const __builtinNames = ["_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common", "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2", "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls", "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib"];
 const __scriptModules = ["_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_writable", "assert", "assert/strict", "buffer", "console", "crypto", "events", "os", "path", "path/posix", "perf_hooks", "process", "querystring", "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder", "timers", "timers/promises", "url", "util", "util/types"];
@@ -520,7 +528,8 @@ const __inspectDefaultOptions = { ...__inspectDefaults };
 Object.defineProperty(__utilInspect, "defaultOptions", {
   get() { return __inspectDefaultOptions; },
   set(options) { __nodeRequire("internal/validators").validateObject(options, "options"); return Object.assign(__inspectDefaultOptions, options); },
-  enumerable: true, configurable: true,
+  // (0035) As node's: neither enumerable nor configurable.
+  enumerable: false, configurable: false,
 });
 // The colours each style has now (`util.inspect.styles` and `colors`, a
 // script may change them), as the engine's inspection takes them.
@@ -554,13 +563,14 @@ __utilInspect.styles = Object.assign({ __proto__: null }, { special: "cyan", num
 const __ansi = new RegExp("[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))", "g");
 __defineModule("internal/util/inspect", (module) => {
   module.exports = {
-    inspect: __utilInspect, format: (...a) => __consoleFormat(...a), formatWithOptions(inspectOptions, ...args) {
+    // (0035) node's `function`s.
+    inspect: __utilInspect, format: function format(...args) { return __consoleFormat(...args); }, formatWithOptions: function formatWithOptions(inspectOptions, ...args) {
       __nodeRequire("internal/validators").validateObject(inspectOptions, "inspectOptions", __nodeRequire("internal/validators").kValidateObjectAllowArray);
       const o = { ...__inspectDefaultOptions, ...inspectOptions };
       if (o.colors) { o.__styles = __styles(); }
       return __formatWith(o, ...args);
     },
-    stripVTControlCharacters(str) { __nodeRequire("internal/validators").validateString(str, "str"); return str.replace(__ansi, ""); },
+    stripVTControlCharacters: function stripVTControlCharacters(str) { __nodeRequire("internal/validators").validateString(str, "str"); return str.replace(__ansi, ""); },
     isError: (e) => e instanceof Error, identicalSequenceRange: () => ({ len: 0, offset: 0 }),
   };
 });
@@ -576,7 +586,7 @@ function __deprecationEmitter(code, msg, deprecated) {
   };
 }
 Object.assign(__internalUtil, {
-  deprecate(fn, msg, code, useEmitSync, modifyPrototype = true) {
+  deprecate: function deprecate(fn, msg, code, useEmitSync, modifyPrototype = true) {
     if (code !== undefined) { __nodeRequire("internal/validators").validateString(code, "code"); }
     const emit = __deprecationEmitter(code, msg, deprecated);
     function deprecated(...args) {
@@ -592,7 +602,7 @@ Object.assign(__internalUtil, {
     }
     return deprecated;
   },
-  promisify(original) {
+  promisify: function promisify(original) {
     __nodeRequire("internal/validators").validateFunction(original, "original");
     const kCustom = Symbol.for("nodejs.util.promisify.custom");
     if (original[kCustom]) {
@@ -615,9 +625,9 @@ Object.assign(__internalUtil, {
     Object.defineProperty(fn, kCustom, { value: fn, enumerable: false, writable: false, configurable: true });
     return Object.defineProperties(fn, Object.getOwnPropertyDescriptors(original));
   },
-  getSystemErrorMap() { return new Map(__uvErrors.map(([n, name, m]) => [n, [name, m]])); },
-  getSystemErrorName(err) { const e = __uvErrors.find((x) => x[0] === err); return e ? e[1] : `Unknown system error ${err}`; },
-  getSystemErrorMessage(err) { const e = __uvErrors.find((x) => x[0] === err); return e ? e[2] : `Unknown system error ${err}`; },
+  getSystemErrorMap: function getSystemErrorMap() { return new Map(__uvErrors.map(([n, name, m]) => [n, [name, m]])); },
+  getSystemErrorName: function getSystemErrorName(err) { const e = __uvErrors.find((x) => x[0] === err); return e ? e[1] : `Unknown system error ${err}`; },
+  getSystemErrorMessage: function getSystemErrorMessage(err) { const e = __uvErrors.find((x) => x[0] === err); return e ? e[2] : `Unknown system error ${err}`; },
   // (0034) node's: once read (or set), a data property of the value.
   defineLazyProperties(target, id, keys, enumerable = true) {
     for (const key of keys) {
@@ -637,6 +647,8 @@ Object.assign(__internalUtil, {
   isPendingDeprecation: () => false,
   getDeprecationWarningEmitter: (code, msg, deprecated, useEmitSync, shouldEmitWarning = () => true) => { const emit = __deprecationEmitter(code, msg, deprecated); return function () { if (shouldEmitWarning()) { emit(); } }; },
 });
+// (0035) node's `promisify.custom`.
+__internalUtil.promisify.custom = Symbol.for("nodejs.util.promisify.custom");
 const __uvErrors = [[-7, "E2BIG", "argument list too long"], [-13, "EACCES", "permission denied"], [-98, "EADDRINUSE", "address already in use"], [-99, "EADDRNOTAVAIL", "address not available"], [-11, "EAGAIN", "resource temporarily unavailable"], [-9, "EBADF", "bad file descriptor"], [-16, "EBUSY", "resource busy or locked"], [-125, "ECANCELED", "operation canceled"], [-103, "ECONNABORTED", "software caused connection abort"], [-111, "ECONNREFUSED", "connection refused"], [-104, "ECONNRESET", "connection reset by peer"], [-17, "EEXIST", "file already exists"], [-14, "EFAULT", "bad address in system call argument"], [-27, "EFBIG", "file too large"], [-113, "EHOSTUNREACH", "host is unreachable"], [-4, "EINTR", "interrupted system call"], [-22, "EINVAL", "invalid argument"], [-5, "EIO", "i/o error"], [-21, "EISDIR", "illegal operation on a directory"], [-40, "ELOOP", "too many symbolic links encountered"], [-24, "EMFILE", "too many open files"], [-36, "ENAMETOOLONG", "name too long"], [-100, "ENETDOWN", "network is down"], [-101, "ENETUNREACH", "network is unreachable"], [-23, "ENFILE", "file table overflow"], [-19, "ENODEV", "no such device"], [-2, "ENOENT", "no such file or directory"], [-12, "ENOMEM", "not enough memory"], [-28, "ENOSPC", "no space left on device"], [-38, "ENOSYS", "function not implemented"], [-107, "ENOTCONN", "socket is not connected"], [-20, "ENOTDIR", "not a directory"], [-39, "ENOTEMPTY", "directory not empty"], [-88, "ENOTSOCK", "socket operation on non-socket"], [-95, "ENOTSUP", "operation not supported on socket"], [-1, "EPERM", "operation not permitted"], [-32, "EPIPE", "broken pipe"], [-30, "EROFS", "read-only file system"], [-29, "ESPIPE", "invalid seek"], [-3, "ESRCH", "no such process"], [-110, "ETIMEDOUT", "connection timed out"], [-26, "ETXTBSY", "text file is busy"], [-18, "EXDEV", "cross-device link not permitted"], [-4094, "UNKNOWN", "unknown error"], [-4095, "EOF", "end of file"]];
 // A script's `NODE_DEBUG` is empty: nothing is enabled (node's logger, its
 // `enabled` an accessor).
@@ -668,7 +680,7 @@ __defineModule("internal/util/debuglog", (module) => {
 __defineModule("internal/abort_controller", (module) => {
   module.exports = {
     AbortController, AbortSignal,
-    transferableAbortSignal: (s) => s, transferableAbortController: () => new AbortController(),
+    transferableAbortSignal: function transferableAbortSignal(signal) { return signal; }, transferableAbortController: function transferableAbortController() { return new AbortController(); },
     async aborted(signal, resource) {
       if (signal === undefined) { throw new __codes.ERR_INVALID_ARG_TYPE("signal", "AbortSignal", signal); }
       __nodeRequire("internal/validators").validateAbortSignal(signal, "signal");
@@ -712,7 +724,7 @@ __defineModule("internal/event_target", (module) => { module.exports = { isEvent
 __defineModule("internal/events/symbols", (module) => { module.exports = { kFirstEventParam: Symbol("nodejs.kFirstEventParam") }; });
 __defineModule("internal/encoding", (module) => { module.exports = { TextEncoder, TextDecoder }; });
 // (0034) `internal/mime` and `internal/util/diff` are node's own (host modules).
-__defineModule("internal/util/trace_sigint", (module) => { module.exports = { setTraceSigInt: { setTraceSigInt(enable) {} }.setTraceSigInt }; });
+__defineModule("internal/util/trace_sigint", (module) => { module.exports = { setTraceSigInt: function setTraceSigInt(enable) {} }; });
 __defineModule("internal/assert", (module) => {
   function assert(value, message) { if (!value) { throw new __codes.ERR_INTERNAL_ASSERTION(message); } }
   assert.fail = (message) => { throw new __codes.ERR_INTERNAL_ASSERTION(message); };
@@ -749,7 +761,12 @@ const __bindings = {
   util: () => ({ constants: { kPending: 0, kFulfilled: 1, kRejected: 2 }, getPromiseDetails(p) { const s = __promiseState(p); return s === undefined ? undefined : [s === "pending" ? 0 : s === "fulfilled" ? 1 : 2]; } }),
   stream_wrap: () => ({ streamBaseState: [], kReadBytesOrError: 0, kLastWriteWasAsync: 0 }),
   uv: () => ({ UV_EOF: -4095 }),
-  constants: () => ({ zlib: {}, crypto: __cryptoConstants, os: { signals: {} } }),
+  // (0035) crypto's as node's binding has them: of no prototype, read-only.
+  constants: () => {
+    const crypto = Object.create(null);
+    for (const k of Object.keys(__cryptoConstants)) { if (k !== "defaultCipherList") { Object.defineProperty(crypto, k, { value: __cryptoConstants[k], writable: false, enumerable: true, configurable: false }); } }
+    return { zlib: {}, crypto, os: { signals: {} } };
+  },
   crypto: () => __nodeRequire("internal/crypto/binding"),
 };
 const __bindingCache = { __proto__: null };
@@ -885,11 +902,12 @@ function __getCallSites(frameCount) {
 __defineModule("timers", (module) => {
   module.exports = {
     setTimeout, clearTimeout, setImmediate, clearImmediate, setInterval, clearInterval,
-    _unrefActive(item) { item?.unref?.(); }, active(item) { item?.refresh?.(); },
-    unenroll: __internalUtil.deprecate((item) => clearTimeout(item), "timers.unenroll() is deprecated. Please use clearTimeout instead.", "DEP0096"),
-    enroll: __internalUtil.deprecate((item, msecs) => { item._idleTimeout = msecs; }, "timers.enroll() is deprecated. Please use setTimeout instead.", "DEP0095"),
+    // (0035) node's, deprecated as its.
+    _unrefActive: __internalUtil.deprecate(function unrefActive(item) { item?.unref?.(); }, "timers._unrefActive() is deprecated. Please use timeout.refresh() instead.", "DEP0127"),
+    active: __internalUtil.deprecate(function active(item) { item?.refresh?.(); }, "timers.active() is deprecated. Please use timeout.refresh() instead.", "DEP0126"),
+    unenroll: __internalUtil.deprecate(function unenroll(item) { clearTimeout(item); }, "timers.unenroll() is deprecated. Please use clearTimeout instead.", "DEP0096"),
+    enroll: __internalUtil.deprecate(function enroll(item, msecs) { item._idleTimeout = msecs; }, "timers.enroll() is deprecated. Please use setTimeout instead.", "DEP0095"),
   };
-  __internalUtil.defineLazyProperties(module.exports, "timers/promises", ["promises"], true);
   Object.defineProperty(module.exports, "promises", { enumerable: true, configurable: true, get() { return __nodeRequire("timers/promises"); } });
 });
 __defineModule("internal/timers", (module) => {
@@ -907,11 +925,14 @@ __defineModule("assert/strict", (module) => { module.exports = __nodeRequire("as
 __defineModule("path/posix", (module) => { module.exports = __nodeRequire("path").posix; });
 // node's `console.Console`: a console writing to the streams it is given
 // (`process.stdout`'s writes are the run's console).
+// (0035) Its counts and times node's `SafeMap`s.
+Object.setPrototypeOf(__timers, __SafeMap.prototype);
+Object.setPrototypeOf(__counts, __SafeMap.prototype);
 console._times = __timers;
-// (0034) node's accessors.
-for (const [k, s] of [["_stdout", process.stdout], ["_stderr", process.stderr]]) {
-  let v = s;
-  Object.defineProperty(console, k, { get() { return v; }, set(x) { v = x; }, enumerable: false, configurable: true });
+// (0034) node's accessors; (0035) the streams made when first asked for.
+for (const k of ["_stdout", "_stderr"]) {
+  let v, set = false;
+  Object.defineProperty(console, k, { get() { return set ? v : __process[k.slice(1)]; }, set(x) { v = x; set = true; }, enumerable: false, configurable: true });
 }
 console.Console = function Console(stdout) {
   const stderr = arguments[1], ignoreErrors = arguments[2];
@@ -921,7 +942,7 @@ console.Console = function Console(stdout) {
   const out = options.stdout;
   if (out === undefined || typeof out.write !== "function") { throw __nodeError(TypeError, "ERR_CONSOLE_WRITABLE_STREAM", "The \"stdout\" argument must be an instance of Writable. Received " + __argType(out)); }
   const err = options.stderr === undefined ? out : options.stderr;
-  const counts = new Map(), times = new Map();
+  const counts = new __SafeMap(), times = new __SafeMap();
   let indent = "";
   const write = (s, stream) => { stream.write((indent === "" ? s : s.split("\n").map((l) => indent + l).join("\n")) + "\n"); };
   const fmt = (...xs) => (options.inspectOptions ? __formatWith({ ...__inspectDefaultOptions, ...options.inspectOptions }, ...xs) : __consoleFormat(...xs));
@@ -947,11 +968,53 @@ console.Console = function Console(stdout) {
   for (const [k, v] of [["_stdout", out], ["_stderr", err], ["_stdoutErrorHandler", undefined], ["_stderrErrorHandler", undefined], ["_ignoreErrors", options.ignoreErrors !== false], ["_times", times]]) {
     Object.defineProperty(this, k, { value: v, writable: true, enumerable: false, configurable: true });
   }
+  // (0035) node's own symbols of a console, and its tag.
+  for (const [k, v] of [["counts", counts], ["kColorMode", options.colorMode ?? "auto"], ["kIsConsole", true], ["kGroupIndentWidth", options.groupIndentation ?? 2], ["kGroupIndentationString", ""]]) {
+    Object.defineProperty(this, __consoleSymbols[k], { value: v, writable: true, enumerable: false, configurable: true });
+  }
+  Object.defineProperty(this, Symbol.toStringTag, { value: "console", writable: false, enumerable: false, configurable: true });
 };
-Object.defineProperty(console.Console.prototype, Symbol.toStringTag, { value: "console", writable: false, enumerable: false, configurable: true });
-// node's console's own symbols (its internals', none of them used here).
-for (const [k, v] of [["kBindStreamsEager", { value(stdout, stderr) {} }.value], ["kBindStreamsLazy", { value(object) {} }.value], ["kBindProperties", { value(ignoreErrors, colorMode) {} }.value], ["kWriteToConsole", { value(streamSymbol, string) {} }.value], ["kGetInspectOptions", { value(stream) {} }.value], ["kFormatForStdout", { value(args) { return __consoleFormat(...args); } }.value], ["kFormatForStderr", { value(args) { return __consoleFormat(...args); } }.value], ["counts", __counts], ["kColorMode", "auto"], ["kIsConsole", true], ["kGroupIndentWidth", 2], ["kGroupIndentationString", ""]]) {
-  Object.defineProperty(console, Symbol(k), { value: v, writable: true, enumerable: false, configurable: true });
+// (0035) node's `Console.prototype`'s methods (a console's own are bound
+// copies of them: these call a console's own), its `Symbol.hasInstance`.
+function __consoleOwn(self, k, args) {
+  const f = self !== null && typeof self === "object" && Object.hasOwn(self, k) ? self[k] : undefined;
+  return Reflect.apply(typeof f === "function" ? f : console[k], self, args);
+}
+Object.assign(console.Console.prototype, {
+  log(...args) { return __consoleOwn(this, "log", args); },
+  info(...args) { return __consoleOwn(this, "info", args); },
+  debug(...args) { return __consoleOwn(this, "debug", args); },
+  warn(...args) { return __consoleOwn(this, "warn", args); },
+  error(...args) { return __consoleOwn(this, "error", args); },
+  dir(object, options) { return __consoleOwn(this, "dir", [object, options]); },
+  time(label = "default") { return __consoleOwn(this, "time", [label]); },
+  timeEnd(label = "default") { return __consoleOwn(this, "timeEnd", [label]); },
+  timeLog(label = "default", ...data) { return __consoleOwn(this, "timeLog", [label, ...data]); },
+  trace: function trace(...args) { return __consoleOwn(this, "trace", args); },
+  assert(expression, ...args) { return __consoleOwn(this, "assert", [expression, ...args]); },
+  clear() { return __consoleOwn(this, "clear", []); },
+  count(label = "default") { return __consoleOwn(this, "count", [label]); },
+  countReset(label = "default") { return __consoleOwn(this, "countReset", [label]); },
+  group(...data) { return __consoleOwn(this, "group", data); },
+  groupEnd() { return __consoleOwn(this, "groupEnd", []); },
+  table(tabularData, properties) { return __consoleOwn(this, "table", [tabularData, properties]); },
+});
+console.Console.prototype.dirxml = console.Console.prototype.log;
+console.Console.prototype.groupCollapsed = console.Console.prototype.group;
+const __kIsConsole = Symbol("kIsConsole");
+Object.defineProperty(console.Console, Symbol.hasInstance, { value: { value(instance) { return instance !== null && (typeof instance === "object" || typeof instance === "function") && (instance[__kIsConsole] === true || Object.prototype.isPrototypeOf.call(console.Console.prototype, instance)); } }.value, writable: false, enumerable: false, configurable: false });
+// node's console's own symbols (its internals', none of them used here);
+// (0035) the methods `Console.prototype`'s too.
+// One set of these functions for `Console.prototype`, another for the
+// global console (node's are two too).
+const __consoleSymbolFns = () => [["kBindStreamsEager", { value(stdout, stderr) {} }.value], ["kBindStreamsLazy", { value(object) {} }.value], ["kBindProperties", { value(ignoreErrors, colorMode) {} }.value], ["kWriteToConsole", { value(streamSymbol, string) {} }.value], ["kGetInspectOptions", { value(stream) {} }.value], ["kFormatForStdout", { value(args) { return __consoleFormat(...args); } }.value], ["kFormatForStderr", { value(args) { return __consoleFormat(...args); } }.value]];
+// (`Console.prototype`'s `function`s.)
+const __consoleProtoFns = () => [["kBindStreamsEager", { value: function (stdout, stderr) {} }.value], ["kBindStreamsLazy", { value: function (object) {} }.value], ["kBindProperties", { value: function (ignoreErrors, colorMode) {} }.value], ["kWriteToConsole", { value: function (streamSymbol, string) {} }.value], ["kGetInspectOptions", { value: function (stream) {} }.value], ["kFormatForStdout", { value: function (args) { return __consoleFormat(...args); } }.value], ["kFormatForStderr", { value: function (args) { return __consoleFormat(...args); } }.value]];
+const __consoleSymbols = { __proto__: null, kIsConsole: __kIsConsole };
+for (const k of ["kBindStreamsEager", "kBindStreamsLazy", "kBindProperties", "kWriteToConsole", "kGetInspectOptions", "kFormatForStdout", "kFormatForStderr", "counts", "kColorMode", "kGroupIndentWidth", "kGroupIndentationString"]) { __consoleSymbols[k] = Symbol(k); }
+for (const [k, v] of __consoleProtoFns()) { Object.defineProperty(console.Console.prototype, __consoleSymbols[k], { value: v, writable: true, enumerable: false, configurable: true }); }
+for (const [k, v] of [...__consoleSymbolFns(), ["counts", __counts], ["kColorMode", "auto"], ["kIsConsole", true], ["kGroupIndentWidth", 2], ["kGroupIndentationString", ""]]) {
+  Object.defineProperty(console, __consoleSymbols[k], { value: v, writable: true, enumerable: false, configurable: true });
 }
 { const t = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag); delete console[Symbol.toStringTag]; Object.defineProperty(console, Symbol.toStringTag, t); }
 // (0033) node's globals made when first used (their modules loaded then):
@@ -964,12 +1027,29 @@ for (const [id, names] of [
   ["internal/webstreams/encoding", ["TextEncoderStream", "TextDecoderStream"]],
   ["internal/messaging", ["BroadcastChannel", "MessageChannel", "MessagePort", "MessageEvent"]],
   ["internal/deps/undici/undici", ["FormData", "Headers"]],
-  ["internal/crypto/webcrypto", ["Crypto", "CryptoKey", "SubtleCrypto"]],
+  ["internal/crypto/webcrypto", ["CryptoKey", "SubtleCrypto"]],
 ]) {
   for (const n of names) { __lazyGlobal(n, function () { const v = __nodeRequire(id)[n]; globalThis[n] = v; return v; }); }
 }
-// (0034) The engine's logged randomness, for node's crypto binding (node's
-// `Crypto.prototype` becomes `crypto`'s once its module is loaded).
+// (0034) The engine's logged randomness, for node's crypto binding.
 const __cryptoRandom = crypto.getRandomValues;
+// (0035) node's `Crypto`, `crypto`'s prototype from the start: its members
+// the engine's (node's own code takes their place once its webcrypto
+// module is loaded, which fills this class).
+const __cryptoUUID = crypto.randomUUID;
+const __cryptoObject = crypto;
+const __Crypto = class Crypto {
+  constructor() { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
+  get subtle() { if (this !== __cryptoObject) { throw __nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type Crypto'); } return __subtle(); }
+};
+Object.defineProperties(__Crypto.prototype, {
+  subtle: { enumerable: true },
+  getRandomValues: { value: function getRandomValues(array) { if (this !== __cryptoObject) { throw __nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type Crypto'); } return Reflect.apply(__cryptoRandom, __cryptoObject, arguments); }, writable: true, enumerable: true, configurable: true },
+  randomUUID: { value: function randomUUID() { if (this !== __cryptoObject) { throw __nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type Crypto'); } return Reflect.apply(__cryptoUUID, __cryptoObject, arguments); }, writable: true, enumerable: true, configurable: true },
+  [Symbol.toStringTag]: { value: "Crypto", writable: false, enumerable: false, configurable: true },
+});
+__nativeAll(__Crypto);
+Object.setPrototypeOf(crypto, __Crypto.prototype);
+__lazyGlobal("Crypto", function () { globalThis.Crypto = __Crypto; return __Crypto; });
 // (0033) `crypto.subtle`: node's SubtleCrypto (its module loaded when first asked for).
 function __subtle() { return __nodeRequire("internal/crypto/webcrypto").crypto.subtle; }

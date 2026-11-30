@@ -135,3 +135,6 @@ Set Iterator.prototype|next:wcf @@toStringTag:c
 String Iterator.prototype|next:wcf @@toStringTag:c
 RegExp String Iterator.prototype|next:wcf @@toStringTag:c
 Iterator Helper.prototype|next:wcf return:wcf @@toStringTag:c
+URL.createObjectURL|length:c name:c prototype:w
+URL.revokeObjectURL|length:c name:c prototype:w
+Error.ErrorPrepareStackTrace|length:c name:c prototype:w

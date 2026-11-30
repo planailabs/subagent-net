@@ -134,13 +134,21 @@ Object.defineProperty(MirrorPort.prototype, Symbol.toStringTag, { value: "EventT
 
 // node's `NodeEventTarget`: an EventEmitter's methods (a `message`
 // listener of them gets the data).
+// (0035) In node's order, enumerable, its statics.
+const kIsNodeEventTarget = Symbol("kIsNodeEventTarget");
 class NodeEventTarget extends EventTarget {
+  static [kIsNodeEventTarget] = true;
+  static defaultMaxListeners = 10;
+  setMaxListeners(n) { return this; }
+  getMaxListeners() { return 10; }
+  eventNames() { return [...this[kEventsSym].keys()]; }
+  listenerCount(type) { return this[kEventsSym].get(type)?.size ?? 0; }
+  off(type, listener, options) { this.removeEventListener(type, nodeListener(this, type, listener), options); return this; }
+  removeListener(type, listener, options) { return this.off(type, listener, options); }
   on(type, listener) { this.addEventListener(type, nodeListener(this, type, listener)); return this; }
   addListener(type, listener) { return this.on(type, listener); }
-  once(type, listener) { this.addEventListener(type, nodeListener(this, type, listener), { once: true }); return this; }
-  off(type, listener) { this.removeEventListener(type, nodeListener(this, type, listener)); return this; }
-  removeListener(type, listener) { return this.off(type, listener); }
   emit(type, arg) { const e = new MessageEvent(type, { data: arg }); this.dispatchEvent(e); return true; }
+  once(type, listener) { this.addEventListener(type, nodeListener(this, type, listener), { once: true }); return this; }
   removeAllListeners(type) {
     for (const t of type === undefined ? [...this[kEventsSym].keys()] : [type]) {
       if (t === "newListener" || t === "removeListener") { continue; }
@@ -150,11 +158,11 @@ class NodeEventTarget extends EventTarget {
     }
     return this;
   }
-  listenerCount(type) { return this[kEventsSym].get(type)?.size ?? 0; }
-  eventNames() { return [...this[kEventsSym].keys()]; }
-  setMaxListeners(n) { return this; }
-  getMaxListeners() { return 10; }
 }
+for (const k of ["setMaxListeners", "getMaxListeners", "eventNames", "listenerCount", "off", "removeListener", "on", "addListener", "emit", "once", "removeAllListeners"]) { Object.defineProperty(NodeEventTarget.prototype, k, { enumerable: true }); }
+// (0035) node's `MessagePort.prototype`'s internals (its C++'s and
+// `internal/worker/io`'s): none called here.
+const kCreateEvent = Symbol("kCreateEvent"), onInit = Symbol("oninit"), handleOnClose = Symbol("handle_onclose");
 class MessagePort extends NodeEventTarget {
   constructor() {
     if (!making) { throw __nodeError(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); }
@@ -163,15 +171,9 @@ class MessagePort extends NodeEventTarget {
     this[kCurrentlyReceivingPorts] = undefined;
     this.addEventListener("newListener", () => {});
     this.addEventListener("removeListener", () => {});
-  }
-  [__kNewListener](size, type, listener, once, capture, passive, weak) {
-    if (type === "message" && this[kState] !== undefined) {
-      start(this);
-      if (!this[kState].unrefd) { setRef(this, true); }
-    }
-  }
-  [__kRemoveListener](size, type, listener, capture) {
-    if (type === "message" && this[kState] !== undefined && messageListeners(this) === 0) { setRef(this, false); }
+    // (0035) Its own, as node's `setupPortReferencing` sets them.
+    Object.defineProperty(this, __kNewListener, { value: portNewListener, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(this, __kRemoveListener, { value: portRemoveListener, writable: true, enumerable: true, configurable: true });
   }
   // (0034) node's lengths.
   postMessage(...args) {
@@ -186,19 +188,8 @@ class MessagePort extends NodeEventTarget {
     if (peer[kState].started) { __poll(deliver, peer); }
   }
   start() { start(this); }
-  close(callback) {
-    const st = this[kState];
-    if (st.closed) { return; }
-    for (const p of [this, st.peer]) {
-      if (p === undefined || p[kState].closed) { continue; }
-      p[kState].closed = true;
-      setRef(p, false);
-      __poll((q) => q.dispatchEvent(new Event("close")), p);
-    }
-  }
   ref() { this[kState].unrefd = false; if (messageListeners(this) > 0 && this[kState].started) { setRef(this, true); } }
   unref() { this[kState].unrefd = true; setRef(this, false); }
-  hasRef() { return this[kState].refed; }
   get onmessage() { return this[kHandlers]?.get("message")?.handler ?? null; }
   set onmessage(value) { setHandler(this, "message", value); }
   get onmessageerror() { return this[kHandlers]?.get("messageerror")?.handler ?? null; }
@@ -223,6 +214,29 @@ class MessagePort extends NodeEventTarget {
     return inspect(m, { ...options, depth: options.depth == null ? null : depth, customInspect: false });
   }
 }
+const portNewListener = function (size, type, ...args) {
+  if (type === "message" && this[kState] !== undefined) {
+    start(this);
+    if (!this[kState].unrefd) { setRef(this, true); }
+  }
+};
+const portRemoveListener = function (size, type, ...args) {
+  if (type === "message" && this[kState] !== undefined && messageListeners(this) === 0) { setRef(this, false); }
+};
+// (0035) node's own JavaScript (`function`s) for these.
+Object.defineProperties(MessagePort.prototype, {
+  hasRef: { value: function hasRef() { return this[kState].refed; }, writable: true, enumerable: true, configurable: true },
+  close: { value: function close(callback) {
+    const st = this[kState];
+    if (st.closed) { return; }
+    for (const p of [this, st.peer]) {
+      if (p === undefined || p[kState].closed) { continue; }
+      p[kState].closed = true;
+      setRef(p, false);
+      __poll((q) => q.dispatchEvent(new Event("close")), p);
+    }
+  }, writable: true, enumerable: true, configurable: true },
+});
 // `onmessage` & co.: one listener of the handler's (starting the port).
 function setHandler(target, type, value) {
   let h = target[kHandlers];
@@ -299,7 +313,19 @@ class BroadcastChannel extends EventTarget {
 }
 for (const k of ["name", "close", "postMessage", "onmessage", "onmessageerror"]) { Object.defineProperty(BroadcastChannel.prototype, k, { enumerable: true }); }
 
-// (0034) node's own inspection of a port: a function `inspect`, fixed.
-{ const f = MessagePort.prototype[__custom]; Object.defineProperty(MessagePort.prototype, __custom, { value: { inspect(...a) { return Reflect.apply(f, this, a); } }.inspect, writable: false, enumerable: false, configurable: false }); }
-for (const C of [MessageEvent, MessagePort, MessageChannel, BroadcastChannel]) { __nativeAll(C); }
+// (0034) node's own inspection of a port: a function `inspect`, fixed
+// ((0035) after node's internals of it).
+{
+  const f = MessagePort.prototype[__custom];
+  delete MessagePort.prototype[__custom];
+  Object.defineProperties(MessagePort.prototype, {
+    [kCreateEvent]: { value: { [kCreateEvent]: function (data, type) { return new MessageEvent(type, { data }); } }[kCreateEvent], writable: false, enumerable: false, configurable: false },
+    [onInit]: { value: function oninit() {}, writable: false, enumerable: true, configurable: false },
+    [handleOnClose]: { value: function onclose() {}, writable: false, enumerable: false, configurable: false },
+    [__custom]: { value: function inspect(...a) { return Reflect.apply(f, this, a); }, writable: false, enumerable: false, configurable: false },
+  });
+}
+for (const C of [MessageEvent, BroadcastChannel]) { __nativeAll(C); }
+// (0035) node's native functions (its C++'s), sloppy ones.
+for (const C of [MessagePort, MessageChannel]) { __nativeAll(C, "function"); __sloppy(C); }
 module.exports = { MessageChannel, MessagePort, MessageEvent, BroadcastChannel, kIncrementsPortRef: Symbol("kIncrementsPortRef") };

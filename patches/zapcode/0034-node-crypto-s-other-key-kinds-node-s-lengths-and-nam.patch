@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Sun, 29 Nov 2026 23:50:17 +0100
-Subject: [PATCH 34/34] node crypto's other key kinds, node's lengths and names
+Subject: [PATCH 34/35] node crypto's other key kinds, node's lengths and names
  of the built-ins, the global object's order, V8's default sort comparison
 
 `__crypto` gives a host's `node:crypto` the rest of node 22's key kinds:

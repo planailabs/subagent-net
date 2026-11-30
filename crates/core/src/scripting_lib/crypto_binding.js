@@ -230,6 +230,9 @@ function createNativeKeyObjectClass(callback) {
   const NativeKeyObject = [class {
     constructor() { Object.defineProperty(this, kNativeHandle, { value: arguments[0] }); }
   }][0];
+  // (0035) node's C++ function (its own `arguments` and `caller`).
+  __native(NativeKeyObject, "function");
+  __sloppy(NativeKeyObject);
   nativeKeyObject = NativeKeyObject;
   const classes = callback(NativeKeyObject);
   return classes;

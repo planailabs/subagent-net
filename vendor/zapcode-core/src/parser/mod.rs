@@ -28,13 +28,26 @@ fn parse_as(source: &str, host_module: bool) -> Result<Program> {
 
     // Auto-wrap trailing object literals: `{ key: value }` → `({ key: value })`
     // This avoids the JS ambiguity where `{` at statement start is a block.
-    let source = wrap_trailing_object(source);
+    let wrapped = wrap_trailing_object(source);
 
     let allocator = Allocator::default();
     // (0025) A module: `await` and `for await` at the top level (and
     // strict mode's syntax, which the VM's semantics are).
     let source_type = SourceType::tsx().with_module(true);
-    let ret = Parser::new(&allocator, &source, source_type).parse();
+    let mut ret = Parser::new(&allocator, &wrapped, source_type).parse();
+    // (0035) The heuristic takes a block last for an object literal where it
+    // has a `:` (a named function's body ending the source with a ternary,
+    // `function f(a, b) { return a < b ? -1 : 1; }`): what it wrapped that
+    // no longer parses is parsed as written.
+    let mut text: &str = &wrapped;
+    if !ret.errors.is_empty() && wrapped != source {
+        let plain = Parser::new(&allocator, source, source_type).parse();
+        if plain.errors.is_empty() {
+            ret = plain;
+            text = source;
+        }
+    }
+    let source = text;
 
     if !ret.errors.is_empty() {
         let msgs: Vec<String> = ret.errors.iter().map(|e| e.to_string()).collect();

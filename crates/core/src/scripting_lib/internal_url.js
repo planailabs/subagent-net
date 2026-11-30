@@ -39,7 +39,7 @@
     return ascii.split(".").map((l) => (l.startsWith("xn--") ? __punyDecode(l.slice(4)) : l)).join(".");
   }
   module.exports = {
-    URL, URLSearchParams, isURL, fileURLToPath, fileURLToPathBuffer: (p, o) => Buffer.from(fileURLToPath(p, o)), pathToFileURL, toPathIfFileURL: (p) => (isURL(p) ? fileURLToPath(p) : p),
+    URL, URLSearchParams, isURL, fileURLToPath, fileURLToPathBuffer: function fileURLToPathBuffer(path, options = undefined) { return Buffer.from(fileURLToPath(path, options)); }, pathToFileURL, toPathIfFileURL: (p) => (isURL(p) ? fileURLToPath(p) : p),
     domainToASCII, domainToUnicode, urlToHttpOptions,
     unsafeProtocol: new Set(["javascript", "javascript:"]), hostlessProtocol: new Set(["javascript", "javascript:"]),
     slashedProtocol: new Set(["http", "http:", "https", "https:", "ftp", "ftp:", "gopher", "gopher:", "file", "file:", "ws", "ws:", "wss", "wss:"]),

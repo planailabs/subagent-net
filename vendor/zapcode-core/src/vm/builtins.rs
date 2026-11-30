@@ -151,6 +151,10 @@ pub(crate) const ERRORS: [&str; 8] = ["Error", "TypeError", "ReferenceError", "S
 /// and its kin), by their tags.
 pub(crate) const ITERATOR_PROTOS: [&str; 7] = ["Array Iterator.prototype", "Map Iterator.prototype", "Set Iterator.prototype", "String Iterator.prototype", "RegExp String Iterator.prototype", "URLSearchParams Iterator.prototype", "Iterator Helper.prototype"];
 
+/// (0035) The global object's prototype, as node's: an object of its own
+/// whose `constructor` is `Object`, inheriting `Object.prototype`.
+pub(crate) const GLOBAL_PROTO: &str = "globalThis.prototype";
+
 pub(crate) fn builtin_proto(name: &str) -> Value {
     let error = name.strip_suffix(".prototype").filter(|n| ERRORS.contains(n));
     let mut props = IndexMap::new();
@@ -322,6 +326,11 @@ pub(crate) fn proto_value(v: &Value) -> Value {
             builtin_proto(&format!("{}.prototype", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()))
         }
         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().ext(), Some(crate::value::Ext::Helper(_))) => builtin_proto("Iterator Helper.prototype"),
+        // (0035) The global object's: node's, an object of its own (its
+        // `constructor` `Object`) inheriting `Object.prototype`.
+        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && o.builtin_identity().as_deref() == Some("globalThis") => builtin_proto(GLOBAL_PROTO),
+        // (0035) A class extending a function (`class X extends EventEmitter`): that function.
+        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().class().and_then(|c| c.parent.clone()), Some(Value::Function(_) | Value::BuiltinMethod { .. })) => o.borrow().class().and_then(|c| c.parent.clone()).unwrap_or_default(),
         Value::Object(o) => match o.proto_of() {
             Proto::Default if is_function_object(o) => builtin_proto("Function.prototype"),
             Proto::Default => builtin_proto("Object.prototype"),
@@ -421,6 +430,8 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
                 return Some(Value::String(Arc::from(format!("[object {}]", p.trim_end_matches(".prototype")).as_str())));
             }
             Value::Object(o) if is_function_object(o) => "[object Function]",
+            // (0035) `Function.prototype` is a function.
+            Value::Object(o) if o.builtin_identity().as_deref() == Some("Function.prototype") => "[object Function]",
             // (0034) `crypto` before node's `Crypto.prototype` is its prototype.
             Value::Object(o) if o.builtin_identity().as_deref() == Some("crypto") && o.borrow().proto.is_none() => "[object Crypto]",
             // (0023) The built-ins' tags, and `[Symbol.toStringTag]`.
@@ -1970,6 +1981,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
             Some(Value::Object(map)) => map.borrow().own_symbols().into_iter().map(Value::Symbol).collect(),
             // (0032) A function's own object's.
             Some(Value::Function(f)) => f.props().map(|p| p.borrow().own_symbols().into_iter().map(Value::Symbol).collect()).unwrap_or_default(),
+            // (0035) An array's, a Set's or Map's (a subclass's).
+            Some(v @ (Value::Map(_) | Value::Array(_))) => super::subclass::holder(v, false).map(|h| h.borrow().own_symbols().into_iter().map(Value::Symbol).collect()).unwrap_or_default(),
             _ => Vec::new(),
         }))),
         // (subnet patch) `values`, `entries` and `assign` are the VM's: they
@@ -2022,7 +2035,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
             // (0033) A function's: another function (static members
             // inherited, as node's `ObjectSetPrototypeOf(Readable, Stream)`),
             // an object or `null`.
-            if let (Value::Function(f), Value::Function(_) | Value::Object(_) | Value::Null) = (&target, &proto) {
+            // (0035) Or a built-in function (node's `deprecate(Array.isArray)`).
+            if let (Value::Function(f), Value::Function(_) | Value::Object(_) | Value::Null | Value::BuiltinMethod { .. }) = (&target, &proto) {
                 let p = f.props_mut();
                 p.borrow_mut().set_symbol(Arc::from(crate::value::FN_PROTO), proto);
                 p.borrow_mut().hide_symbol(Arc::from(crate::value::FN_PROTO));
@@ -2036,6 +2050,13 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
             }
             if let Value::Object(o) = &target {
                 set_proto(o, &proto)?;
+            }
+            // (0035) A Set's or Map's (and an array's): another object
+            // (node's `SafeMap.prototype`), kept as a subclass's would be.
+            if let (Value::Map(_) | Value::Array(_), Value::Object(p)) = (&target, &proto) {
+                if p.builtin_identity().is_none() {
+                    super::subclass::set_proto_of(&target, p);
+                }
             }
             Ok(Some(target))
         }
@@ -2089,6 +2110,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
                 keys
             }
             Some(Value::String(st)) => (0..crate::utf16::len(st)).map(|i| Value::String(Arc::from(i.to_string().as_str()))).chain(std::iter::once(Value::String(Arc::from("length")))).collect(),
+            // (0035) A Set's or Map's own (a subclass's fields).
+            Some(m @ Value::Map(_)) => super::subclass::holder(m, false).map(|h| h.borrow().iter().map(|(k, _)| Value::String(k.clone())).collect()).unwrap_or_default(),
             _ => Vec::new(),
         }))),
         _ => Ok(None),
