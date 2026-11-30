@@ -444,6 +444,12 @@ pub(crate) enum Called {
 }
 
 /// (0034) A method of `owner`'s (a node path: `URLSearchParams.prototype`).
+/// (0036) A `TextDecoder`'s streaming state (a host's private name), and
+/// two of node's own symbols of it that streaming changes.
+const DECODER_STATE: &str = "\u{2}0\u{2}host\u{2}#decoderState";
+const DECODER_FAST: &str = "\u{1}host-td-utf8\u{1}kUTF8FastPath";
+const DECODER_HANDLE: &str = "\u{1}host-td-handle\u{1}handle";
+
 fn ext_method(owner: &str, name: &str) -> super::Got {
     super::Got::Value(super::builtin_method(&format!("__ext__@{owner}"), name))
 }
@@ -760,10 +766,53 @@ impl Vm {
                 }
             },
             // (0031) Its errors as node's (code, frame).
-            Ext::Decoder { fatal, ignore_bom } => Called::Value(s(super::binary::decode_utf8(&arg(0), fatal, ignore_bom).map_err(|e| match e {
-                ZapcodeError::TypeError(m) => super::builtins::host_error("TypeError", &m, Some(if m.starts_with("The encoded") { "ERR_ENCODING_INVALID_ENCODED_DATA" } else { "ERR_INVALID_ARG_TYPE" }), false, &["TextDecoder.decode (node:internal/encoding:449:16)"]),
-                e => e,
-            })?)),
+            // (0036) Streaming (`{ stream: true }`): an incomplete sequence at
+            // the end waits for the next call's bytes, the BOM is the stream's
+            // first only (the WHATWG decoder's state, kept on it).
+            Ext::Decoder { fatal, ignore_bom } => {
+                let node_err = |e: ZapcodeError| match e {
+                    ZapcodeError::TypeError(m) => super::builtins::host_error("TypeError", &m, Some(if m.starts_with("The encoded") { "ERR_ENCODING_INVALID_ENCODED_DATA" } else { "ERR_INVALID_ARG_TYPE" }), false, &["TextDecoder.decode (node:internal/encoding:449:16)"]),
+                    e => e,
+                };
+                let input = super::binary::decode_input(&arg(0)).map_err(node_err)?;
+                let stream = matches!(arg(1), Value::Object(opts) if opts.borrow().get("stream").is_some_and(Value::is_truthy));
+                let state = o.borrow().symbol(DECODER_STATE).cloned();
+                let (mut pending, mut bom_seen, streaming) = match &state {
+                    Some(Value::Array(a)) => (
+                        match a.get(0) {
+                            Some(Value::Array(p)) => p.to_vec().iter().map(|x| x.to_number() as u8).collect::<Vec<u8>>(),
+                            _ => Vec::new(),
+                        },
+                        a.get(1).is_some_and(|x| x.is_truthy()),
+                        a.get(2).is_some_and(|x| x.is_truthy()),
+                    ),
+                    _ => (Vec::new(), false, false),
+                };
+                if !streaming {
+                    pending.clear();
+                    bom_seen = false;
+                }
+                pending.extend(input);
+                let cut = if stream { super::binary::utf8_complete(&pending) } else { pending.len() };
+                let rest = pending.split_off(cut);
+                let mut text = super::binary::decode_utf8_bytes(&pending, fatal).map_err(node_err)?;
+                if !text.is_empty() {
+                    if !ignore_bom && !bom_seen && text.starts_with('\u{FEFF}') {
+                        text = text['\u{FEFF}'.len_utf8()..].to_string();
+                    }
+                    bom_seen = true;
+                }
+                let kept = Value::array(vec![Value::array(rest.iter().map(|&x| Value::Int(i64::from(x))).collect()), Value::Bool(bom_seen), Value::Bool(stream)]);
+                let mut b = o.borrow_mut();
+                b.set_symbol(Arc::from(DECODER_STATE), kept);
+                // node's own: its fast path gone once it streams, a converter made.
+                if stream && matches!(b.symbol(DECODER_FAST), Some(Value::Bool(true))) {
+                    b.set_symbol(Arc::from(DECODER_FAST), Value::Bool(false));
+                    b.set_symbol(Arc::from(DECODER_HANDLE), Value::Object(ObjectRef::new(crate::value::ObjectData::new(IndexMap::new(), Some(super::builtins::builtin_proto("Converter.prototype"))))));
+                }
+                drop(b);
+                Called::Value(s(text))
+            }
             Ext::Url { href, .. } => Called::Value(s(href)),
             Ext::Params { pairs, .. } if method == "forEach" => {
                 let f = arg(0);
@@ -1015,7 +1064,15 @@ impl Vm {
             "SharedArrayBuffer" => super::binary::construct_shared(&args)?,
             "DataView" => super::binary::construct_dataview(&args)?,
             k if super::binary::is_typed(k) => super::binary::construct_typed(k, &args)?,
-            "TextEncoder" => made(Ext::Encoder),
+            // (0036) With node's own `Symbol(encoder)` (`this[kEncoder] = true`).
+            "TextEncoder" => {
+                let v = made(Ext::Encoder);
+                if let Value::Object(o) = &v {
+                    let old = o.borrow_mut().set_symbol(Arc::from("\u{1}host-encoder\u{1}encoder"), Value::Bool(true));
+                    drop(old);
+                }
+                v
+            }
             "TextDecoder" => {
                 let label = match arg(0) {
                     Value::Undefined => "utf-8".to_string(),
@@ -1028,7 +1085,26 @@ impl Vm {
                     Value::Object(o) => o.borrow().get(k).is_some_and(Value::is_truthy),
                     _ => false,
                 };
-                made(Ext::Decoder { fatal: opt("fatal"), ignore_bom: opt("ignoreBOM") })
+                // (0036) With node's own symbols, as its constructor sets them.
+                let v = made(Ext::Decoder { fatal: opt("fatal"), ignore_bom: opt("ignoreBOM") });
+                if let Value::Object(o) = &v {
+                    let mut b = o.borrow_mut();
+                    let flags = (if opt("fatal") { 2 } else { 0 }) | (if opt("ignoreBOM") { 4 } else { 0 });
+                    for (k, x) in [
+                        ("\u{1}host-td-decoder\u{1}decoder", Value::Bool(true)),
+                        ("\u{1}host-td-flags\u{1}flags", Value::Int(flags)),
+                        ("\u{1}host-td-encoding\u{1}encoding", s("utf-8")),
+                        ("\u{1}host-td-ignorebom\u{1}kIgnoreBOM", Value::Bool(opt("ignoreBOM"))),
+                        ("\u{1}host-td-fatal\u{1}kFatal", Value::Bool(opt("fatal"))),
+                        (DECODER_FAST, Value::Bool(true)),
+                        ("\u{1}host-td-1252\u{1}kWindows1252FastPath", Value::Bool(false)),
+                        (DECODER_HANDLE, Value::Undefined),
+                    ] {
+                        let old = b.set_symbol(Arc::from(k), x);
+                        drop(old);
+                    }
+                }
+                v
             }
             "URL" => super::web::construct_url(&args)?,
             "URLSearchParams" => super::web::construct_params(&args)?,
@@ -1195,8 +1271,10 @@ impl Vm {
                 need_object(&arg(0), method)?;
                 let mut keys: Vec<Value> = match arg(0) {
                     Value::Object(o) => {
+                        // (0036) A typed array's indices first.
+                        let mut k: Vec<Value> = super::binary::typed_keys(&arg(0));
                         let b = o.borrow();
-                        let mut k: Vec<Value> = b.iter().map(|(k, _)| Value::String(k.clone())).collect();
+                        k.extend(b.iter().map(|(k, _)| Value::String(k.clone())));
                         k.extend(b.own_symbols().into_iter().map(Value::Symbol));
                         k
                     }

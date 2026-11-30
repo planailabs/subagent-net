@@ -297,6 +297,15 @@ pub(crate) fn descriptor(target: &Value, key: &Value) -> Value {
     let mut put = |k: &str, v: Value| {
         d.insert(Arc::from(k), v);
     };
+    // (0036) A typed array's element: writable, enumerable, configurable.
+    if !matches!(key, Value::Symbol(_)) && super::binary::typed_has(target, &key.to_js_string()) {
+        let i: usize = key.to_js_string().parse().unwrap_or(0);
+        put("value", super::binary::typed_items(target).and_then(|x| x.get(i).cloned()).unwrap_or_default());
+        put("writable", bool_v(true));
+        put("enumerable", bool_v(true));
+        put("configurable", bool_v(true));
+        return Value::object(d);
+    }
     match target {
         Value::Object(o) => {
             let (k, sym) = match key_of(key) {
@@ -378,8 +387,10 @@ pub(crate) fn descriptors(target: &Value) -> Value {
     let mut syms: Vec<(Arc<str>, Value)> = Vec::new();
     let keys: Vec<Value> = match target {
         Value::Object(o) => {
+            // (0036) A typed array's indices first.
+            let mut k: Vec<Value> = super::binary::typed_keys(target);
             let b = o.borrow();
-            let mut k: Vec<Value> = b.iter().map(|(k, _)| Value::String(k.clone())).collect();
+            k.extend(b.iter().map(|(k, _)| Value::String(k.clone())));
             k.extend(b.own_symbols().into_iter().map(Value::Symbol));
             k
         }

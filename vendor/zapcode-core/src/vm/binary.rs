@@ -74,6 +74,26 @@ pub(crate) fn buffer_bytes(b: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// (0036) A typed array's own index keys' count (its length; none of a
+/// `DataView`): its elements are its own properties (`'0' in u8`).
+pub(crate) fn typed_count(v: &Value) -> Option<usize> {
+    let Value::Object(o) = v else { return None };
+    if !matches!(o.borrow().ext(), Some(Ext::View { kind, .. }) if kind.as_ref() != "DataView") {
+        return None;
+    }
+    view_of(v).map(|(_, _, _, n)| n)
+}
+
+/// (0036) Whether `key` is one of a typed array's own index keys.
+pub(crate) fn typed_has(v: &Value, key: &str) -> bool {
+    typed_count(v).is_some_and(|n| crate::value::is_index_key(key) && key.parse::<usize>().is_ok_and(|i| i < n))
+}
+
+/// (0036) A typed array's index keys, as strings.
+pub(crate) fn typed_keys(v: &Value) -> Vec<Value> {
+    (0..typed_count(v).unwrap_or(0)).map(|i| Value::String(std::sync::Arc::from(i.to_string().as_str()))).collect()
+}
+
 /// A view's (kind, buffer, byte offset, length), if `v` is one.
 /// (0032) Of a detached buffer (or one now too short for it): of nothing.
 pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
@@ -105,7 +125,7 @@ pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
 }
 
 /// (0032) A buffer's length in bytes.
-fn buffer_len(b: &Value) -> Option<usize> {
+pub(crate) fn buffer_len(b: &Value) -> Option<usize> {
     match b {
         Value::Object(o) => match o.borrow().ext() {
             Some(Ext::Buffer(bytes)) => Some(bytes.len()),
@@ -730,19 +750,54 @@ pub(crate) fn text_of(b: &[u8], enc: &str) -> Option<String> {
     })
 }
 
-/// `TextDecoder.prototype.decode(bytes)`.
-pub(crate) fn decode_utf8(v: &Value, fatal: bool, ignore_bom: bool) -> Result<String> {
-    let bytes = match v {
-        Value::Undefined => Vec::new(),
-        v => view_bytes(v).or_else(|| buffer_bytes(v)).ok_or_else(|| {
-            ZapcodeError::TypeError("The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.".to_string())
-        })?,
-    };
-    let b: &[u8] = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes };
+
+/// (0036) How much of `b` a streaming decode takes: all but an incomplete
+/// UTF-8 sequence at its end (which waits for the next bytes).
+pub(crate) fn utf8_complete(b: &[u8]) -> usize {
+    let n = b.len();
+    for back in 1..=n.min(4) {
+        let i = n - back;
+        let lead = b[i];
+        if lead & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match lead {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return n,
+        };
+        if back >= need {
+            return n;
+        }
+        // Its bytes so far must be able to go on (else it is an error now).
+        let (lo, hi) = match lead {
+            0xE0 => (0xA0, 0xBF),
+            0xED => (0x80, 0x9F),
+            0xF0 => (0x90, 0xBF),
+            0xF4 => (0x80, 0x8F),
+            _ => (0x80, 0xBF),
+        };
+        let ok = b[i + 1..].iter().enumerate().all(|(k, &c)| if k == 0 { (lo..=hi).contains(&c) } else { c & 0xC0 == 0x80 });
+        return if ok { i } else { n };
+    }
+    n
+}
+
+/// (0036) `bytes` as UTF-8 text (`fatal`: an error for what isn't).
+pub(crate) fn decode_utf8_bytes(b: &[u8], fatal: bool) -> Result<String> {
     if fatal {
         return std::str::from_utf8(b).map(|s| crate::utf16::inward(s).into_owned()).map_err(|_| ZapcodeError::TypeError("The encoded data was not valid for encoding utf-8".to_string()));
     }
     Ok(crate::utf16::inward(&String::from_utf8_lossy(b)).into_owned())
+}
+
+/// (0036) The bytes of what `decode` takes (`undefined`: none).
+pub(crate) fn decode_input(v: &Value) -> Result<Vec<u8>> {
+    match v {
+        Value::Undefined => Ok(Vec::new()),
+        v => view_bytes(v).or_else(|| buffer_bytes(v)).ok_or_else(|| ZapcodeError::TypeError("The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.".to_string())),
+    }
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

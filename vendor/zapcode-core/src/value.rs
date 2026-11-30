@@ -106,7 +106,10 @@ pub fn is_builtin_function(name: &str) -> bool {
 
 /// (0025) The name a built-in method handle shows (`function max() …`).
 pub fn builtin_shown_name<'a>(object: &'a str, method: &'a str) -> &'a str {
-    let _ = object;
+    // (0036) node's timers' functions of no name (assigned ones).
+    if matches!((object, method), ("__ext__@Timeout.prototype", "close" | "@@dispose" | "@@toPrimitive") | ("__ext__@Immediate.prototype", "@@dispose")) {
+        return "";
+    }
     // (0031) `@@x` is `[Symbol.x]`.
     match method.strip_prefix("@@") {
         None => method,
@@ -847,6 +850,8 @@ enum IterOf {
     AsyncCustom,
     /// (0028) A string's (over its characters).
     String,
+    /// (0036) An `Intl.Segmenter`'s `Segments`' (its segments).
+    Segmenter,
     /// (0032) A `URLSearchParams`'s (`keys()`, `values()`, `entries()`).
     #[serde(other)]
     Params,
@@ -957,6 +962,7 @@ impl IterState {
             IterOf::RegExp => "[object RegExp String Iterator]",
             IterOf::String => "[object String Iterator]",
             IterOf::Params => "[object URLSearchParams Iterator]",
+            IterOf::Segmenter => "[object Segmenter String Iterator]",
             IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
         }
     }
@@ -3216,6 +3222,9 @@ impl Value {
         }
         if tag == "URLSearchParams Iterator" {
             st.of = IterOf::Params;
+        }
+        if tag == "Segmenter String Iterator" {
+            st.of = IterOf::Segmenter;
         }
         Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(st)))))
     }

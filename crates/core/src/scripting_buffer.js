@@ -21,7 +21,7 @@ var Buffer = class Buffer extends Uint8Array {
     return __bufferCall(arg, encodingOrOffset, length);
   }
 };
-const FastBuffer = function FastBuffer(bufferOrLength, byteOffset, length) {
+const __FastBuffer = function FastBuffer(bufferOrLength, byteOffset, length) {
   __fastMaking = true;
   return new Buffer(bufferOrLength, byteOffset, length);
 };
@@ -149,7 +149,7 @@ function __toInteger(v, d) {
 let __poolSize = 0, __allocPool, __allocBuffer, __poolOffset = 0;
 function __createPool() {
   __poolSize = Buffer.poolSize;
-  __allocBuffer = new FastBuffer(__poolSize);
+  __allocBuffer = new __FastBuffer(__poolSize);
   __allocPool = __allocBuffer.buffer;
   __poolOffset = 0;
 }
@@ -164,25 +164,25 @@ function __pool() {
   if (n > 0 && n < 4096) { __poolOffset += n; __alignPool(); }
 }
 function __allocate(size) {
-  if (size <= 0) { return new FastBuffer(); }
+  if (size <= 0) { return new __FastBuffer(); }
   if (size < (Buffer.poolSize >>> 1)) {
     __pool();
     if (size > (__poolSize - __poolOffset)) { __createPool(); }
-    const b = new FastBuffer(__allocPool, __poolOffset, size);
+    const b = new __FastBuffer(__allocPool, __poolOffset, size);
     __poolOffset += size;
     __alignPool();
     return b;
   }
-  return new FastBuffer(size);
+  return new __FastBuffer(size);
 }
 function __fromString(s, enc) {
   const e = typeof enc === "string" && enc.length > 0 ? __encodingOf(enc) : "utf8";
   const bytes = __encode(s, e);
   const n = bytes.length;
-  if (n === 0 || s.length >= (Buffer.poolSize >>> 1) || n >= (Buffer.poolSize >>> 1)) { return new FastBuffer(bytes.buffer, bytes.byteOffset, n); }
+  if (n === 0 || s.length >= (Buffer.poolSize >>> 1) || n >= (Buffer.poolSize >>> 1)) { return new __FastBuffer(bytes.buffer, bytes.byteOffset, n); }
   __pool();
   if (n > (__poolSize - __poolOffset)) { __createPool(); }
-  const b = new FastBuffer(__allocPool, __poolOffset, n);
+  const b = new __FastBuffer(__allocPool, __poolOffset, n);
   Uint8Array.prototype.set.call(b, bytes);
   __poolOffset += n;
   __alignPool();
@@ -233,7 +233,7 @@ const __bufferStatics = {
           if (Number.isNaN(len) || len < 0) { len = 0; }
           if (len > max - offset) { throw __nodeError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"length" is outside of buffer bounds'); }
         }
-        return new FastBuffer(value, offset, len);
+        return new __FastBuffer(value, offset, len);
       }
       const valueOf = value.valueOf && value.valueOf();
       if (valueOf != null && valueOf !== value && (typeof valueOf === "string" || typeof valueOf === "object")) { return Buffer.from(valueOf, encodingOrOffset, length); }
@@ -242,7 +242,7 @@ const __bufferStatics = {
         if (!(value instanceof DataView)) { return __fromArrayLike(value); }
       }
       if (value.length !== undefined || value instanceof ArrayBuffer) {
-        if (typeof value.length !== "number") { return new FastBuffer(); }
+        if (typeof value.length !== "number") { return new __FastBuffer(); }
         return __fromArrayLike(value);
       }
       if (value.type === "Buffer" && Array.isArray(value.data)) { return __fromArrayLike(value.data); }
@@ -258,21 +258,21 @@ const __bufferStatics = {
     const n = view.length;
     const start = offset === undefined ? 0 : offset;
     const end = length === undefined ? n : Math.min(n, start + length);
-    if (start >= n || end <= start) { return new FastBuffer(); }
+    if (start >= n || end <= start) { return new __FastBuffer(); }
     const bytes = new Uint8Array(view.buffer, view.byteOffset + start * view.BYTES_PER_ELEMENT, (end - start) * view.BYTES_PER_ELEMENT);
     const out = __allocate(bytes.length);
     out.set(bytes);
     return out;
   },
-  of(...items) { const out = new FastBuffer(items.length); for (let k = 0; k < items.length; k++) { out[k] = items[k]; } return out; },
+  of(...items) { const out = new __FastBuffer(items.length); for (let k = 0; k < items.length; k++) { out[k] = items[k]; } return out; },
   alloc: function alloc(size, fill, encoding) {
     __validateSize(size, "Function.alloc (node:buffer:399:3)");
-    const out = new FastBuffer(size);
+    const out = new __FastBuffer(size);
     if (fill !== undefined && fill !== 0 && size > 0) { return out.fill(fill, encoding); }
     return out;
   },
   allocUnsafe: function allocUnsafe(size) { __validateSize(size, "Function.allocUnsafe (node:buffer:412:3)"); return __allocate(size); },
-  allocUnsafeSlow: function allocUnsafeSlow(size) { __validateSize(size, "Function.allocUnsafeSlow (node:buffer:422:3)"); return new FastBuffer(size); },
+  allocUnsafeSlow: function allocUnsafeSlow(size) { __validateSize(size, "Function.allocUnsafeSlow (node:buffer:422:3)"); return new __FastBuffer(size); },
   isBuffer: function isBuffer(b) { return b instanceof Buffer; },
   compare: function compare(buf1, buf2) {
     if (!__isUint8(buf1)) { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "buf1" argument must be an instance of Buffer or Uint8Array. Received ' + __argType(buf1)); }
@@ -282,7 +282,7 @@ const __bufferStatics = {
   isEncoding: function isEncoding(encoding) { return typeof encoding === "string" && encoding.length !== 0 && __normEncoding(encoding) !== undefined; },
   concat: function concat(list, length) {
     if (!Array.isArray(list)) { throw __nodeFramed(__nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "list" argument must be an instance of Array. Received ' + __argType(list)), ["Function.concat (node:buffer:583:3)"]); }
-    if (list.length === 0) { return new FastBuffer(); }
+    if (list.length === 0) { return new __FastBuffer(); }
     if (length === undefined) {
       length = 0;
       for (let i = 0; i < list.length; i++) {
@@ -314,7 +314,7 @@ const __bufferStatics = {
 };
 Object.assign(Buffer, __bufferStatics);
 // (0034) node's: a plain `get`, and its `isEncoding` under a symbol of its own.
-Object.defineProperty(Buffer, Symbol.species, { get() { return FastBuffer; }, enumerable: false, configurable: true });
+Object.defineProperty(Buffer, Symbol.species, { get() { return __FastBuffer; }, enumerable: false, configurable: true });
 Buffer[Symbol("kIsEncodingSymbol")] = Buffer.isEncoding;
 function __nodeFramed(e, frames) { __nodeFrames(e, frames); return e; }
 // Bytes compared and searched as Latin-1 strings (each byte one unit:
@@ -560,7 +560,7 @@ const __bufferMethods = {
     start = __adjustOffset(start, srcLength);
     end = end !== undefined ? __adjustOffset(end, srcLength) : srcLength;
     const newLength = end > start ? end - start : 0;
-    return new FastBuffer(this.buffer, this.byteOffset + start, newLength);
+    return new __FastBuffer(this.buffer, this.byteOffset + start, newLength);
   },
   slice: function slice(start, end) { return this.subarray(start, end); },
   swap16: function swap16() { return __swap(this, 2); },
@@ -571,15 +571,18 @@ __bufferMethods.toLocaleString = __bufferMethods.toString;
 Object.assign(Buffer.prototype, __bufferMethods);
 // (0035) Assigned, as node assigns it.
 Object.defineProperty(Buffer.prototype, __custom, { value: Buffer.prototype.inspect, writable: true, enumerable: true, configurable: true });
-const SlowBuffer = function SlowBuffer(size) { __validateSize(size, "SlowBuffer (node:buffer:429:3)"); return Buffer.allocUnsafeSlow(size); };
-Object.setPrototypeOf(SlowBuffer.prototype, Uint8Array.prototype);
+const __SlowBuffer = function SlowBuffer(size) { __validateSize(size, "SlowBuffer (node:buffer:429:3)"); return Buffer.allocUnsafeSlow(size); };
+Object.setPrototypeOf(__SlowBuffer.prototype, Uint8Array.prototype);
 // (0035) As node's.
-Object.setPrototypeOf(SlowBuffer, Uint8Array);
+Object.setPrototypeOf(__SlowBuffer, Uint8Array);
 // node's `Blob` and `File` (globals, and `buffer`'s): their bytes kept
 // where no listing sees them, (0033) and their parts' lengths (`stream()`
 // gives a part at a time, as node's).
-const __kBlobParts = Symbol("kLength");
-const __kBlobBytes = Symbol("kHandle"), __kBlobType = Symbol("kType"), __kFileName = Symbol("kName"), __kFileModified = Symbol("kLastModified");
+// (0036) node's own symbols, in its order (`kHandle`, its bytes here;
+// `kLength`; `kType`); the parts' lengths and a `File`'s name and time
+// where no listing sees them.
+const __kBlobBytes = Symbol("kHandle"), __kBlobLength = Symbol("kLength"), __kBlobType = Symbol("kType");
+const __blobParts = new WeakMap(), __fileName = new WeakMap(), __fileModified = new WeakMap();
 function __blobPart(p) {
   if (typeof p === "string") { return __encode(p, "utf8"); }
   if (p instanceof Blob) { return p[__kBlobBytes]; }
@@ -592,12 +595,13 @@ var Blob = class Blob {
     if (sources === null || typeof sources[Symbol.iterator] !== "function" || typeof sources === "string") { throw __nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "sources" argument must be a sequence. Received ' + __argType(sources)); }
     const parts = [], lengths = [];
     let n = 0;
-    for (const p of sources) { const b = __blobPart(p); parts.push(b); n += b.length; if (p instanceof Blob) { lengths.push(...(p[__kBlobParts] ?? [b.length])); } else { lengths.push(b.length); } }
-    this[__kBlobParts] = lengths;
+    for (const p of sources) { const b = __blobPart(p); parts.push(b); n += b.length; if (p instanceof Blob) { lengths.push(...(__blobParts.get(p) ?? [b.length])); } else { lengths.push(b.length); } }
     const bytes = new Uint8Array(n);
     let at = 0;
     for (const b of parts) { bytes.set(b, at); at += b.length; }
     this[__kBlobBytes] = bytes;
+    this[__kBlobLength] = n;
+    __blobParts.set(this, lengths);
     const type = options?.type === undefined ? "" : String(options.type);
     this[__kBlobType] = /[^ -~]/.test(type) ? "" : type.toLowerCase();
   }
@@ -610,11 +614,12 @@ var Blob = class Blob {
     const b = new Blob([], { type: contentType });
     const a = rel(start), z = rel(end);
     b[__kBlobBytes] = this[__kBlobBytes].slice(a, Math.max(a, z));
+    b[__kBlobLength] = b[__kBlobBytes].length;
     // (0033) The parts it cuts.
     const lengths = [];
     let at = 0;
-    for (const len of this[__kBlobParts] ?? [n]) { const from = Math.max(at, a), to = Math.min(at + len, Math.max(a, z)); if (to > from) { lengths.push(to - from); } at += len; }
-    b[__kBlobParts] = lengths;
+    for (const len of __blobParts.get(this) ?? [n]) { const from = Math.max(at, a), to = Math.min(at + len, Math.max(a, z)); if (to > from) { lengths.push(to - from); } at += len; }
+    __blobParts.set(b, lengths);
     return b;
   }
   arrayBuffer() { return Promise.resolve(this[__kBlobBytes].slice().buffer); }
@@ -623,7 +628,7 @@ var Blob = class Blob {
   // (0033) node's own (its reader's pull a part's bytes at a time).
   stream() {
     if (!(this instanceof Blob)) { throw new (__codes.ERR_INVALID_THIS)("Blob"); }
-    const bytes = this[__kBlobBytes], lengths = (this[__kBlobParts] ?? [bytes.length]).slice();
+    const bytes = this[__kBlobBytes], lengths = (__blobParts.get(this) ?? [bytes.length]).slice();
     let at = 0;
     const reader = { pull(cb) { const n = lengths.shift(); if (n === undefined) { cb(0); return; } const part = bytes.slice(at, at + n); at += n; cb(1, part.buffer); } };
     return new ReadableStream({
@@ -666,12 +671,13 @@ var Blob = class Blob {
   }
   // (0035) node's: what a clone of it (a message's) carries.
   [__kClone]() {
-    return { data: { handle: this[__kBlobBytes], type: this[__kBlobType], length: this[__kBlobParts] }, deserializeInfo: "internal/blob:ClonedBlob" };
+    return { data: { handle: this[__kBlobBytes], type: this[__kBlobType], length: this[__kBlobLength], parts: __blobParts.get(this) }, deserializeInfo: "internal/blob:ClonedBlob" };
   }
-  [__kDeserialize]({ handle, type, length }) {
+  [__kDeserialize]({ handle, type, length, parts }) {
     this[__kBlobBytes] = handle;
     this[__kBlobType] = type;
-    this[__kBlobParts] = length;
+    this[__kBlobLength] = length;
+    __blobParts.set(this, parts);
   }
 };
 Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: "Blob", writable: false, enumerable: false, configurable: true });
@@ -679,11 +685,11 @@ var File = class File extends Blob {
   constructor(fileBits, fileName, options = {}) {
     if (arguments.length < 2) { throw __nodeError(TypeError, "ERR_MISSING_ARGS", 'The "fileBits" and "fileName" arguments must be specified'); }
     super(fileBits, options);
-    this[__kFileName] = String(fileName);
-    this[__kFileModified] = options?.lastModified === undefined ? Date.now() : Number(options.lastModified);
+    __fileName.set(this, String(fileName));
+    __fileModified.set(this, options?.lastModified === undefined ? Date.now() : Number(options.lastModified));
   }
-  get name() { return this[__kFileName]; }
-  get lastModified() { return this[__kFileModified]; }
+  get name() { return __fileName.get(this); }
+  get lastModified() { return __fileModified.get(this); }
   [__custom](depth, options) {
     const inspect = arguments[2];
     if (depth < 0) { return this; }

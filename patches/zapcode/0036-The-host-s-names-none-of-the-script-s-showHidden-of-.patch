@@ -1,0 +1,3085 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
+Date: Mon, 30 Nov 2026 03:07:43 +0100
+Subject: [PATCH 36/36] The host's names none of the script's, showHidden of
+ the built-ins, built-in instances' prototypes, typed arrays' own elements,
+ subclasses' own iterators, Segments, timers' and helpers' prototypes, a
+ streaming TextDecoder
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A program's own code (between its `//# script` and `//# end` lines,
+`Program::script_span`) sees none of the host's `__…` names: those the
+program's top level (a host's prelude) declares and the VM's own. There
+a free `__…` name is the global object's as the script sees it
+(`LoadGlobalObject`, `StoreGlobalObject`, `LoadGlobalObjectIfAny` for
+`typeof`): node's `ReferenceError` for one it hasn't, `typeof`
+`"undefined"`; `globalThis` hasn't them (`in`, reads, keys, descriptors,
+`delete`), and what a script puts there of such a name is an own
+property of its own; `__call` is no external function there. The code
+around it (the host's) and a host's modules (their `__…` names the VM's
+globals) still see them; the names the parser writes for the host
+(`import()`'s `__import`, `import.meta`'s `__importMeta`) are marked as
+the host's (`parser::HOST_NAME`). A program without the lines (a bare
+engine's, a journal's of before) hides nothing.
+
+`util.inspect`'s `showHidden` lists a built-in's own members as
+reflected (`builtin_members`, the functions' and classes' own keys in
+V8's order too), found as the walk meets them (`Build::missing`, made
+with `&mut` between builds); a built-in is the one of its name however
+reached (a cycle is one); node's prototype properties (`protoProps`:
+`getConstructorName`'s walk with node's well-known prototypes and V8's
+own constructors as `builtInObjects`); an error class's prototype and
+what has `Error.prototype` on its chain an error (`[Error [TypeError]]`,
+`DOMException.prototype` `[object DOMException]`); hidden symbols; an own
+`Symbol.toStringTag` no tag; `Object.prototype` of no prototype;
+`Array.prototype` an array; `TypedArray` the typed arrays' prototypes'
+constructor; a typed array's `[BYTES_PER_ELEMENT]`, `[length]`,
+`[byteLength]`, `[byteOffset]`, `[buffer]`; a weak collection's entries;
+a URL's `[Symbol(context)]` (ada's offsets); a `TextDecoder`'s flags and
+handle; `__proto__` and other hidden keys named as node's; an error's
+`name`/`message`/`stack` keys kept. A negative depth is past the value
+itself (`Build::below`, `[Object]`, what a custom inspection gives on at
+its last level). node's own classes `[class URL]` (and their enumerable
+statics), a class by its own `name` and what it inherits now; a
+constructor of no name is passed over; `AsyncIterator.prototype` has
+none; `TextEncoder` is `{ encoding: 'utf-8' }` and `TextDecoder` node's
+default options' text; a host's stand-in (`__hostView` a fill function
+of it) is shown filled; a Set or Map subclass's own iterator gives the
+items shown, as many as its `size` (a getter of its class) says.
+
+A built-in kind's instance has its kind's prototype
+(`Object.getPrototypeOf(new Map()) === Map.prototype`, promises, regexps,
+buffers, views, URL, encoders, weak refs, wrappers, `Intl` objects, and
+node's timers' `Timeout.prototype`/`Immediate.prototype` with their
+methods, `[Symbol.dispose]`, `[Symbol.toPrimitive]` and constructors);
+`Proxy` has no `prototype`. A typed array's elements are its own
+properties (keys, `in`, `hasOwn`, descriptors, `values`/`entries`,
+spread, `assign`, `JSON.stringify` with its own others, `freeze` V8's
+`TypeError`). A Set's, Map's or array's subclass's own iterator is what
+spreading and `for … of` iterate. A promise's state is the host's
+(`promise_slot`), none of its keys. `Intl.Segmenter`'s `segment` is a
+`Segments` (`containing`, its iterator a `Segmenter String Iterator`).
+The iterator helpers and `Iterator.from`'s wrappers have no own
+members: their prototypes' (`Iterator Wrap.prototype`, `js/members.txt`
+rows of their own). Strict mode's `arguments.callee` is not
+configurable. A proxy's `Object.isFrozen`/`isSealed` go through its
+`isExtensible` trap. A `TextDecoder` decodes a stream (an incomplete
+sequence waits, the BOM the stream's first only) and has node's own
+symbols; a `TextEncoder` its `Symbol(encoder)`.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MjW6vZJmRytRd7nmKJvPc6
+---
+ .../zapcode-core/src/compiler/instruction.rs  |  10 +-
+ crates/zapcode-core/src/compiler/mod.rs       |  95 ++-
+ crates/zapcode-core/src/inspect.rs            | 106 ++-
+ crates/zapcode-core/src/parser/ir.rs          |   6 +
+ crates/zapcode-core/src/parser/mod.rs         |  24 +-
+ crates/zapcode-core/src/value.rs              |  11 +-
+ crates/zapcode-core/src/vm/binary.rs          |  75 +-
+ crates/zapcode-core/src/vm/builtins.rs        | 184 +++--
+ crates/zapcode-core/src/vm/ext.rs             |  92 ++-
+ crates/zapcode-core/src/vm/global.rs          |  68 +-
+ crates/zapcode-core/src/vm/intl_vm.rs         |   3 +-
+ crates/zapcode-core/src/vm/iterhelp.rs        |  15 +-
+ crates/zapcode-core/src/vm/js/lengths.txt     |   5 +
+ crates/zapcode-core/src/vm/js/members.js      |   4 +-
+ crates/zapcode-core/src/vm/js/members.txt     |   5 +
+ crates/zapcode-core/src/vm/mod.rs             | 120 ++-
+ crates/zapcode-core/src/vm/objects.rs         |  13 +-
+ crates/zapcode-core/src/vm/proxy.rs           |  24 +-
+ crates/zapcode-core/src/vm/reflect.rs         |  85 ++-
+ crates/zapcode-core/src/vm/show.rs            | 707 ++++++++++++++++--
+ crates/zapcode-core/src/vm/tasks.rs           |  21 +-
+ crates/zapcode-core/src/vm/timers.rs          |   5 +
+ crates/zapcode-core/tests/async_await.rs      |   7 +-
+ crates/zapcode-core/tests/subnet_patches.rs   |  78 ++
+ 24 files changed, 1535 insertions(+), 228 deletions(-)
+
+diff --git a/crates/zapcode-core/src/compiler/instruction.rs b/crates/zapcode-core/src/compiler/instruction.rs
+index 3a64bfd..42049f5 100644
+--- a/crates/zapcode-core/src/compiler/instruction.rs
++++ b/crates/zapcode-core/src/compiler/instruction.rs
+@@ -16,7 +16,9 @@ pub enum Instruction {
+     LoadGlobal(String),
+     StoreGlobal(String),
+     /// (0032) A host module's free name: the global object's property (a
+-    /// module's own bindings of the same name are not it).
++    /// module's own bindings of the same name are not it). (0036) And the
++    /// host's name (`__…`) in the program's own code: what the global
++    /// object has of it as the script sees it (none of the host's).
+     LoadGlobalObject(String),
+     DeclareLocal(String),
+     /// (subnet patch) Read the closure's captured variable `n` (an index
+@@ -318,6 +320,12 @@ pub enum Instruction {
+     /// (0028) `new.target`: the constructor `new` was called on (the
+     /// class of the instance a constructor makes), else `undefined`.
+     NewTarget,
++    /// (0036) `name = v` of the host's name in the program's own code: the
++    /// global object's property, as the script sees it (strict mode's
++    /// `ReferenceError` if it has none).
++    StoreGlobalObject(String),
++    /// (0036) As `LoadGlobalObject`, `undefined` if it has none (`typeof`).
++    LoadGlobalObjectIfAny(String),
+ }
+ 
+ /// (0024) What a class definition pushed for one of its members.
+diff --git a/crates/zapcode-core/src/compiler/mod.rs b/crates/zapcode-core/src/compiler/mod.rs
+index 7289182..941fcd9 100644
+--- a/crates/zapcode-core/src/compiler/mod.rs
++++ b/crates/zapcode-core/src/compiler/mod.rs
+@@ -50,6 +50,13 @@ pub struct CompiledProgram {
+     /// module's code sees them as a function written there would.
+     #[serde(default)]
+     pub top_slots: Vec<(String, usize)>,
++    /// (0036) `Program::script_span`: its own code, which the host's names
++    /// (`__…`) of its top level are none of (see `Vm::host_private`).
++    #[serde(default)]
++    pub script_span: Option<(u32, u32)>,
++    /// (0036) The host's names (`Vm::host_private`), found when first asked.
++    #[serde(skip)]
++    pub host_names: std::sync::OnceLock<HashSet<String>>,
+ }
+ 
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+@@ -161,6 +168,11 @@ struct Compiler {
+     var_names: Vec<String>,
+     /// (0026) Where its calls are: (instruction, source offset).
+     positions: Vec<(u32, u32)>,
++    /// (0036) The program's own code (`Program::script_span`), and whether
++    /// the code being compiled is in it: there the host's names (`__…`)
++    /// of the program's top level are none of its (see `script_hides`).
++    script_span: Option<(u32, u32)>,
++    in_script: bool,
+ }
+ 
+ /// (0023) What a pattern's `TypeError`s say of the value destructured.
+@@ -190,6 +202,13 @@ fn brand_name(key: &str) -> Option<String> {
+     Some(format!("%brand{site}"))
+ }
+ 
++/// (0036) Where a statement is in the source.
++fn statement_span(s: &Statement) -> Option<Span> {
++    match s {
++        Statement::VariableDecl { span, .. } | Statement::Expression { span, .. } | Statement::Return { span, .. } | Statement::If { span, .. } | Statement::While { span, .. } | Statement::ForOf { span, .. } | Statement::For { span, .. } | Statement::Block { span, .. } | Statement::Throw { span, .. } | Statement::TryCatch { span, .. } | Statement::Break { span, .. } | Statement::Continue { span, .. } | Statement::Labeled { span, .. } | Statement::FunctionDecl { span, .. } | Statement::Switch { span, .. } | Statement::DoWhile { span, .. } | Statement::ClassDecl { span, .. } => Some(*span),
++    }
++}
++
+ /// Global functions dispatched via `Instruction::CallBuiltin`. Kept in sync with
+ /// `builtins::call_global_function`.
+ fn is_global_builtin_fn(name: &str) -> bool {
+@@ -244,6 +263,8 @@ enum Exit {
+ impl Compiler {
+     fn new(external_functions: HashSet<String>) -> Self {
+         Self {
++            script_span: None,
++            in_script: false,
+             host_globals: false,
+             instructions: Vec::new(),
+             locals: Vec::new(),
+@@ -511,12 +532,57 @@ impl Compiler {
+         self.resolve_local(name).is_some() || self.resolve_upvalue(name).is_some()
+     }
+ 
++    /// (0036) Whether `name`, in the program's own code, is the host's: a
++    /// `__…` name the code doesn't bind itself (here, in a function around
++    /// or in its module's scope), which the program's top level (the
++    /// host's prelude) may bind. It is then the global object's property
++    /// as the script sees it (`LoadGlobalObject`): none of the host's, so
++    /// node's `ReferenceError` (or what the script put there itself).
++    fn script_hides(&self, name: &str) -> bool {
++        if !self.in_script || self.script_span.is_none() || !name.starts_with("__") {
++            return false;
++        }
++        let mut c = self;
++        loop {
++            if c.scopes.iter().any(|s| s.contains_key(name)) {
++                return false;
++            }
++            match c.parent.as_deref() {
++                // The program's top level: the prelude's.
++                None => return true,
++                Some(p) => {
++                    if c.local_indices.contains_key(name) {
++                        return false;
++                    }
++                    c = p;
++                }
++            }
++        }
++    }
++
++    /// (0036) Whether a statement at `span` is the program's own code.
++    fn script_at(&self, start: u32) -> bool {
++        self.script_span.is_some_and(|(a, b)| start >= a && start < b)
++    }
++
+     fn emit_load(&mut self, name: &str) {
++        // (0036) A name the parser wrote for the host: the host's.
++        if let Some(n) = name.strip_prefix(crate::parser::HOST_NAME) {
++            let was = std::mem::replace(&mut self.in_script, false);
++            self.emit_load(n);
++            self.in_script = was;
++            return;
++        }
++        if self.script_hides(name) {
++            self.emit(Instruction::LoadGlobalObject(name.to_string()));
++            return;
++        }
+         if let Some(idx) = self.resolve_local(name) {
+             self.emit(Instruction::LoadLocal(idx));
+         } else if let Some(i) = self.resolve_upvalue(name) {
+             self.emit(Instruction::LoadUpvalue(i));
+-        } else if self.host_globals {
++        } else if self.host_globals && !name.starts_with("__") {
++            // (0036) A host module's `__…` names are the host's own globals.
+             self.emit(Instruction::LoadGlobalObject(name.to_string()));
+         } else {
+             self.emit(Instruction::LoadGlobal(name.to_string()));
+@@ -524,6 +590,11 @@ impl Compiler {
+     }
+ 
+     fn emit_store(&mut self, name: &str) {
++        // (0036) The global object's, as the script sees it.
++        if self.script_hides(name) {
++            self.emit(Instruction::StoreGlobalObject(name.to_string()));
++            return;
++        }
+         // (subnet patch) A `const`: a `TypeError` when the assignment runs
+         // (after a read of it, so its temporal dead zone comes first).
+         if self.is_const(name) {
+@@ -1064,6 +1135,8 @@ impl Compiler {
+         // variables of the functions around it.
+         let mut child = Compiler::new(self.external_functions.clone());
+         child.host_globals = self.host_globals;
++        child.script_span = self.script_span;
++        child.in_script = self.script_at(func.span.start) || (self.in_script && func.span.start == 0 && func.span.end == 0);
+         child.functions = self.functions.clone();
+         child.defs = self.defs.clone();
+         child.depth = self.depth;
+@@ -1205,7 +1278,15 @@ impl Compiler {
+ 
+     fn compile_statement(&mut self, stmt: &Statement) -> Result<()> {
+         self.enter_level()?;
++        // (0036) Whether it is the program's own code.
++        let was = self.in_script;
++        if self.script_span.is_some() {
++            if let Some(span) = statement_span(stmt) {
++                self.in_script = self.script_at(span.start);
++            }
++        }
+         let out = self.compile_statement_inner(stmt);
++        self.in_script = was;
+         self.exit_level();
+         out
+     }
+@@ -2217,7 +2298,7 @@ impl Compiler {
+                 // Check if this is a direct call to an external function
+                 // (subnet patch) Unless the script binds the name itself.
+                 if let Expr::Ident(name) = callee.as_ref() {
+-                    if self.external_functions.contains(name) && !self.binds(name) {
++                    if self.external_functions.contains(name) && !self.binds(name) && !self.script_hides(name) {
+                         // Emit args then CallExternal (no callee push needed)
+                         self.compile_args(args)?;
+                         self.emit(Instruction::CallExternal(name.clone(), args.len()));
+@@ -2365,6 +2446,13 @@ impl Compiler {
+                 // Yield instruction: suspends the generator, pops value, pushes received value on resume
+                 self.emit(Instruction::Yield);
+             }
++            // (0036) The host's name in the program's own code: what the
++            // global object has of it (`undefined` if nothing).
++            Expr::TypeOf(operand) if matches!(operand.as_ref(), Expr::Ident(n) if self.script_hides(n)) => {
++                let Expr::Ident(n) = operand.as_ref() else { unreachable!() };
++                self.emit(Instruction::LoadGlobalObjectIfAny(n.clone()));
++                self.emit(Instruction::TypeOf);
++            }
+             // (subnet patch) A name declared nowhere is `"undefined"`, not an error.
+             Expr::TypeOf(operand) if matches!(operand.as_ref(), Expr::Ident(n) if n != "this" && self.resolve_local(n).is_none() && self.resolve_upvalue(n).is_none()) => {
+                 let Expr::Ident(n) = operand.as_ref() else { unreachable!() };
+@@ -3277,6 +3365,7 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
+ fn compile_within(program: &Program, external_functions: HashSet<String>, top: &[(String, usize)]) -> Result<CompiledProgram> {
+     let mut compiler = Compiler::new(external_functions);
+     compiler.host_globals = !top.is_empty();
++    compiler.script_span = program.script_span;
+     for (n, slot) in top {
+         while compiler.locals.len() <= *slot {
+             compiler.locals.push(String::new());
+@@ -3314,6 +3403,8 @@ fn compile_within(program: &Program, external_functions: HashSet<String>, top: &
+         host_modules: Vec::new(),
+         files: Vec::new(),
+         top_slots,
++        script_span: program.script_span,
++        host_names: std::sync::OnceLock::new(),
+     })
+ }
+ 
+diff --git a/crates/zapcode-core/src/inspect.rs b/crates/zapcode-core/src/inspect.rs
+index 1753815..217fc5b 100644
+--- a/crates/zapcode-core/src/inspect.rs
++++ b/crates/zapcode-core/src/inspect.rs
+@@ -105,10 +105,14 @@ pub enum Kind {
+         generator: bool,
+     },
+     /// The first `max_array_length` entries (or all), and the real size.
+-    Map { entries: Vec<(Node, Node)>, size: usize },
+-    Set { items: Vec<Node>, size: usize },
+-    WeakMap,
+-    WeakSet,
++    /// (0036) `length`: node's `value.size` (a subclass's getter), how many
++    /// it shows (`size` is the header's, the collection's own).
++    Map { entries: Vec<(Node, Node)>, size: usize, length: usize },
++    Set { items: Vec<Node>, size: usize, length: usize },
++    /// (0036) With its entries when `showHidden` previews them (node's
++    /// `previewEntries`).
++    WeakMap(Option<Vec<(Node, Node)>>),
++    WeakSet(Option<Vec<Node>>),
+     Error {
+         /// `err.stack` ("" when it is missing or not a string).
+         stack: String,
+@@ -122,6 +126,10 @@ pub enum Kind {
+         /// The own `errors` property of an AggregateError, when it is an array.
+         errors: Option<Node>,
+     },
++    /// (0036) An object node's `formatError` gives as `Object.prototype.toString`
++    /// does (on `Error.prototype`'s chain, its `name` a getter that throws:
++    /// `DOMException.prototype`'s): that text, then its keys.
++    Based(String),
+     /// `toISOString()`, `None` for an invalid date.
+     Date(Option<String>),
+     /// `RegExp.prototype.toString()`, e.g. `/a/g`.
+@@ -167,6 +175,8 @@ pub struct UrlParts {
+     pub pathname: String,
+     pub search: String,
+     pub search_params: Vec<(String, String)>,
++    /// (0036) `showHidden`: node's `[Symbol(context)]` (its `URLContext`).
++    pub context: Option<Node>,
+     pub hash: String,
+ }
+ 
+@@ -260,6 +270,11 @@ pub struct Options {
+     pub numeric_separator: bool,
+     /// (0032) `sorted` a comparator: its results.
+     pub comparator: Option<std::sync::Arc<Comparisons>>,
++    /// (0036) `showHidden`: an error's `name`, `message` and `stack` keys
++    /// are kept (node's `formatError`).
++    pub show_hidden: bool,
++    /// (0036) A negative `depth`: even the value itself is past it.
++    pub below: bool,
+ }
+ 
+ impl Default for Options {
+@@ -276,6 +291,8 @@ impl Default for Options {
+             styles: None,
+             numeric_separator: false,
+             comparator: None,
++            show_hidden: false,
++            below: false,
+         }
+     }
+ }
+@@ -513,7 +530,7 @@ impl<'o> Ctx<'o> {
+     }
+ 
+     fn beyond(&self, rt: usize) -> bool {
+-        rt > self.o.depth
++        rt > self.o.depth || self.o.below
+     }
+ 
+     /// (0032) node's `stylizeWithColor` (without colours, `s` itself).
+@@ -637,6 +654,10 @@ impl<'o> Ctx<'o> {
+             Prop { key: Key::Str("searchParams".into()), value: PropValue::Value(Node::Object(Box::new(sp_obj))) },
+             s("hash", &u.hash),
+         ];
++        let mut props = props;
++        if let Some(c) = &u.context {
++            props.push(Prop { key: Key::Symbol(Some("context".into())), value: PropValue::Value(c.clone()) });
++        }
+         let obj = Node::Object(Box::new(Obj {
+             id: usize::MAX - 1,
+             ctor: Some("Object".into()),
+@@ -819,6 +840,12 @@ impl<'o> Ctx<'o> {
+                     return base;
+                 }
+             }
++            Kind::Based(text) => {
++                base = text.clone();
++                if keys.is_empty() {
++                    return self.reindent(&base);
++                }
++            }
+             Kind::ArrayBuffer { len, shared, .. } => {
+                 let ty = if *shared { "SharedArrayBuffer" } else { "ArrayBuffer" };
+                 let prefix = get_prefix(ctor, tag, ty, "");
+@@ -838,11 +865,11 @@ impl<'o> Ctx<'o> {
+                 braces[0] = format!("{}{{", get_prefix(ctor, tag, "Promise", ""));
+                 formatter = F_PROMISE;
+             }
+-            Kind::WeakSet => {
++            Kind::WeakSet(_) => {
+                 braces[0] = format!("{}{{", get_prefix(ctor, tag, "WeakSet", ""));
+                 formatter = F_WEAK;
+             }
+-            Kind::WeakMap => {
++            Kind::WeakMap(_) => {
+                 braces[0] = format!("{}{{", get_prefix(ctor, tag, "WeakMap", ""));
+                 formatter = F_WEAK;
+             }
+@@ -884,7 +911,7 @@ impl<'o> Ctx<'o> {
+             F_ITER => self.format_iterator(ob, rt),
+             F_BUFFER => vec![self.format_array_buffer(ob)],
+             F_PROMISE => self.format_promise(ob, rt),
+-            F_WEAK => vec![self.stylize("<items unknown>", "special")],
++            F_WEAK => self.format_weak(ob, rt),
+             _ => Vec::new(),
+         };
+         for k in extra_keys {
+@@ -982,7 +1009,7 @@ impl<'o> Ctx<'o> {
+     fn format_error<'a>(&mut self, ob: &'a Obj, ctor: Option<&str>, tag: &str, keys: &mut Vec<KeyRef<'a>>) -> String {
+         let Kind::Error { name, message, cause, errors, .. } = &ob.kind else { unreachable!() };
+         let mut stack = stack_string(ob);
+-        if !keys.is_empty() {
++        if !keys.is_empty() && !self.o.show_hidden {
+             if let Some(i) = keys.iter().position(|k| k.is_str("stack")) {
+                 keys.remove(i);
+             }
+@@ -997,14 +1024,16 @@ impl<'o> Ctx<'o> {
+                 }
+             }
+         }
++        // (0036) Listed already (`showHidden`: as a hidden key) is listed.
++        let listed = |keys: &Vec<KeyRef>, n: &str| keys.iter().any(|k| k.is_str(n) || matches!(k, KeyRef::Own(p) if matches!(&p.key, Key::Hidden(h) if h == n)));
+         if let Some(c) = cause {
+-            if keys.is_empty() || !keys.iter().any(|k| k.is_str("cause")) {
++            if keys.is_empty() || !listed(keys, "cause") {
+                 keys.push(KeyRef::Hidden("cause", c));
+             }
+         }
+         if let Some(e) = errors {
+             let is_array = matches!(e, Node::Object(o) | Node::Truncated(o) if matches!(o.kind, Kind::Array { .. }));
+-            if is_array && (keys.is_empty() || !keys.iter().any(|k| k.is_str("errors"))) {
++            if is_array && (keys.is_empty() || !listed(keys, "errors")) {
+                 keys.push(KeyRef::Hidden("errors", e));
+             }
+         }
+@@ -1132,8 +1161,10 @@ impl<'o> Ctx<'o> {
+                 Key::Str(s) if s == "__proto__" => "['__proto__']".into(),
+                 Key::Str(s) if is_identifier(s) => self.stylize(s, "name"),
+                 Key::Str(s) => self.stylize(&str_escape(&crate::utf16::units(s)), "string"),
+-                Key::Hidden(s) if is_identifier(s) => format!("[{}]", self.stylize(s, "name")),
+-                Key::Hidden(s) => format!("[{}]", self.stylize(&str_escape(&crate::utf16::units(s)), "string")),
++                // (0036) As node's: `__proto__` quoted, the others as they
++                // are (escaped), not styled.
++                Key::Hidden(s) if s == "__proto__" => "['__proto__']".into(),
++                Key::Hidden(s) => format!("[{}]", escape_all(s)),
+             },
+             _ => unreachable!(),
+         };
+@@ -1219,9 +1250,9 @@ impl<'o> Ctx<'o> {
+     }
+ 
+     fn format_set(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
+-        let Kind::Set { items, size } = &ob.kind else { unreachable!() };
+-        let max = self.o.max_array_length.min(*size);
+-        let remaining = size - max;
++        let Kind::Set { items, length, .. } = &ob.kind else { unreachable!() };
++        let max = self.o.max_array_length.min(*length);
++        let remaining = length - max;
+         let mut output = Vec::new();
+         self.indent += 2;
+         for v in items.iter().take(max) {
+@@ -1236,9 +1267,9 @@ impl<'o> Ctx<'o> {
+     }
+ 
+     fn format_map(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
+-        let Kind::Map { entries, size } = &ob.kind else { unreachable!() };
+-        let max = self.o.max_array_length.min(*size);
+-        let remaining = size - max;
++        let Kind::Map { entries, length, .. } = &ob.kind else { unreachable!() };
++        let max = self.o.max_array_length.min(*length);
++        let remaining = length - max;
+         let mut output = Vec::new();
+         self.indent += 2;
+         for (k, v) in entries.iter().take(max) {
+@@ -1253,6 +1284,37 @@ impl<'o> Ctx<'o> {
+         output
+     }
+ 
++    /// (0036) A weak collection's entries (`showHidden`), sorted as node's,
++    /// or `<items unknown>`.
++    fn format_weak(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
++        let entries: Vec<(Node, Option<Node>)> = match &ob.kind {
++            Kind::WeakMap(Some(e)) => e.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect(),
++            Kind::WeakSet(Some(e)) => e.iter().map(|k| (k.clone(), None)).collect(),
++            _ => return vec![self.stylize("<items unknown>", "special")],
++        };
++        let max = self.o.max_array_length.min(entries.len());
++        self.indent += 2;
++        let mut output: Vec<String> = entries
++            .iter()
++            .take(max)
++            .map(|(k, v)| {
++                let ks = self.format_value(k, rt, false);
++                match v {
++                    Some(v) => format!("{} => {}", ks, self.format_value(v, rt, false)),
++                    None => ks,
++                }
++            })
++            .collect();
++        self.indent -= 2;
++        if !self.o.sorted {
++            output.sort_by(|a, b| crate::utf16::units(a).cmp(&crate::utf16::units(b)));
++        }
++        if entries.len() > max {
++            output.push(remaining_text(entries.len() - max));
++        }
++        output
++    }
++
+     fn format_iterator(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
+         let Kind::Iterator { entries, items, total, .. } = &ob.kind else { unreachable!() };
+         let max_len = self.o.max_array_length;
+@@ -1831,9 +1893,10 @@ fn internal_class_name(ob: &Obj) -> &str {
+         Kind::Function { .. } => "Function",
+         Kind::Map { .. } => "Map",
+         Kind::Set { .. } => "Set",
+-        Kind::WeakMap => "WeakMap",
+-        Kind::WeakSet => "WeakSet",
++        Kind::WeakMap(_) => "WeakMap",
++        Kind::WeakSet(_) => "WeakSet",
+         Kind::Error { .. } => "Error",
++        Kind::Based(_) => "Object",
+         Kind::Date(_) => "Date",
+         Kind::RegExp(_) => "RegExp",
+         Kind::Boxed(b) => match **b {
+@@ -2237,6 +2300,7 @@ fn to_js_string(n: &Node) -> String {
+                 parts.join(",")
+             }
+             Kind::Error { name, message, .. } => error_to_string(name, message),
++            Kind::Based(t) => t.clone(),
+             Kind::RegExp(s) => s.clone(),
+             Kind::Boxed(b) => to_js_string(b),
+             Kind::Url(u) => u.href.clone(),
+diff --git a/crates/zapcode-core/src/parser/ir.rs b/crates/zapcode-core/src/parser/ir.rs
+index f99dfdf..b55ca39 100644
+--- a/crates/zapcode-core/src/parser/ir.rs
++++ b/crates/zapcode-core/src/parser/ir.rs
+@@ -38,6 +38,12 @@ pub struct Program {
+     /// among `body` (a host's prelude is before it): a module's own.
+     #[serde(default)]
+     pub script_from: usize,
++    /// (0036) The source the program's own code is in: from the end of its
++    /// `//# script` line to its `//# end` line (`None`: no such line, all
++    /// of it the host's). The host's names (`__…`) of the code before and
++    /// after it are not the script's.
++    #[serde(default)]
++    pub script_span: Option<(u32, u32)>,
+ }
+ 
+ /// Function definition stored separately (hoisted).
+diff --git a/crates/zapcode-core/src/parser/mod.rs b/crates/zapcode-core/src/parser/mod.rs
+index 4f3c0b1..bd33a5a 100644
+--- a/crates/zapcode-core/src/parser/mod.rs
++++ b/crates/zapcode-core/src/parser/mod.rs
+@@ -74,6 +74,7 @@ fn parse_as(source: &str, host_module: bool) -> Result<Program> {
+ 
+     Ok(Program {
+         script_from: lowerer.script_from,
++        script_span: lowerer.script_span,
+         body: lowerer.body,
+         functions: lowerer.functions,
+         source: source.to_string(),
+@@ -595,6 +596,8 @@ struct AstLowerer<'a> {
+     source: &'a str,
+     /// (0032) See `Program::script_from`.
+     script_from: usize,
++    /// (0036) See `Program::script_span`.
++    script_span: Option<(u32, u32)>,
+     /// (0032) Where the functions V8 leaves without a guessed name start.
+     unnamed: HashSet<u32>,
+     body: Vec<Statement>,
+@@ -628,6 +631,15 @@ struct AstLowerer<'a> {
+ pub const IMPORT: &str = "__import";
+ /// (0032) What a module's `import.meta` is: a host's object.
+ pub const IMPORT_META: &str = "__importMeta";
++/// (0036) What marks a name the parser writes for the host (`import(…)`'s
++/// `__import`): the host's binding of it, though the program's own code
++/// sees none of the host's names (no script can write it).
++pub const HOST_NAME: &str = "\u{0}";
++
++/// (0036) The host's name `n` (see `HOST_NAME`).
++fn host_ident(n: &str) -> Expr {
++    Expr::Ident(format!("{HOST_NAME}{n}"))
++}
+ 
+ 
+ impl<'a> AstLowerer<'a> {
+@@ -636,6 +648,7 @@ impl<'a> AstLowerer<'a> {
+             source,
+             unnamed: HashSet::new(),
+             script_from: 0,
++            script_span: None,
+             body: Vec::new(),
+             functions: Vec::new(),
+             private_scopes: Vec::new(),
+@@ -689,6 +702,11 @@ impl<'a> AstLowerer<'a> {
+         // the program's code after a `//# script` line if it has one (a
+         // host's prelude comes before it).
+         let start = program.comments.iter().find(|c| self.source.get(c.span.start as usize..c.span.end as usize) == Some("//# script")).map_or(0, |c| c.span.end);
++        // (0036) And where it ends (its `//# end` line).
++        if start > 0 {
++            let end = program.comments.iter().find(|c| c.span.start >= start && self.source.get(c.span.start as usize..c.span.end as usize) == Some("//# end")).map_or(u32::MAX, |c| c.span.start);
++            self.script_span = Some((start, end));
++        }
+         let mut imports = Vec::new();
+         let mut first = None;
+         for stmt in &program.body {
+@@ -925,7 +943,7 @@ impl<'a> AstLowerer<'a> {
+             }
+         }
+         let call = Expr::Call {
+-            callee: Box::new(Expr::Ident(IMPORT.to_string())),
++            callee: Box::new(host_ident(IMPORT)),
+             args: vec![Expr::StringLit(s.source.value.to_string()), Expr::Array(names)],
+             optional: false,
+             pos: s.source.span.start,
+@@ -2222,14 +2240,14 @@ impl<'a> AstLowerer<'a> {
+             // (0028) `new.target` (not `import.meta`).
+             ast::Expression::MetaProperty(s) if s.meta.name == "new" && s.property.name == "target" => Ok(Expr::NewTarget),
+             // (0032) A module's `import.meta`: the host's (`__importMeta`).
+-            ast::Expression::MetaProperty(s) if self.modules && s.meta.name == "import" && s.property.name == "meta" => Ok(Expr::Ident(IMPORT_META.to_string())),
++            ast::Expression::MetaProperty(s) if self.modules && s.meta.name == "import" && s.property.name == "meta" => Ok(host_ident(IMPORT_META)),
+             ast::Expression::MetaProperty(s) => {
+                 Err(self.unsupported(s.span, "meta properties are not supported"))
+             }
+             // (0031) `import(s)`: the host's `__import(s)`, a promise.
+             ast::Expression::ImportExpression(s) if self.modules => {
+                 let source = self.lower_expr(&s.source)?;
+-                Ok(Expr::Call { callee: Box::new(Expr::Ident(IMPORT.to_string())), args: vec![source], optional: false, pos: s.span.start })
++                Ok(Expr::Call { callee: Box::new(host_ident(IMPORT)), args: vec![source], optional: false, pos: s.span.start })
+             }
+             ast::Expression::ImportExpression(s) => Err(ZapcodeError::SandboxViolation(format!(
+                 "dynamic import() is forbidden in the sandbox (at {}..{})",
+diff --git a/crates/zapcode-core/src/value.rs b/crates/zapcode-core/src/value.rs
+index 1dc2dd9..c92ae66 100644
+--- a/crates/zapcode-core/src/value.rs
++++ b/crates/zapcode-core/src/value.rs
+@@ -106,7 +106,10 @@ pub fn is_builtin_function(name: &str) -> bool {
+ 
+ /// (0025) The name a built-in method handle shows (`function max() …`).
+ pub fn builtin_shown_name<'a>(object: &'a str, method: &'a str) -> &'a str {
+-    let _ = object;
++    // (0036) node's timers' functions of no name (assigned ones).
++    if matches!((object, method), ("__ext__@Timeout.prototype", "close" | "@@dispose" | "@@toPrimitive") | ("__ext__@Immediate.prototype", "@@dispose")) {
++        return "";
++    }
+     // (0031) `@@x` is `[Symbol.x]`.
+     match method.strip_prefix("@@") {
+         None => method,
+@@ -847,6 +850,8 @@ enum IterOf {
+     AsyncCustom,
+     /// (0028) A string's (over its characters).
+     String,
++    /// (0036) An `Intl.Segmenter`'s `Segments`' (its segments).
++    Segmenter,
+     /// (0032) A `URLSearchParams`'s (`keys()`, `values()`, `entries()`).
+     #[serde(other)]
+     Params,
+@@ -957,6 +962,7 @@ impl IterState {
+             IterOf::RegExp => "[object RegExp String Iterator]",
+             IterOf::String => "[object String Iterator]",
+             IterOf::Params => "[object URLSearchParams Iterator]",
++            IterOf::Segmenter => "[object Segmenter String Iterator]",
+             IterOf::Custom | IterOf::AsyncCustom => "[object Object]",
+         }
+     }
+@@ -3217,6 +3223,9 @@ impl Value {
+         if tag == "URLSearchParams Iterator" {
+             st.of = IterOf::Params;
+         }
++        if tag == "Segmenter String Iterator" {
++            st.of = IterOf::Segmenter;
++        }
+         Value::Object(Shared::new(ObjectData::with_kind(ObjectMap::new(), ObjectKind::Iterator(Box::new(st)))))
+     }
+ 
+diff --git a/crates/zapcode-core/src/vm/binary.rs b/crates/zapcode-core/src/vm/binary.rs
+index fa51ff2..b354023 100644
+--- a/crates/zapcode-core/src/vm/binary.rs
++++ b/crates/zapcode-core/src/vm/binary.rs
+@@ -74,6 +74,26 @@ pub(crate) fn buffer_bytes(b: &Value) -> Option<Vec<u8>> {
+     }
+ }
+ 
++/// (0036) A typed array's own index keys' count (its length; none of a
++/// `DataView`): its elements are its own properties (`'0' in u8`).
++pub(crate) fn typed_count(v: &Value) -> Option<usize> {
++    let Value::Object(o) = v else { return None };
++    if !matches!(o.borrow().ext(), Some(Ext::View { kind, .. }) if kind.as_ref() != "DataView") {
++        return None;
++    }
++    view_of(v).map(|(_, _, _, n)| n)
++}
++
++/// (0036) Whether `key` is one of a typed array's own index keys.
++pub(crate) fn typed_has(v: &Value, key: &str) -> bool {
++    typed_count(v).is_some_and(|n| crate::value::is_index_key(key) && key.parse::<usize>().is_ok_and(|i| i < n))
++}
++
++/// (0036) A typed array's index keys, as strings.
++pub(crate) fn typed_keys(v: &Value) -> Vec<Value> {
++    (0..typed_count(v).unwrap_or(0)).map(|i| Value::String(std::sync::Arc::from(i.to_string().as_str()))).collect()
++}
++
+ /// A view's (kind, buffer, byte offset, length), if `v` is one.
+ /// (0032) Of a detached buffer (or one now too short for it): of nothing.
+ pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
+@@ -105,7 +125,7 @@ pub(crate) fn view_of(v: &Value) -> Option<(Arc<str>, Value, usize, usize)> {
+ }
+ 
+ /// (0032) A buffer's length in bytes.
+-fn buffer_len(b: &Value) -> Option<usize> {
++pub(crate) fn buffer_len(b: &Value) -> Option<usize> {
+     match b {
+         Value::Object(o) => match o.borrow().ext() {
+             Some(Ext::Buffer(bytes)) => Some(bytes.len()),
+@@ -730,21 +750,56 @@ pub(crate) fn text_of(b: &[u8], enc: &str) -> Option<String> {
+     })
+ }
+ 
+-/// `TextDecoder.prototype.decode(bytes)`.
+-pub(crate) fn decode_utf8(v: &Value, fatal: bool, ignore_bom: bool) -> Result<String> {
+-    let bytes = match v {
+-        Value::Undefined => Vec::new(),
+-        v => view_bytes(v).or_else(|| buffer_bytes(v)).ok_or_else(|| {
+-            ZapcodeError::TypeError("The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.".to_string())
+-        })?,
+-    };
+-    let b: &[u8] = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes };
++
++/// (0036) How much of `b` a streaming decode takes: all but an incomplete
++/// UTF-8 sequence at its end (which waits for the next bytes).
++pub(crate) fn utf8_complete(b: &[u8]) -> usize {
++    let n = b.len();
++    for back in 1..=n.min(4) {
++        let i = n - back;
++        let lead = b[i];
++        if lead & 0xC0 == 0x80 {
++            continue;
++        }
++        let need = match lead {
++            0xC2..=0xDF => 2,
++            0xE0..=0xEF => 3,
++            0xF0..=0xF4 => 4,
++            _ => return n,
++        };
++        if back >= need {
++            return n;
++        }
++        // Its bytes so far must be able to go on (else it is an error now).
++        let (lo, hi) = match lead {
++            0xE0 => (0xA0, 0xBF),
++            0xED => (0x80, 0x9F),
++            0xF0 => (0x90, 0xBF),
++            0xF4 => (0x80, 0x8F),
++            _ => (0x80, 0xBF),
++        };
++        let ok = b[i + 1..].iter().enumerate().all(|(k, &c)| if k == 0 { (lo..=hi).contains(&c) } else { c & 0xC0 == 0x80 });
++        return if ok { i } else { n };
++    }
++    n
++}
++
++/// (0036) `bytes` as UTF-8 text (`fatal`: an error for what isn't).
++pub(crate) fn decode_utf8_bytes(b: &[u8], fatal: bool) -> Result<String> {
+     if fatal {
+         return std::str::from_utf8(b).map(|s| crate::utf16::inward(s).into_owned()).map_err(|_| ZapcodeError::TypeError("The encoded data was not valid for encoding utf-8".to_string()));
+     }
+     Ok(crate::utf16::inward(&String::from_utf8_lossy(b)).into_owned())
+ }
+ 
++/// (0036) The bytes of what `decode` takes (`undefined`: none).
++pub(crate) fn decode_input(v: &Value) -> Result<Vec<u8>> {
++    match v {
++        Value::Undefined => Ok(Vec::new()),
++        v => view_bytes(v).or_else(|| buffer_bytes(v)).ok_or_else(|| ZapcodeError::TypeError("The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.".to_string())),
++    }
++}
++
+ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ 
+ /// `btoa(s)`: each unit a byte (a unit past 255 is an error).
+diff --git a/crates/zapcode-core/src/vm/builtins.rs b/crates/zapcode-core/src/vm/builtins.rs
+index ac32fbf..f9c7972 100644
+--- a/crates/zapcode-core/src/vm/builtins.rs
++++ b/crates/zapcode-core/src/vm/builtins.rs
+@@ -124,7 +124,8 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
+     }
+     // (0034) And node's functions written in JavaScript (`setTimeout`,
+     // `setTimeout.prototype.constructor`).
+-    if GLOBAL_FUNCTIONS.contains(&name) || matches!(name, "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone") {
++    // (0036) And node's `Timeout` and `Immediate` (its timers' classes).
++    if GLOBAL_FUNCTIONS.contains(&name) || matches!(name, "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone" | "Timeout" | "Immediate") {
+         return Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) };
+     }
+     builtin_with(name, IndexMap::new())
+@@ -149,7 +150,24 @@ pub(crate) const ERRORS: [&str; 8] = ["Error", "TypeError", "ReferenceError", "S
+ /// the array methods, an error's `toString`) the VM finds by that name.
+ /// (0032) The built-in iterators' prototypes (`%ArrayIteratorPrototype%`
+ /// and its kin), by their tags.
+-pub(crate) const ITERATOR_PROTOS: [&str; 7] = ["Array Iterator.prototype", "Map Iterator.prototype", "Set Iterator.prototype", "String Iterator.prototype", "RegExp String Iterator.prototype", "URLSearchParams Iterator.prototype", "Iterator Helper.prototype"];
++/// (0036) And `Intl.Segmenter`'s (its `Segments`' iterators).
++pub(crate) const ITERATOR_PROTOS: [&str; 8] = ["Array Iterator.prototype", "Map Iterator.prototype", "Set Iterator.prototype", "String Iterator.prototype", "RegExp String Iterator.prototype", "URLSearchParams Iterator.prototype", "Segmenter String Iterator.prototype", "Iterator Helper.prototype"];
++
++/// (0036) Where a `Segments` object (`Intl.Segmenter`'s `segment`) keeps
++/// its segments: a host's private name.
++pub(crate) const SEGMENTS: &str = "\u{2}0\u{2}host\u{2}#segments";
++
++/// (0036) A `Segments` object of these segments (each `{ segment, index,
++/// input, … }`): `%SegmentsPrototype%`'s (`containing`, `[Symbol.iterator]`).
++pub(crate) fn segments(items: Value) -> Value {
++    let mut d = ObjectData::new(IndexMap::new(), Some(builtin_proto("Segments.prototype")));
++    d.set_symbol(Arc::from(SEGMENTS), items);
++    Value::Object(ObjectRef::new(d))
++}
++
++/// (0036) `Iterator.from`'s wrappers' prototype (V8's
++/// `%WrapForValidIteratorPrototype%`): their `next` and `return`.
++pub(crate) const WRAP_PROTO: &str = "Iterator Wrap.prototype";
+ 
+ /// (0035) The global object's prototype, as node's: an object of its own
+ /// whose `constructor` is `Object`, inheriting `Object.prototype`.
+@@ -170,7 +188,7 @@ pub(crate) fn builtin_proto(name: &str) -> Value {
+         (n, _) if n.strip_suffix(".prototype").is_some_and(super::binary::is_typed) => Some(builtin_proto("TypedArray.prototype")),
+         // (0032) The iterators' and generators' prototypes, and the
+         // generator and async functions'.
+-        (n, _) if ITERATOR_PROTOS.contains(&n) || n == "Generator.prototype" => Some(builtin_proto("Iterator.prototype")),
++        (n, _) if ITERATOR_PROTOS.contains(&n) || n == "Generator.prototype" || n == WRAP_PROTO => Some(builtin_proto("Iterator.prototype")),
+         ("AsyncGenerator.prototype", _) => Some(builtin_proto("AsyncIterator.prototype")),
+         ("GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype", _) => Some(builtin_proto("Function.prototype")),
+         _ => None,
+@@ -326,6 +344,17 @@ pub(crate) fn proto_value(v: &Value) -> Value {
+             builtin_proto(&format!("{}.prototype", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()))
+         }
+         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().ext(), Some(crate::value::Ext::Helper(_))) => builtin_proto("Iterator Helper.prototype"),
++        // (0036) A built-in kind's instance: its kind's prototype
++        // (`Object.getPrototypeOf(new Map()) === Map.prototype`).
++        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && kind_proto(o).is_some() => builtin_proto(&kind_proto(o).unwrap_or_default()),
++        // (0036) An `Intl` object's: its kind's prototype (`Intl.Collator.prototype`).
++        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().ext(), Some(crate::value::Ext::Intl(_))) => {
++            let kind = match o.borrow().ext() {
++                Some(crate::value::Ext::Intl(i)) => i.kind_name(),
++                _ => "",
++            };
++            builtin_proto(&format!("Intl.{kind}.prototype"))
++        }
+         // (0035) The global object's: node's, an object of its own (its
+         // `constructor` `Object`) inheriting `Object.prototype`.
+         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && o.builtin_identity().as_deref() == Some("globalThis") => builtin_proto(GLOBAL_PROTO),
+@@ -340,6 +369,16 @@ pub(crate) fn proto_value(v: &Value) -> Value {
+         // (0026) A subclass's instance: its class's prototype.
+         Value::Array(_) | Value::Map(_) if super::subclass::custom_proto(v).is_some() => Value::Object(super::subclass::custom_proto(v).expect("a prototype")),
+         Value::Array(_) => builtin_proto("Array.prototype"),
++        // (0036) A Set's, a Map's, a WeakSet's, a WeakMap's.
++        Value::Map(m) => {
++            let m = m.borrow();
++            builtin_proto(match (m.weak, m.is_set) {
++                (true, true) => "WeakSet.prototype",
++                (true, false) => "WeakMap.prototype",
++                (false, true) => "Set.prototype",
++                (false, false) => "Map.prototype",
++            })
++        }
+         // (0032) A generator: its function's `prototype`.
+         Value::Generator(g) => match g.proto() {
+             Some(p @ Value::Object(_)) => p.clone(),
+@@ -360,6 +399,38 @@ pub(crate) fn proto_value(v: &Value) -> Value {
+     }
+ }
+ 
++/// (0036) The prototype of a built-in kind's instance, by its name.
++pub(crate) fn kind_proto(o: &ObjectRef) -> Option<String> {
++    use crate::value::Ext;
++    let d = o.borrow();
++    Some(match d.kind() {
++        ObjectKind::Promise => "Promise.prototype".to_string(),
++        _ => match d.ext()? {
++            Ext::RegExp(_) => "RegExp.prototype".to_string(),
++            Ext::WeakRef(_) => "WeakRef.prototype".to_string(),
++            Ext::Registry(_) => "FinalizationRegistry.prototype".to_string(),
++            Ext::Buffer(_) if d.symbol(crate::value::SHARED).is_some() => "SharedArrayBuffer.prototype".to_string(),
++            Ext::Buffer(_) => "ArrayBuffer.prototype".to_string(),
++            Ext::View { kind, .. } => format!("{kind}.prototype"),
++            Ext::Encoder => "TextEncoder.prototype".to_string(),
++            Ext::Decoder { .. } => "TextDecoder.prototype".to_string(),
++            Ext::Url { .. } => "URL.prototype".to_string(),
++            Ext::Params { .. } => "URLSearchParams.prototype".to_string(),
++            Ext::Timer { kind, .. } if *kind == super::timers::Kind::Immediate => "Immediate.prototype".to_string(),
++            Ext::Timer { .. } => "Timeout.prototype".to_string(),
++            Ext::Boxed(v) => match v {
++                Value::String(_) => "String.prototype",
++                Value::Bool(_) => "Boolean.prototype",
++                Value::Symbol(_) => "Symbol.prototype",
++                Value::BigInt(_) => "BigInt.prototype",
++                _ => "Number.prototype",
++            }
++            .to_string(),
++            _ => return None,
++        },
++    })
++}
++
+ /// (subnet patch) Whether the object is a function: a class, a bound
+ /// function, a built-in constructor.
+ fn is_function_object(o: &ObjectRef) -> bool {
+@@ -376,6 +447,8 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
+             let enumerable = method == "propertyIsEnumerable";
+             Value::Bool(match (this, args.first()) {
+                 (Value::Object(o), Some(Value::Symbol(s))) => if enumerable { o.borrow().is_symbol_enumerable(s) } else { o.borrow().symbol(s).is_some() && !crate::value::is_private_name(s) },
++                // (0036) A typed array's elements.
++                (v @ Value::Object(_), _) if super::binary::typed_has(v, &key) => true,
+                 (Value::Object(o), _) => {
+                     let o = o.borrow();
+                     o.has_own(&key) && (!enumerable || o.is_enumerable(&key))
+@@ -1970,7 +2043,9 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
+                 // (0032) Its own enumerable ones.
+                 Value::Function(f) => Ok(Some(Value::array(f.props().map(|p| p.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect()).unwrap_or_default()))),
+                 Value::Object(map) => {
+-                    let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
++                    // (0036) A typed array's indices first.
++                    let mut keys = super::binary::typed_keys(obj);
++                    keys.extend(map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())));
+                     Ok(Some(Value::array(keys)))
+                 }
+                 _ => Ok(Some(Value::array(Vec::new()))),
+@@ -2064,6 +2139,10 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
+         // what they no longer allow is a `TypeError`).
+         "freeze" | "seal" | "preventExtensions" => {
+             let v = args.first().cloned().unwrap_or_default();
++            // (0036) V8's: a typed array's elements can't be frozen.
++            if method == "freeze" && super::binary::typed_count(&v).is_some_and(|n| n > 0) {
++                return Err(ZapcodeError::TypeError("Cannot freeze array buffer views with elements".to_string()));
++            }
+             super::objects::close(&v, match method { "freeze" => 3, "seal" => 2, _ => 1 });
+             Ok(Some(v))
+         }
+@@ -2102,7 +2181,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
+         // (0024) `Object.hasOwn(o, k)`, `Object.getOwnPropertyNames(o)`.
+         "hasOwn" => Ok(object_proto_method(args.first(), "hasOwnProperty", args.get(1..).unwrap_or(&[]))),
+         "getOwnPropertyNames" => Ok(Some(Value::array(match args.first() {
+-            Some(Value::Object(o)) => o.borrow().iter().map(|(k, _)| Value::String(k.clone())).collect(),
++            // (0036) A typed array's indices first.
++            Some(v @ Value::Object(o)) => super::binary::typed_keys(v).into_iter().chain(o.borrow().iter().map(|(k, _)| Value::String(k.clone()))).collect(),
+             Some(Value::Array(a)) => {
+                 let mut keys: Vec<Value> = a.own_keys().into_iter().map(Value::String).collect();
+                 let n = a.borrow().iter().filter(|v| !matches!(v, Value::Hole)).count();
+@@ -2220,17 +2300,11 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             if is_promise(&val) {
+                 return Ok(Some(val));
+             }
+-            let mut obj = IndexMap::new();
+-            obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+-            obj.insert(Arc::from("value"), val);
+-            Ok(Some(promise(obj)))
++            Ok(Some(promise("resolved", Some(("value", val)), false)))
+         }
+         "reject" => {
+             let reason = args.first().cloned().unwrap_or(Value::Undefined);
+-            let mut obj = IndexMap::new();
+-            obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
+-            obj.insert(Arc::from("reason"), reason);
+-            Ok(Some(promise(obj)))
++            Ok(Some(promise("rejected", Some(("reason", reason)), false)))
+         }
+         "all" => {
+             // Basic Promise.all: takes an array of resolved promises and returns
+@@ -2241,39 +2315,42 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
+             };
+             let mut results = Vec::with_capacity(arr.len());
+             for item in &arr {
+-                if is_promise(item) {
+-                    if let Value::Object(map) = item {
+-                        if let Some(Value::String(status)) = map.get("status") {
+-                            if status.as_ref() == "rejected" {
+-                                // Promise.all rejects with the first rejection reason
+-                                return Ok(Some(item.clone()));
+-                            }
+-                        }
+-                        results.push(map.get("value").unwrap_or(Value::Undefined));
+-                    }
+-                } else {
+-                    results.push(item.clone());
++                match promise_state(item) {
++                    // Promise.all rejects with the first rejection reason
++                    Some(PromiseState::Rejected(..)) => return Ok(Some(item.clone())),
++                    Some(PromiseState::Resolved(v)) => results.push(v),
++                    Some(PromiseState::Pending) => results.push(Value::Undefined),
++                    None => results.push(item.clone()),
+                 }
+             }
+-            let mut obj = IndexMap::new();
+-            obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+-            obj.insert(Arc::from("value"), Value::array(results));
+-            Ok(Some(promise(obj)))
++            Ok(Some(promise("resolved", Some(("value", Value::array(results))), false)))
+         }
+         _ => Ok(None),
+     }
+ }
+ 
+ /// (subnet patch) A promise the VM made: marked as one outside its
+-/// properties (so no data can pass for one), which are not enumerable.
+-fn promise(props: IndexMap<Arc<str>, Value>) -> Value {
+-    let mut data = ObjectData::with_kind(props, ObjectKind::Promise);
+-    for k in ["status", "value", "reason", "vmerror"] {
+-        data.hide(Arc::from(k));
++/// properties (so no data can pass for one). (0036) Its state is the
++/// host's (`promise_slot`): none of its properties, which a script's own
++/// (`p.status = …`) can't change and no listing shows.
++fn promise(status: &str, slot: Option<(&str, Value)>, vm_error: bool) -> Value {
++    let mut data = ObjectData::with_kind(IndexMap::new(), ObjectKind::Promise);
++    data.set_symbol(promise_slot("status"), Value::String(Arc::from(status)));
++    if let Some((k, v)) = slot {
++        data.set_symbol(promise_slot(k), v);
++    }
++    if vm_error {
++        data.set_symbol(promise_slot("vmerror"), Value::Bool(true));
+     }
+     Value::Object(ObjectRef::new(data))
+ }
+ 
++/// (0036) Where a promise keeps its `status`, `value`, `reason` and
++/// `vmerror`: a host's private name.
++fn promise_slot(k: &str) -> Arc<str> {
++    Arc::from(format!("\u{2}0\u{2}host\u{2}#promise.{k}").as_str())
++}
++
+ /// (subnet patch) Where a promise the VM made is.
+ pub(crate) enum PromiseState {
+     /// Made by `new Promise(…)`, its `resolve`/`reject` not called (yet).
+@@ -2291,11 +2368,10 @@ pub(crate) fn promise_state(v: &Value) -> Option<PromiseState> {
+     }
+     let Value::Object(o) = v else { return None };
+     let o = o.borrow();
+-    Some(match o.get("status") {
+-        Some(Value::String(s)) if s.as_ref() == "resolved" => PromiseState::Resolved(o.get("value").cloned().unwrap_or_default()),
+-        Some(Value::String(s)) if s.as_ref() == "rejected" => {
+-            PromiseState::Rejected(o.get("reason").cloned().unwrap_or_default(), o.get("vmerror").is_some_and(Value::is_truthy))
+-        }
++    let get = |k: &str| o.symbol(&promise_slot(k)).cloned();
++    Some(match get("status") {
++        Some(Value::String(s)) if s.as_ref() == "resolved" => PromiseState::Resolved(get("value").unwrap_or_default()),
++        Some(Value::String(s)) if s.as_ref() == "rejected" => PromiseState::Rejected(get("reason").unwrap_or_default(), get("vmerror").is_some_and(|v| v.is_truthy())),
+         _ => PromiseState::Pending,
+     })
+ }
+@@ -2303,21 +2379,13 @@ pub(crate) fn promise_state(v: &Value) -> Option<PromiseState> {
+ /// (subnet patch) A new rejected promise (`vm_error`: its reason is an
+ /// error the VM raised).
+ pub(crate) fn rejected_promise(reason: Value, vm_error: bool) -> Value {
+-    let mut obj = IndexMap::new();
+-    obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
+-    obj.insert(Arc::from("reason"), reason);
+-    if vm_error {
+-        obj.insert(Arc::from("vmerror"), Value::Bool(true));
+-    }
+-    promise(obj)
++    promise("rejected", Some(("reason", reason)), vm_error)
+ }
+ 
+ /// (subnet patch) A new promise, pending (`new Promise(…)`, before its
+ /// executor settles it).
+ pub(crate) fn pending_promise() -> Value {
+-    let mut obj = IndexMap::new();
+-    obj.insert(Arc::from("status"), Value::String(Arc::from("pending")));
+-    promise(obj)
++    promise("pending", None, false)
+ }
+ 
+ /// (subnet patch) Settle the pending promise `p`: resolved with `value`,
+@@ -2330,12 +2398,10 @@ pub(crate) fn settle_promise(p: &Value, outcome: PromiseState) {
+         PromiseState::Rejected(r, vm) => ("rejected", "reason", r, vm),
+         PromiseState::Pending => return,
+     };
+-    o.insert(Arc::from("status"), Value::String(Arc::from(status)));
+-    o.insert(Arc::from(key), v);
+-    o.hide(Arc::from(key));
++    let old = (o.set_symbol(promise_slot("status"), Value::String(Arc::from(status))), o.set_symbol(promise_slot(key), v));
++    drop(old);
+     if vm_error {
+-        o.insert(Arc::from("vmerror"), Value::Bool(true));
+-        o.hide(Arc::from("vmerror"));
++        o.set_symbol(promise_slot("vmerror"), Value::Bool(true));
+     }
+ }
+ 
+@@ -2353,10 +2419,7 @@ pub fn make_resolved_promise(val: Value) -> Value {
+     if is_promise(&val) {
+         return val;
+     }
+-    let mut obj = IndexMap::new();
+-    obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
+-    obj.insert(Arc::from("value"), val);
+-    promise(obj)
++    promise("resolved", Some(("value", val)), false)
+ }
+ 
+ // ── Helpers ──────────────────────────────────────────────────────────
+@@ -3102,6 +3165,11 @@ pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
+             })
+             .collect(),
+         Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
++        // (0036) A typed array's elements first.
++        Value::Object(o) if super::binary::typed_count(v).is_some() => {
++            let items = super::binary::typed_items(v).unwrap_or_default();
++            items.into_iter().enumerate().map(|(i, x)| (Arc::from(i.to_string().as_str()), x)).chain(o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone()))).collect()
++        }
+         Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
+         // (0028) Not its `prototype` (not enumerable).
+         // (0032) Its own enumerable data ones.
+diff --git a/crates/zapcode-core/src/vm/ext.rs b/crates/zapcode-core/src/vm/ext.rs
+index bd95920..f3e4588 100644
+--- a/crates/zapcode-core/src/vm/ext.rs
++++ b/crates/zapcode-core/src/vm/ext.rs
+@@ -444,6 +444,12 @@ pub(crate) enum Called {
+ }
+ 
+ /// (0034) A method of `owner`'s (a node path: `URLSearchParams.prototype`).
++/// (0036) A `TextDecoder`'s streaming state (a host's private name), and
++/// two of node's own symbols of it that streaming changes.
++const DECODER_STATE: &str = "\u{2}0\u{2}host\u{2}#decoderState";
++const DECODER_FAST: &str = "\u{1}host-td-utf8\u{1}kUTF8FastPath";
++const DECODER_HANDLE: &str = "\u{1}host-td-handle\u{1}handle";
++
+ fn ext_method(owner: &str, name: &str) -> super::Got {
+     super::Got::Value(super::builtin_method(&format!("__ext__@{owner}"), name))
+ }
+@@ -760,10 +766,53 @@ impl Vm {
+                 }
+             },
+             // (0031) Its errors as node's (code, frame).
+-            Ext::Decoder { fatal, ignore_bom } => Called::Value(s(super::binary::decode_utf8(&arg(0), fatal, ignore_bom).map_err(|e| match e {
+-                ZapcodeError::TypeError(m) => super::builtins::host_error("TypeError", &m, Some(if m.starts_with("The encoded") { "ERR_ENCODING_INVALID_ENCODED_DATA" } else { "ERR_INVALID_ARG_TYPE" }), false, &["TextDecoder.decode (node:internal/encoding:449:16)"]),
+-                e => e,
+-            })?)),
++            // (0036) Streaming (`{ stream: true }`): an incomplete sequence at
++            // the end waits for the next call's bytes, the BOM is the stream's
++            // first only (the WHATWG decoder's state, kept on it).
++            Ext::Decoder { fatal, ignore_bom } => {
++                let node_err = |e: ZapcodeError| match e {
++                    ZapcodeError::TypeError(m) => super::builtins::host_error("TypeError", &m, Some(if m.starts_with("The encoded") { "ERR_ENCODING_INVALID_ENCODED_DATA" } else { "ERR_INVALID_ARG_TYPE" }), false, &["TextDecoder.decode (node:internal/encoding:449:16)"]),
++                    e => e,
++                };
++                let input = super::binary::decode_input(&arg(0)).map_err(node_err)?;
++                let stream = matches!(arg(1), Value::Object(opts) if opts.borrow().get("stream").is_some_and(Value::is_truthy));
++                let state = o.borrow().symbol(DECODER_STATE).cloned();
++                let (mut pending, mut bom_seen, streaming) = match &state {
++                    Some(Value::Array(a)) => (
++                        match a.get(0) {
++                            Some(Value::Array(p)) => p.to_vec().iter().map(|x| x.to_number() as u8).collect::<Vec<u8>>(),
++                            _ => Vec::new(),
++                        },
++                        a.get(1).is_some_and(|x| x.is_truthy()),
++                        a.get(2).is_some_and(|x| x.is_truthy()),
++                    ),
++                    _ => (Vec::new(), false, false),
++                };
++                if !streaming {
++                    pending.clear();
++                    bom_seen = false;
++                }
++                pending.extend(input);
++                let cut = if stream { super::binary::utf8_complete(&pending) } else { pending.len() };
++                let rest = pending.split_off(cut);
++                let mut text = super::binary::decode_utf8_bytes(&pending, fatal).map_err(node_err)?;
++                if !text.is_empty() {
++                    if !ignore_bom && !bom_seen && text.starts_with('\u{FEFF}') {
++                        text = text['\u{FEFF}'.len_utf8()..].to_string();
++                    }
++                    bom_seen = true;
++                }
++                let kept = Value::array(vec![Value::array(rest.iter().map(|&x| Value::Int(i64::from(x))).collect()), Value::Bool(bom_seen), Value::Bool(stream)]);
++                let mut b = o.borrow_mut();
++                b.set_symbol(Arc::from(DECODER_STATE), kept);
++                // node's own: its fast path gone once it streams, a converter made.
++                if stream && matches!(b.symbol(DECODER_FAST), Some(Value::Bool(true))) {
++                    b.set_symbol(Arc::from(DECODER_FAST), Value::Bool(false));
++                    b.set_symbol(Arc::from(DECODER_HANDLE), Value::Object(ObjectRef::new(crate::value::ObjectData::new(IndexMap::new(), Some(super::builtins::builtin_proto("Converter.prototype"))))));
++                }
++                drop(b);
++                Called::Value(s(text))
++            }
+             Ext::Url { href, .. } => Called::Value(s(href)),
+             Ext::Params { pairs, .. } if method == "forEach" => {
+                 let f = arg(0);
+@@ -1015,7 +1064,15 @@ impl Vm {
+             "SharedArrayBuffer" => super::binary::construct_shared(&args)?,
+             "DataView" => super::binary::construct_dataview(&args)?,
+             k if super::binary::is_typed(k) => super::binary::construct_typed(k, &args)?,
+-            "TextEncoder" => made(Ext::Encoder),
++            // (0036) With node's own `Symbol(encoder)` (`this[kEncoder] = true`).
++            "TextEncoder" => {
++                let v = made(Ext::Encoder);
++                if let Value::Object(o) = &v {
++                    let old = o.borrow_mut().set_symbol(Arc::from("\u{1}host-encoder\u{1}encoder"), Value::Bool(true));
++                    drop(old);
++                }
++                v
++            }
+             "TextDecoder" => {
+                 let label = match arg(0) {
+                     Value::Undefined => "utf-8".to_string(),
+@@ -1028,7 +1085,26 @@ impl Vm {
+                     Value::Object(o) => o.borrow().get(k).is_some_and(Value::is_truthy),
+                     _ => false,
+                 };
+-                made(Ext::Decoder { fatal: opt("fatal"), ignore_bom: opt("ignoreBOM") })
++                // (0036) With node's own symbols, as its constructor sets them.
++                let v = made(Ext::Decoder { fatal: opt("fatal"), ignore_bom: opt("ignoreBOM") });
++                if let Value::Object(o) = &v {
++                    let mut b = o.borrow_mut();
++                    let flags = (if opt("fatal") { 2 } else { 0 }) | (if opt("ignoreBOM") { 4 } else { 0 });
++                    for (k, x) in [
++                        ("\u{1}host-td-decoder\u{1}decoder", Value::Bool(true)),
++                        ("\u{1}host-td-flags\u{1}flags", Value::Int(flags)),
++                        ("\u{1}host-td-encoding\u{1}encoding", s("utf-8")),
++                        ("\u{1}host-td-ignorebom\u{1}kIgnoreBOM", Value::Bool(opt("ignoreBOM"))),
++                        ("\u{1}host-td-fatal\u{1}kFatal", Value::Bool(opt("fatal"))),
++                        (DECODER_FAST, Value::Bool(true)),
++                        ("\u{1}host-td-1252\u{1}kWindows1252FastPath", Value::Bool(false)),
++                        (DECODER_HANDLE, Value::Undefined),
++                    ] {
++                        let old = b.set_symbol(Arc::from(k), x);
++                        drop(old);
++                    }
++                }
++                v
+             }
+             "URL" => super::web::construct_url(&args)?,
+             "URLSearchParams" => super::web::construct_params(&args)?,
+@@ -1195,8 +1271,10 @@ impl Vm {
+                 need_object(&arg(0), method)?;
+                 let mut keys: Vec<Value> = match arg(0) {
+                     Value::Object(o) => {
++                        // (0036) A typed array's indices first.
++                        let mut k: Vec<Value> = super::binary::typed_keys(&arg(0));
+                         let b = o.borrow();
+-                        let mut k: Vec<Value> = b.iter().map(|(k, _)| Value::String(k.clone())).collect();
++                        k.extend(b.iter().map(|(k, _)| Value::String(k.clone())));
+                         k.extend(b.own_symbols().into_iter().map(Value::Symbol));
+                         k
+                     }
+diff --git a/crates/zapcode-core/src/vm/global.rs b/crates/zapcode-core/src/vm/global.rs
+index 6256d4f..8208870 100644
+--- a/crates/zapcode-core/src/vm/global.rs
++++ b/crates/zapcode-core/src/vm/global.rs
+@@ -31,12 +31,35 @@ const NODE_ORDER: &[&str] = &[
+     "Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "globalThis", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "console", "process", "global", "Buffer", "clearImmediate", "setImmediate", "URL", "URLSearchParams", "DOMException", "AbortController", "AbortSignal", "Event", "EventTarget", "TextEncoder", "TextDecoder", "TransformStream", "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController", "ByteLengthQueuingStrategy", "CountQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "BroadcastChannel", "MessageChannel", "MessagePort", "Blob", "File", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming", "performance", "fetch", "FormData", "Headers", "Request", "Response", "MessageEvent", "WebSocket", "Iterator", "SharedArrayBuffer", "WebAssembly", "Navigator", "navigator", "crypto", "Crypto", "CryptoKey", "SubtleCrypto", "CustomEvent",
+ ];
+ 
+-/// A name `Object.keys(globalThis)` lists (not the host's internals).
+-fn listed(name: &str) -> bool {
+-    !name.starts_with("__")
+-}
+-
+ impl Vm {
++    /// A name `Object.keys(globalThis)` lists (not the host's internals).
++    fn listed(&self, name: &str) -> bool {
++        if self.program.script_span.is_some() {
++            !self.host_private(name)
++        } else {
++            !name.starts_with("__")
++        }
++    }
++
++    /// (0036) Whether `name` is the host's own, which the program's own
++    /// code (after its `//# script` line) doesn't see: a `__…` name of the
++    /// prelude's top level (its `var`s, functions, `let`s, `const`s and
++    /// classes) or of the VM's own globals. The global object doesn't have
++    /// it (`in`, reads, keys, descriptors): what the script puts there of
++    /// that name is its own property.
++    pub(crate) fn host_private(&self, name: &str) -> bool {
++        self.program.script_span.is_some()
++            && name.starts_with("__")
++            && self
++                .program
++                .host_names
++                .get_or_init(|| {
++                    let p = &self.program;
++                    p.var_names.iter().chain(&p.lexical_names).map(String::as_str).chain(Self::BUILTIN_GLOBAL_NAMES.iter().copied()).chain(super::timers::FUNCTIONS.iter().copied()).filter(|n| n.starts_with("__")).map(str::to_string).collect()
++                })
++                .contains(name)
++    }
++
+     /// The top-level frame's slot of the `var` (or function) `name`.
+     fn var_slot(&self, name: &str) -> Option<usize> {
+         if !self.program.var_names.iter().any(|n| n == name) {
+@@ -49,8 +72,17 @@ impl Vm {
+         Self::BUILTIN_GLOBAL_NAMES.contains(&name) && self.globals.get(name).is_some_and(super::is_builtin_global)
+     }
+ 
+-    /// `globalThis[name]`, if it has it.
++    /// `globalThis[name]`, if it has it. (0036) The host's own names it
++    /// hasn't (`host_global`).
+     pub(crate) fn global_get(&self, name: &str) -> Option<Value> {
++        if self.host_private(name) {
++            return None;
++        }
++        self.host_global(name)
++    }
++
++    /// (0036) The global `name` (the host's own too).
++    pub(crate) fn host_global(&self, name: &str) -> Option<Value> {
+         if let Some(i) = self.var_slot(name) {
+             return self.frames.first().map(|f| match f.local(i) {
+                 Value::Uninit => Value::Undefined,
+@@ -73,13 +105,19 @@ impl Vm {
+         if obj.borrow().has_own(name) && !obj.borrow().is_writable(name, false) {
+             return Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'")));
+         }
++        // (0036) One of the host's names: the script's own property.
++        if self.host_private(name) {
++            let old = obj.borrow_mut().insert(Arc::from(name), v);
++            drop(old);
++            return Ok(());
++        }
+         match self.var_slot(name) {
+             Some(i) if !self.frames.is_empty() => self.frames[0].set_local(i, v.clone()),
+             _ => {
+                 self.globals.insert(name.to_string(), v.clone());
+             }
+         }
+-        if listed(name) && !self.is_builtin_name(name) {
++        if self.listed(name) && !self.is_builtin_name(name) {
+             let old = obj.borrow_mut().insert(Arc::from(name), v);
+             drop(old);
+         }
+@@ -88,12 +126,22 @@ impl Vm {
+ 
+     /// `name in globalThis`.
+     pub(crate) fn global_has(&self, name: &str) -> bool {
++        // (0036) Not the host's own (the object's own, if the script made it).
++        if self.host_private(name) {
++            return false;
++        }
+         self.var_slot(name).is_some() || (self.globals.contains_key(name) && !self.program.lexical_names.iter().any(|n| n == name))
+     }
+ 
+     /// `delete globalThis[name]`: one assigned through it goes (a `var`, a
+     /// function and the built-ins stay, as in JavaScript); `true` if it went.
+     pub(crate) fn global_delete(&mut self, obj: &ObjectRef, name: &str) -> bool {
++        // (0036) The script's own property of one of the host's names.
++        if self.host_private(name) {
++            let old = obj.borrow_mut().remove(name);
++            drop(old);
++            return true;
++        }
+         if self.var_slot(name).is_some() || self.is_builtin_name(name) {
+             return false;
+         }
+@@ -115,20 +163,20 @@ impl Vm {
+                 listed_props.push((Arc::from(n), x));
+             }
+         }
+-        let names: Vec<String> = self.program.var_names.iter().filter(|n| listed(n)).cloned().collect();
++        let names: Vec<String> = self.program.var_names.iter().filter(|n| self.listed(n)).cloned().collect();
+         for n in names {
+             if let Some(x) = self.global_get(&n) {
+                 listed_props.push((Arc::from(n.as_str()), x));
+             }
+         }
+         let lexical = &self.program.lexical_names;
+-        let mut own: Vec<(&String, &Value)> = self.globals.iter().filter(|(k, v)| listed(k) && !lexical.contains(k) && !matches!(v, Value::Uninit) && !(Self::BUILTIN_GLOBAL_NAMES.contains(&k.as_str()) && super::is_builtin_global(v))).collect();
++        let mut own: Vec<(&String, &Value)> = self.globals.iter().filter(|(k, v)| self.listed(k) && !lexical.contains(k) && !matches!(v, Value::Uninit) && !(Self::BUILTIN_GLOBAL_NAMES.contains(&k.as_str()) && super::is_builtin_global(v))).collect();
+         own.sort_by(|a, b| a.0.cmp(b.0));
+         listed_props.extend(own.into_iter().map(|(k, x)| (Arc::from(k.as_str()), x.clone())));
+         // The built-ins: not enumerable (and `undefined`, `NaN`, `Infinity` not writable either).
+         let hidden: Vec<(Arc<str>, Value)> = Self::BUILTIN_GLOBAL_NAMES
+             .iter()
+-            .filter(|n| listed(n) && !listed_props.iter().any(|(k, _)| k.as_ref() == **n))
++            .filter(|n| self.listed(n) && !listed_props.iter().any(|(k, _)| k.as_ref() == **n))
+             .filter_map(|n| self.globals.get(*n).filter(|x| super::is_builtin_global(x)).map(|x| (Arc::from(*n), x.clone())))
+             .collect();
+         let mut d = o.borrow_mut();
+diff --git a/crates/zapcode-core/src/vm/intl_vm.rs b/crates/zapcode-core/src/vm/intl_vm.rs
+index 03a5b1e..fae46f2 100644
+--- a/crates/zapcode-core/src/vm/intl_vm.rs
++++ b/crates/zapcode-core/src/vm/intl_vm.rs
+@@ -292,7 +292,8 @@ impl Vm {
+                         Value::object(m)
+                     })
+                     .collect();
+-                Value::iterator_tagged(Value::array(items), "Segmenter String Iterator")
++                // (0036) A `Segments` object (iterable, with `containing`), not its iterator.
++                super::builtins::segments(Value::array(items))
+             }
+             (IntlObject::Locale(l), "toString" | "toJSON") => s(l.to_string()),
+             (IntlObject::Locale(l), "maximize") => made(IntlObject::Locale(l.maximize())),
+diff --git a/crates/zapcode-core/src/vm/iterhelp.rs b/crates/zapcode-core/src/vm/iterhelp.rs
+index 1be9db2..79cdb74 100644
+--- a/crates/zapcode-core/src/vm/iterhelp.rs
++++ b/crates/zapcode-core/src/vm/iterhelp.rs
+@@ -9,7 +9,6 @@
+ //! (so it may make a tool call, and the run suspend and resume from bytes);
+ //! what the work has done so far waits in a `Task::IterOp`.
+ 
+-use std::sync::Arc;
+ 
+ use indexmap::IndexMap;
+ 
+@@ -166,16 +165,10 @@ pub(crate) fn builtin_iterator(v: &Value) -> Option<Value> {
+ fn helper_object(h: Helper) -> Value {
+     let tag = if h.op == HelperOp::Wrap { "Iterator" } else { "Iterator Helper" };
+     let mut d = ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Helper(Box::new(h)))));
+-    // Its `next`, `return` and `[Symbol.iterator]` (itself) as a script's
+-    // iterator has them, so everything that iterates takes it.
+-    for k in ["next", "return"] {
+-        d.insert(Arc::from(k), builtin_method("__iterhelper__", k));
+-        d.hide(Arc::from(k));
+-    }
+-    d.set_symbol(Arc::from(builtins::ITERATOR), builtin_method("__iterator__", "@@iterator"));
+-    d.hide_symbol(Arc::from(builtins::ITERATOR));
+-    d.set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from(tag)));
+-    d.hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
++    // (0036) Its `next` and `return` its prototype's, as V8's: `%IteratorHelperPrototype%`
++    // (its tag `Iterator Helper`) or `Iterator.from`'s `%WrapForValidIteratorPrototype%`
++    // (`Iterator`'s), both inheriting `Iterator.prototype` (`[Symbol.iterator]`, itself).
++    d.proto = Some(builtins::builtin_proto(if tag == "Iterator" { builtins::WRAP_PROTO } else { "Iterator Helper.prototype" }));
+     Value::Object(ObjectRef::new(d))
+ }
+ 
+diff --git a/crates/zapcode-core/src/vm/js/lengths.txt b/crates/zapcode-core/src/vm/js/lengths.txt
+index 8a49b1b..5099273 100644
+--- a/crates/zapcode-core/src/vm/js/lengths.txt
++++ b/crates/zapcode-core/src/vm/js/lengths.txt
+@@ -134,5 +134,10 @@ Map Iterator.prototype|next=0
+ Set Iterator.prototype|next=0
+ String Iterator.prototype|next=0
+ RegExp String Iterator.prototype|next=0
++Segmenter String Iterator.prototype|next=0
+ Iterator Helper.prototype|next=0 return=0
++Iterator Wrap.prototype|next=0 return=0
++Segments.prototype|containing=1 @@iterator=0
++Timeout.prototype|constructor=5/Timeout refresh=0 unref=0 ref=0 hasRef=0 close=0/ @@for:nodejs.util.inspect.custom=2 @@for:nodejs.dispose=0/ @@toPrimitive=0/
++Immediate.prototype|constructor=2/Immediate ref=0 unref=0 hasRef=0 @@for:nodejs.dispose=0/
+ globalThis|Object=1 Function=1 Array=1 Number=1 parseFloat=1 parseInt=2 Boolean=1 String=1 Symbol=0 Date=7 Promise=1 RegExp=2 Error=1 AggregateError=2 EvalError=1 RangeError=1 ReferenceError=1 SyntaxError=1 TypeError=1 URIError=1 ArrayBuffer=1 Uint8Array=3 Int8Array=3 Uint16Array=3 Int16Array=3 Uint32Array=3 Int32Array=3 Float32Array=3 Float64Array=3 Uint8ClampedArray=3 BigUint64Array=3 BigInt64Array=3 DataView=1 Map=0 BigInt=1 Set=0 WeakMap=0 WeakSet=0 Proxy=2 FinalizationRegistry=1 WeakRef=1 decodeURI=1 decodeURIComponent=1 encodeURI=1 encodeURIComponent=1 escape=1 unescape=1 eval=1 isFinite=1 isNaN=1 clearImmediate=1 setImmediate=1 URL=1 URLSearchParams=0 DOMException=0 AbortController=0 AbortSignal=0 Event=1 EventTarget=0 TextEncoder=0 TextDecoder=0 TransformStream=0 TransformStreamDefaultController=0 WritableStream=0 WritableStreamDefaultController=0 WritableStreamDefaultWriter=1 ReadableStream=0 ReadableStreamDefaultReader=1 ReadableStreamBYOBReader=1 ReadableStreamBYOBRequest=0 ReadableByteStreamController=0 ReadableStreamDefaultController=0 ByteLengthQueuingStrategy=1 CountQueuingStrategy=1 TextEncoderStream=0 TextDecoderStream=0 CompressionStream=1 DecompressionStream=1 clearInterval=1 clearTimeout=1 setInterval=2 setTimeout=2 queueMicrotask=1 structuredClone=2 atob=1 btoa=1 BroadcastChannel=1 MessageChannel=0 MessagePort=0 Blob=0 File=2 Performance=0 PerformanceEntry=0 PerformanceMark=1 PerformanceMeasure=0 PerformanceObserver=1 PerformanceObserverEntryList=0 PerformanceResourceTiming=0 fetch=1 FormData=1 Headers=0 Request=1 Response=0 MessageEvent=1 WebSocket=1 Iterator=0 SharedArrayBuffer=1 Navigator=0 Crypto=0 CryptoKey=0 SubtleCrypto=0 CustomEvent=1
+diff --git a/crates/zapcode-core/src/vm/js/members.js b/crates/zapcode-core/src/vm/js/members.js
+index 7529e65..613b3fc 100644
+--- a/crates/zapcode-core/src/vm/js/members.js
++++ b/crates/zapcode-core/src/vm/js/members.js
+@@ -17,7 +17,9 @@ objs.push(["Generator.prototype", Object.getPrototypeOf(gen()).__proto__], ["Asy
+ // (0032) %AsyncIteratorPrototype%, the generator and async functions' prototypes and constructors.
+ const GF = Object.getPrototypeOf(gen), AGF = Object.getPrototypeOf(agen), AF = Object.getPrototypeOf(async function () {});
+ objs.push(["AsyncIterator.prototype", Object.getPrototypeOf(Object.getPrototypeOf(agen.prototype))], ["GeneratorFunction", GF.constructor], ["GeneratorFunction.prototype", GF], ["AsyncGeneratorFunction", AGF.constructor], ["AsyncGeneratorFunction.prototype", AGF], ["AsyncFunction", AF.constructor], ["AsyncFunction.prototype", AF]);
+-objs.push(["Array Iterator.prototype", Object.getPrototypeOf([][Symbol.iterator]())], ["Map Iterator.prototype", Object.getPrototypeOf(new Map()[Symbol.iterator]())], ["Set Iterator.prototype", Object.getPrototypeOf(new Set()[Symbol.iterator]())], ["String Iterator.prototype", Object.getPrototypeOf(""[Symbol.iterator]())], ["RegExp String Iterator.prototype", Object.getPrototypeOf(/a/[Symbol.matchAll](""))], ["Iterator Helper.prototype", Object.getPrototypeOf([].values().map((x) => x))]);
++objs.push(["Array Iterator.prototype", Object.getPrototypeOf([][Symbol.iterator]())], ["Map Iterator.prototype", Object.getPrototypeOf(new Map()[Symbol.iterator]())], ["Set Iterator.prototype", Object.getPrototypeOf(new Set()[Symbol.iterator]())], ["String Iterator.prototype", Object.getPrototypeOf(""[Symbol.iterator]())], ["RegExp String Iterator.prototype", Object.getPrototypeOf(/a/[Symbol.matchAll](""))], ["Segmenter String Iterator.prototype", Object.getPrototypeOf(new Intl.Segmenter().segment("")[Symbol.iterator]())], ["Iterator Helper.prototype", Object.getPrototypeOf([].values().map((x) => x))], ["Iterator Wrap.prototype", Object.getPrototypeOf(Iterator.from({ next() {} }))], ["Segments.prototype", Object.getPrototypeOf(new Intl.Segmenter().segment(""))]);
++// (0036) node's timers' prototypes.
++{ const t = setTimeout(() => {}, 0), i = setImmediate(() => {}); objs.push(["Timeout.prototype", Object.getPrototypeOf(t)], ["Immediate.prototype", Object.getPrototypeOf(i)]); clearTimeout(t); clearImmediate(i); }
+ // (0035) The built-ins' static functions node writes with `function` (a `prototype` of their own).
+ objs.push(["URL.createObjectURL", URL.createObjectURL], ["URL.revokeObjectURL", URL.revokeObjectURL], ["Error.ErrorPrepareStackTrace", Error.prepareStackTrace]);
+ const out = [];
+diff --git a/crates/zapcode-core/src/vm/js/members.txt b/crates/zapcode-core/src/vm/js/members.txt
+index 1a0eaca..e7d9def 100644
+--- a/crates/zapcode-core/src/vm/js/members.txt
++++ b/crates/zapcode-core/src/vm/js/members.txt
+@@ -134,7 +134,12 @@ Map Iterator.prototype|next:wcf @@toStringTag:c
+ Set Iterator.prototype|next:wcf @@toStringTag:c
+ String Iterator.prototype|next:wcf @@toStringTag:c
+ RegExp String Iterator.prototype|next:wcf @@toStringTag:c
++Segmenter String Iterator.prototype|next:wcf @@toStringTag:c
+ Iterator Helper.prototype|next:wcf return:wcf @@toStringTag:c
++Iterator Wrap.prototype|next:wcf return:wcf
++Segments.prototype|containing:wcf @@iterator:wcf
++Timeout.prototype|constructor:wcf refresh:wcf unref:wcf ref:wcf hasRef:wcf close:wecf @@for:nodejs.util.inspect.custom:wcf @@for:nodejs.dispose:wecf @@toPrimitive:wecf
++Immediate.prototype|constructor:wcf ref:wcf unref:wcf hasRef:wcf @@for:nodejs.dispose:wecf
+ URL.createObjectURL|length:c name:c prototype:w
+ URL.revokeObjectURL|length:c name:c prototype:w
+ Error.ErrorPrepareStackTrace|length:c name:c prototype:w
+diff --git a/crates/zapcode-core/src/vm/mod.rs b/crates/zapcode-core/src/vm/mod.rs
+index d418357..b528aa8 100644
+--- a/crates/zapcode-core/src/vm/mod.rs
++++ b/crates/zapcode-core/src/vm/mod.rs
+@@ -2552,6 +2552,8 @@ impl Vm {
+             _ => val,
+         };
+         match val {
++            // (0036) A subclass's own iterator: called (a call of the loop).
++            Value::Array(_) | Value::Map(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
+             Value::Array(arr) => {
+                 // Push an iterator object: [array, index]. It holds
+                 // the array by reference and deepens nothing the
+@@ -3004,13 +3006,21 @@ impl Vm {
+                 }
+             }
+             // (0032) The global object's property (its getter run).
+-            Instruction::LoadGlobalObject(name) => {
++            // (0036) `LoadGlobalObjectIfAny`: `undefined` if it has none.
++            Instruction::LoadGlobalObject(ref name) | Instruction::LoadGlobalObjectIfAny(ref name) => {
++                let any = matches!(instr, Instruction::LoadGlobalObjectIfAny(_));
++                let name = name.clone();
+                 let g = self.globals.get("globalThis").cloned().unwrap_or_default();
+                 let g = if global::is_global(&g) { self.global_object(g) } else { g };
+                 let found = match &g {
+-                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || self.globals.contains_key(&name),
++                    // (0036) `__proto__` (a plain name) too: `Object.prototype`'s accessor.
++                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || (self.globals.contains_key(&name) && !self.host_private(&name)) || name == "__proto__",
+                     _ => false,
+                 };
++                if !found && any {
++                    self.push(Value::Undefined)?;
++                    return Ok(None);
++                }
+                 if !found {
+                     return Err(ZapcodeError::ReferenceError(name));
+                 }
+@@ -3019,6 +3029,24 @@ impl Vm {
+                     Got::Getter(f) => return self.call_getter(f, g).map(|_| None),
+                 }
+             }
++            // (0036) The host's name in the program's own code: the global
++            // object's property, if it has one (as the script sees it).
++            Instruction::StoreGlobalObject(name) => {
++                let val = self.pop()?;
++                let g = self.globals.get("globalThis").cloned().unwrap_or_default();
++                let g = if global::is_global(&g) { self.global_object(g) } else { g };
++                let found = match &g {
++                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || name == "__proto__",
++                    _ => false,
++                };
++                if !found {
++                    return Err(ZapcodeError::ReferenceError(name));
++                }
++                self.push(val)?;
++                self.push(g)?;
++                self.op_set_property(&name)?;
++                self.pop()?;
++            }
+             Instruction::StoreGlobal(name) => {
+                 let val = self.pop()?;
+                 // (0026) One the script defined on `globalThis` itself.
+@@ -4851,6 +4879,31 @@ impl Vm {
+                         self.helper_method(receiver, &method_name)?;
+                         return Ok(None);
+                     }
++                    // (0036) A `Segments` object's `containing(i)` and iterator.
++                    "__segments__" => {
++                        let items = match &receiver {
++                            Some(Value::Object(o)) => o.borrow().symbol(builtins::SEGMENTS).cloned(),
++                            _ => None,
++                        };
++                        let Some(Value::Array(items)) = items else {
++                            return Err(ZapcodeError::TypeError(format!("Method %Segments.prototype%.{} called on incompatible receiver {}", if method_name.as_ref() == "containing" { "containing" } else { "@@iterator" }, receiver.as_ref().map(|r| r.to_js_string()).unwrap_or_else(|| "undefined".to_string()))));
++                        };
++                        let out = if method_name.as_ref() == "containing" {
++                            let n = args.first().cloned().unwrap_or_default().to_number();
++                            let i = if n.is_nan() { 0.0 } else { n.trunc() };
++                            items.to_vec().into_iter().find(|seg| {
++                                let Value::Object(s) = seg else { return false };
++                                let s = s.borrow();
++                                let at = s.get("index").map_or(0.0, |v| v.to_number());
++                                let len = s.get("segment").map_or(0, |v| crate::utf16::len(&v.to_js_string())) as f64;
++                                i >= at && i < at + len
++                            }).unwrap_or_default()
++                        } else {
++                            Value::iterator_tagged(Value::Array(items), "Segmenter String Iterator")
++                        };
++                        self.push_new(out)?;
++                        return Ok(None);
++                    }
+                     "Iterator" if method_name.as_ref() == "from" => {
+                         self.iterator_from(args.into_iter().next().unwrap_or_default())?;
+                         return Ok(None);
+@@ -5033,17 +5086,7 @@ impl Vm {
+                                 let value = a.next().unwrap_or_default();
+                                 let depth = a.next().unwrap_or(Value::Int(2));
+                                 // (0031) A depth below 0: an object as node cuts it
+-                                // there (`[EventEmitter]`): its inspection at depth
+-                                // 0 inside an array, the brackets left out.
+-                                if matches!(depth, Value::Int(_) | Value::Float(_)) && depth.to_number() < 0.0 && matches!(value, Value::Object(_) | Value::Array(_) | Value::Map(_)) {
+-                                    let req = show::Req::Inspect { value: Value::array(vec![value.clone()]), depth: Some(Value::Int(0)), opts: a.as_slice().first().cloned().unwrap_or_default() };
+-                                    if let Ok(t) = self.render(&req, &[]) {
+-                                        let t = crate::utf16::display(&t).into_owned();
+-                                        let inner = t.strip_prefix("[ ").and_then(|t| t.strip_suffix(" ]")).unwrap_or(&t).to_string();
+-                                        self.push_new(Value::String(Arc::from(inner.as_str())))?;
+-                                        return Ok(None);
+-                                    }
+-                                }
++                                // there (`[EventEmitter]`): (0036) the build's (`Build::below`).
+                                 show::Req::Inspect { value, depth: Some(depth), opts: a.next().unwrap_or_default() }
+                             }
+                             _ => {
+@@ -5205,7 +5248,7 @@ impl Vm {
+                     // (subnet patch) An iterator's `next()`.
+                     // (0032) `%ArrayIteratorPrototype%.next` & co.: on an
+                     // iterator of their kind only.
+-                    kind if builtins::ITERATOR_PROTOS[..6].contains(&kind) && method_name.as_ref() == "next" => match &receiver {
++                    kind if builtins::ITERATOR_PROTOS[..7].contains(&kind) && method_name.as_ref() == "next" => match &receiver {
+                         Some(Value::Object(o)) if o.borrow().iterator().is_some_and(|it| format!("{}.prototype", it.tag_name()) == kind) => {
+                             let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
+                             let done = item.is_none();
+@@ -5783,7 +5826,7 @@ impl Vm {
+             }),
+             // (0030) `setTimeout[util.promisify.custom]` (and `setImmediate`'s):
+             // node's `timers/promises` one, the host's (`__promisified_setTimeout`).
+-            (Value::BuiltinMethod { method_name, .. }, Value::Symbol(sym)) if sym.as_ref() == PROMISIFY && promisified(&obj) => Got::Value(self.global_get(&format!("__promisified_{method_name}")).unwrap_or_default()),
++            (Value::BuiltinMethod { method_name, .. }, Value::Symbol(sym)) if sym.as_ref() == PROMISIFY && promisified(&obj) => Got::Value(self.host_global(&format!("__promisified_{method_name}")).unwrap_or_default()),
+             (_, Value::Symbol(sym)) => Got::Value(symbol_property(&obj, sym)),
+             (_, Value::String(k)) => self.get_property(&obj, k)?,
+             _ => self.get_property(&obj, &index.to_js_string())?,
+@@ -6814,6 +6857,9 @@ impl Vm {
+                 (Value::Generator(_), Value::Symbol(sym)) => sym.as_ref() == builtins::ITERATOR || sym.as_ref() == builtins::ASYNC_ITERATOR,
+                 _ => match &right {
+                 Value::Object(_) if global::is_global(&right) && self.global_has(&left.to_js_string()) => true,
++                // (0036) A typed array's elements are its own; another
++                // index is none (not its prototype's).
++                Value::Object(_) if binary::typed_count(&right).is_some() && value::is_index_key(&left.to_js_string()) => binary::typed_has(&right, &left.to_js_string()),
+                 Value::Object(map) => {
+                     let key = left.to_js_string();
+                     // (subnet patch) Own or inherited, data or accessor
+@@ -7005,6 +7051,8 @@ impl Vm {
+     pub(super) fn native_builtin(&mut self, object: &str, method: &str, args: &[Value]) -> Result<Option<Value>> {
+         Ok(match object {
+             "Object" if matches!(method, "values" | "entries") => Some(match args.first() {
++                // (0036) A typed array's elements first.
++                Some(v @ Value::Object(_)) if binary::typed_count(v).is_some() => Value::array(builtins::own_data_entries(v).into_iter().map(|(k, x)| if method == "values" { x } else { Value::array(vec![Value::String(k), x]) }).collect()),
+                 Some(Value::Object(o)) => {
+                     let o = o.borrow();
+                     Value::array(o.enumerable().map(|(k, v)| if method == "values" { v.clone() } else { Value::array(vec![Value::String(k.clone()), v.clone()]) }).collect())
+@@ -7101,6 +7149,8 @@ impl Vm {
+                 // (0028) A string's, an array's, a function's own properties too.
+                 Value::String(_) if i > 0 => builtins::boxed(a.clone(), None),
+                 Value::Array(_) | Value::Function(_) if i > 0 && method == "assign" => Value::object(builtins::own_data_entries(a).into_iter().collect()),
++                // (0036) A typed array's elements as its own properties.
++                Value::Object(_) if (i > 0 || method != "assign") && binary::typed_count(a).is_some() => Value::object(builtins::own_data_entries(a).into_iter().collect()),
+                 a => ext::unwrap_proxy(a),
+             })
+             .collect();
+@@ -7599,7 +7649,8 @@ impl Vm {
+                 }
+                 // (subnet patch) `Object.prototype`, `Array.prototype`.
+                 if let Some(global_name) = builtins::builtin_name(obj) {
+-                    if name == "prototype" && (value::is_builtin_function(&global_name) || builtins::ERRORS.contains(&global_name.as_ref())) && !builtins::ERRORS.contains(&global_name.as_ref()) {
++                    // (0036) `Proxy` has none (V8's).
++                    if name == "prototype" && (value::is_builtin_function(&global_name) || builtins::ERRORS.contains(&global_name.as_ref())) && !builtins::ERRORS.contains(&global_name.as_ref()) && global_name.as_ref() != "Proxy" {
+                         return Ok(Got::Value(builtins::builtin_proto(&format!("{global_name}.prototype"))));
+                     }
+                     // A built-in prototype has what `lookup` found.
+@@ -7743,6 +7794,8 @@ impl Vm {
+                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "String" | "Number" | "Boolean" | "BigInt") => builtins::builtin_proto(&format!("{method_name}.prototype")),
+                 // (0030) node's functions written in JavaScript have one (`setTimeout.prototype`).
+                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone" | "atob" | "btoa") => builtins::builtin_proto(&format!("{method_name}.prototype")),
++                // (0036) node's timers' classes.
++                "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "Timeout" | "Immediate") => builtins::builtin_proto(&format!("{method_name}.prototype")),
+                 // (0035) And a built-in's static function node writes so (`URL.createObjectURL`).
+                 "prototype" if STATIC_FN_PROTOS.contains(&(object_name.as_ref(), method_name.as_ref())) => builtins::builtin_proto(&format!("{}.{method_name}.prototype", static_owner(object_name))),
+                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
+@@ -7923,6 +7976,8 @@ pub(crate) fn arguments_object(args: &[Value]) -> Value {
+     data.define_accessor(Arc::from("callee"), thrower.clone(), false);
+     data.define_accessor(Arc::from("callee"), thrower, true);
+     data.hide(Arc::from("callee"));
++    // (0036) Not configurable (V8's).
++    data.set_attributes(&Arc::from("callee"), false, false, false);
+     data.set_symbol(Arc::from(builtins::ITERATOR), builtin_method("__array__", "values"));
+     data.hide_symbol(Arc::from(builtins::ITERATOR));
+     Value::Object(ObjectRef::new(data))
+@@ -8122,7 +8177,13 @@ fn lookup_symbol_data(obj: &ObjectRef, sym: &str) -> Option<std::result::Result<
+             // (0029) A `Timeout`'s number as its primitive: its prototype's
+             // in node, not its own.
+             if sym == builtins::TO_PRIMITIVE && matches!(data.ext(), Some(value::Ext::Timer { kind, .. }) if *kind != timers::Kind::Immediate) {
+-                return Some(Ok(builtin_method("__ext__", "@@toPrimitive")));
++                return Some(Ok(builtin_method("__ext__@Timeout.prototype", "@@toPrimitive")));
++            }
++            // (0036) A built-in kind's instance: its kind's prototype's (a timer's dispose).
++            if matches!(data.proto_of(), value::Proto::Default) {
++                if let Some(v) = builtins::kind_proto(&cur).and_then(|p| intrinsic_symbol(&p, sym)) {
++                    return Some(Ok(v));
++                }
+             }
+             match data.proto_of() {
+                 value::Proto::Object(p) => p,
+@@ -8298,7 +8359,15 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
+         "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype" if key == "constructor" => Some(builtins::builtin_constructor(&proto[..proto.len() - ".prototype".len()])),
+         "Generator.prototype" | "AsyncGenerator.prototype" if matches!(key, "next" | "return" | "throw") => Some(builtin_method("__generator__", key)),
+         // (0032) A built-in iterator's `next`, its kind's.
+-        p if builtins::ITERATOR_PROTOS[..6].contains(&p) && key == "next" => Some(builtin_method(p, key)),
++        p if builtins::ITERATOR_PROTOS[..7].contains(&p) && key == "next" => Some(builtin_method(p, key)),
++        // (0036) node's timers' prototypes' methods.
++        "Timeout.prototype" if matches!(key, "refresh" | "unref" | "ref" | "hasRef" | "close") => Some(builtin_method("__ext__@Timeout.prototype", key)),
++        "Immediate.prototype" if matches!(key, "ref" | "unref" | "hasRef") => Some(builtin_method("__ext__@Immediate.prototype", key)),
++        // (0036) `%SegmentsPrototype%`: `containing` (no `constructor`).
++        "Segments.prototype" if key == "containing" => Some(builtin_method("__segments__", key)),
++        "Segments.prototype" if key == "constructor" => None,
++        // (0036) The helpers' and `Iterator.from`'s wrappers'.
++        "Iterator Helper.prototype" | builtins::WRAP_PROTO if matches!(key, "next" | "return") => Some(builtin_method("__iterhelper__", key)),
+         // (0035) The global object's prototype's is `Object`.
+         builtins::GLOBAL_PROTO if key == "constructor" => Some(builtins::builtin_constructor("Object")),
+         // (0035) A prototype of a built-in's static function's (`URL.createObjectURL.prototype`).
+@@ -8401,6 +8470,12 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
+         // (0031) The regexps' methods the string methods call.
+         "RegExp.prototype" if matches!(sym, "Symbol.match" | "Symbol.matchAll" | "Symbol.replace" | "Symbol.search" | "Symbol.split") => Some(builtin_method("__regexp__", &format!("@@{}", &sym[7..]))),
+         "String.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__string__", "@@iterator")),
++        // (0036) node's timers': primitive (its id) and dispose.
++        "Timeout.prototype" if sym == builtins::TO_PRIMITIVE => Some(builtin_method("__ext__@Timeout.prototype", "@@toPrimitive")),
++        "Timeout.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method("__ext__@Timeout.prototype", "@@inspect")),
++        "Timeout.prototype" | "Immediate.prototype" if sym == "\u{1}for\u{1}nodejs.dispose" => Some(builtin_method(&format!("__ext__@{proto}"), "@@dispose")),
++        // (0036) A `Segments` object's iterator.
++        "Segments.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__segments__", "@@iterator")),
+         "TypedArray.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@TypedArray.prototype", "values")),
+         "URLSearchParams.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@URLSearchParams.prototype", "entries")),
+         // (0031) `Function.prototype[Symbol.hasInstance]`: `instanceof`'s own.
+@@ -9016,6 +9091,9 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
+         }
+     }
+     match (name, v) {
++        // (0036) node's timers' classes.
++        ("Timeout", Value::Object(o)) => matches!(o.borrow().ext(), Some(value::Ext::Timer { kind, .. }) if *kind != timers::Kind::Immediate),
++        ("Immediate", Value::Object(o)) => matches!(o.borrow().ext(), Some(value::Ext::Timer { kind, .. }) if *kind == timers::Kind::Immediate),
+         ("Set", Value::Map(m)) => m.borrow().is_set && !m.borrow().weak,
+         ("Map", Value::Map(m)) => !m.borrow().is_set && !m.borrow().weak,
+         ("WeakSet", Value::Map(m)) => m.borrow().is_set && m.borrow().weak,
+@@ -9407,6 +9485,8 @@ fn node_owner(object: &str) -> Option<&str> {
+ fn node_length(object: &str, method: &str) -> Option<i64> {
+     let key = match method {
+         "@@inspect" => "@@for:nodejs.util.inspect.custom",
++        // (0036) node's timers'.
++        "@@dispose" => "@@for:nodejs.dispose",
+         m => m,
+     };
+     node_fn(node_owner(object)?, key).map(|x| x.0)
+@@ -9432,13 +9512,15 @@ fn builtin_length(object: &str, method: &str) -> i64 {
+         "Reflect" => match method { "defineProperty" => 3, "deleteProperty" => 2, "apply" => 3, "construct" => 2, "get" => 2, "getOwnPropertyDescriptor" => 2, "getPrototypeOf" => 1, "has" => 2, "isExtensible" => 1, "ownKeys" => 1, "preventExtensions" => 1, "set" => 3, "setPrototypeOf" => 2, _ => 0 },
+         "Number" => match method { "isFinite" => 1, "isInteger" => 1, "isNaN" => 1, "isSafeInteger" => 1, "parseFloat" => 1, "parseInt" => 2, _ => 0 },
+         "__number__" => match method { "isFinite" => 1, "isInteger" => 1, "isNaN" => 1, "isSafeInteger" => 1, "parseFloat" => 1, "parseInt" => 2, _ => 0 },
+-        "__global__" => match method { "Object" => 1, "Function" => 1, "Array" => 1, "Number" => 1, "parseFloat" => 1, "parseInt" => 2, "Boolean" => 1, "String" => 1, "Date" => 7, "Promise" => 1, "RegExp" => 2, "Error" => 1, "AggregateError" => 2, "EvalError" => 1, "RangeError" => 1, "ReferenceError" => 1, "SyntaxError" => 1, "TypeError" => 1, "URIError" => 1, "ArrayBuffer" => 1, "Uint8Array" => 3, "Int8Array" => 3, "Uint16Array" => 3, "Int16Array" => 3, "Uint32Array" => 3, "Int32Array" => 3, "Float32Array" => 3, "Float64Array" => 3, "Uint8ClampedArray" => 3, "BigUint64Array" => 3, "BigInt64Array" => 3, "DataView" => 1, "BigInt" => 1, "Proxy" => 2, "FinalizationRegistry" => 1, "WeakRef" => 1, "decodeURI" => 1, "decodeURIComponent" => 1, "encodeURI" => 1, "encodeURIComponent" => 1, "escape" => 1, "unescape" => 1, "eval" => 1, "isFinite" => 1, "isNaN" => 1, "clearImmediate" => 1, "setImmediate" => 1, "URL" => 1, "Event" => 1, "WritableStreamDefaultWriter" => 1, "ReadableStreamDefaultReader" => 1, "ReadableStreamBYOBReader" => 1, "ByteLengthQueuingStrategy" => 1, "CountQueuingStrategy" => 1, "CompressionStream" => 1, "DecompressionStream" => 1, "clearInterval" => 1, "clearTimeout" => 1, "setInterval" => 2, "setTimeout" => 2, "queueMicrotask" => 1, "structuredClone" => 2, "atob" => 1, "btoa" => 1, "BroadcastChannel" => 1, "File" => 2, "PerformanceMark" => 1, "PerformanceObserver" => 1, "fetch" => 1, "FormData" => 1, "Request" => 1, "MessageEvent" => 1, "WebSocket" => 1, "SharedArrayBuffer" => 1, "CustomEvent" => 1, "require" => 1, _ => 0 },
++        "__global__" => match method { "Timeout" => 5, "Immediate" => 2, "Object" => 1, "Function" => 1, "Array" => 1, "Number" => 1, "parseFloat" => 1, "parseInt" => 2, "Boolean" => 1, "String" => 1, "Date" => 7, "Promise" => 1, "RegExp" => 2, "Error" => 1, "AggregateError" => 2, "EvalError" => 1, "RangeError" => 1, "ReferenceError" => 1, "SyntaxError" => 1, "TypeError" => 1, "URIError" => 1, "ArrayBuffer" => 1, "Uint8Array" => 3, "Int8Array" => 3, "Uint16Array" => 3, "Int16Array" => 3, "Uint32Array" => 3, "Int32Array" => 3, "Float32Array" => 3, "Float64Array" => 3, "Uint8ClampedArray" => 3, "BigUint64Array" => 3, "BigInt64Array" => 3, "DataView" => 1, "BigInt" => 1, "Proxy" => 2, "FinalizationRegistry" => 1, "WeakRef" => 1, "decodeURI" => 1, "decodeURIComponent" => 1, "encodeURI" => 1, "encodeURIComponent" => 1, "escape" => 1, "unescape" => 1, "eval" => 1, "isFinite" => 1, "isNaN" => 1, "clearImmediate" => 1, "setImmediate" => 1, "URL" => 1, "Event" => 1, "WritableStreamDefaultWriter" => 1, "ReadableStreamDefaultReader" => 1, "ReadableStreamBYOBReader" => 1, "ByteLengthQueuingStrategy" => 1, "CountQueuingStrategy" => 1, "CompressionStream" => 1, "DecompressionStream" => 1, "clearInterval" => 1, "clearTimeout" => 1, "setInterval" => 2, "setTimeout" => 2, "queueMicrotask" => 1, "structuredClone" => 2, "atob" => 1, "btoa" => 1, "BroadcastChannel" => 1, "File" => 2, "PerformanceMark" => 1, "PerformanceObserver" => 1, "fetch" => 1, "FormData" => 1, "Request" => 1, "MessageEvent" => 1, "WebSocket" => 1, "SharedArrayBuffer" => 1, "CustomEvent" => 1, "require" => 1, _ => 0 },
+         "__promise__" => match method { "then" => 2, "catch" => 1, "finally" => 1, _ => 0 },
+         "__numproto__" => match method { "toExponential" => 1, "toFixed" => 1, "toPrecision" => 1, "toString" => 1, _ => 0 },
+         "__fn__" => match method { "apply" => 2, "bind" => 1, "call" => 1, _ => 0 },
+         "__regexp__" => match method { "exec" => 1, "compile" => 2, "test" => 1, _ => 0 },
+         "__stackset__" => 1,
+         "__errorstatic__" => 2,
++        // (0036) `Segments.prototype.containing`.
++        "__segments__" => i64::from(method == "containing"),
+         "__iterproto__" => match method { "reduce" => 1, "forEach" => 1, "some" => 1, "every" => 1, "find" => 1, "map" => 1, "filter" => 1, "take" => 1, "drop" => 1, "flatMap" => 1, _ => 0 },
+         "__string_static__" => match method { "fromCharCode" => 1, "fromCodePoint" => 1, "raw" => 1, _ => 0 },
+         "Object.prototype" => match method { "__defineGetter__" => 2, "__defineSetter__" => 2, "hasOwnProperty" => 1, "__lookupGetter__" => 1, "__lookupSetter__" => 1, "isPrototypeOf" => 1, "propertyIsEnumerable" => 1, _ => 0 },
+diff --git a/crates/zapcode-core/src/vm/objects.rs b/crates/zapcode-core/src/vm/objects.rs
+index 586822e..d0451c6 100644
+--- a/crates/zapcode-core/src/vm/objects.rs
++++ b/crates/zapcode-core/src/vm/objects.rs
+@@ -297,6 +297,15 @@ pub(crate) fn descriptor(target: &Value, key: &Value) -> Value {
+     let mut put = |k: &str, v: Value| {
+         d.insert(Arc::from(k), v);
+     };
++    // (0036) A typed array's element: writable, enumerable, configurable.
++    if !matches!(key, Value::Symbol(_)) && super::binary::typed_has(target, &key.to_js_string()) {
++        let i: usize = key.to_js_string().parse().unwrap_or(0);
++        put("value", super::binary::typed_items(target).and_then(|x| x.get(i).cloned()).unwrap_or_default());
++        put("writable", bool_v(true));
++        put("enumerable", bool_v(true));
++        put("configurable", bool_v(true));
++        return Value::object(d);
++    }
+     match target {
+         Value::Object(o) => {
+             let (k, sym) = match key_of(key) {
+@@ -378,8 +387,10 @@ pub(crate) fn descriptors(target: &Value) -> Value {
+     let mut syms: Vec<(Arc<str>, Value)> = Vec::new();
+     let keys: Vec<Value> = match target {
+         Value::Object(o) => {
++            // (0036) A typed array's indices first.
++            let mut k: Vec<Value> = super::binary::typed_keys(target);
+             let b = o.borrow();
+-            let mut k: Vec<Value> = b.iter().map(|(k, _)| Value::String(k.clone())).collect();
++            k.extend(b.iter().map(|(k, _)| Value::String(k.clone())));
+             k.extend(b.own_symbols().into_iter().map(Value::Symbol));
+             k
+         }
+diff --git a/crates/zapcode-core/src/vm/proxy.rs b/crates/zapcode-core/src/vm/proxy.rs
+index d321901..2c3f7ed 100644
+--- a/crates/zapcode-core/src/vm/proxy.rs
++++ b/crates/zapcode-core/src/vm/proxy.rs
+@@ -159,6 +159,9 @@ pub(crate) enum Op {
+     GetProto { on_chain: Option<Value> },
+     SetProto { proto: Value, reflect: bool },
+     IsExtensible,
++    /// (0036) `Object.isFrozen` (3) and `isSealed` (2): its `isExtensible`
++    /// trap, then its target's properties.
++    IsClosed(u8),
+     PreventExtensions { reflect: bool },
+ }
+ 
+@@ -364,6 +367,23 @@ impl ProxyTask {
+                     Ok(Step::Done(vec![Value::Bool(r)]))
+                 }
+             },
++            Op::IsClosed(level) => match self.stage {
++                0 => {
++                    self.stage = 1;
++                    if let Some(call) = self.call("isExtensible", vec![self.target.clone()]) {
++                        return Ok(call);
++                    }
++                    Ok(Step::Done(vec![Value::Bool(objects::is_closed(&self.target, level))]))
++                }
++                _ => {
++                    let r = input.unwrap_or_default().is_truthy();
++                    let actual = !objects::is_closed(&self.target, 1);
++                    if r != actual {
++                        return Err(type_error(format!("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '{actual}')")));
++                    }
++                    Ok(Step::Done(vec![Value::Bool(!r && objects::is_closed(&self.target, level))]))
++                }
++            },
+             Op::PreventExtensions { reflect } => match self.stage {
+                 0 => {
+                     self.stage = 1;
+@@ -708,6 +728,8 @@ impl Vm {
+             ("Object", "setPrototypeOf") => (arg(0), Op::SetProto { proto: arg(1), reflect: false }),
+             ("Reflect", "setPrototypeOf") => (arg(0), Op::SetProto { proto: arg(1), reflect: true }),
+             ("Object" | "Reflect", "isExtensible") => (arg(0), Op::IsExtensible),
++            ("Object", "isFrozen") => (arg(0), Op::IsClosed(3)),
++            ("Object", "isSealed") => (arg(0), Op::IsClosed(2)),
+             ("Object", "preventExtensions") => (arg(0), Op::PreventExtensions { reflect: false }),
+             ("Reflect", "preventExtensions") => (arg(0), Op::PreventExtensions { reflect: true }),
+             _ => return Ok(false),
+@@ -720,7 +742,7 @@ impl Vm {
+             Op::Define { .. } | Op::Assign { .. } => &["defineProperty"],
+             Op::GetProto { .. } => &["getPrototypeOf"],
+             Op::SetProto { .. } => &["setPrototypeOf"],
+-            Op::IsExtensible => &["isExtensible"],
++            Op::IsExtensible | Op::IsClosed(_) => &["isExtensible"],
+             Op::PreventExtensions { .. } => &["preventExtensions"],
+         };
+         let (target, handler) = match with_traps(&subject, traps) {
+diff --git a/crates/zapcode-core/src/vm/reflect.rs b/crates/zapcode-core/src/vm/reflect.rs
+index 61c473a..84954fe 100644
+--- a/crates/zapcode-core/src/vm/reflect.rs
++++ b/crates/zapcode-core/src/vm/reflect.rs
+@@ -96,7 +96,7 @@ pub(crate) fn member_getter(name: &str, key: &str) -> bool {
+ 
+ /// What a built-in subject is: its name in the table, and whether it is
+ /// one that can't be changed.
+-fn builtin_subject(v: &Value) -> Option<(String, bool)> {
++pub(crate) fn builtin_subject(v: &Value) -> Option<(String, bool)> {
+     match v {
+         Value::Object(o) => {
+             if let Some(n) = o.builtin_identity() {
+@@ -138,13 +138,13 @@ fn fallback(name: &str, key: &Value) -> Value {
+ }
+ 
+ /// An own member found: its key, and either its value or its accessor.
+-struct Own {
+-    key: Value,
+-    value: Value,
+-    get: Option<Value>,
+-    set: Option<Value>,
++pub(crate) struct Own {
++    pub(crate) key: Value,
++    pub(crate) value: Value,
++    pub(crate) get: Option<Value>,
++    pub(crate) set: Option<Value>,
+     writable: bool,
+-    enumerable: bool,
++    pub(crate) enumerable: bool,
+     configurable: bool,
+ }
+ 
+@@ -233,35 +233,23 @@ impl Vm {
+         Ok(out)
+     }
+ 
+-    /// (0030) `Object.getOwnPropertyNames`, `Reflect.ownKeys`,
+-    /// `Object.getOwnPropertySymbols`, the descriptors, `hasOwn` and
+-    /// `hasOwnProperty`, and `isFrozen`/`isSealed`/`isExtensible`, of a
+-    /// built-in: node's members (`None`: not one, or the VM's own answer).
+-    pub(crate) fn builtin_reflect(&mut self, object: &str, method: &str, receiver: Option<&Value>, args: &[Value]) -> Result<Option<Value>> {
+-        let subject = if object == "Object.prototype" { receiver.cloned().unwrap_or_default() } else { args.first().cloned().unwrap_or_default() };
+-        let wanted = matches!(
+-            (object, method),
+-            ("Object", "getOwnPropertyNames" | "getOwnPropertySymbols" | "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors" | "hasOwn" | "isFrozen" | "isSealed" | "isExtensible")
+-                | ("Reflect", "ownKeys" | "getOwnPropertyDescriptor" | "isExtensible")
+-                | ("Object.prototype", "hasOwnProperty")
+-        );
+-        if !wanted {
+-            return Ok(None);
+-        }
+-        let Some((name, frozen)) = builtin_subject(&subject) else { return Ok(None) };
+-        // A class of the script's (or a function) isn't one.
+-        if let Value::Object(o) = &subject {
++    /// (0036) A built-in's own members, as `Reflect.ownKeys` and the
++    /// descriptors have them (`None`: not one): what `showHidden` shows.
++    pub(crate) fn builtin_members(&mut self, subject: &Value) -> Result<Option<Vec<Own>>> {
++        let Some((name, frozen)) = builtin_subject(subject) else { return Ok(None) };
++        if let Value::Object(o) = subject {
+             if matches!(o.borrow().kind(), ObjectKind::Class(_)) && !name.ends_with("Error") {
+                 return Ok(None);
+             }
+         }
+-        match method {
+-            "isFrozen" | "isSealed" if frozen => return Ok(Some(Value::Bool(true))),
+-            "isExtensible" if frozen => return Ok(Some(Value::Bool(false))),
+-            "isFrozen" | "isSealed" | "isExtensible" => return Ok(None),
+-            _ => {}
+-        }
+-        let mut own = self.builtin_own(&subject, &name, frozen)?;
++        self.members_of(subject, &name, frozen).map(Some)
++    }
++
++    /// node's members of the built-in `name`, and (after them) what the
++    /// object has of its own besides.
++    fn members_of(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
++        let subject = subject.clone();
++        let mut own = self.builtin_own(&subject, name, frozen)?;
+         // The rest: what the object has of its own besides (a kept
+         // namespace's script-set members, an error prototype's).
+         if let Value::Object(o) = &subject {
+@@ -297,8 +285,41 @@ impl Vm {
+                 own.push(Own { key: Value::Symbol(s), value, get: None, set: None, writable: !frozen, enumerable: false, configurable: !frozen });
+             }
+         }
++        Ok(own)
++    }
++
++    /// (0030) `Object.getOwnPropertyNames`, `Reflect.ownKeys`,
++    /// `Object.getOwnPropertySymbols`, the descriptors, `hasOwn` and
++    /// `hasOwnProperty`, and `isFrozen`/`isSealed`/`isExtensible`, of a
++    /// built-in: node's members (`None`: not one, or the VM's own answer).
++    pub(crate) fn builtin_reflect(&mut self, object: &str, method: &str, receiver: Option<&Value>, args: &[Value]) -> Result<Option<Value>> {
++        let subject = if object == "Object.prototype" { receiver.cloned().unwrap_or_default() } else { args.first().cloned().unwrap_or_default() };
++        let wanted = matches!(
++            (object, method),
++            ("Object", "getOwnPropertyNames" | "getOwnPropertySymbols" | "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors" | "hasOwn" | "isFrozen" | "isSealed" | "isExtensible")
++                | ("Reflect", "ownKeys" | "getOwnPropertyDescriptor" | "isExtensible")
++                | ("Object.prototype", "hasOwnProperty")
++        );
++        if !wanted {
++            return Ok(None);
++        }
++        let Some((name, frozen)) = builtin_subject(&subject) else { return Ok(None) };
++        // A class of the script's (or a function) isn't one.
++        if let Value::Object(o) = &subject {
++            if matches!(o.borrow().kind(), ObjectKind::Class(_)) && !name.ends_with("Error") {
++                return Ok(None);
++            }
++        }
++        match method {
++            "isFrozen" | "isSealed" if frozen => return Ok(Some(Value::Bool(true))),
++            "isExtensible" if frozen => return Ok(Some(Value::Bool(false))),
++            "isFrozen" | "isSealed" | "isExtensible" => return Ok(None),
++            _ => {}
++        }
++        let own = self.members_of(&subject, &name, frozen)?;
+         self.tracker.track_allocations(&self.limits, own.len() + 1)?;
+         let descriptor = |x: &Own| -> Value {
++
+             let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
+             if x.get.is_some() || x.set.is_some() {
+                 m.insert(Arc::from("get"), x.get.clone().unwrap_or_default());
+diff --git a/crates/zapcode-core/src/vm/show.rs b/crates/zapcode-core/src/vm/show.rs
+index a9c65b5..573b0a7 100644
+--- a/crates/zapcode-core/src/vm/show.rs
++++ b/crates/zapcode-core/src/vm/show.rs
+@@ -3,6 +3,7 @@
+ //! them), for `console.log` and `__format`.
+ 
+ use std::collections::HashMap;
++use std::rc::Rc;
+ use std::sync::Arc;
+ 
+ use super::builtins::{promise_state, PromiseState};
+@@ -37,6 +38,140 @@ struct Build {
+     /// (0029) Objects built so far: past `MAX_NODES` (a shared graph shown
+     /// without a depth cut) the rest are cut, as at the depth.
+     count: usize,
++    /// (0036) `showHidden`: the built-ins' own members found so far (by
++    /// `member_key`; `None`: no built-in's), and those the walk met that
++    /// aren't yet (which a build with `&mut` finds before it builds again).
++    members: Rc<HashMap<String, Option<Vec<Member>>>>,
++    missing: Vec<(String, Value)>,
++    /// (0036) A negative `depth` (node's `-1`, what a custom inspection
++    /// gives on at its last level): even the value itself is past it.
++    below: bool,
++}
++
++/// (0036) A built-in's own member, as `showHidden` shows it: its key (a
++/// string or a symbol), whether it is enumerable, and its value or which
++/// of an accessor's functions it has.
++#[derive(Clone)]
++pub(crate) struct Member {
++    key: Value,
++    enumerable: bool,
++    value: Value,
++    get: bool,
++    set: bool,
++}
++
++/// What a value is, as a cycle of them is found. (0036) A built-in is the
++/// one of its name, however it was reached
++/// (`Array.prototype.constructor.prototype`).
++fn ident(v: &Value) -> usize {
++    let named = |n: &str| {
++        use std::hash::{Hash, Hasher};
++        let mut h = std::collections::hash_map::DefaultHasher::new();
++        n.hash(&mut h);
++        (h.finish() as usize) | 1
++    };
++    match v {
++        Value::Array(a) => a.addr(),
++        Value::Object(o) => match o.builtin_identity() {
++            Some(n) => named(&n),
++            None => o.addr(),
++        },
++        Value::Function(f) => f.addr(),
++        Value::Map(m) => m.addr(),
++        Value::Generator(g) => g.id as usize ^ 0x5a5a_0000_0000,
++        Value::BuiltinMethod { object_name, method_name } => named(&format!("{object_name}\u{0}{method_name}")),
++        _ => 0,
++    }
++}
++
++/// (0036) A URL's `URLContext` as node's `showHidden` shows it: ada's
++/// offsets into its `href` (`u32::MAX` for none), its scheme's type, the
++/// context's getters.
++fn url_context(u: &inspect::UrlParts) -> Node {
++    let units = |s: &str| crate::utf16::len(s);
++    let none = u32::MAX as f64;
++    let href = &u.href;
++    let protocol_end = units(&u.protocol);
++    let rest = crate::utf16::slice(href, protocol_end, units(href));
++    let (username_end, host_start, host_end, pathname_start) = if rest.starts_with("//") {
++        let after = protocol_end + 2;
++        let (username_end, host_start) = if !u.username.is_empty() || !u.password.is_empty() {
++            let ue = after + units(&u.username);
++            (ue, ue + if u.password.is_empty() { 0 } else { 1 + units(&u.password) })
++        } else {
++            (after, after)
++        };
++        let host_begin = if host_start > after || !u.username.is_empty() || !u.password.is_empty() { host_start + 1 } else { host_start };
++        let host_end = host_begin + units(&u.hostname);
++        let pathname_start = host_end + if u.port.is_empty() { 0 } else { 1 + units(&u.port) };
++        (username_end, host_start, host_end, pathname_start)
++    } else {
++        (protocol_end, protocol_end, protocol_end, protocol_end)
++    };
++    let tail = crate::utf16::slice(href, pathname_start, units(href));
++    let at = |c: char| tail.find(c).map(|i| (pathname_start + units(&tail[..i])) as f64);
++    let hash_start = at('#');
++    let search_start = at('?').filter(|q| hash_start.is_none_or(|h| *q < h));
++    let scheme = match u.protocol.as_str() {
++        "http:" => 0,
++        "https:" => 2,
++        "ws:" => 3,
++        "ftp:" => 4,
++        "wss:" => 5,
++        "file:" => 6,
++        _ => 1,
++    };
++    let num = |k: &str, x: f64| Prop { key: Key::Str(k.into()), value: PropValue::Value(Node::Number(x)) };
++    let props = vec![
++        Prop { key: Key::Str("href".into()), value: PropValue::Value(Node::String(href.clone())) },
++        num("protocol_end", protocol_end as f64),
++        num("username_end", username_end as f64),
++        num("host_start", host_start as f64),
++        num("host_end", host_end as f64),
++        num("pathname_start", pathname_start as f64),
++        num("search_start", search_start.unwrap_or(none)),
++        num("hash_start", hash_start.unwrap_or(none)),
++        num("port", u.port.parse::<f64>().unwrap_or(none)),
++        num("scheme_type", scheme as f64),
++        Prop { key: Key::Hidden("hasPort".into()), value: PropValue::Getter },
++        Prop { key: Key::Hidden("hasSearch".into()), value: PropValue::Getter },
++        Prop { key: Key::Hidden("hasHash".into()), value: PropValue::Getter },
++    ];
++    Node::Object(Box::new(Obj { id: usize::MAX - 2, ctor: Some("URLContext".to_string()), tag: None, kind: Kind::Plain, props }))
++}
++
++/// (0036) node's `wellKnownPrototypes` (`getConstructorName` stops at them).
++const WELL_KNOWN: [&str; 20] = [
++    "Array", "ArrayBuffer", "Function", "Map", "Set", "Object", "TypedArray", "RegExp", "Date", "DataView", "Error", "AggregateError", "RangeError", "TypeError", "Boolean", "Number", "String", "Promise", "WeakMap", "WeakSet",
++];
++
++/// (0036) node's `builtInObjects`: the global object's names of
++/// constructors (`/^[A-Z][a-zA-Z0-9]+$/`) when `util.inspect` is loaded,
++/// V8's own (none of node's: `EventTarget`, `Blob`, …).
++fn builtin_object(name: &str) -> bool {
++    // (Not `SharedArrayBuffer`, which node's bootstrap adds later.)
++    const V8: [&str; 48] = [
++        "Object", "Function", "Array", "Number", "Infinity", "NaN", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics",
++        "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "Iterator", "WebAssembly",
++    ];
++    V8.contains(&name)
++}
++
++/// (0036) What a built-in's members are kept by (see `Build::members`);
++/// a function's and a class's too (their own keys in V8's order).
++fn member_key(v: &Value) -> Option<String> {
++    match v {
++        Value::Function(f) => return Some(format!("F{}", f.addr())),
++        Value::Object(o) if o.builtin_identity().is_none() && (o.borrow().class().is_some() || o.borrow().bound().is_some()) => return Some(format!("o{}", o.addr())),
++        _ => {}
++    }
++    super::reflect::builtin_subject(v)?;
++    match v {
++        // (By its name: a built-in's copies are one.)
++        Value::Object(o) => Some(format!("o{}", o.builtin_identity().map_or_else(|| o.addr().to_string(), |n| n.to_string()))),
++        Value::BuiltinMethod { object_name, method_name } => Some(format!("f{object_name}\u{0}{method_name}")),
++        _ => None,
++    }
+ }
+ 
+ /// (0029) See `Build::count`.
+@@ -120,7 +255,7 @@ fn limit(v: Option<Value>, d: usize) -> usize {
+ 
+ impl Build {
+     fn new(depth: usize, hidden: bool, custom: bool, opts: inspect::Options, user: Value, results: Vec<Value>, next: usize) -> Self {
+-        Build { depth, max: opts.max_array_length, ids: HashMap::new(), path: Vec::new(), hidden, custom, calls: custom, results, next, need: None, opts: inspect::Options { depth, ..opts }, user, count: 0 }
++        Build { depth, max: opts.max_array_length, ids: HashMap::new(), path: Vec::new(), hidden, custom, calls: custom, results, next, need: None, opts: inspect::Options { depth, ..opts }, user, count: 0, members: Rc::new(HashMap::new()), missing: Vec::new(), below: false }
+     }
+ 
+     /// (0029) What the next custom call gave, or `None` (it is `need`).
+@@ -178,6 +313,8 @@ pub(crate) fn options_of(opts: &Value, depth: usize) -> inspect::Options {
+         styles,
+         numeric_separator: get("numericSeparator").is_some_and(|v| v.is_truthy()),
+         comparator: None,
++        show_hidden: get("showHidden").is_some_and(|v| v.is_truthy()),
++        below: false,
+     }
+ }
+ 
+@@ -190,22 +327,77 @@ impl Vm {
+ 
+     /// What `console.log(...args)` writes (without the newline), custom
+     /// inspections left out where one would have to be made.
+-    pub(crate) fn format_args(&self, args: &[Value]) -> String {
++    pub(crate) fn format_args(&mut self, args: &[Value]) -> String {
+         match self.render(&Req::Format(args.to_vec()), &[]) {
+             Ok(t) => t,
+-            Err(_) => self.render_with(&Req::Format(args.to_vec()), &[], false).unwrap_or_default(),
++            Err(_) => self.render_found(&Req::Format(args.to_vec()), &[], false).unwrap_or_default(),
+         }
+     }
+ 
+     /// (0029) The text of `req`, with what the custom inspections made so
+-    /// far gave (`Err`: the next one to make).
+-    pub(crate) fn render(&self, req: &Req, results: &[Value]) -> std::result::Result<String, Pending> {
+-        self.render_with(req, results, true)
++    /// far gave (`Err`: the next one to make). (0036) The built-ins'
++    /// members `showHidden` shows found as the walk meets them (each round
++    /// those of one more level).
++    pub(crate) fn render(&mut self, req: &Req, results: &[Value]) -> std::result::Result<String, Pending> {
++        self.render_found(req, results, true)
+     }
+ 
+-    fn render_with(&self, req: &Req, results: &[Value], custom: bool) -> std::result::Result<String, Pending> {
++    fn render_found(&mut self, req: &Req, results: &[Value], custom: bool) -> std::result::Result<String, Pending> {
++        let mut members: Rc<HashMap<String, Option<Vec<Member>>>> = Rc::new(HashMap::new());
++        for _ in 0..64 {
++            let mut missing = Vec::new();
++            let r = self.render_with(req, results, custom, &members, &mut missing);
++            if missing.is_empty() {
++                return r;
++            }
++            let mut found = Rc::try_unwrap(members).unwrap_or_else(|m| (*m).clone());
++            for (k, v) in missing {
++                if found.contains_key(&k) {
++                    continue;
++                }
++                let m = self.show_members(&v);
++                found.insert(k, m);
++            }
++            members = Rc::new(found);
++        }
++        self.render_with(req, results, custom, &members, &mut Vec::new())
++    }
++
++    /// (0036) `v`'s own members as `Reflect.ownKeys` and the descriptors
++    /// have them, strings first (a built-in's, a function's, a class's).
++    fn show_members(&mut self, v: &Value) -> Option<Vec<Member>> {
++        let mut out: Vec<Member> = match self.builtin_members(v) {
++            Ok(Some(own)) => own.into_iter().map(|o| Member { get: o.get.is_some(), set: o.set.is_some(), key: o.key, enumerable: o.enumerable, value: o.value }).collect(),
++            Ok(None) => {
++                let own = self.intrinsics(v).ok().flatten()?;
++                let mut out: Vec<Member> = own.into_iter().map(|(k, x, _, _)| Member { key: Value::String(k), enumerable: false, value: x, get: false, set: false }).collect();
++                let props = match v {
++                    Value::Function(f) => f.props(),
++                    Value::Object(o) => Some(o.clone()),
++                    _ => None,
++                };
++                if let Some(p) = props {
++                    for m in Self::data_members(&p) {
++                        let dup = out.iter().any(|x| matches!((&x.key, &m.key), (Value::String(a), Value::String(z)) if a == z));
++                        if !dup {
++                            out.push(m);
++                        }
++                    }
++                }
++                out
++            }
++            Err(_) => return None,
++        };
++        let symbols: Vec<Member> = out.iter().filter(|m| matches!(m.key, Value::Symbol(_))).cloned().collect();
++        out.retain(|m| !matches!(m.key, Value::Symbol(_)));
++        out.extend(symbols);
++        Some(out)
++    }
++
++    fn render_with(&self, req: &Req, results: &[Value], custom: bool, members: &Rc<HashMap<String, Option<Vec<Member>>>>, missing: &mut Vec<(String, Value)>) -> std::result::Result<String, Pending> {
+         match req {
+             Req::Inspect { value, depth, opts } => {
++                let depth_value = depth.as_ref();
+                 let get = |k: &str| match opts {
+                     Value::Object(o) => o.borrow().get(k).cloned(),
+                     _ => None,
+@@ -220,7 +412,16 @@ impl Vm {
+                 let custom = custom && get("customInspect").is_none_or(|v| v.is_truthy());
+                 let mut b = Build::new(depth, hidden, custom, o.clone(), opts.clone(), results.to_vec(), 0);
+                 b.calls = calls;
++                // (0036) A negative depth: the value itself past it (`[Object]`).
++                let asked = match depth_value {
++                    Some(v) => Some(v.clone()),
++                    None => get("depth"),
++                };
++                b.below = matches!(&asked, Some(v @ (Value::Int(_) | Value::Float(_))) if v.to_number() < 0.0);
++                o.below = b.below;
++                b.members = members.clone();
+                 let n = self.node(value, 0, &mut b);
++                missing.append(&mut b.missing);
+                 if let Some(p) = b.need {
+                     return Err(p);
+                 }
+@@ -295,7 +496,9 @@ impl Vm {
+                     let hidden_default = matches!(&user, Value::Object(x) if x.borrow().get("showHidden").is_some_and(|v| v.is_truthy()));
+                     let (depth, hidden) = if with_o.contains(&i) { (4, true) } else if with_s.contains(&i) { (0, false) } else { (o.depth, hidden_default) };
+                     let mut b = Build::new(depth, hidden, custom, o.clone(), user.clone(), results.to_vec(), next);
++                    b.members = members.clone();
+                     nodes.push(self.node(a, 0, &mut b));
++                    missing.append(&mut b.missing);
+                     if let Some(p) = b.need {
+                         return Err(p);
+                     }
+@@ -324,7 +527,9 @@ impl Vm {
+         if timer || self.is_timers_list(o) {
+             let opts = inspect::Options { depth: 0, ..b.opts.clone() };
+             let mut sub = Build::new(0, b.hidden, false, opts.clone(), Value::Undefined, Vec::new(), 0);
++            sub.members = b.members.clone();
+             let n = self.node(v, 0, &mut sub);
++            b.missing.append(&mut sub.missing);
+             return Some(Node::Raw(inspect::inspect(&n, &opts)));
+         }
+         // A proxy's target has it (no trap is run), called on the proxy.
+@@ -358,7 +563,7 @@ impl Vm {
+                 return None;
+             }
+         }
+-        let depth = if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64 - level as i64) };
++        let depth = if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64 - level as i64 - i64::from(b.below)) };
+         let call = Pending::new(f, v.clone(), vec![depth, self.inspect_options(b), super::builtin_method("__inspect__", "inspect")]);
+         let r = match b.take(call) {
+             Some(r) => r,
+@@ -381,7 +586,7 @@ impl Vm {
+         };
+         put("stylize", super::builtin_method("__inspect__", "stylizeNoColor"));
+         put("showHidden", Value::Bool(b.hidden));
+-        put("depth", if b.depth == usize::MAX { Value::Null } else { Value::Int(b.depth as i64) });
++        put("depth", if b.depth == usize::MAX { Value::Null } else if b.below { Value::Int(-1) } else { Value::Int(b.depth as i64) });
+         put("colors", Value::Bool(false));
+         put("customInspect", Value::Bool(true));
+         put("showProxy", Value::Bool(false));
+@@ -418,15 +623,7 @@ impl Vm {
+             Value::Symbol(s) => Node::Symbol(value::symbol_description(s).map(str::to_string)),
+             Value::Spread(inner) => self.node(inner, level, b),
+             _ => {
+-                let addr = match v {
+-                    Value::Array(a) => a.addr(),
+-                    Value::Object(o) => o.addr(),
+-                    Value::Function(f) => f.addr(),
+-                    Value::Map(m) => m.addr(),
+-                    Value::Generator(g) => g.id as usize ^ 0x5a5a_0000_0000,
+-                    Value::BuiltinMethod { object_name, method_name } => Arc::as_ptr(object_name) as *const u8 as usize ^ Arc::as_ptr(method_name) as *const u8 as usize,
+-                    _ => 0,
+-                };
++                let addr = ident(v);
+                 if b.need.is_some() {
+                     return Node::Undefined;
+                 }
+@@ -443,7 +640,7 @@ impl Vm {
+                 let id = b.id(addr);
+                 b.path.push(addr);
+                 b.count += 1;
+-                let shallow = level > b.depth || b.count > MAX_NODES;
++                let shallow = level > b.depth || b.below || b.count > MAX_NODES;
+                 let obj = self.obj(v, id, level, shallow, b);
+                 b.path.pop();
+                 if shallow {
+@@ -473,7 +670,12 @@ impl Vm {
+                 d.enumerable().filter(|(k, _)| !skip.contains(&k.as_ref())).map(|(k, v)| (k.clone(), d.accessor(k).cloned(), v.clone())).collect()
+             };
+             let enumerable: Vec<Arc<str>> = d.enumerable().map(|(k, _)| k.clone()).collect();
+-            let symbols: Vec<(Arc<str>, Option<value::Accessor>, Value)> = d.symbol_entries().into_iter().map(|(k, v)| (k.clone(), d.symbol_accessor(&k).cloned(), v)).collect();
++            // (0036) `showHidden`: those that are not enumerable too.
++            let symbols: Vec<(Arc<str>, Option<value::Accessor>, Value)> = if b.hidden {
++                d.own_symbols().into_iter().map(|k| (k.clone(), d.symbol_accessor(&k).cloned(), d.symbol(&k).cloned().unwrap_or_default())).collect()
++            } else {
++                d.symbol_entries().into_iter().map(|(k, v)| (k.clone(), d.symbol_accessor(&k).cloned(), v)).collect()
++            };
+             (strings.into_iter().map(|(k, a, v)| (if enumerable.contains(&k) { Key::Str(k.to_string()) } else { Key::Hidden(k.to_string()) }, a, v)).collect::<Vec<_>>(), symbols)
+         };
+         let mut out = Vec::new();
+@@ -561,7 +763,8 @@ impl Vm {
+             cur = next;
+         }
+         // (0032) `Iterator.prototype`'s `constructor` is an accessor: past it.
+-        if cur.builtin_identity().as_deref() == Some("Iterator.prototype") {
++        // (0036) `AsyncIterator.prototype` has none (node's `Object`).
++        if matches!(cur.builtin_identity().as_deref(), Some("Iterator.prototype" | "AsyncIterator.prototype")) {
+             return Some("Object".to_string());
+         }
+         match lookup(&cur, "constructor") {
+@@ -571,6 +774,13 @@ impl Vm {
+                 Proto::Object(p) => self.ctor_found(&p),
+                 _ => Some("Object".to_string()),
+             },
++            // (0036) One of no name is none (node's `getConstructorName`
++            // goes on along the chain).
++            Found::Data(Value::Object(c)) if matches!(c.borrow().kind(), ObjectKind::Class(cd) if cd.name.is_empty()) => match cur.proto_of() {
++                Proto::Object(p) => self.ctor_found(&p),
++                Proto::Null => None,
++                _ => Some("Object".to_string()),
++            },
+             Found::Data(Value::Object(c)) => match c.borrow().kind() {
+                 ObjectKind::Class(cd) => Some(cd.name.to_string()),
+                 ObjectKind::Builtin(n) => Some(n.to_string()),
+@@ -587,6 +797,267 @@ impl Vm {
+     }
+ 
+     fn obj(&self, v: &Value, id: usize, level: usize, shallow: bool, b: &mut Build) -> Obj {
++        let mut o = self.obj_of(v, id, level, shallow, b);
++        // (0036) `showHidden`: a built-in's own members, as reflected.
++        if b.hidden {
++            if let Some(k) = member_key(v) {
++                let members = b.members.clone();
++                match members.get(&k) {
++                    Some(Some(ms)) => o.props = self.member_props(ms, level, shallow, b),
++                    Some(None) => {}
++                    None => b.missing.push((k, v.clone())),
++                }
++            }
++            // (0036) node's prototype properties (`protoProps`): what the
++            // chain has up to the constructor's (or a built-in's) that is no
++            // function, as its own.
++            // (Not of those node's own inspection shows as an object of its
++            // own: a `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`.)
++            let native = matches!(v, Value::Object(x) if matches!(x.borrow().ext(), Some(value::Ext::Url { .. } | value::Ext::Params { .. } | value::Ext::Encoder | value::Ext::Decoder { .. })));
++            if !shallow && !native {
++                let extra = self.proto_props(v, level, b);
++                o.props.extend(extra);
++            }
++        }
++        o
++    }
++
++    /// (0036) The own `constructor` of `obj` (a function's: its name and
++    /// prototype), as node's `getConstructorName` looks for it.
++    fn own_ctor(&self, obj: &Value) -> Option<(String, Value)> {
++        let Value::Object(o) = obj else { return None };
++        if let Some(n) = o.builtin_identity() {
++            if let Some(c) = n.strip_suffix(".prototype") {
++                return Some((c.rsplit('.').next().unwrap_or(c).to_string(), obj.clone()));
++            }
++        }
++        if o.borrow().accessor("constructor").is_some() {
++            return None;
++        }
++        let c = o.borrow().get("constructor").cloned()?;
++        match &c {
++            Value::Object(co) => {
++                if let Some(cd) = co.borrow().class() {
++                    return Some((cd.name.to_string(), cd.prototype.clone()));
++                }
++                let n = co.builtin_identity()?;
++                Some((n.to_string(), super::builtins::builtin_proto(&format!("{n}.prototype"))))
++            }
++            Value::Function(f) => {
++                let name = f.borrow().name.as_deref().map(str::to_string).or_else(|| self.program.functions.get(f.func_id().0).and_then(|d| d.name.clone())).unwrap_or_default();
++                Some((name, f.get("prototype").unwrap_or_default()))
++            }
++            Value::BuiltinMethod { object_name, method_name } => {
++                let name = value::builtin_shown_name(object_name, method_name).to_string();
++                Some((name.clone(), super::builtins::builtin_proto(&format!("{name}.prototype"))))
++            }
++            _ => None,
++        }
++    }
++
++    /// (0036) Whether `o` is its own `constructor`'s `prototype`.
++    fn is_own_prototype(&self, o: &ObjectRef) -> bool {
++        if o.borrow().accessor("constructor").is_some() {
++            return false;
++        }
++        let Some(c) = o.borrow().get("constructor").cloned() else { return false };
++        let proto = match &c {
++            Value::Object(co) => co.borrow().class().map(|cd| cd.prototype.clone()),
++            Value::Function(fr) => fr.get("prototype"),
++            _ => None,
++        };
++        matches!(proto, Some(Value::Object(p)) if p.addr() == o.addr())
++    }
++
++    /// (0036) Whether a plain object has `Error.prototype` on its chain
++    /// (node's `isError`; not `Error.prototype` itself).
++    fn error_like(&self, o: &ObjectRef) -> bool {
++        let Some(Value::Object(e)) = self.globals.get("Error") else { return false };
++        let Some(proto) = e.borrow().class().map(|c| c.prototype.clone()) else { return false };
++        self.on_chain(&Value::Object(o.clone()), &proto)
++    }
++
++    /// (0036) Whether `target` is on `v`'s prototype chain (not `v`).
++    fn on_chain(&self, v: &Value, target: &Value) -> bool {
++        let t = ident(target);
++        let mut p = super::builtins::proto_value(v);
++        for _ in 0..crate::sandbox::MAX_VALUE_DEPTH {
++            if matches!(p, Value::Null | Value::Undefined) {
++                return false;
++            }
++            if ident(&p) == t {
++                return true;
++            }
++            p = super::builtins::proto_value(&p);
++        }
++        false
++    }
++
++    /// (0036) node's `protoProps` of `v` (`getConstructorName`'s walk).
++    fn proto_props(&self, v: &Value, level: usize, b: &mut Build) -> Vec<Prop> {
++        let mut obj = v.clone();
++        let mut first: Option<Value> = None;
++        for _ in 0..crate::sandbox::MAX_VALUE_DEPTH {
++            if let Value::Object(o) = &obj {
++                if let Some(n) = o.builtin_identity() {
++                    if n.strip_suffix(".prototype").is_some_and(|c| WELL_KNOWN.contains(&c)) && ident(&obj) != ident(v) {
++                        return match &first {
++                            Some(f) if ident(f) != ident(&obj) => self.add_proto_props(v, &f.clone(), level, b),
++                            _ => Vec::new(),
++                        };
++                    }
++                }
++            }
++            if let Some((name, proto)) = self.own_ctor(&obj) {
++                if !name.is_empty() && self.on_chain(v, &proto) {
++                    let differs = first.as_ref().is_none_or(|f| ident(f) != ident(&obj));
++                    if differs || !builtin_object(&name) {
++                        let from = first.clone().unwrap_or_else(|| v.clone());
++                        return self.add_proto_props(v, &from, level, b);
++                    }
++                    return Vec::new();
++                }
++            }
++            let p = super::builtins::proto_value(&obj);
++            if matches!(p, Value::Null | Value::Undefined) {
++                return Vec::new();
++            }
++            obj = p;
++            if first.is_none() {
++                first = Some(obj.clone());
++            }
++        }
++        Vec::new()
++    }
++
++    /// (0036) node's `addPrototypeProperties`: up to three layers of the
++    /// chain from `obj`, their own members that `main` hasn't and that are
++    /// no functions.
++    fn add_proto_props(&self, main: &Value, obj: &Value, level: usize, b: &mut Build) -> Vec<Prop> {
++        let mut out = Vec::new();
++        let mut obj = obj.clone();
++        let mut seen: Vec<Value> = Vec::new();
++        let mut prev: Vec<Value> = Vec::new();
++        let Some(own_main) = self.own_members(main, b) else { return out };
++        let same_key = |a: &Value, z: &Value| match (a, z) {
++            (Value::Symbol(x), Value::Symbol(y)) => x == y,
++            (Value::String(x), Value::String(y)) => x == y,
++            _ => false,
++        };
++        for depth in 0..3 {
++            if depth != 0 || ident(main) == ident(&obj) {
++                obj = super::builtins::proto_value(&obj);
++                if matches!(obj, Value::Null | Value::Undefined) {
++                    return out;
++                }
++                if self.own_ctor(&obj).is_some_and(|(n, _)| builtin_object(&n)) {
++                    return out;
++                }
++            }
++            if depth != 0 {
++                seen.append(&mut prev);
++            }
++            let Some(members) = self.own_members(&obj, b) else { return out };
++            for m in &members {
++                prev.push(m.key.clone());
++                if matches!(&m.key, Value::String(k) if k.as_ref() == "constructor") || own_main.iter().any(|x| same_key(&x.key, &m.key)) || (depth != 0 && seen.iter().any(|k| same_key(k, &m.key))) {
++                    continue;
++                }
++                if !m.get && !m.set && m.value.type_name() == "function" {
++                    continue;
++                }
++                out.extend(self.member_props(std::slice::from_ref(m), level, false, b));
++            }
++        }
++        out
++    }
++
++    /// (0036) `v`'s own members, as `Reflect.ownKeys` and the descriptors
++    /// have them (`None`: a built-in's not found yet, see `Build::missing`).
++    fn own_members(&self, v: &Value, b: &mut Build) -> Option<Vec<Member>> {
++        if let Some(k) = member_key(v) {
++            let members = b.members.clone();
++            return match members.get(&k) {
++                Some(Some(ms)) => Some(ms.clone()),
++                Some(None) => Some(Vec::new()),
++                None => {
++                    b.missing.push((k, v.clone()));
++                    None
++                }
++            };
++        }
++        let o = match v {
++            Value::Object(o) => o.clone(),
++            Value::Function(f) => {
++                let mut out: Vec<Member> = ["length", "name"].iter().map(|k| Member { key: Value::String(Arc::from(*k)), enumerable: false, value: Value::Undefined, get: false, set: false }).collect();
++                if f.get("prototype").is_some() {
++                    out.push(Member { key: Value::String(Arc::from("prototype")), enumerable: false, value: Value::Undefined, get: false, set: false });
++                }
++                if let Some(p) = f.props() {
++                    out.extend(Self::data_members(&p));
++                }
++                return Some(out);
++            }
++            _ => return Some(Vec::new()),
++        };
++        let mut out = Vec::new();
++        if o.borrow().class().is_some() {
++            for k in ["length", "name", "prototype"] {
++                out.push(Member { key: Value::String(Arc::from(k)), enumerable: false, value: Value::Undefined, get: false, set: false });
++            }
++        }
++        out.extend(Self::data_members(&o));
++        Some(out)
++    }
++
++    /// (0036) An object's own properties as members (strings, then symbols).
++    fn data_members(o: &ObjectRef) -> Vec<Member> {
++        let d = o.borrow();
++        let mut out = Vec::new();
++        for k in d.keys() {
++            let acc = d.accessor(k).cloned();
++            out.push(Member {
++                key: Value::String(k.clone()),
++                enumerable: d.is_enumerable(k),
++                value: d.get(k).cloned().unwrap_or_default(),
++                get: acc.as_ref().is_some_and(|a| a.get.is_some()),
++                set: acc.as_ref().is_some_and(|a| a.set.is_some()),
++            });
++        }
++        for k in d.own_symbols() {
++            let acc = d.symbol_accessor(&k).cloned();
++            out.push(Member {
++                enumerable: d.is_symbol_enumerable(&k),
++                value: d.symbol(&k).cloned().unwrap_or_default(),
++                get: acc.as_ref().is_some_and(|a| a.get.is_some()),
++                set: acc.as_ref().is_some_and(|a| a.set.is_some()),
++                key: Value::Symbol(k),
++            });
++        }
++        out
++    }
++
++    /// (0036) A built-in's members as properties.
++    fn member_props(&self, ms: &[Member], level: usize, shallow: bool, b: &mut Build) -> Vec<Prop> {
++        let mut out = Vec::new();
++        for m in ms {
++            let key = match &m.key {
++                Value::Symbol(s) => Key::Symbol(value::symbol_description(s).map(str::to_string)),
++                k if m.enumerable => Key::Str(k.to_js_string()),
++                k => Key::Hidden(k.to_js_string()),
++            };
++            let value = match (m.get, m.set) {
++                (true, true) => PropValue::GetterSetter,
++                (true, false) => PropValue::Getter,
++                (false, true) => PropValue::Setter,
++                _ => PropValue::Value(self.child(&m.value, level, shallow, b)),
++            };
++            out.push(Prop { key, value });
++        }
++        out
++    }
++
++    fn obj_of(&self, v: &Value, id: usize, level: usize, shallow: bool, b: &mut Build) -> Obj {
+         let plain = |ctor: Option<String>, tag: Option<String>, kind: Kind, props: Vec<Prop>| Obj { id, ctor, tag, kind, props };
+         match v {
+             Value::Array(a) => {
+@@ -609,7 +1080,13 @@ impl Vm {
+             Value::Map(m) => {
+                 if m.borrow().weak {
+                     let set = m.borrow().is_set;
+-                    return plain(Some(if set { "WeakSet" } else { "WeakMap" }.to_string()), None, if set { Kind::WeakSet } else { Kind::WeakMap }, Vec::new());
++                    // (0036) `showHidden`: its entries (node's preview).
++                    let entries: Option<Vec<(Value, Value)>> = (b.hidden && !shallow).then(|| m.borrow().entries().map(|(k, v)| (k.clone(), v.clone())).collect());
++                    let kind = match (set, entries) {
++                        (true, e) => Kind::WeakSet(e.map(|e| e.iter().map(|(k, _)| self.node(k, level + 1, b)).collect())),
++                        (false, e) => Kind::WeakMap(e.map(|e| e.iter().map(|(k, x)| (self.node(k, level + 1, b), self.node(x, level + 1, b))).collect())),
++                    };
++                    return plain(Some(if set { "WeakSet" } else { "WeakMap" }.to_string()), None, kind, Vec::new());
+                 }
+                 let (is_set, size, entries): (bool, usize, Vec<(Value, Value)>) = {
+                     let d = m.borrow();
+@@ -626,12 +1103,37 @@ impl Vm {
+                     Some(n) => (n, (!off_chain).then(|| kind_name.to_string())),
+                     None => (kind_name.to_string(), None),
+                 };
++                // (0036) node's `for … of`: a subclass's own iterator's items
++                // (`Array.from`, a call of the loop), as many as its `size`
++                // (a getter of its class's) says.
++                let mut entries = entries;
++                let mut length = size;
++                if !shallow && b.calls && super::tasks::script_iterator_fn(v).is_some() {
++                    if let Some(Value::Object(p)) = super::subclass::custom_proto(v).map(Value::Object) {
++                        if let Found::Accessor(value::Accessor { get: Some(g), .. }) = lookup(&p, "size") {
++                            if let Some(n) = b.take(Pending::new(g, v.clone(), Vec::new())) {
++                                length = n.to_number().max(0.0) as usize;
++                            }
++                        }
++                    }
++                    if let Some(Value::Array(all)) = b.take(Pending::new(super::builtin_method("Array", "from"), Value::Undefined, vec![v.clone()])) {
++                        let all = all.to_vec();
++                        entries = all
++                            .into_iter()
++                            .take(b.max.min(length))
++                            .map(|x| match (is_set, &x) {
++                                (false, Value::Array(pair)) => (pair.get(0).unwrap_or_default(), pair.get(1).unwrap_or_default()),
++                                _ => (x.clone(), Value::Undefined),
++                            })
++                            .collect();
++                    }
++                }
+                 if is_set {
+                     let items = entries.iter().map(|(k, _)| self.node(k, level + 1, b)).collect();
+-                    plain(Some(ctor), tag, Kind::Set { items, size }, props)
++                    plain(Some(ctor), tag, Kind::Set { items, size, length }, props)
+                 } else {
+                     let entries = entries.iter().map(|(k, x)| (self.node(k, level + 1, b), self.node(x, level + 1, b))).collect();
+-                    plain(Some(ctor), tag, Kind::Map { entries, size }, props)
++                    plain(Some(ctor), tag, Kind::Map { entries, size, length }, props)
+                 }
+             }
+             Value::Function(f) => {
+@@ -696,11 +1198,23 @@ impl Vm {
+         let mk = |ctor: Option<String>, tag: Option<String>, kind: Kind, props: Vec<Prop>| Obj { id, ctor, tag, kind, props };
+         match kind {
+             ObjectKind::Class(c) => {
+-                let extends = c.parent.as_ref().and_then(|p| match p {
+-                    Value::Object(po) => po.borrow().class().map(|pc| pc.name.to_string()).or_else(|| super::builtins::builtin_name(p).map(|n| n.to_string())),
+-                    Value::Function(f) => self.program.functions.get(f.func_id().0).and_then(|f| f.name.clone()),
++                // (0036) As node's `getClassBase`: what it inherits now
++                // (`Object.getPrototypeOf`), by its name.
++                let extends = match super::builtins::proto_value(&Value::Object(o.clone())) {
++                    p @ Value::Object(_) if matches!(&p, Value::Object(po) if po.builtin_identity().as_deref() == Some("Function.prototype")) => None,
++                    Value::Object(po) => po.borrow().class().map(|pc| match po.borrow().get("name") {
++                        Some(Value::String(s)) if po.borrow().accessor("name").is_none() => s.to_string(),
++                        _ => pc.name.to_string(),
++                    }).or_else(|| super::builtins::builtin_name(&Value::Object(po.clone())).map(|n| n.rsplit('.').next().unwrap_or(&n).to_string())),
++                    Value::Function(f) => f.borrow().name.as_deref().map(str::to_string).or_else(|| self.program.functions.get(f.func_id().0).and_then(|f| f.name.clone())),
++                    Value::BuiltinMethod { object_name, method_name } => Some(value::builtin_shown_name(&object_name, &method_name).to_string()),
+                     _ => None,
+-                });
++                };
++                // (0036) Its own `name` (node's), else its class's.
++                let shown = match o.borrow().get("name") {
++                    Some(Value::String(s)) if o.borrow().accessor("name").is_none() => s.to_string(),
++                    _ => c.name.to_string(),
++                };
+                 let mut props = self.props_of(o, level, shallow, b, &[]);
+                 // (0026) `%o`: its `length`, `name` and `prototype` (its
+                 // `constructor` the class, its methods) before its statics.
+@@ -729,9 +1243,9 @@ impl Vm {
+                 // (`__native(C, "function")`) is one; its others stay classes.
+                 let native = c.span == (0, 0);
+                 if native {
+-                    return mk(Some("Function".to_string()), None, Kind::Function { name: c.name.to_string(), class: false, extends: None, is_async: false, generator: false }, props);
++                    return mk(Some("Function".to_string()), None, Kind::Function { name: shown.clone(), class: false, extends: None, is_async: false, generator: false }, props);
+                 }
+-                mk(Some("Function".to_string()), None, Kind::Function { name: c.name.to_string(), class: true, extends: extends.filter(|e| !e.is_empty()), is_async: false, generator: false }, props)
++                mk(Some("Function".to_string()), None, Kind::Function { name: shown, class: true, extends: extends.filter(|e| !e.is_empty()), is_async: false, generator: false }, props)
+             }
+             ObjectKind::Bound(bd) => {
+                 let inner = match &bd.target {
+@@ -743,8 +1257,26 @@ impl Vm {
+                 mk(Some("Function".to_string()), None, Kind::Function { name: format!("bound {inner}"), class: false, extends: None, is_async: false, generator: false }, Vec::new())
+             }
+             ObjectKind::Builtin(n) if value::is_builtin_function(&n) || super::builtins::ERRORS.contains(&n.as_ref()) => {
++                // (0036) node's own classes (`[class URL]`), and the enumerable
++                // statics node has (`URL.parse`).
++                let class = matches!(n.as_ref(), "URL" | "URLSearchParams" | "TextEncoder" | "TextDecoder");
++                let mut props = Vec::new();
++                if !shallow {
++                    for (k, acc) in super::reflect::enumerable_members(&n) {
++                        let value = match acc {
++                            Some((true, true)) => PropValue::GetterSetter,
++                            Some((true, false)) => PropValue::Getter,
++                            Some((false, _)) => PropValue::Setter,
++                            None => PropValue::Value(match super::reflect::member_function(&n, &k) {
++                                true => self.child(&super::builtin_method(&n, &k), level, shallow, b),
++                                false => Node::Undefined,
++                            }),
++                        };
++                        props.push(Prop { key: Key::Str(k), value });
++                    }
++                }
+                 // (0029) `Intl.DateTimeFormat` by its own name (`DateTimeFormat`).
+-                mk(Some("Function".to_string()), None, Kind::Function { name: n.trim_start_matches("Intl.").to_string(), class: false, extends: None, is_async: false, generator: false }, Vec::new())
++                mk(Some("Function".to_string()), None, Kind::Function { name: n.trim_start_matches("Intl.").to_string(), class, extends: None, is_async: false, generator: false }, props)
+             }
+             // (0035) `Function.prototype`, an unnamed function whose prototype is `Object.prototype`.
+             ObjectKind::Builtin(n) if n.as_ref() == "Function.prototype" => mk(Some("Object".to_string()), None, Kind::Function { name: String::new(), class: false, extends: None, is_async: false, generator: false }, Vec::new()),
+@@ -755,12 +1287,27 @@ impl Vm {
+             // (0032) As node shows one: its constructor's name (a generator
+             // or async function's prototype is a `Function`'s), its tag if it
+             // has one, its enumerable members (`URL.prototype`'s).
++            // (0036) `Object.prototype`: of no prototype.
++            ObjectKind::Builtin(n) if n.as_ref() == "Object.prototype" => mk(None, None, Kind::Plain, self.props_of(o, level, shallow, b, &[])),
++            // (0036) An error class's prototype (`TypeError.prototype`) is an
++            // error to node (`[Error [TypeError]]`), of `Error`.
++            ObjectKind::Builtin(n) if n.strip_suffix(".prototype").is_some_and(|e| e != "Error" && super::builtins::ERRORS.contains(&e)) => {
++                let e = n.trim_end_matches(".prototype").to_string();
++                mk(Some("Error".to_string()), None, Kind::Error { stack: String::new(), name: e, message: String::new(), cause: None, errors: None }, self.props_of(o, level, shallow, b, &[]))
++            }
+             ObjectKind::Builtin(n) => {
+-                let ctor = if matches!(n.as_ref(), "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype") { "Function" } else { "Object" };
++                // (0036) A typed array's prototype is a `TypedArray`'s (node's).
++                let typed = n.strip_suffix(".prototype").is_some_and(super::binary::is_typed);
++                let ctor = if matches!(n.as_ref(), "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype") { "Function" } else if typed { "TypedArray" } else { "Object" };
+                 // (0035) A function's prototype of none of node's tables
+                 // (`setTimeout.prototype`, the global object's) has none.
+                 let plain = super::reflect::has_member(&n, "@@toStringTag").is_none() && (n.as_ref() == super::builtins::GLOBAL_PROTO || n.strip_suffix(".prototype").is_some_and(|f| super::reflect::has_member(f, "prototype").is_some() || super::STATIC_FN_PROTOS.iter().any(|(o, m)| f == format!("{}.{m}", super::static_owner(o)))));
+-                let tag = (!plain && super::reflect::has_member(&n, "@@toStringTag") != Some(false)).then(|| n.trim_end_matches(".prototype").to_string());
++                // (0036) `showHidden`: an own tag is a member, not shown before it.
++                let tag = (!plain && super::reflect::has_member(&n, "@@toStringTag") != Some(false) && !(b.hidden && super::reflect::has_member(&n, "@@toStringTag") == Some(true))).then(|| n.trim_end_matches(".prototype").to_string());
++                // (0036) `Array.prototype` is an array (node's `Object(0) []`).
++                if n.as_ref() == "Array.prototype" {
++                    return mk(Some(ctor.to_string()), None, Kind::Array { items: Vec::new(), len: 0 }, self.props_of(o, level, shallow, b, &[]));
++                }
+                 let mut props = self.props_of(o, level, shallow, b, &[]);
+                 if !shallow {
+                     for (k, acc) in super::reflect::enumerable_members(&n) {
+@@ -809,8 +1356,8 @@ impl Vm {
+                             _ => items.push(self.node(&v, level + 1, b)),
+                         }
+                     }
+-                    // (0032) `showHidden`: its prototype's tag, as node lists it.
+-                    let props = if b.hidden { vec![Prop { key: Key::Symbol(Some("Symbol.toStringTag".into())), value: PropValue::Value(Node::String(tag.to_string())) }] } else { Vec::new() };
++                    // (0036) `showHidden`: its prototype's tag is node's prototype property (`proto_props`).
++                    let props = Vec::new();
+                     return mk(None, Some(tag.to_string()), Kind::Iterator { map: !is_set, entries, items, total }, props);
+                 }
+                 // (0032) A `URLSearchParams`'s: what it has left.
+@@ -826,6 +1373,13 @@ impl Vm {
+                 }
+                 mk(Some("Object".to_string()), Some(tag.to_string()), Kind::Plain, Vec::new())
+             }
++            // (0036) A prototype whose `name` is a getter of its instances'
++            // (`DOMException.prototype`): node's `formatError` meets its throw
++            // and shows `Object.prototype.toString`'s text.
++            _ if (o.is_error() || self.error_like(o)) && self.is_own_prototype(o) && matches!(lookup(o, "name"), Found::Accessor(_)) => {
++                let props = self.props_of(o, level, shallow, b, &[]);
++                mk(self.ctor_of(o), None, Kind::Based(format!("[object {}]", value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Object".to_string()))), props)
++            }
+             _ if o.is_error() => {
+                 // (0028) A host's error's name and message may be its view's.
+                 let view = match o.borrow().symbol(HOST_VIEW) {
+@@ -896,9 +1450,27 @@ impl Vm {
+                 let props = self.props_of(o, level, shallow, b, &[]);
+                 mk(self.ctor_of(o), None, Kind::Error { stack, name, message, cause, errors }, props)
+             }
++            // (0036) What has `Error.prototype` on its chain is an error to
++            // node (`isError`: `TypeError.prototype`, `[Error [TypeError]]`):
++            // its `stack`, or its name and message.
++            _ if self.error_like(o) => {
++                let props = self.props_of(o, level, shallow, b, &[]);
++                let data = |k: &str| match lookup(o, k) {
++                    Found::Data(Value::String(s)) => Ok(Some(s.to_string())),
++                    Found::Data(_) | Found::Missing => Ok(None),
++                    Found::Accessor(_) => Err(()),
++                };
++                match (data("name"), data("message"), data("stack")) {
++                    (Ok(name), Ok(message), Ok(stack)) => mk(self.ctor_of(o), None, Kind::Error { stack: stack.unwrap_or_default(), name: name.unwrap_or_else(|| "Error".to_string()), message: message.unwrap_or_default(), cause: None, errors: None }, props),
++                    // A getter (node's throw: `DOMException.prototype`'s).
++                    _ => mk(self.ctor_of(o), None, Kind::Based(format!("[object {}]", value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Object".to_string()))), props),
++                }
++            }
+             _ => {
+                 let ctor = self.ctor_of(o);
+-                let mut tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG));
++                // (0036) Not an own one's (`showHidden`: enumerable or not), as node's.
++                let own_tag = b.hidden && (o.borrow().symbol(value::TO_STRING_TAG).is_some() || o.borrow().symbol_accessor(value::TO_STRING_TAG).is_some());
++                let mut tag = value::to_string_tag(o).map(|t| t.to_string()).filter(|t| !t.is_empty() && !o.borrow().is_symbol_enumerable(value::TO_STRING_TAG) && !own_tag);
+                 // (0029) A `[Symbol.toStringTag]` getter's (node reads it): a call.
+                 if tag.is_none() && b.calls {
+                     if let Some(g) = super::tag_getter(o) {
+@@ -958,6 +1530,25 @@ impl Vm {
+                     Proto::Object(p) if p.builtin_identity().is_none() => self.ctor_of_proto(&p).unwrap_or_else(|| kind.to_string()),
+                     _ => kind.to_string(),
+                 };
++                // (0036) `showHidden`: node's `[BYTES_PER_ELEMENT]`, `[length]`,
++                // `[byteLength]`, `[byteOffset]` and `[buffer]` (shown as a
++                // typed array's: its length only) first.
++                let mut props = props;
++                if b.hidden && !shallow {
++                    let (_, buffer, offset, n) = super::binary::view_of(&Value::Object(o.clone())).unwrap_or((kind.clone(), Value::Undefined, 0, 0));
++                    let size = super::binary::elem_size(kind);
++                    let shared = matches!(&buffer, Value::Object(bo) if bo.borrow().symbol(value::SHARED).is_some());
++                    let total = super::binary::buffer_len(&buffer).unwrap_or(0);
++                    let num = |x: usize| PropValue::Value(Node::Number(x as f64));
++                    let extra = vec![
++                        Prop { key: Key::Hidden("BYTES_PER_ELEMENT".into()), value: num(size) },
++                        Prop { key: Key::Hidden("length".into()), value: num(n) },
++                        Prop { key: Key::Hidden("byteLength".into()), value: num(n * size) },
++                        Prop { key: Key::Hidden("byteOffset".into()), value: num(offset) },
++                        Prop { key: Key::Hidden("buffer".into()), value: PropValue::Value(Node::Raw(format!("{} {{ [byteLength]: {} }}", if shared { "SharedArrayBuffer" } else { "ArrayBuffer" }, total))) },
++                    ];
++                    props.splice(0..0, extra);
++                }
+                 mk(&ctor, Some(kind), Kind::TypedArray { name: kind.to_string(), items, len: *len }, props)
+             }
+             Ext::Arguments => mk("Object", None, Kind::Arguments, props),
+@@ -966,17 +1557,35 @@ impl Vm {
+             // (0029) Its own fields and node's symbols (a `Timeout`'s own
+             // inspection, at depth 0, is `custom_node`'s).
+             Ext::Timer { kind, .. } => mk(if *kind == super::timers::Kind::Immediate { "Immediate" } else { "Timeout" }, None, Kind::Plain, props),
+-            Ext::Encoder => mk("TextEncoder", None, Kind::Plain, vec![Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) }]),
+-            Ext::Decoder { fatal, ignore_bom } => mk(
+-                "TextDecoder",
+-                None,
+-                Kind::Plain,
+-                vec![
++            // (0036) node's own inspection: an object of no class of its own (`{ encoding: 'utf-8' }`).
++            Ext::Encoder => mk("Object", None, Kind::Plain, vec![Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) }]),
++            Ext::Decoder { fatal, ignore_bom } => {
++                let props: Vec<Prop> = vec![
+                     Prop { key: Key::Str("encoding".into()), value: PropValue::Value(Node::String("utf-8".into())) },
+                     Prop { key: Key::Str("fatal".into()), value: PropValue::Value(Node::Bool(*fatal)) },
+                     Prop { key: Key::Str("ignoreBOM".into()), value: PropValue::Value(Node::Bool(*ignore_bom)) },
+-                ],
+-            ),
++                ]
++                .into_iter()
++                // (0036) `showHidden`: node's flags (fatal 2, ignoreBOM 4) and handle (none: its fast path).
++                .chain(b.hidden.then(|| {
++                    [
++                        Prop { key: Key::Symbol(Some("flags".into())), value: PropValue::Value(Node::Number((if *fatal { 2 } else { 0 } | if *ignore_bom { 4 } else { 0 }) as f64)) },
++                        Prop { key: Key::Symbol(Some("handle".into())), value: PropValue::Value(match o.borrow().symbol("\u{1}host-td-handle\u{1}handle").cloned() {
++                            Some(h @ Value::Object(_)) => self.child(&h, level, shallow, b),
++                            _ => Node::Undefined,
++                        }) },
++                    ]
++                }).into_iter().flatten())
++                .collect();
++                // (0036) node's own inspection: `TextDecoder ${inspect(obj)}`,
++                // of node's default options (not the ones asked for).
++                if shallow {
++                    mk("TextDecoder", None, Kind::Plain, props)
++                } else {
++                    let inner = Node::Object(Box::new(Obj { id: usize::MAX - 3, ctor: Some("Object".to_string()), tag: None, kind: Kind::Plain, props }));
++                    mk("TextDecoder", None, Kind::Based(format!("TextDecoder {}", inspect::inspect(&inner, &inspect::Options::default()))), Vec::new())
++                }
++            }
+             Ext::Url { .. } => {
+                 let g = |k: &str| super::web::url_get(o, k).map(|v| v.to_js_string()).unwrap_or_default();
+                 let params = match super::web::url_params(o) {
+@@ -999,11 +1608,19 @@ impl Vm {
+                     search: g("search"),
+                     search_params: params,
+                     hash: g("hash"),
++                    context: None,
+                 };
++                // (0036) `showHidden`: node's `[Symbol(context)]`, ada's offsets.
++                let parts = if b.hidden && !shallow { inspect::UrlParts { context: Some(url_context(&parts)), ..parts } } else { parts };
+                 mk("URL", None, Kind::Url(Box::new(parts)), Vec::new())
+             }
+             Ext::Params { pairs, .. } => mk("URLSearchParams", Some("URLSearchParams"), Kind::UrlSearchParams(pairs.clone()), Vec::new()),
+-            Ext::Proxy { target, .. } => match self.node(target, level, b) {
++            // (0036) A host's stand-in filled when first used (its view: what
++            // fills it, a call of the loop): shown filled.
++            Ext::Proxy { target, .. } => match self.node(&match o.borrow().symbol(HOST_VIEW).cloned() {
++                Some(fill @ Value::Function(_)) if b.calls => b.take(Pending::new(fill, Value::Undefined, Vec::new())).unwrap_or_else(|| target.clone()),
++                _ => target.clone(),
++            }, level, b) {
+                 Node::Object(ob) | Node::Truncated(ob) => *ob,
+                 _ => mk("Object", None, Kind::Plain, Vec::new()),
+             },
+diff --git a/crates/zapcode-core/src/vm/tasks.rs b/crates/zapcode-core/src/vm/tasks.rs
+index 925de68..6839e40 100644
+--- a/crates/zapcode-core/src/vm/tasks.rs
++++ b/crates/zapcode-core/src/vm/tasks.rs
+@@ -1238,6 +1238,13 @@ impl Literal {
+                         return Ok(Step::Call(Pending::new(super::builtin_method("__proxy__", "spread"), Value::Undefined, vec![src])));
+                     }
+                     Value::Object(_) if super::ext::proxy_of(&src).is_some() => self.own = Own::of_value(&src),
++                    // (0036) A typed array's elements first, then its own properties.
++                    Value::Object(map) if super::binary::typed_count(&src).is_some() => {
++                        for (i, x) in super::binary::typed_items(&src).unwrap_or_default().into_iter().enumerate() {
++                            self.obj.insert(Arc::from(i.to_string().as_str()), x);
++                        }
++                        self.own = Some(Own::new(map, &[]).with_symbols(&[]));
++                    }
+                     Value::Object(map) => self.own = Some(Own::new(map, &[]).with_symbols(&[])),
+                     // (0025) An array's elements (not its holes) and other
+                     // properties, a string's units, a function's properties.
+@@ -1463,9 +1470,9 @@ impl Json {
+         // (0032) A typed array as the object it is: its elements by index
+         // (`{"0":1,"1":2}`).
+         let v = match super::binary::view_of(&v) {
++            // (0036) And its own enumerable properties after them.
+             Some((kind, ..)) if kind.as_ref() != "DataView" => {
+-                let items = super::binary::typed_items(&v).unwrap_or_default();
+-                let m: indexmap::IndexMap<Arc<str>, Value> = items.into_iter().enumerate().map(|(i, x)| (Arc::from(i.to_string().as_str()), x)).collect();
++                let m: indexmap::IndexMap<Arc<str>, Value> = super::builtins::own_data_entries(&v).into_iter().collect();
+                 Value::object(m)
+             }
+             _ => v,
+@@ -1654,6 +1661,16 @@ pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
+         return Some(g);
+     }
+     match v {
++        // (0036) A subclass's instance (an array, a Set, a Map) whose class
++        // has an iterator of its own: that one.
++        Value::Array(_) | Value::Map(_) => {
++            let p = super::subclass::custom_proto(v)?;
++            match super::lookup_symbol(&p, super::builtins::ITERATOR) {
++                Some(f @ Value::Function(_)) => Some(f),
++                Some(f @ Value::Object(_)) if super::is_callable(&f) => Some(f),
++                _ => None,
++            }
++        }
+         Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ITERATOR) {
+             Some(f @ Value::Function(_)) => Some(f),
+             // (0026) A built-in one (`arguments`' is `Array.prototype.values`), a bound one.
+diff --git a/crates/zapcode-core/src/vm/timers.rs b/crates/zapcode-core/src/vm/timers.rs
+index bcb1df5..95c6058 100644
+--- a/crates/zapcode-core/src/vm/timers.rs
++++ b/crates/zapcode-core/src/vm/timers.rs
+@@ -825,6 +825,11 @@ impl Vm {
+                 self.clear_timer(id);
+                 this.clone()
+             }
++            // (0036) `[Symbol.dispose]()` (node's `Symbol.for('nodejs.dispose')`): cleared.
++            "@@dispose" => {
++                self.clear_timer(id);
++                Value::Undefined
++            }
+             "refresh" if kind != Kind::Immediate => {
+                 let Some(t) = self.timers.list.iter().find(|t| t.id == id).cloned() else { return Ok(Some(this.clone())) };
+                 // What it gives (the timer) the task pushes.
+diff --git a/crates/zapcode-core/tests/async_await.rs b/crates/zapcode-core/tests/async_await.rs
+index ff4c3ff..be31f6a 100644
+--- a/crates/zapcode-core/tests/async_await.rs
++++ b/crates/zapcode-core/tests/async_await.rs
+@@ -488,8 +488,11 @@ fn test_promise_resolve_creates_object() {
+             let map = map.borrow();
+             // (subnet patch) Marked as a promise outside its keys.
+             assert_eq!(map.get("__promise__"), None);
+-            assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
+-            assert_eq!(map.get("value"), Some(&Value::Int(42)));
++            // (0036) Its state is the host's, none of its keys (no listing
++            // shows it, no assignment changes it).
++            assert_eq!(map.get("status"), None);
++            assert_eq!(map.symbol("\u{2}0\u{2}host\u{2}#promise.status"), Some(&Value::String("resolved".into())));
++            assert_eq!(map.symbol("\u{2}0\u{2}host\u{2}#promise.value"), Some(&Value::Int(42)));
+         }
+         other => panic!("expected object, got {:?}", other),
+     }
+diff --git a/crates/zapcode-core/tests/subnet_patches.rs b/crates/zapcode-core/tests/subnet_patches.rs
+index cdef7dd..3059aa4 100644
+--- a/crates/zapcode-core/tests/subnet_patches.rs
++++ b/crates/zapcode-core/tests/subnet_patches.rs
+@@ -7212,3 +7212,81 @@ function W() {} Object.setPrototypeOf(W, Array.isArray);
+  [Object.getPrototypeOf(W) === Array.isArray].join()].join("\n")"#;
+     assert_eq!(text(code), "true,a,P,false\nx,Symbol(k),1,x,42,true,false\na,b|z,Symbol(k),Symbol(k2)\nobject,true,length,name,prototype\ntrue,5\ntee,7,tee\ntrue,false\ntrue");
+ }
++
++// 0036
++
++#[test]
++fn the_hosts_names_are_none_of_the_programs_own() {
++    // (0036) A program's own code (after its `//# script` line, before
++    // `//# end`) sees none of the host's `__…` names of its top level or of
++    // the VM: node's `ReferenceError`, `typeof` `"undefined"`, none of the
++    // global object's; what it binds or puts there of such a name is its
++    // own. The code around it (the host's) still sees them.
++    let code = "var __secret = 1;\nfunction __helper() { return 2; }\nlet __lexical = 3;\nvar visible = 4;\n//# script\nconst t = (f) => { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } };\nglobalThis.out = [t(() => __secret), t(() => __helper()), t(() => __lexical), t(() => typeof __secret), t(() => typeof __format), t(() => '__secret' in globalThis), t(() => globalThis.__helper), t(() => __inspect(1)), t(() => visible), t(() => Object.keys(globalThis).filter((k) => k.startsWith('__')).join())];\nglobalThis.__secret = 'mine';\nlet __own = 5;\nout.push(t(() => __secret), String(__own), t(() => { __nope = 1; }), t(() => typeof __proto__), t(() => Object.keys(globalThis).filter((k) => k.startsWith('__')).join()));\n//# end\nout.join('|') + '|' + __secret + __helper() + __lexical";
++    assert_eq!(
++        text(code),
++        "ReferenceError: __secret is not defined|ReferenceError: __helper is not defined|ReferenceError: __lexical is not defined|undefined|undefined|false|undefined|ReferenceError: __inspect is not defined|4||mine|5|ReferenceError: __nope is not defined|object|__secret|123"
++    );
++}
++
++#[test]
++fn show_hidden_lists_the_builtins_members_as_node() {
++    // (0036) `showHidden` lists a built-in's own members as reflected
++    // (`Reflect.ownKeys` and the descriptors), one of node's names is the
++    // one however reached (`[Circular]`), node's prototype properties
++    // (`protoProps`: `TypedArray`'s `[Symbol.species]`, a class's getters),
++    // an error class's prototype as an error, a weak collection's entries,
++    // a negative depth past the value itself. (node 22's output.)
++    let i = |x: &str, d: i64| text(&format!("__inspect({x}, {d}, {{ showHidden: true, depth: {d}, breakLength: 120 }})"));
++    assert_eq!(i("Function.prototype", 0), "[Function (anonymous)] Object {\n  [length]: 0,\n  [name]: '',\n  [arguments]: [Getter/Setter],\n  [caller]: [Getter/Setter],\n  [constructor]: [Function],\n  [apply]: [Function],\n  [bind]: [Function],\n  [call]: [Function],\n  [toString]: [Function],\n  [Symbol(Symbol.hasInstance)]: [Function]\n}");
++    assert_eq!(i("Array.prototype", 0).split('\n').take(3).collect::<Vec<_>>().join("|"), "Object(0) [|  [length]: 0,|  [constructor]: [Function],");
++    assert_eq!(i("Reflect", 0).split('\n').count(), 16);
++    assert_eq!(i("TypeError.prototype", 0), "[Error [TypeError]] { [constructor]: [Function], [name]: 'TypeError', [message]: '' }");
++    assert_eq!(i("Uint8Array", 0), "[Function: Uint8Array] {\n  [length]: 3,\n  [name]: 'Uint8Array',\n  [prototype]: [TypedArray],\n  [BYTES_PER_ELEMENT]: 1,\n  [Symbol(Symbol.species)]: [Getter]\n}");
++    assert_eq!(i("new WeakSet([Array])", 0), "WeakSet { [Function] }");
++    assert_eq!(i("[].values()", 0), "Object [Array Iterator] { [Symbol(Symbol.toStringTag)]: 'Array Iterator' }");
++    assert_eq!(i("{ a: 1 }", -1), "[Object]");
++    assert_eq!(i("new (class extends Map { get q() { return 1; } })()", 0), "Map(0) { [q]: [Getter] }");
++}
++
++#[test]
++fn builtin_instances_reflect_as_v8s() {
++    // (0036) A built-in kind's instance has its kind's prototype; a typed
++    // array's elements are its own properties (listed, `in`, described,
++    // spread, not frozen); a subclass's own iterator is iterated; an
++    // `Intl.Segmenter`'s `segment` is a `Segments` (`containing`); the
++    // iterator helpers' `next`/`return` are their prototypes'; strict
++    // mode's `callee` is not configurable; `Proxy` has no `prototype`; a
++    // streaming `TextDecoder` keeps an incomplete sequence for the next
++    // bytes; a promise's state is none of its keys. (node 22's output, in
++    // strict mode.)
++    let code = r#"const P = Object.getPrototypeOf;
++const out = [];
++out.push([[new Map(), Map], [new WeakSet(), WeakSet], [Promise.resolve(), Promise], [/a/, RegExp], [new ArrayBuffer(1), ArrayBuffer], [new DataView(new ArrayBuffer(1)), DataView], [new Uint8Array(1), Uint8Array], [new Number(1), Number], [new Intl.Collator(), Intl.Collator]].map(([v, C]) => P(v) === C.prototype).join());
++const u = new Uint8Array([5, 6]); u.x = 1;
++out.push(JSON.stringify([Object.keys(u), "1" in u, "2" in u, Object.hasOwn(u, 0), { ...u }, Object.entries(u), Object.getOwnPropertyDescriptor(u, "1")]), JSON.stringify(u));
++try { Object.freeze(u); } catch (e) { out.push(e.message); }
++class S extends Set { *[Symbol.iterator]() { yield "own"; } }
++out.push(JSON.stringify([[...new S([1])], Array.from(new S([1])), [...new Map(new (class extends Map { *[Symbol.iterator]() { yield [1, 2]; } })())]]));
++const segs = new Intl.Segmenter("en", { granularity: "word" }).segment("hi there");
++out.push([segs.containing(4).segment, [...segs].length, Object.prototype.toString.call(segs[Symbol.iterator]()), Object.prototype.toString.call(segs)].join());
++const h = [1].values().map((x) => x), w = Iterator.from({ next() { return { done: true }; } });
++out.push(JSON.stringify([Reflect.ownKeys(h).length, Reflect.ownKeys(P(h)).map(String), Reflect.ownKeys(P(w)), P(P(h)) === Iterator.prototype, P(h) === P(w)]));
++out.push([Object.getOwnPropertyDescriptor((function () { return arguments; })(), "callee").configurable, typeof Proxy.prototype, "prototype" in Proxy].join());
++const d = new TextDecoder(); out.push(JSON.stringify([d.decode(new Uint8Array([0xE2, 0x82]), { stream: true }), d.decode(new Uint8Array([0xAC])), d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 65]))]));
++const p = Promise.resolve(1); p.status = "x"; out.push(JSON.stringify([Reflect.ownKeys(Promise.resolve(2)), Reflect.ownKeys(p)]));
++out.join("\n")"#;
++    assert_eq!(
++        text(code),
++        r#"true,true,true,true,true,true,true,true,true
++[["0","1","x"],true,false,true,{"0":5,"1":6,"x":1},[["0",5],["1",6],["x",1]],{"value":6,"writable":true,"enumerable":true,"configurable":true}]
++{"0":5,"1":6,"x":1}
++Cannot freeze array buffer views with elements
++[["own"],["own"],[[1,2]]]
++there,3,[object Segmenter String Iterator],[object Object]
++[0,["next","return","Symbol(Symbol.toStringTag)"],["next","return"],true,false]
++false,undefined,false
++["","€","A"]
++[[],["status"]]"#
++    );
++}

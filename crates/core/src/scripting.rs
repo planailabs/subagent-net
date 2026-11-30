@@ -173,7 +173,8 @@ subclasses of the built-ins (`class X extends Array`, `Map`, `Set`, `Promise`, `
 promises of class `X`; `map`/`filter`/`then` give an `X` again, as `Symbol.species` says, typed arrays' too; `await` calls \
 a promise subclass's own `then`), `arguments` (an arguments object, \
 strict mode's), `globalThis` (the script's own globals: the built-ins, the host's API, top-level `var`s and functions; \
-`globalThis.x = 1` makes `x` a global), \
+`globalThis.x = 1` makes `x` a global; the host's own helpers are none of a script's: a name node doesn't define, \
+`__subtle` or `__format` say, is node's `ReferenceError`, of `typeof` `\"undefined\"`), \
 **timers**: `setTimeout`, `setInterval`, `setImmediate` and their `clear…` (they fire after the promise callbacks, in deadline \
 order, in node's usual order with `setImmediate` (an immediate set at the top level runs before a `setTimeout(…, 0)` set \
 with it, as it mostly does in node; from a timer's callback the immediates run first); timers in parallel overlap; a run with \
@@ -278,7 +279,8 @@ the logged randomness; `getCiphers`/`getHashes`/`getCurves` list what there is; 
 and `stream/consumers` (and node's `_stream_*`), `string_decoder`, `timers` and `timers/promises` (`setInterval`'s async iterator, `scheduler`), \
 `url` (`parse`, `format`, `resolve`, `fileURLToPath`, …), `util` (`inspect`, `format`, `promisify`, `callbackify`, \
 `types`, `isDeepStrictEqual`, `deprecate`, `inherits`, `parseArgs`, `styleText`, `parseEnv`, `getCallSites`, \
-`formatWithOptions`, `MIMEType`/`MIMEParams`, `diff`, `inspect`'s `colors`/`compact`/`sorted`/`getters`/`numericSeparator` and `inspect.defaultOptions`, which \
+`formatWithOptions`, `MIMEType`/`MIMEParams`, `diff`, `inspect`'s `colors`/`compact`/`sorted`/`getters`/`numericSeparator`/`showHidden` (the \
+built-ins' own members too, as node lists them) and `inspect.defaultOptions`, which \
 `console.log` follows, …) and `util/types`. A module's `import`s run before its body; `import.meta` is that of \
 `/script.mjs` (`url` `file:///script.mjs`, `dirname` `/`, `resolve`). A module that needs \
 a machine (`fs`, `child_process`, `net`, `http`, `worker_threads`, …) fails to import (`ERR_UNKNOWN_BUILTIN_MODULE`, saying \
@@ -572,7 +574,7 @@ pub fn prelude(tools: &[ToolDef], client: &[String]) -> String {
     js += MODULES;
     // What stands in for node's built-ins writes as native code (`String(f)`).
     js += "function __nativeAll(x, mode) { if (typeof x === \"function\") { __native(x, mode); } for (const o of typeof x === \"function\" ? [x, x.prototype] : [x]) { if (o === undefined || o === null) { continue; } for (const k of Reflect.ownKeys(o)) { if (k === \"constructor\" || k === \"prototype\") { continue; } const d = Object.getOwnPropertyDescriptor(o, k); if (typeof d.value === \"function\") { __native(d.value); } if (d.get) { __native(d.get); } if (d.set) { __native(d.set); } } } }\n\
-           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNodeTiming, Performance, PerformanceObserver, PerformanceObserverEntryList, PerformanceResourceTiming, Blob, File, Navigator, __EventEmitter, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
+           for (const C of [DOMException, Event, CustomEvent, EventTarget, AbortSignal, AbortController, PerformanceEntry, PerformanceMark, PerformanceMeasure, __PerformanceNodeTiming, Performance, PerformanceObserver, PerformanceObserverEntryList, PerformanceResourceTiming, Blob, File, Navigator, __EventEmitter, __UnhandledPromiseRejection]) { __nativeAll(C); }\n\
            __nativeAll(Date, \"function\");\n\
            __nativeAll(Buffer, \"function\");\n\
            __nativeAll(process);\n\

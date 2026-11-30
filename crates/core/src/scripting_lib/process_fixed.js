@@ -48,6 +48,9 @@ Object.defineProperty(NodeEnvironmentFlagsSet.prototype, Symbol.iterator, { valu
 Object.defineProperty(NodeEnvironmentFlagsSet.prototype, "keys", { value: flagSetValues });
 Object.freeze(NodeEnvironmentFlagsSet.prototype.constructor);
 Object.freeze(NodeEnvironmentFlagsSet.prototype);
+// (0036) node's is frozen, all of it.
+const deepFreeze = (o) => { if (o !== null && typeof o === "object" && !Object.isFrozen(o)) { Object.freeze(o); for (const k of Object.keys(o)) { deepFreeze(o[k]); } } return o; };
+deepFreeze(config);
 module.exports = {
   moduleLoadList,
   config,

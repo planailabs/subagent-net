@@ -159,6 +159,9 @@ pub(crate) enum Op {
     GetProto { on_chain: Option<Value> },
     SetProto { proto: Value, reflect: bool },
     IsExtensible,
+    /// (0036) `Object.isFrozen` (3) and `isSealed` (2): its `isExtensible`
+    /// trap, then its target's properties.
+    IsClosed(u8),
     PreventExtensions { reflect: bool },
 }
 
@@ -362,6 +365,23 @@ impl ProxyTask {
                         return Err(type_error(format!("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '{actual}')")));
                     }
                     Ok(Step::Done(vec![Value::Bool(r)]))
+                }
+            },
+            Op::IsClosed(level) => match self.stage {
+                0 => {
+                    self.stage = 1;
+                    if let Some(call) = self.call("isExtensible", vec![self.target.clone()]) {
+                        return Ok(call);
+                    }
+                    Ok(Step::Done(vec![Value::Bool(objects::is_closed(&self.target, level))]))
+                }
+                _ => {
+                    let r = input.unwrap_or_default().is_truthy();
+                    let actual = !objects::is_closed(&self.target, 1);
+                    if r != actual {
+                        return Err(type_error(format!("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '{actual}')")));
+                    }
+                    Ok(Step::Done(vec![Value::Bool(!r && objects::is_closed(&self.target, level))]))
                 }
             },
             Op::PreventExtensions { reflect } => match self.stage {
@@ -708,6 +728,8 @@ impl Vm {
             ("Object", "setPrototypeOf") => (arg(0), Op::SetProto { proto: arg(1), reflect: false }),
             ("Reflect", "setPrototypeOf") => (arg(0), Op::SetProto { proto: arg(1), reflect: true }),
             ("Object" | "Reflect", "isExtensible") => (arg(0), Op::IsExtensible),
+            ("Object", "isFrozen") => (arg(0), Op::IsClosed(3)),
+            ("Object", "isSealed") => (arg(0), Op::IsClosed(2)),
             ("Object", "preventExtensions") => (arg(0), Op::PreventExtensions { reflect: false }),
             ("Reflect", "preventExtensions") => (arg(0), Op::PreventExtensions { reflect: true }),
             _ => return Ok(false),
@@ -720,7 +742,7 @@ impl Vm {
             Op::Define { .. } | Op::Assign { .. } => &["defineProperty"],
             Op::GetProto { .. } => &["getPrototypeOf"],
             Op::SetProto { .. } => &["setPrototypeOf"],
-            Op::IsExtensible => &["isExtensible"],
+            Op::IsExtensible | Op::IsClosed(_) => &["isExtensible"],
             Op::PreventExtensions { .. } => &["preventExtensions"],
         };
         let (target, handler) = match with_traps(&subject, traps) {

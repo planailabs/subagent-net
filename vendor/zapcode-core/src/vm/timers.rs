@@ -825,6 +825,11 @@ impl Vm {
                 self.clear_timer(id);
                 this.clone()
             }
+            // (0036) `[Symbol.dispose]()` (node's `Symbol.for('nodejs.dispose')`): cleared.
+            "@@dispose" => {
+                self.clear_timer(id);
+                Value::Undefined
+            }
             "refresh" if kind != Kind::Immediate => {
                 let Some(t) = self.timers.list.iter().find(|t| t.id == id).cloned() else { return Ok(Some(this.clone())) };
                 // What it gives (the timer) the task pushes.

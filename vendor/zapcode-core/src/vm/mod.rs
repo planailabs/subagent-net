@@ -2552,6 +2552,8 @@ impl Vm {
             _ => val,
         };
         match val {
+            // (0036) A subclass's own iterator: called (a call of the loop).
+            Value::Array(_) | Value::Map(_) if tasks::script_iterator_fn(&val).is_some() => self.drive_task(Task::iter_get(val), None)?,
             Value::Array(arr) => {
                 // Push an iterator object: [array, index]. It holds
                 // the array by reference and deepens nothing the
@@ -3004,13 +3006,21 @@ impl Vm {
                 }
             }
             // (0032) The global object's property (its getter run).
-            Instruction::LoadGlobalObject(name) => {
+            // (0036) `LoadGlobalObjectIfAny`: `undefined` if it has none.
+            Instruction::LoadGlobalObject(ref name) | Instruction::LoadGlobalObjectIfAny(ref name) => {
+                let any = matches!(instr, Instruction::LoadGlobalObjectIfAny(_));
+                let name = name.clone();
                 let g = self.globals.get("globalThis").cloned().unwrap_or_default();
                 let g = if global::is_global(&g) { self.global_object(g) } else { g };
                 let found = match &g {
-                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || self.globals.contains_key(&name),
+                    // (0036) `__proto__` (a plain name) too: `Object.prototype`'s accessor.
+                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || (self.globals.contains_key(&name) && !self.host_private(&name)) || name == "__proto__",
                     _ => false,
                 };
+                if !found && any {
+                    self.push(Value::Undefined)?;
+                    return Ok(None);
+                }
                 if !found {
                     return Err(ZapcodeError::ReferenceError(name));
                 }
@@ -3018,6 +3028,24 @@ impl Vm {
                     Got::Value(v) => self.push(v)?,
                     Got::Getter(f) => return self.call_getter(f, g).map(|_| None),
                 }
+            }
+            // (0036) The host's name in the program's own code: the global
+            // object's property, if it has one (as the script sees it).
+            Instruction::StoreGlobalObject(name) => {
+                let val = self.pop()?;
+                let g = self.globals.get("globalThis").cloned().unwrap_or_default();
+                let g = if global::is_global(&g) { self.global_object(g) } else { g };
+                let found = match &g {
+                    Value::Object(o) => self.global_get(&name).is_some() || o.borrow().has_own(&name) || !matches!(lookup(o, &name), Found::Missing) || name == "__proto__",
+                    _ => false,
+                };
+                if !found {
+                    return Err(ZapcodeError::ReferenceError(name));
+                }
+                self.push(val)?;
+                self.push(g)?;
+                self.op_set_property(&name)?;
+                self.pop()?;
             }
             Instruction::StoreGlobal(name) => {
                 let val = self.pop()?;
@@ -4851,6 +4879,31 @@ impl Vm {
                         self.helper_method(receiver, &method_name)?;
                         return Ok(None);
                     }
+                    // (0036) A `Segments` object's `containing(i)` and iterator.
+                    "__segments__" => {
+                        let items = match &receiver {
+                            Some(Value::Object(o)) => o.borrow().symbol(builtins::SEGMENTS).cloned(),
+                            _ => None,
+                        };
+                        let Some(Value::Array(items)) = items else {
+                            return Err(ZapcodeError::TypeError(format!("Method %Segments.prototype%.{} called on incompatible receiver {}", if method_name.as_ref() == "containing" { "containing" } else { "@@iterator" }, receiver.as_ref().map(|r| r.to_js_string()).unwrap_or_else(|| "undefined".to_string()))));
+                        };
+                        let out = if method_name.as_ref() == "containing" {
+                            let n = args.first().cloned().unwrap_or_default().to_number();
+                            let i = if n.is_nan() { 0.0 } else { n.trunc() };
+                            items.to_vec().into_iter().find(|seg| {
+                                let Value::Object(s) = seg else { return false };
+                                let s = s.borrow();
+                                let at = s.get("index").map_or(0.0, |v| v.to_number());
+                                let len = s.get("segment").map_or(0, |v| crate::utf16::len(&v.to_js_string())) as f64;
+                                i >= at && i < at + len
+                            }).unwrap_or_default()
+                        } else {
+                            Value::iterator_tagged(Value::Array(items), "Segmenter String Iterator")
+                        };
+                        self.push_new(out)?;
+                        return Ok(None);
+                    }
                     "Iterator" if method_name.as_ref() == "from" => {
                         self.iterator_from(args.into_iter().next().unwrap_or_default())?;
                         return Ok(None);
@@ -5033,17 +5086,7 @@ impl Vm {
                                 let value = a.next().unwrap_or_default();
                                 let depth = a.next().unwrap_or(Value::Int(2));
                                 // (0031) A depth below 0: an object as node cuts it
-                                // there (`[EventEmitter]`): its inspection at depth
-                                // 0 inside an array, the brackets left out.
-                                if matches!(depth, Value::Int(_) | Value::Float(_)) && depth.to_number() < 0.0 && matches!(value, Value::Object(_) | Value::Array(_) | Value::Map(_)) {
-                                    let req = show::Req::Inspect { value: Value::array(vec![value.clone()]), depth: Some(Value::Int(0)), opts: a.as_slice().first().cloned().unwrap_or_default() };
-                                    if let Ok(t) = self.render(&req, &[]) {
-                                        let t = crate::utf16::display(&t).into_owned();
-                                        let inner = t.strip_prefix("[ ").and_then(|t| t.strip_suffix(" ]")).unwrap_or(&t).to_string();
-                                        self.push_new(Value::String(Arc::from(inner.as_str())))?;
-                                        return Ok(None);
-                                    }
-                                }
+                                // there (`[EventEmitter]`): (0036) the build's (`Build::below`).
                                 show::Req::Inspect { value, depth: Some(depth), opts: a.next().unwrap_or_default() }
                             }
                             _ => {
@@ -5205,7 +5248,7 @@ impl Vm {
                     // (subnet patch) An iterator's `next()`.
                     // (0032) `%ArrayIteratorPrototype%.next` & co.: on an
                     // iterator of their kind only.
-                    kind if builtins::ITERATOR_PROTOS[..6].contains(&kind) && method_name.as_ref() == "next" => match &receiver {
+                    kind if builtins::ITERATOR_PROTOS[..7].contains(&kind) && method_name.as_ref() == "next" => match &receiver {
                         Some(Value::Object(o)) if o.borrow().iterator().is_some_and(|it| format!("{}.prototype", it.tag_name()) == kind) => {
                             let item = o.borrow_mut().iterator_mut().and_then(IterState::next_item);
                             let done = item.is_none();
@@ -5783,7 +5826,7 @@ impl Vm {
             }),
             // (0030) `setTimeout[util.promisify.custom]` (and `setImmediate`'s):
             // node's `timers/promises` one, the host's (`__promisified_setTimeout`).
-            (Value::BuiltinMethod { method_name, .. }, Value::Symbol(sym)) if sym.as_ref() == PROMISIFY && promisified(&obj) => Got::Value(self.global_get(&format!("__promisified_{method_name}")).unwrap_or_default()),
+            (Value::BuiltinMethod { method_name, .. }, Value::Symbol(sym)) if sym.as_ref() == PROMISIFY && promisified(&obj) => Got::Value(self.host_global(&format!("__promisified_{method_name}")).unwrap_or_default()),
             (_, Value::Symbol(sym)) => Got::Value(symbol_property(&obj, sym)),
             (_, Value::String(k)) => self.get_property(&obj, k)?,
             _ => self.get_property(&obj, &index.to_js_string())?,
@@ -6814,6 +6857,9 @@ impl Vm {
                 (Value::Generator(_), Value::Symbol(sym)) => sym.as_ref() == builtins::ITERATOR || sym.as_ref() == builtins::ASYNC_ITERATOR,
                 _ => match &right {
                 Value::Object(_) if global::is_global(&right) && self.global_has(&left.to_js_string()) => true,
+                // (0036) A typed array's elements are its own; another
+                // index is none (not its prototype's).
+                Value::Object(_) if binary::typed_count(&right).is_some() && value::is_index_key(&left.to_js_string()) => binary::typed_has(&right, &left.to_js_string()),
                 Value::Object(map) => {
                     let key = left.to_js_string();
                     // (subnet patch) Own or inherited, data or accessor
@@ -7005,6 +7051,8 @@ impl Vm {
     pub(super) fn native_builtin(&mut self, object: &str, method: &str, args: &[Value]) -> Result<Option<Value>> {
         Ok(match object {
             "Object" if matches!(method, "values" | "entries") => Some(match args.first() {
+                // (0036) A typed array's elements first.
+                Some(v @ Value::Object(_)) if binary::typed_count(v).is_some() => Value::array(builtins::own_data_entries(v).into_iter().map(|(k, x)| if method == "values" { x } else { Value::array(vec![Value::String(k), x]) }).collect()),
                 Some(Value::Object(o)) => {
                     let o = o.borrow();
                     Value::array(o.enumerable().map(|(k, v)| if method == "values" { v.clone() } else { Value::array(vec![Value::String(k.clone()), v.clone()]) }).collect())
@@ -7101,6 +7149,8 @@ impl Vm {
                 // (0028) A string's, an array's, a function's own properties too.
                 Value::String(_) if i > 0 => builtins::boxed(a.clone(), None),
                 Value::Array(_) | Value::Function(_) if i > 0 && method == "assign" => Value::object(builtins::own_data_entries(a).into_iter().collect()),
+                // (0036) A typed array's elements as its own properties.
+                Value::Object(_) if (i > 0 || method != "assign") && binary::typed_count(a).is_some() => Value::object(builtins::own_data_entries(a).into_iter().collect()),
                 a => ext::unwrap_proxy(a),
             })
             .collect();
@@ -7599,7 +7649,8 @@ impl Vm {
                 }
                 // (subnet patch) `Object.prototype`, `Array.prototype`.
                 if let Some(global_name) = builtins::builtin_name(obj) {
-                    if name == "prototype" && (value::is_builtin_function(&global_name) || builtins::ERRORS.contains(&global_name.as_ref())) && !builtins::ERRORS.contains(&global_name.as_ref()) {
+                    // (0036) `Proxy` has none (V8's).
+                    if name == "prototype" && (value::is_builtin_function(&global_name) || builtins::ERRORS.contains(&global_name.as_ref())) && !builtins::ERRORS.contains(&global_name.as_ref()) && global_name.as_ref() != "Proxy" {
                         return Ok(Got::Value(builtins::builtin_proto(&format!("{global_name}.prototype"))));
                     }
                     // A built-in prototype has what `lookup` found.
@@ -7743,6 +7794,8 @@ impl Vm {
                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "String" | "Number" | "Boolean" | "BigInt") => builtins::builtin_proto(&format!("{method_name}.prototype")),
                 // (0030) node's functions written in JavaScript have one (`setTimeout.prototype`).
                 "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone" | "atob" | "btoa") => builtins::builtin_proto(&format!("{method_name}.prototype")),
+                // (0036) node's timers' classes.
+                "prototype" if object_name.as_ref() == "__global__" && matches!(method_name.as_ref(), "Timeout" | "Immediate") => builtins::builtin_proto(&format!("{method_name}.prototype")),
                 // (0035) And a built-in's static function node writes so (`URL.createObjectURL`).
                 "prototype" if STATIC_FN_PROTOS.contains(&(object_name.as_ref(), method_name.as_ref())) => builtins::builtin_proto(&format!("{}.{method_name}.prototype", static_owner(object_name))),
                 _ if object_name.as_ref() == "__global__" && method_name.as_ref() == "Number" => builtins::number_static(name),
@@ -7923,6 +7976,8 @@ pub(crate) fn arguments_object(args: &[Value]) -> Value {
     data.define_accessor(Arc::from("callee"), thrower.clone(), false);
     data.define_accessor(Arc::from("callee"), thrower, true);
     data.hide(Arc::from("callee"));
+    // (0036) Not configurable (V8's).
+    data.set_attributes(&Arc::from("callee"), false, false, false);
     data.set_symbol(Arc::from(builtins::ITERATOR), builtin_method("__array__", "values"));
     data.hide_symbol(Arc::from(builtins::ITERATOR));
     Value::Object(ObjectRef::new(data))
@@ -8122,7 +8177,13 @@ fn lookup_symbol_data(obj: &ObjectRef, sym: &str) -> Option<std::result::Result<
             // (0029) A `Timeout`'s number as its primitive: its prototype's
             // in node, not its own.
             if sym == builtins::TO_PRIMITIVE && matches!(data.ext(), Some(value::Ext::Timer { kind, .. }) if *kind != timers::Kind::Immediate) {
-                return Some(Ok(builtin_method("__ext__", "@@toPrimitive")));
+                return Some(Ok(builtin_method("__ext__@Timeout.prototype", "@@toPrimitive")));
+            }
+            // (0036) A built-in kind's instance: its kind's prototype's (a timer's dispose).
+            if matches!(data.proto_of(), value::Proto::Default) {
+                if let Some(v) = builtins::kind_proto(&cur).and_then(|p| intrinsic_symbol(&p, sym)) {
+                    return Some(Ok(v));
+                }
             }
             match data.proto_of() {
                 value::Proto::Object(p) => p,
@@ -8298,7 +8359,15 @@ fn intrinsic(proto: &str, key: &str) -> Option<Value> {
         "GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype" if key == "constructor" => Some(builtins::builtin_constructor(&proto[..proto.len() - ".prototype".len()])),
         "Generator.prototype" | "AsyncGenerator.prototype" if matches!(key, "next" | "return" | "throw") => Some(builtin_method("__generator__", key)),
         // (0032) A built-in iterator's `next`, its kind's.
-        p if builtins::ITERATOR_PROTOS[..6].contains(&p) && key == "next" => Some(builtin_method(p, key)),
+        p if builtins::ITERATOR_PROTOS[..7].contains(&p) && key == "next" => Some(builtin_method(p, key)),
+        // (0036) node's timers' prototypes' methods.
+        "Timeout.prototype" if matches!(key, "refresh" | "unref" | "ref" | "hasRef" | "close") => Some(builtin_method("__ext__@Timeout.prototype", key)),
+        "Immediate.prototype" if matches!(key, "ref" | "unref" | "hasRef") => Some(builtin_method("__ext__@Immediate.prototype", key)),
+        // (0036) `%SegmentsPrototype%`: `containing` (no `constructor`).
+        "Segments.prototype" if key == "containing" => Some(builtin_method("__segments__", key)),
+        "Segments.prototype" if key == "constructor" => None,
+        // (0036) The helpers' and `Iterator.from`'s wrappers'.
+        "Iterator Helper.prototype" | builtins::WRAP_PROTO if matches!(key, "next" | "return") => Some(builtin_method("__iterhelper__", key)),
         // (0035) The global object's prototype's is `Object`.
         builtins::GLOBAL_PROTO if key == "constructor" => Some(builtins::builtin_constructor("Object")),
         // (0035) A prototype of a built-in's static function's (`URL.createObjectURL.prototype`).
@@ -8401,6 +8470,12 @@ fn intrinsic_symbol(proto: &str, sym: &str) -> Option<Value> {
         // (0031) The regexps' methods the string methods call.
         "RegExp.prototype" if matches!(sym, "Symbol.match" | "Symbol.matchAll" | "Symbol.replace" | "Symbol.search" | "Symbol.split") => Some(builtin_method("__regexp__", &format!("@@{}", &sym[7..]))),
         "String.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__string__", "@@iterator")),
+        // (0036) node's timers': primitive (its id) and dispose.
+        "Timeout.prototype" if sym == builtins::TO_PRIMITIVE => Some(builtin_method("__ext__@Timeout.prototype", "@@toPrimitive")),
+        "Timeout.prototype" if sym == "\u{1}for\u{1}nodejs.util.inspect.custom" => Some(builtin_method("__ext__@Timeout.prototype", "@@inspect")),
+        "Timeout.prototype" | "Immediate.prototype" if sym == "\u{1}for\u{1}nodejs.dispose" => Some(builtin_method(&format!("__ext__@{proto}"), "@@dispose")),
+        // (0036) A `Segments` object's iterator.
+        "Segments.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__segments__", "@@iterator")),
         "TypedArray.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@TypedArray.prototype", "values")),
         "URLSearchParams.prototype" if sym == builtins::ITERATOR => Some(builtin_method("__ext__@URLSearchParams.prototype", "entries")),
         // (0031) `Function.prototype[Symbol.hasInstance]`: `instanceof`'s own.
@@ -9016,6 +9091,9 @@ fn builtin_instanceof(v: &Value, name: &str) -> bool {
         }
     }
     match (name, v) {
+        // (0036) node's timers' classes.
+        ("Timeout", Value::Object(o)) => matches!(o.borrow().ext(), Some(value::Ext::Timer { kind, .. }) if *kind != timers::Kind::Immediate),
+        ("Immediate", Value::Object(o)) => matches!(o.borrow().ext(), Some(value::Ext::Timer { kind, .. }) if *kind == timers::Kind::Immediate),
         ("Set", Value::Map(m)) => m.borrow().is_set && !m.borrow().weak,
         ("Map", Value::Map(m)) => !m.borrow().is_set && !m.borrow().weak,
         ("WeakSet", Value::Map(m)) => m.borrow().is_set && m.borrow().weak,
@@ -9407,6 +9485,8 @@ fn node_owner(object: &str) -> Option<&str> {
 fn node_length(object: &str, method: &str) -> Option<i64> {
     let key = match method {
         "@@inspect" => "@@for:nodejs.util.inspect.custom",
+        // (0036) node's timers'.
+        "@@dispose" => "@@for:nodejs.dispose",
         m => m,
     };
     node_fn(node_owner(object)?, key).map(|x| x.0)
@@ -9432,13 +9512,15 @@ fn builtin_length(object: &str, method: &str) -> i64 {
         "Reflect" => match method { "defineProperty" => 3, "deleteProperty" => 2, "apply" => 3, "construct" => 2, "get" => 2, "getOwnPropertyDescriptor" => 2, "getPrototypeOf" => 1, "has" => 2, "isExtensible" => 1, "ownKeys" => 1, "preventExtensions" => 1, "set" => 3, "setPrototypeOf" => 2, _ => 0 },
         "Number" => match method { "isFinite" => 1, "isInteger" => 1, "isNaN" => 1, "isSafeInteger" => 1, "parseFloat" => 1, "parseInt" => 2, _ => 0 },
         "__number__" => match method { "isFinite" => 1, "isInteger" => 1, "isNaN" => 1, "isSafeInteger" => 1, "parseFloat" => 1, "parseInt" => 2, _ => 0 },
-        "__global__" => match method { "Object" => 1, "Function" => 1, "Array" => 1, "Number" => 1, "parseFloat" => 1, "parseInt" => 2, "Boolean" => 1, "String" => 1, "Date" => 7, "Promise" => 1, "RegExp" => 2, "Error" => 1, "AggregateError" => 2, "EvalError" => 1, "RangeError" => 1, "ReferenceError" => 1, "SyntaxError" => 1, "TypeError" => 1, "URIError" => 1, "ArrayBuffer" => 1, "Uint8Array" => 3, "Int8Array" => 3, "Uint16Array" => 3, "Int16Array" => 3, "Uint32Array" => 3, "Int32Array" => 3, "Float32Array" => 3, "Float64Array" => 3, "Uint8ClampedArray" => 3, "BigUint64Array" => 3, "BigInt64Array" => 3, "DataView" => 1, "BigInt" => 1, "Proxy" => 2, "FinalizationRegistry" => 1, "WeakRef" => 1, "decodeURI" => 1, "decodeURIComponent" => 1, "encodeURI" => 1, "encodeURIComponent" => 1, "escape" => 1, "unescape" => 1, "eval" => 1, "isFinite" => 1, "isNaN" => 1, "clearImmediate" => 1, "setImmediate" => 1, "URL" => 1, "Event" => 1, "WritableStreamDefaultWriter" => 1, "ReadableStreamDefaultReader" => 1, "ReadableStreamBYOBReader" => 1, "ByteLengthQueuingStrategy" => 1, "CountQueuingStrategy" => 1, "CompressionStream" => 1, "DecompressionStream" => 1, "clearInterval" => 1, "clearTimeout" => 1, "setInterval" => 2, "setTimeout" => 2, "queueMicrotask" => 1, "structuredClone" => 2, "atob" => 1, "btoa" => 1, "BroadcastChannel" => 1, "File" => 2, "PerformanceMark" => 1, "PerformanceObserver" => 1, "fetch" => 1, "FormData" => 1, "Request" => 1, "MessageEvent" => 1, "WebSocket" => 1, "SharedArrayBuffer" => 1, "CustomEvent" => 1, "require" => 1, _ => 0 },
+        "__global__" => match method { "Timeout" => 5, "Immediate" => 2, "Object" => 1, "Function" => 1, "Array" => 1, "Number" => 1, "parseFloat" => 1, "parseInt" => 2, "Boolean" => 1, "String" => 1, "Date" => 7, "Promise" => 1, "RegExp" => 2, "Error" => 1, "AggregateError" => 2, "EvalError" => 1, "RangeError" => 1, "ReferenceError" => 1, "SyntaxError" => 1, "TypeError" => 1, "URIError" => 1, "ArrayBuffer" => 1, "Uint8Array" => 3, "Int8Array" => 3, "Uint16Array" => 3, "Int16Array" => 3, "Uint32Array" => 3, "Int32Array" => 3, "Float32Array" => 3, "Float64Array" => 3, "Uint8ClampedArray" => 3, "BigUint64Array" => 3, "BigInt64Array" => 3, "DataView" => 1, "BigInt" => 1, "Proxy" => 2, "FinalizationRegistry" => 1, "WeakRef" => 1, "decodeURI" => 1, "decodeURIComponent" => 1, "encodeURI" => 1, "encodeURIComponent" => 1, "escape" => 1, "unescape" => 1, "eval" => 1, "isFinite" => 1, "isNaN" => 1, "clearImmediate" => 1, "setImmediate" => 1, "URL" => 1, "Event" => 1, "WritableStreamDefaultWriter" => 1, "ReadableStreamDefaultReader" => 1, "ReadableStreamBYOBReader" => 1, "ByteLengthQueuingStrategy" => 1, "CountQueuingStrategy" => 1, "CompressionStream" => 1, "DecompressionStream" => 1, "clearInterval" => 1, "clearTimeout" => 1, "setInterval" => 2, "setTimeout" => 2, "queueMicrotask" => 1, "structuredClone" => 2, "atob" => 1, "btoa" => 1, "BroadcastChannel" => 1, "File" => 2, "PerformanceMark" => 1, "PerformanceObserver" => 1, "fetch" => 1, "FormData" => 1, "Request" => 1, "MessageEvent" => 1, "WebSocket" => 1, "SharedArrayBuffer" => 1, "CustomEvent" => 1, "require" => 1, _ => 0 },
         "__promise__" => match method { "then" => 2, "catch" => 1, "finally" => 1, _ => 0 },
         "__numproto__" => match method { "toExponential" => 1, "toFixed" => 1, "toPrecision" => 1, "toString" => 1, _ => 0 },
         "__fn__" => match method { "apply" => 2, "bind" => 1, "call" => 1, _ => 0 },
         "__regexp__" => match method { "exec" => 1, "compile" => 2, "test" => 1, _ => 0 },
         "__stackset__" => 1,
         "__errorstatic__" => 2,
+        // (0036) `Segments.prototype.containing`.
+        "__segments__" => i64::from(method == "containing"),
         "__iterproto__" => match method { "reduce" => 1, "forEach" => 1, "some" => 1, "every" => 1, "find" => 1, "map" => 1, "filter" => 1, "take" => 1, "drop" => 1, "flatMap" => 1, _ => 0 },
         "__string_static__" => match method { "fromCharCode" => 1, "fromCodePoint" => 1, "raw" => 1, _ => 0 },
         "Object.prototype" => match method { "__defineGetter__" => 2, "__defineSetter__" => 2, "hasOwnProperty" => 1, "__lookupGetter__" => 1, "__lookupSetter__" => 1, "isPrototypeOf" => 1, "propertyIsEnumerable" => 1, _ => 0 },

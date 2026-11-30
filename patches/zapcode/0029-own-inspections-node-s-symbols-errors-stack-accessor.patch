@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Maciej=20Kr=C3=BCger?= <mkg20001@gmail.com>
 Date: Sun, 29 Nov 2026 07:35:20 +0100
-Subject: [PATCH 29/35] own inspections, node's symbols, errors' stack
+Subject: [PATCH 29/36] own inspections, node's symbols, errors' stack
  accessor, collections' own methods, the global object's accessors
 
 console.log showed host objects by a hidden Symbol.for('zapcode.inspect')

@@ -9,7 +9,6 @@
 //! (so it may make a tool call, and the run suspend and resume from bytes);
 //! what the work has done so far waits in a `Task::IterOp`.
 
-use std::sync::Arc;
 
 use indexmap::IndexMap;
 
@@ -166,16 +165,10 @@ pub(crate) fn builtin_iterator(v: &Value) -> Option<Value> {
 fn helper_object(h: Helper) -> Value {
     let tag = if h.op == HelperOp::Wrap { "Iterator" } else { "Iterator Helper" };
     let mut d = ObjectData::with_kind(IndexMap::new(), ObjectKind::Ext(Box::new(Ext::Helper(Box::new(h)))));
-    // Its `next`, `return` and `[Symbol.iterator]` (itself) as a script's
-    // iterator has them, so everything that iterates takes it.
-    for k in ["next", "return"] {
-        d.insert(Arc::from(k), builtin_method("__iterhelper__", k));
-        d.hide(Arc::from(k));
-    }
-    d.set_symbol(Arc::from(builtins::ITERATOR), builtin_method("__iterator__", "@@iterator"));
-    d.hide_symbol(Arc::from(builtins::ITERATOR));
-    d.set_symbol(Arc::from(crate::value::TO_STRING_TAG), Value::String(Arc::from(tag)));
-    d.hide_symbol(Arc::from(crate::value::TO_STRING_TAG));
+    // (0036) Its `next` and `return` its prototype's, as V8's: `%IteratorHelperPrototype%`
+    // (its tag `Iterator Helper`) or `Iterator.from`'s `%WrapForValidIteratorPrototype%`
+    // (`Iterator`'s), both inheriting `Iterator.prototype` (`[Symbol.iterator]`, itself).
+    d.proto = Some(builtins::builtin_proto(if tag == "Iterator" { builtins::WRAP_PROTO } else { "Iterator Helper.prototype" }));
     Value::Object(ObjectRef::new(d))
 }
 

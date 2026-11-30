@@ -260,20 +260,26 @@ class MessageChannel {
   constructor() {
     const port1 = newPort(), port2 = newPort();
     entangle(port1, port2);
-    Object.defineProperty(this, "port1", { value: port1, enumerable: true, configurable: true, writable: false });
-    Object.defineProperty(this, "port2", { value: port2, enumerable: true, configurable: true, writable: false });
+    Object.defineProperty(this, "port1", { value: port1, enumerable: true, configurable: true, writable: true });
+    Object.defineProperty(this, "port2", { value: port2, enumerable: true, configurable: true, writable: true });
   }
 }
 
 // BroadcastChannel: the run's channels of each name.
 const channels = new Map();
 const kName = Symbol("kName"), kOpen = Symbol("kHandle");
+// (0036) node's own symbols of a channel, in its order (what it has there).
+const kBcType = Symbol("kType"), kOnMessage = Symbol("kOnMessage"), kOnMessageError = Symbol("kOnMessageError");
+function onMessageEvent(type, data) {}
 class BroadcastChannel extends EventTarget {
   constructor(name) {
     if (arguments.length === 0) { throw new ERR_MISSING_ARGS("name"); }
     super();
+    this[kBcType] = "BroadcastChannel";
     this[kName] = `${name}`;
     this[kOpen] = { refed: false };
+    this[kOnMessage] = onMessageEvent.bind(this, "message");
+    this[kOnMessageError] = onMessageEvent.bind(this, "messageerror");
     let set = channels.get(this[kName]);
     if (set === undefined) { set = new Set(); channels.set(this[kName], set); }
     set.add(this);

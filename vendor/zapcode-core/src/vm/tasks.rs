@@ -1238,6 +1238,13 @@ impl Literal {
                         return Ok(Step::Call(Pending::new(super::builtin_method("__proxy__", "spread"), Value::Undefined, vec![src])));
                     }
                     Value::Object(_) if super::ext::proxy_of(&src).is_some() => self.own = Own::of_value(&src),
+                    // (0036) A typed array's elements first, then its own properties.
+                    Value::Object(map) if super::binary::typed_count(&src).is_some() => {
+                        for (i, x) in super::binary::typed_items(&src).unwrap_or_default().into_iter().enumerate() {
+                            self.obj.insert(Arc::from(i.to_string().as_str()), x);
+                        }
+                        self.own = Some(Own::new(map, &[]).with_symbols(&[]));
+                    }
                     Value::Object(map) => self.own = Some(Own::new(map, &[]).with_symbols(&[])),
                     // (0025) An array's elements (not its holes) and other
                     // properties, a string's units, a function's properties.
@@ -1463,9 +1470,9 @@ impl Json {
         // (0032) A typed array as the object it is: its elements by index
         // (`{"0":1,"1":2}`).
         let v = match super::binary::view_of(&v) {
+            // (0036) And its own enumerable properties after them.
             Some((kind, ..)) if kind.as_ref() != "DataView" => {
-                let items = super::binary::typed_items(&v).unwrap_or_default();
-                let m: indexmap::IndexMap<Arc<str>, Value> = items.into_iter().enumerate().map(|(i, x)| (Arc::from(i.to_string().as_str()), x)).collect();
+                let m: indexmap::IndexMap<Arc<str>, Value> = super::builtins::own_data_entries(&v).into_iter().collect();
                 Value::object(m)
             }
             _ => v,
@@ -1654,6 +1661,16 @@ pub(crate) fn script_iterator_fn(v: &Value) -> Option<Value> {
         return Some(g);
     }
     match v {
+        // (0036) A subclass's instance (an array, a Set, a Map) whose class
+        // has an iterator of its own: that one.
+        Value::Array(_) | Value::Map(_) => {
+            let p = super::subclass::custom_proto(v)?;
+            match super::lookup_symbol(&p, super::builtins::ITERATOR) {
+                Some(f @ Value::Function(_)) => Some(f),
+                Some(f @ Value::Object(_)) if super::is_callable(&f) => Some(f),
+                _ => None,
+            }
+        }
         Value::Object(o) if !o.borrow().is_iterator() => match super::lookup_symbol(o, super::builtins::ITERATOR) {
             Some(f @ Value::Function(_)) => Some(f),
             // (0026) A built-in one (`arguments`' is `Array.prototype.values`), a bound one.

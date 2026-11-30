@@ -134,7 +134,12 @@ Map Iterator.prototype|next:wcf @@toStringTag:c
 Set Iterator.prototype|next:wcf @@toStringTag:c
 String Iterator.prototype|next:wcf @@toStringTag:c
 RegExp String Iterator.prototype|next:wcf @@toStringTag:c
+Segmenter String Iterator.prototype|next:wcf @@toStringTag:c
 Iterator Helper.prototype|next:wcf return:wcf @@toStringTag:c
+Iterator Wrap.prototype|next:wcf return:wcf
+Segments.prototype|containing:wcf @@iterator:wcf
+Timeout.prototype|constructor:wcf refresh:wcf unref:wcf ref:wcf hasRef:wcf close:wecf @@for:nodejs.util.inspect.custom:wcf @@for:nodejs.dispose:wecf @@toPrimitive:wecf
+Immediate.prototype|constructor:wcf ref:wcf unref:wcf hasRef:wcf @@for:nodejs.dispose:wecf
 URL.createObjectURL|length:c name:c prototype:w
 URL.revokeObjectURL|length:c name:c prototype:w
 Error.ErrorPrepareStackTrace|length:c name:c prototype:w

@@ -292,7 +292,8 @@ impl Vm {
                         Value::object(m)
                     })
                     .collect();
-                Value::iterator_tagged(Value::array(items), "Segmenter String Iterator")
+                // (0036) A `Segments` object (iterable, with `containing`), not its iterator.
+                super::builtins::segments(Value::array(items))
             }
             (IntlObject::Locale(l), "toString" | "toJSON") => s(l.to_string()),
             (IntlObject::Locale(l), "maximize") => made(IntlObject::Locale(l.maximize())),

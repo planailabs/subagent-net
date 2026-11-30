@@ -218,7 +218,8 @@ function __lazyFixed(name, target) {
     if (!filled) {
       filled = true;
       const v = fixed()[name];
-      if (Array.isArray(target)) { for (const x of v) { target.push(x); } } else { Object.assign(target, v); }
+      // (0036) `config` frozen, as node's (its members are, by the module).
+      if (Array.isArray(target)) { for (const x of v) { target.push(x); } } else { Object.freeze(Object.assign(target, v)); }
     }
     return target;
   };
@@ -226,7 +227,10 @@ function __lazyFixed(name, target) {
   for (const trap of ["getPrototypeOf", "setPrototypeOf", "isExtensible", "preventExtensions", "getOwnPropertyDescriptor", "defineProperty", "has", "get", "set", "deleteProperty", "ownKeys"]) {
     handler[trap] = (t, ...args) => Reflect[trap](fill(), ...args);
   }
-  return new Proxy(target, handler);
+  // (0036) Shown filled (its view: what fills it, which `util.inspect` calls).
+  const stand = new Proxy(target, handler);
+  __hostView(stand, fill);
+  return stand;
 }
 // (0035) node's `process.finalization` (its own code).
 function __finalization() { return __nodeRequire("internal/process/finalization").createFinalization(); }

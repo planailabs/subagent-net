@@ -38,6 +38,12 @@ pub struct Program {
     /// among `body` (a host's prelude is before it): a module's own.
     #[serde(default)]
     pub script_from: usize,
+    /// (0036) The source the program's own code is in: from the end of its
+    /// `//# script` line to its `//# end` line (`None`: no such line, all
+    /// of it the host's). The host's names (`__…`) of the code before and
+    /// after it are not the script's.
+    #[serde(default)]
+    pub script_span: Option<(u32, u32)>,
 }
 
 /// Function definition stored separately (hoisted).

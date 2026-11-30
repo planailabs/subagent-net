@@ -435,7 +435,8 @@ const errs = [];
 for (const f of [() => new Event(), () => new EventTarget().addEventListener('x', 5), () => new AbortSignal(), () => performance.mark(), () => new PerformanceEntry()]) { try { f(); } catch (x) { errs.push(`${x.name} ${x.code}: ${x.message} | ${x.stack.split('\n')[0]}`); } }
 out.push(...errs);
 out.push(JSON.stringify(Object.keys(globalThis).filter((k) => !['fetch', 'navigator'].includes(k))), Object.prototype.toString.call(console));
-class Emitter extends EventTarget {} out.push(__inspect(new Emitter(), 2), __inspect(new AbortController(), 2));
+const { inspect } = await import('node:util');
+class Emitter extends EventTarget {} out.push(inspect(new Emitter(), { depth: 2 }), inspect(new AbortController(), { depth: 2 }));
 return out.join('\n');
 "###;
     let (step, _) = run_all(&prog(code), |n, _| panic!("{n}"));
@@ -505,7 +506,8 @@ let e1; try { new Navigator(); } catch (e) { e1 = e.code + ' ' + e.message; } ou
 const et = new EventTarget(); et.addEventListener('x', () => {}); et.addEventListener('x', { handleEvent() {} }, { once: true });
 const s2 = new AbortController().signal; s2.onabort = () => {};
 const ev = new Event('q', { cancelable: true }); ev.stopImmediatePropagation(); ev.preventDefault();
-out.push(__format({ ...et }), __format({ ...s2 }), __format(Reflect.ownKeys(ev)), __format(navigator, [navigator], ac, { a: { b: { c: new EventTarget(), d: new AbortController(), e: ac.signal } } }));
+const { format } = await import('node:util');
+out.push(format({ ...et }), format({ ...s2 }), format(Reflect.ownKeys(ev)), format(navigator, [navigator], ac, { a: { b: { c: new EventTarget(), d: new AbortController(), e: ac.signal } } }));
 const log = []; const t2 = new EventTarget(); t2.addEventListener('z', (e) => log.push(e.eventPhase, e.currentTarget === t2, e.composedPath().length)); t2.dispatchEvent(new Event('z'));
 const f = () => log.push('cap'); t2.addEventListener('c', f, true); t2.removeEventListener('c', f, true); t2.dispatchEvent(new Event('c'));
 const r = new Event('r'); t2.addEventListener('r', () => { try { t2.dispatchEvent(r); } catch (e) { log.push(e.code); } }); t2.dispatchEvent(r);
@@ -1305,3 +1307,389 @@ process.on("beforeExit", () => console.log(log));"#));
 exit held page fin"#);
     assert_eq!(calls, 5);
 }
+
+// 0036
+
+#[test]
+fn the_preludes_names_are_none_of_the_scripts() {
+    // (0036) The prelude's own names (`__subtle`, `__c`, `__format`, …,
+    // the engine's `__call`, its helpers `Listener`, `FastBuffer`, the
+    // program's `__main` and `__out`) are none of the script's: node's
+    // `ReferenceError`, `typeof` `"undefined"`, not on `globalThis`; what
+    // the script puts there or binds of such a name is its own; `import()`
+    // still works. (node 22's output, the same code as a module.)
+    let (step, calls) = on_tools(&prog(r###"const t = (f) => { try { return String(f()); } catch (e) { return e.name + ": " + e.message; } };
+console.log([t(() => __subtle), t(() => __call("x", "{}")), t(() => __c("__now", {})), t(() => typeof __format), t(() => typeof __logs), t(() => "__inspect" in globalThis), t(() => globalThis.__format), t(() => Object.getOwnPropertyNames(globalThis).some((k) => k.startsWith("__"))), t(() => Listener), t(() => FastBuffer), t(() => typeof __main), t(() => __out)].join("\n"));
+globalThis.__mine = 5; globalThis.__format = 7;
+console.log(__mine, __format, Object.keys(globalThis).includes("__mine"), delete globalThis.__format, typeof __format, typeof __proto__, __proto__ === Object.getPrototypeOf(globalThis));
+var __v = 1; let __w = 2; function __f() { return 3; } console.log(__v + __w + __f());
+const { inspect } = await import("node:util"); console.log(inspect(new Map([[1, 2]])), typeof crypto.subtle);"###));
+    assert_eq!(done_console(&step), r###"ReferenceError: __subtle is not defined
+ReferenceError: __call is not defined
+ReferenceError: __c is not defined
+undefined
+undefined
+false
+undefined
+false
+ReferenceError: Listener is not defined
+ReferenceError: FastBuffer is not defined
+undefined
+ReferenceError: __out is not defined
+5 7 true true undefined object true
+6
+Map(1) { 1 => 2 } object"###);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn an_agent_files_names_are_its_own() {
+    // (0036) A script agent's file (a module) neither sees the program's
+    // `__ctx` and `__out` nor clashes with them (its own `let __out`).
+    let step = on_clock(&agent_program(&scripting::prelude(&tools(), &[]), r#"export async function main(msg, ctx) {
+  const r = [];
+  try { __ctx; } catch (e) { r.push(e.name); }
+  r.push(__out, typeof __import, typeof __importMeta, import.meta.url, typeof (await import("node:path")).join, typeof ctx.think);
+  return r.join();
+}
+let __out = "mine";"#, &json!("hi")), &lim());
+    assert_eq!(step, Step::Done { value: json!("ReferenceError,mine,undefined,undefined,file:///script.mjs,function,function"), console: String::new() });
+}
+
+#[test]
+fn util_inspect_shows_hidden_members_of_builtins() {
+    // (0036) `util.inspect(x, { showHidden: true })` lists a built-in's
+    // non-enumerable members as node does (`Math`, `JSON`, prototypes,
+    // classes, typed arrays' `[BYTES_PER_ELEMENT]` and the rest, weak
+    // collections' entries, node's prototype properties: a class's getters,
+    // `TypedArray`'s species, an `Intl` object's prototype's; a URL's
+    // context, a `TextDecoder`'s flags and handle). (node 22's output.)
+    let (step, calls) = on_tools(&prog(r###"const { inspect } = await import("node:util"); const s = (x, d = 0) => inspect(x, { showHidden: true, depth: d, breakLength: 160 });
+console.log([s(Math), s(JSON), s(Function.prototype), s(Map.prototype), s(Array.prototype), s(TypeError, 1), s(Uint8Array.prototype), s(new Uint8Array(2)), s(new WeakMap([[{}, 1]])), s(class A { static k = 1; get x() { return 1; } }), s(new (class B { get y() { return 2; } })()), s(new URL("https://u:p@h.com:8080/x?q#f")), s(new TextDecoder()), s(new Intl.Collator("en")), s(Object.prototype), s(Symbol), s([1, 2].values()), s(new Error("e").constructor.prototype), s({ a: 1 }, -1), s(new AbortController())].join("\n"));"###));
+    assert_eq!(done_console(&step), r###"{
+  [abs]: [Function],
+  [acos]: [Function],
+  [acosh]: [Function],
+  [asin]: [Function],
+  [asinh]: [Function],
+  [atan]: [Function],
+  [atanh]: [Function],
+  [atan2]: [Function],
+  [ceil]: [Function],
+  [cbrt]: [Function],
+  [expm1]: [Function],
+  [clz32]: [Function],
+  [cos]: [Function],
+  [cosh]: [Function],
+  [exp]: [Function],
+  [floor]: [Function],
+  [fround]: [Function],
+  [hypot]: [Function],
+  [imul]: [Function],
+  [log]: [Function],
+  [log1p]: [Function],
+  [log2]: [Function],
+  [log10]: [Function],
+  [max]: [Function],
+  [min]: [Function],
+  [pow]: [Function],
+  [random]: [Function],
+  [round]: [Function],
+  [sign]: [Function],
+  [sin]: [Function],
+  [sinh]: [Function],
+  [sqrt]: [Function],
+  [tan]: [Function],
+  [tanh]: [Function],
+  [trunc]: [Function],
+  [E]: 2.718281828459045,
+  [LN10]: 2.302585092994046,
+  [LN2]: 0.6931471805599453,
+  [LOG10E]: 0.4342944819032518,
+  [LOG2E]: 1.4426950408889634,
+  [PI]: 3.141592653589793,
+  [SQRT1_2]: 0.7071067811865476,
+  [SQRT2]: 1.4142135623730951,
+  [Symbol(Symbol.toStringTag)]: 'Math'
+}
+{ [parse]: [Function], [stringify]: [Function], [rawJSON]: [Function], [isRawJSON]: [Function], [Symbol(Symbol.toStringTag)]: 'JSON' }
+[Function (anonymous)] Object {
+  [length]: 0,
+  [name]: '',
+  [arguments]: [Getter/Setter],
+  [caller]: [Getter/Setter],
+  [constructor]: [Function],
+  [apply]: [Function],
+  [bind]: [Function],
+  [call]: [Function],
+  [toString]: [Function],
+  [Symbol(Symbol.hasInstance)]: [Function]
+}
+{
+  [constructor]: [Function],
+  [get]: [Function],
+  [set]: [Function],
+  [has]: [Function],
+  [delete]: [Function],
+  [clear]: [Function],
+  [entries]: [Function],
+  [forEach]: [Function],
+  [keys]: [Function],
+  [size]: [Getter],
+  [values]: [Function],
+  [Symbol(Symbol.toStringTag)]: 'Map',
+  [Symbol(Symbol.iterator)]: [Function]
+}
+Object(0) [
+  [length]: 0,
+  [constructor]: [Function],
+  [at]: [Function],
+  [concat]: [Function],
+  [copyWithin]: [Function],
+  [fill]: [Function],
+  [find]: [Function],
+  [findIndex]: [Function],
+  [findLast]: [Function],
+  [findLastIndex]: [Function],
+  [lastIndexOf]: [Function],
+  [pop]: [Function],
+  [push]: [Function],
+  [reverse]: [Function],
+  [shift]: [Function],
+  [unshift]: [Function],
+  [slice]: [Function],
+  [sort]: [Function],
+  [splice]: [Function],
+  [includes]: [Function],
+  [indexOf]: [Function],
+  [join]: [Function],
+  [keys]: [Function],
+  [entries]: [Function],
+  [values]: [Function],
+  [forEach]: [Function],
+  [filter]: [Function],
+  [flat]: [Function],
+  [flatMap]: [Function],
+  [map]: [Function],
+  [every]: [Function],
+  [some]: [Function],
+  [reduce]: [Function],
+  [reduceRight]: [Function],
+  [toReversed]: [Function],
+  [toSorted]: [Function],
+  [toSpliced]: [Function],
+  [with]: [Function],
+  [toLocaleString]: [Function],
+  [toString]: [Function],
+  [Symbol(Symbol.iterator)]: [Function],
+  [Symbol(Symbol.unscopables)]: [Object: null prototype]
+]
+<ref *1> [Function: TypeError] {
+  [length]: 1,
+  [name]: 'TypeError',
+  [prototype]: [Error [TypeError]] { [constructor]: [Circular *1], [name]: 'TypeError', [message]: '' },
+  stackTraceLimit: 10
+}
+TypedArray { [constructor]: [Function], [BYTES_PER_ELEMENT]: 1 }
+Uint8Array(2) [ 0, 0, [BYTES_PER_ELEMENT]: 1, [length]: 2, [byteLength]: 2, [byteOffset]: 0, [buffer]: ArrayBuffer { [byteLength]: 2 } ]
+WeakMap { {} => 1 }
+[class A] { [length]: 0, [name]: 'A', [prototype]: [Object], k: 1 }
+B { [y]: [Getter] }
+URL {
+  href: 'https://u:p@h.com:8080/x?q#f',
+  origin: 'https://h.com:8080',
+  protocol: 'https:',
+  username: 'u',
+  password: 'p',
+  host: 'h.com:8080',
+  hostname: 'h.com',
+  port: '8080',
+  pathname: '/x',
+  search: '?q',
+  searchParams: [Object],
+  hash: '#f',
+  [Symbol(context)]: [URLContext]
+}
+TextDecoder {
+  encoding: 'utf-8',
+  fatal: false,
+  ignoreBOM: false,
+  [Symbol(flags)]: 0,
+  [Symbol(handle)]: undefined
+}
+Collator [Intl.Collator] { [compare]: [Getter], [Symbol(Symbol.toStringTag)]: 'Intl.Collator' }
+[Object: null prototype] {
+  [constructor]: [Function],
+  [__defineGetter__]: [Function],
+  [__defineSetter__]: [Function],
+  [hasOwnProperty]: [Function],
+  [__lookupGetter__]: [Function],
+  [__lookupSetter__]: [Function],
+  [isPrototypeOf]: [Function],
+  [propertyIsEnumerable]: [Function],
+  [toString]: [Function],
+  [valueOf]: [Function],
+  ['__proto__']: [Getter/Setter],
+  [toLocaleString]: [Function]
+}
+[Function: Symbol] {
+  [length]: 0,
+  [name]: 'Symbol',
+  [prototype]: [Object],
+  [for]: [Function],
+  [keyFor]: [Function],
+  [asyncIterator]: Symbol(Symbol.asyncIterator),
+  [hasInstance]: Symbol(Symbol.hasInstance),
+  [isConcatSpreadable]: Symbol(Symbol.isConcatSpreadable),
+  [iterator]: Symbol(Symbol.iterator),
+  [match]: Symbol(Symbol.match),
+  [matchAll]: Symbol(Symbol.matchAll),
+  [replace]: Symbol(Symbol.replace),
+  [search]: Symbol(Symbol.search),
+  [species]: Symbol(Symbol.species),
+  [split]: Symbol(Symbol.split),
+  [toPrimitive]: Symbol(Symbol.toPrimitive),
+  [toStringTag]: Symbol(Symbol.toStringTag),
+  [unscopables]: Symbol(Symbol.unscopables),
+  [dispose]: Symbol(nodejs.dispose),
+  [asyncDispose]: Symbol(nodejs.asyncDispose)
+}
+Object [Array Iterator] { [Symbol(Symbol.toStringTag)]: 'Array Iterator' }
+{ [constructor]: [Function], [name]: 'Error', [message]: '', [toString]: [Function] }
+[Object]
+AbortController [Object]"###);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn subclass_iterators_call_tools_through_bytes() {
+    // (0036) A Set's or Map's subclass's own iterator is what spreading,
+    // `Array.from`, `new Set`, `for … of` and `util.inspect` (with its
+    // class's `size` getter) iterate, and it may call a tool; node's
+    // `allowedNodeEnvironmentFlags` lists its flags so. Every suspension
+    // through bytes. (node 22's output, `web.fetch` stubbed alike.)
+    let (step, calls) = on_tools(&prog(r###"class S extends Set { *[Symbol.iterator]() { yield tools.web.fetch({ url: "a" }); yield 2; } get size() { return tools.web.fetch({ url: "size" }).length; } }
+const s = new S([5]);
+console.log([...s], Array.from(s), new Set(s).size);
+for (const x of s) console.log(x);
+const { inspect } = await import("node:util");
+console.log(inspect(s), [...new (class M extends Map { *[Symbol.iterator]() { yield [tools.web.fetch({ url: "k" }), 1]; } })()]);
+const f = process.allowedNodeEnvironmentFlags;
+console.log(inspect(f, { maxArrayLength: 2 }), [...f].length === f.size);"###));
+    assert_eq!(done_console(&step), r###"[ 'page a', 2 ] [ 'page a', 2 ] 2
+page a
+2
+S(1) [Set] { 'page a', 2 } [ [ 'page k', 1 ] ]
+NodeEnvironmentFlagsSet(0) {
+  '--heap-prof',
+  '--no-heap-prof',
+  ... 269 more items,
+  [Symbol(internal properties)]: {
+    array: [ '--heap-prof', '--no-heap-prof', ... 269 more items ],
+    set: Set(268) { '--heap-prof', '--no-heap-prof', ... 266 more items }
+  }
+} false"###);
+    assert_eq!(calls, 7);
+}
+
+#[test]
+fn builtin_instances_and_host_objects_reflect_as_nodes() {
+    // (0036) Built-in kinds' instances have their kinds' prototypes; a typed
+    // array's elements are its own properties; node's timers' prototypes
+    // (`Timeout`, `Immediate`), `Intl.Segmenter`'s `Segments`, the
+    // iterator helpers' prototypes; strict mode's `callee`; no
+    // `Proxy.prototype`; a streaming `TextDecoder` and node's own symbols
+    // of it, of `Blob`, `File`, `BroadcastChannel`; `MessageChannel`'s
+    // ports writable; `process.config` frozen, as node's. (node 22's
+    // output.)
+    let (step, calls) = on_tools(&prog(r###"const { inspect } = await import("node:util");
+const P = Object.getPrototypeOf;
+const kinds = [[new Map(), Map], [new Set(), Set], [new WeakMap(), WeakMap], [Promise.resolve(), Promise], [/a/, RegExp], [new ArrayBuffer(1), ArrayBuffer], [new SharedArrayBuffer(1), SharedArrayBuffer], [new DataView(new ArrayBuffer(1)), DataView], [new Uint8Array(1), Uint8Array], [new URL("http://a"), URL], [new TextEncoder(), TextEncoder], [new WeakRef({}), WeakRef], [new Number(1), Number], [Object(1n), BigInt], [new Intl.Collator(), Intl.Collator]];
+console.log(kinds.map(([v, C]) => P(v) === C.prototype).join());
+const u = new Uint8Array([5, 6]); u.x = 1;
+console.log(Object.keys(u), "1" in u, "2" in u, Object.hasOwn(u, 0), { ...u }, JSON.stringify(u), Object.getOwnPropertyDescriptor(u, "1"));
+try { Object.freeze(u); } catch (e) { console.log(e.message); }
+const t = setTimeout(() => {}, 1), i = setImmediate(() => {});
+console.log(P(t).constructor.name, t instanceof P(t).constructor, Reflect.ownKeys(P(t)), Reflect.ownKeys(P(i)), P(t).close.name === "", typeof t[Symbol.for("nodejs.dispose")]);
+t[Symbol.for("nodejs.dispose")](); clearImmediate(i);
+const segs = new Intl.Segmenter("en", { granularity: "word" }).segment("hi there");
+console.log(segs.containing(4).segment, [...segs].length, Object.prototype.toString.call(segs[Symbol.iterator]()), Reflect.ownKeys(P(segs)));
+const h = Iterator.from([1]).map((x) => x), w = Iterator.from({ next() { return { done: true }; } });
+console.log(Reflect.ownKeys(h), Reflect.ownKeys(P(h)), Reflect.ownKeys(P(w)), P(P(h)) === Iterator.prototype);
+console.log(Object.getOwnPropertyDescriptor((function () { return arguments; })(), "callee").configurable, typeof Proxy.prototype, "prototype" in Proxy);
+const d = new TextDecoder(); console.log(JSON.stringify(d.decode(new Uint8Array([0xE2, 0x82]), { stream: true }) + d.decode(new Uint8Array([0xAC]))), Reflect.ownKeys(d).map(String));
+console.log(Reflect.ownKeys(new Blob(["a"])).map(String), Reflect.ownKeys(new File(["a"], "f")).map(String), Object.getOwnPropertyDescriptor(new MessageChannel(), "port1").writable);
+const bc = new BroadcastChannel("x"); console.log(Reflect.ownKeys(bc).map(String)); bc.close();
+console.log(Object.isFrozen(process.config), inspect(process.config, { depth: 0 }), Object.isFrozen(process.config.variables));"###));
+    assert_eq!(done_console(&step), r###"true,true,true,true,true,true,true,true,true,true,true,true,true,true,true
+[ '0', '1', 'x' ] true false true { '0': 5, '1': 6, x: 1 } {"0":5,"1":6,"x":1} { value: 6, writable: true, enumerable: true, configurable: true }
+Cannot freeze array buffer views with elements
+Timeout true [
+  'constructor',
+  'refresh',
+  'unref',
+  'ref',
+  'hasRef',
+  'close',
+  Symbol(nodejs.util.inspect.custom),
+  Symbol(nodejs.dispose),
+  Symbol(Symbol.toPrimitive)
+] [ 'constructor', 'ref', 'unref', 'hasRef', Symbol(nodejs.dispose) ] true function
+there 3 [object Segmenter String Iterator] [ 'containing', Symbol(Symbol.iterator) ]
+[] [ 'next', 'return', Symbol(Symbol.toStringTag) ] [ 'next', 'return' ] true
+false undefined false
+"€" [
+  'Symbol(decoder)',
+  'Symbol(flags)',
+  'Symbol(encoding)',
+  'Symbol(kIgnoreBOM)',
+  'Symbol(kFatal)',
+  'Symbol(kUTF8FastPath)',
+  'Symbol(kWindows1252FastPath)',
+  'Symbol(handle)'
+]
+[ 'Symbol(kHandle)', 'Symbol(kLength)', 'Symbol(kType)' ] [ 'Symbol(kHandle)', 'Symbol(kLength)', 'Symbol(kType)' ] true
+[
+  'Symbol(kEvents)',
+  'Symbol(events.maxEventTargetListeners)',
+  'Symbol(events.maxEventTargetListenersWarned)',
+  'Symbol(kHandlers)',
+  'Symbol(kType)',
+  'Symbol(kName)',
+  'Symbol(kHandle)',
+  'Symbol(kOnMessage)',
+  'Symbol(kOnMessageError)'
+]
+true { variables: [Object], target_defaults: [Object] } true"###);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn the_preludes_top_level_names_are_nodes_the_apis_or_the_hosts() {
+    // (0036) Every name the prelude declares at its top level is one of
+    // node's globals, the host's API, or the host's own (`__…`, which a
+    // script doesn't see): no helper of the prelude's is a script's name.
+    use zapcode_core::parser::ir::{AssignTarget, Statement};
+    let pre = scripting::prelude(&tools(), &["ask".into()]);
+    let p = zapcode_core::parser::parse(&pre).unwrap();
+    let public = [
+        "console", "Date", "DOMException", "Event", "CustomEvent", "EventTarget", "AbortSignal", "AbortController", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserverEntryList", "PerformanceObserver",
+        "PerformanceResourceTiming", "Performance", "Navigator", "navigator", "process", "Buffer", "Blob", "File", "ToolError", "Denied", "tools", "client", "now", "random", "sleep", "re", "agent", "mailbox", "blob",
+    ];
+    let mut names = Vec::new();
+    for st in &p.body {
+        match st {
+            Statement::VariableDecl { declarations, .. } => names.extend(declarations.iter().filter_map(|d| match &d.pattern {
+                AssignTarget::Ident(n) => Some(n.clone()),
+                other => panic!("a pattern at the prelude's top level: {other:?}"),
+            })),
+            Statement::FunctionDecl { func_index, .. } => names.extend(p.functions[*func_index].name.clone()),
+            Statement::ClassDecl { name, .. } => names.push(name.clone()),
+            _ => {}
+        }
+    }
+    assert!(names.len() > 200, "{}", names.len());
+    let leaked: Vec<&String> = names.iter().filter(|n| !n.starts_with("__") && !public.contains(&n.as_str())).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+

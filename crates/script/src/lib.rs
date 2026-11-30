@@ -30,7 +30,9 @@ const END: &str = "//# end\n";
 /// The program's own code run (its end awaited): what it throws is node's
 /// uncaught error of a module (`uncaughtException` listeners get it, with
 /// `unhandledRejection` as origin; else `exit` and the run fails with it).
-const RUN: &str = "let __out;\ntry { __out = await ";
+/// (Its `__out` is declared before the program's own code, with the
+/// prelude: the host's, which the code doesn't see.)
+const RUN: &str = "try { __out = await ";
 /// Then the loop, `beforeExit`/`exit`, and the result.
 const AFTER: &str = " } catch (__e) { if (typeof __fatal !== \"function\") { throw __e; } __fatal(__e, \"unhandledRejection\", undefined); }\nawait __idle();\nawait __atExit();\nJSON.stringify({ value: __out === undefined ? null : __out, console: __logs.join(\"\\n\") })\n";
 
@@ -76,7 +78,7 @@ pub fn program(prelude: &str, code: &str) -> String {
 /// What node had read of the script when it starts (its source's bytes):
 /// the prelude's `Buffer` pool starts after it, as node's does.
 fn script_bytes(code: &str) -> String {
-    format!("const __scriptBytes = {};\n", code.len())
+    format!("const __scriptBytes = {};\nlet __out;\n", code.len())
 }
 
 /// A script agent's turn: the prelude, its file (which defines
@@ -84,7 +86,7 @@ fn script_bytes(code: &str) -> String {
 pub fn agent_program(prelude: &str, file: &str, msg: &Value) -> String {
     let msg = serde_json::to_string(&msg.to_string()).unwrap();
     format!(
-        "{prelude}\n{}{CODE}{file}\n{END}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\n{RUN}main(JSON.parse({msg}), __ctx);{AFTER}",
+        "{prelude}\n{}const __ctx = {{ think: (prompt) => __c(\"__think\", {{ prompt: prompt }}) }};\n{CODE}{file}\n{END}{RUN}main(JSON.parse({msg}), __ctx);{AFTER}",
         script_bytes(file)
     )
 }

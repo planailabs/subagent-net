@@ -16,7 +16,9 @@ pub enum Instruction {
     LoadGlobal(String),
     StoreGlobal(String),
     /// (0032) A host module's free name: the global object's property (a
-    /// module's own bindings of the same name are not it).
+    /// module's own bindings of the same name are not it). (0036) And the
+    /// host's name (`__…`) in the program's own code: what the global
+    /// object has of it as the script sees it (none of the host's).
     LoadGlobalObject(String),
     DeclareLocal(String),
     /// (subnet patch) Read the closure's captured variable `n` (an index
@@ -318,6 +320,12 @@ pub enum Instruction {
     /// (0028) `new.target`: the constructor `new` was called on (the
     /// class of the instance a constructor makes), else `undefined`.
     NewTarget,
+    /// (0036) `name = v` of the host's name in the program's own code: the
+    /// global object's property, as the script sees it (strict mode's
+    /// `ReferenceError` if it has none).
+    StoreGlobalObject(String),
+    /// (0036) As `LoadGlobalObject`, `undefined` if it has none (`typeof`).
+    LoadGlobalObjectIfAny(String),
 }
 
 /// (0024) What a class definition pushed for one of its members.

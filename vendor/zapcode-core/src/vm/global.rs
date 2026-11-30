@@ -31,12 +31,35 @@ const NODE_ORDER: &[&str] = &[
     "Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "globalThis", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "console", "process", "global", "Buffer", "clearImmediate", "setImmediate", "URL", "URLSearchParams", "DOMException", "AbortController", "AbortSignal", "Event", "EventTarget", "TextEncoder", "TextDecoder", "TransformStream", "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController", "ByteLengthQueuingStrategy", "CountQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream", "clearInterval", "clearTimeout", "setInterval", "setTimeout", "queueMicrotask", "structuredClone", "atob", "btoa", "BroadcastChannel", "MessageChannel", "MessagePort", "Blob", "File", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming", "performance", "fetch", "FormData", "Headers", "Request", "Response", "MessageEvent", "WebSocket", "Iterator", "SharedArrayBuffer", "WebAssembly", "Navigator", "navigator", "crypto", "Crypto", "CryptoKey", "SubtleCrypto", "CustomEvent",
 ];
 
-/// A name `Object.keys(globalThis)` lists (not the host's internals).
-fn listed(name: &str) -> bool {
-    !name.starts_with("__")
-}
-
 impl Vm {
+    /// A name `Object.keys(globalThis)` lists (not the host's internals).
+    fn listed(&self, name: &str) -> bool {
+        if self.program.script_span.is_some() {
+            !self.host_private(name)
+        } else {
+            !name.starts_with("__")
+        }
+    }
+
+    /// (0036) Whether `name` is the host's own, which the program's own
+    /// code (after its `//# script` line) doesn't see: a `__…` name of the
+    /// prelude's top level (its `var`s, functions, `let`s, `const`s and
+    /// classes) or of the VM's own globals. The global object doesn't have
+    /// it (`in`, reads, keys, descriptors): what the script puts there of
+    /// that name is its own property.
+    pub(crate) fn host_private(&self, name: &str) -> bool {
+        self.program.script_span.is_some()
+            && name.starts_with("__")
+            && self
+                .program
+                .host_names
+                .get_or_init(|| {
+                    let p = &self.program;
+                    p.var_names.iter().chain(&p.lexical_names).map(String::as_str).chain(Self::BUILTIN_GLOBAL_NAMES.iter().copied()).chain(super::timers::FUNCTIONS.iter().copied()).filter(|n| n.starts_with("__")).map(str::to_string).collect()
+                })
+                .contains(name)
+    }
+
     /// The top-level frame's slot of the `var` (or function) `name`.
     fn var_slot(&self, name: &str) -> Option<usize> {
         if !self.program.var_names.iter().any(|n| n == name) {
@@ -49,8 +72,17 @@ impl Vm {
         Self::BUILTIN_GLOBAL_NAMES.contains(&name) && self.globals.get(name).is_some_and(super::is_builtin_global)
     }
 
-    /// `globalThis[name]`, if it has it.
+    /// `globalThis[name]`, if it has it. (0036) The host's own names it
+    /// hasn't (`host_global`).
     pub(crate) fn global_get(&self, name: &str) -> Option<Value> {
+        if self.host_private(name) {
+            return None;
+        }
+        self.host_global(name)
+    }
+
+    /// (0036) The global `name` (the host's own too).
+    pub(crate) fn host_global(&self, name: &str) -> Option<Value> {
         if let Some(i) = self.var_slot(name) {
             return self.frames.first().map(|f| match f.local(i) {
                 Value::Uninit => Value::Undefined,
@@ -73,13 +105,19 @@ impl Vm {
         if obj.borrow().has_own(name) && !obj.borrow().is_writable(name, false) {
             return Err(crate::error::ZapcodeError::TypeError(format!("Cannot assign to read only property '{name}' of object '#<Object>'")));
         }
+        // (0036) One of the host's names: the script's own property.
+        if self.host_private(name) {
+            let old = obj.borrow_mut().insert(Arc::from(name), v);
+            drop(old);
+            return Ok(());
+        }
         match self.var_slot(name) {
             Some(i) if !self.frames.is_empty() => self.frames[0].set_local(i, v.clone()),
             _ => {
                 self.globals.insert(name.to_string(), v.clone());
             }
         }
-        if listed(name) && !self.is_builtin_name(name) {
+        if self.listed(name) && !self.is_builtin_name(name) {
             let old = obj.borrow_mut().insert(Arc::from(name), v);
             drop(old);
         }
@@ -88,12 +126,22 @@ impl Vm {
 
     /// `name in globalThis`.
     pub(crate) fn global_has(&self, name: &str) -> bool {
+        // (0036) Not the host's own (the object's own, if the script made it).
+        if self.host_private(name) {
+            return false;
+        }
         self.var_slot(name).is_some() || (self.globals.contains_key(name) && !self.program.lexical_names.iter().any(|n| n == name))
     }
 
     /// `delete globalThis[name]`: one assigned through it goes (a `var`, a
     /// function and the built-ins stay, as in JavaScript); `true` if it went.
     pub(crate) fn global_delete(&mut self, obj: &ObjectRef, name: &str) -> bool {
+        // (0036) The script's own property of one of the host's names.
+        if self.host_private(name) {
+            let old = obj.borrow_mut().remove(name);
+            drop(old);
+            return true;
+        }
         if self.var_slot(name).is_some() || self.is_builtin_name(name) {
             return false;
         }
@@ -115,20 +163,20 @@ impl Vm {
                 listed_props.push((Arc::from(n), x));
             }
         }
-        let names: Vec<String> = self.program.var_names.iter().filter(|n| listed(n)).cloned().collect();
+        let names: Vec<String> = self.program.var_names.iter().filter(|n| self.listed(n)).cloned().collect();
         for n in names {
             if let Some(x) = self.global_get(&n) {
                 listed_props.push((Arc::from(n.as_str()), x));
             }
         }
         let lexical = &self.program.lexical_names;
-        let mut own: Vec<(&String, &Value)> = self.globals.iter().filter(|(k, v)| listed(k) && !lexical.contains(k) && !matches!(v, Value::Uninit) && !(Self::BUILTIN_GLOBAL_NAMES.contains(&k.as_str()) && super::is_builtin_global(v))).collect();
+        let mut own: Vec<(&String, &Value)> = self.globals.iter().filter(|(k, v)| self.listed(k) && !lexical.contains(k) && !matches!(v, Value::Uninit) && !(Self::BUILTIN_GLOBAL_NAMES.contains(&k.as_str()) && super::is_builtin_global(v))).collect();
         own.sort_by(|a, b| a.0.cmp(b.0));
         listed_props.extend(own.into_iter().map(|(k, x)| (Arc::from(k.as_str()), x.clone())));
         // The built-ins: not enumerable (and `undefined`, `NaN`, `Infinity` not writable either).
         let hidden: Vec<(Arc<str>, Value)> = Self::BUILTIN_GLOBAL_NAMES
             .iter()
-            .filter(|n| listed(n) && !listed_props.iter().any(|(k, _)| k.as_ref() == **n))
+            .filter(|n| self.listed(n) && !listed_props.iter().any(|(k, _)| k.as_ref() == **n))
             .filter_map(|n| self.globals.get(*n).filter(|x| super::is_builtin_global(x)).map(|x| (Arc::from(*n), x.clone())))
             .collect();
         let mut d = o.borrow_mut();

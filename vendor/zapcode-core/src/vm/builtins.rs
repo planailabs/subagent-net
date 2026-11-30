@@ -124,7 +124,8 @@ pub(crate) fn builtin_constructor(name: &str) -> Value {
     }
     // (0034) And node's functions written in JavaScript (`setTimeout`,
     // `setTimeout.prototype.constructor`).
-    if GLOBAL_FUNCTIONS.contains(&name) || matches!(name, "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone") {
+    // (0036) And node's `Timeout` and `Immediate` (its timers' classes).
+    if GLOBAL_FUNCTIONS.contains(&name) || matches!(name, "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" | "clearImmediate" | "queueMicrotask" | "structuredClone" | "Timeout" | "Immediate") {
         return Value::BuiltinMethod { object_name: Arc::from("__global__"), method_name: Arc::from(name) };
     }
     builtin_with(name, IndexMap::new())
@@ -149,7 +150,24 @@ pub(crate) const ERRORS: [&str; 8] = ["Error", "TypeError", "ReferenceError", "S
 /// the array methods, an error's `toString`) the VM finds by that name.
 /// (0032) The built-in iterators' prototypes (`%ArrayIteratorPrototype%`
 /// and its kin), by their tags.
-pub(crate) const ITERATOR_PROTOS: [&str; 7] = ["Array Iterator.prototype", "Map Iterator.prototype", "Set Iterator.prototype", "String Iterator.prototype", "RegExp String Iterator.prototype", "URLSearchParams Iterator.prototype", "Iterator Helper.prototype"];
+/// (0036) And `Intl.Segmenter`'s (its `Segments`' iterators).
+pub(crate) const ITERATOR_PROTOS: [&str; 8] = ["Array Iterator.prototype", "Map Iterator.prototype", "Set Iterator.prototype", "String Iterator.prototype", "RegExp String Iterator.prototype", "URLSearchParams Iterator.prototype", "Segmenter String Iterator.prototype", "Iterator Helper.prototype"];
+
+/// (0036) Where a `Segments` object (`Intl.Segmenter`'s `segment`) keeps
+/// its segments: a host's private name.
+pub(crate) const SEGMENTS: &str = "\u{2}0\u{2}host\u{2}#segments";
+
+/// (0036) A `Segments` object of these segments (each `{ segment, index,
+/// input, … }`): `%SegmentsPrototype%`'s (`containing`, `[Symbol.iterator]`).
+pub(crate) fn segments(items: Value) -> Value {
+    let mut d = ObjectData::new(IndexMap::new(), Some(builtin_proto("Segments.prototype")));
+    d.set_symbol(Arc::from(SEGMENTS), items);
+    Value::Object(ObjectRef::new(d))
+}
+
+/// (0036) `Iterator.from`'s wrappers' prototype (V8's
+/// `%WrapForValidIteratorPrototype%`): their `next` and `return`.
+pub(crate) const WRAP_PROTO: &str = "Iterator Wrap.prototype";
 
 /// (0035) The global object's prototype, as node's: an object of its own
 /// whose `constructor` is `Object`, inheriting `Object.prototype`.
@@ -170,7 +188,7 @@ pub(crate) fn builtin_proto(name: &str) -> Value {
         (n, _) if n.strip_suffix(".prototype").is_some_and(super::binary::is_typed) => Some(builtin_proto("TypedArray.prototype")),
         // (0032) The iterators' and generators' prototypes, and the
         // generator and async functions'.
-        (n, _) if ITERATOR_PROTOS.contains(&n) || n == "Generator.prototype" => Some(builtin_proto("Iterator.prototype")),
+        (n, _) if ITERATOR_PROTOS.contains(&n) || n == "Generator.prototype" || n == WRAP_PROTO => Some(builtin_proto("Iterator.prototype")),
         ("AsyncGenerator.prototype", _) => Some(builtin_proto("AsyncIterator.prototype")),
         ("GeneratorFunction.prototype" | "AsyncGeneratorFunction.prototype" | "AsyncFunction.prototype", _) => Some(builtin_proto("Function.prototype")),
         _ => None,
@@ -326,6 +344,17 @@ pub(crate) fn proto_value(v: &Value) -> Value {
             builtin_proto(&format!("{}.prototype", o.borrow().iterator().map(|it| it.tag_name()).unwrap_or_default()))
         }
         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().ext(), Some(crate::value::Ext::Helper(_))) => builtin_proto("Iterator Helper.prototype"),
+        // (0036) A built-in kind's instance: its kind's prototype
+        // (`Object.getPrototypeOf(new Map()) === Map.prototype`).
+        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && kind_proto(o).is_some() => builtin_proto(&kind_proto(o).unwrap_or_default()),
+        // (0036) An `Intl` object's: its kind's prototype (`Intl.Collator.prototype`).
+        Value::Object(o) if matches!(o.proto_of(), Proto::Default) && matches!(o.borrow().ext(), Some(crate::value::Ext::Intl(_))) => {
+            let kind = match o.borrow().ext() {
+                Some(crate::value::Ext::Intl(i)) => i.kind_name(),
+                _ => "",
+            };
+            builtin_proto(&format!("Intl.{kind}.prototype"))
+        }
         // (0035) The global object's: node's, an object of its own (its
         // `constructor` `Object`) inheriting `Object.prototype`.
         Value::Object(o) if matches!(o.proto_of(), Proto::Default) && o.builtin_identity().as_deref() == Some("globalThis") => builtin_proto(GLOBAL_PROTO),
@@ -340,6 +369,16 @@ pub(crate) fn proto_value(v: &Value) -> Value {
         // (0026) A subclass's instance: its class's prototype.
         Value::Array(_) | Value::Map(_) if super::subclass::custom_proto(v).is_some() => Value::Object(super::subclass::custom_proto(v).expect("a prototype")),
         Value::Array(_) => builtin_proto("Array.prototype"),
+        // (0036) A Set's, a Map's, a WeakSet's, a WeakMap's.
+        Value::Map(m) => {
+            let m = m.borrow();
+            builtin_proto(match (m.weak, m.is_set) {
+                (true, true) => "WeakSet.prototype",
+                (true, false) => "WeakMap.prototype",
+                (false, true) => "Set.prototype",
+                (false, false) => "Map.prototype",
+            })
+        }
         // (0032) A generator: its function's `prototype`.
         Value::Generator(g) => match g.proto() {
             Some(p @ Value::Object(_)) => p.clone(),
@@ -360,6 +399,38 @@ pub(crate) fn proto_value(v: &Value) -> Value {
     }
 }
 
+/// (0036) The prototype of a built-in kind's instance, by its name.
+pub(crate) fn kind_proto(o: &ObjectRef) -> Option<String> {
+    use crate::value::Ext;
+    let d = o.borrow();
+    Some(match d.kind() {
+        ObjectKind::Promise => "Promise.prototype".to_string(),
+        _ => match d.ext()? {
+            Ext::RegExp(_) => "RegExp.prototype".to_string(),
+            Ext::WeakRef(_) => "WeakRef.prototype".to_string(),
+            Ext::Registry(_) => "FinalizationRegistry.prototype".to_string(),
+            Ext::Buffer(_) if d.symbol(crate::value::SHARED).is_some() => "SharedArrayBuffer.prototype".to_string(),
+            Ext::Buffer(_) => "ArrayBuffer.prototype".to_string(),
+            Ext::View { kind, .. } => format!("{kind}.prototype"),
+            Ext::Encoder => "TextEncoder.prototype".to_string(),
+            Ext::Decoder { .. } => "TextDecoder.prototype".to_string(),
+            Ext::Url { .. } => "URL.prototype".to_string(),
+            Ext::Params { .. } => "URLSearchParams.prototype".to_string(),
+            Ext::Timer { kind, .. } if *kind == super::timers::Kind::Immediate => "Immediate.prototype".to_string(),
+            Ext::Timer { .. } => "Timeout.prototype".to_string(),
+            Ext::Boxed(v) => match v {
+                Value::String(_) => "String.prototype",
+                Value::Bool(_) => "Boolean.prototype",
+                Value::Symbol(_) => "Symbol.prototype",
+                Value::BigInt(_) => "BigInt.prototype",
+                _ => "Number.prototype",
+            }
+            .to_string(),
+            _ => return None,
+        },
+    })
+}
+
 /// (subnet patch) Whether the object is a function: a class, a bound
 /// function, a built-in constructor.
 fn is_function_object(o: &ObjectRef) -> bool {
@@ -376,6 +447,8 @@ pub(crate) fn object_proto_method(this: Option<&Value>, method: &str, args: &[Va
             let enumerable = method == "propertyIsEnumerable";
             Value::Bool(match (this, args.first()) {
                 (Value::Object(o), Some(Value::Symbol(s))) => if enumerable { o.borrow().is_symbol_enumerable(s) } else { o.borrow().symbol(s).is_some() && !crate::value::is_private_name(s) },
+                // (0036) A typed array's elements.
+                (v @ Value::Object(_), _) if super::binary::typed_has(v, &key) => true,
                 (Value::Object(o), _) => {
                     let o = o.borrow();
                     o.has_own(&key) && (!enumerable || o.is_enumerable(&key))
@@ -1970,7 +2043,9 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
                 // (0032) Its own enumerable ones.
                 Value::Function(f) => Ok(Some(Value::array(f.props().map(|p| p.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect()).unwrap_or_default()))),
                 Value::Object(map) => {
-                    let keys: Vec<Value> = map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())).collect();
+                    // (0036) A typed array's indices first.
+                    let mut keys = super::binary::typed_keys(obj);
+                    keys.extend(map.borrow().enumerable().map(|(k, _)| Value::String(k.clone())));
                     Ok(Some(Value::array(keys)))
                 }
                 _ => Ok(Some(Value::array(Vec::new()))),
@@ -2064,6 +2139,10 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
         // what they no longer allow is a `TypeError`).
         "freeze" | "seal" | "preventExtensions" => {
             let v = args.first().cloned().unwrap_or_default();
+            // (0036) V8's: a typed array's elements can't be frozen.
+            if method == "freeze" && super::binary::typed_count(&v).is_some_and(|n| n > 0) {
+                return Err(ZapcodeError::TypeError("Cannot freeze array buffer views with elements".to_string()));
+            }
             super::objects::close(&v, match method { "freeze" => 3, "seal" => 2, _ => 1 });
             Ok(Some(v))
         }
@@ -2102,7 +2181,8 @@ pub(crate) fn call_object_method(method: &str, args: &[Value]) -> Result<Option<
         // (0024) `Object.hasOwn(o, k)`, `Object.getOwnPropertyNames(o)`.
         "hasOwn" => Ok(object_proto_method(args.first(), "hasOwnProperty", args.get(1..).unwrap_or(&[]))),
         "getOwnPropertyNames" => Ok(Some(Value::array(match args.first() {
-            Some(Value::Object(o)) => o.borrow().iter().map(|(k, _)| Value::String(k.clone())).collect(),
+            // (0036) A typed array's indices first.
+            Some(v @ Value::Object(o)) => super::binary::typed_keys(v).into_iter().chain(o.borrow().iter().map(|(k, _)| Value::String(k.clone()))).collect(),
             Some(Value::Array(a)) => {
                 let mut keys: Vec<Value> = a.own_keys().into_iter().map(Value::String).collect();
                 let n = a.borrow().iter().filter(|v| !matches!(v, Value::Hole)).count();
@@ -2220,17 +2300,11 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             if is_promise(&val) {
                 return Ok(Some(val));
             }
-            let mut obj = IndexMap::new();
-            obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
-            obj.insert(Arc::from("value"), val);
-            Ok(Some(promise(obj)))
+            Ok(Some(promise("resolved", Some(("value", val)), false)))
         }
         "reject" => {
             let reason = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut obj = IndexMap::new();
-            obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
-            obj.insert(Arc::from("reason"), reason);
-            Ok(Some(promise(obj)))
+            Ok(Some(promise("rejected", Some(("reason", reason)), false)))
         }
         "all" => {
             // Basic Promise.all: takes an array of resolved promises and returns
@@ -2241,37 +2315,40 @@ fn call_promise_method(method: &str, args: &[Value]) -> Result<Option<Value>> {
             };
             let mut results = Vec::with_capacity(arr.len());
             for item in &arr {
-                if is_promise(item) {
-                    if let Value::Object(map) = item {
-                        if let Some(Value::String(status)) = map.get("status") {
-                            if status.as_ref() == "rejected" {
-                                // Promise.all rejects with the first rejection reason
-                                return Ok(Some(item.clone()));
-                            }
-                        }
-                        results.push(map.get("value").unwrap_or(Value::Undefined));
-                    }
-                } else {
-                    results.push(item.clone());
+                match promise_state(item) {
+                    // Promise.all rejects with the first rejection reason
+                    Some(PromiseState::Rejected(..)) => return Ok(Some(item.clone())),
+                    Some(PromiseState::Resolved(v)) => results.push(v),
+                    Some(PromiseState::Pending) => results.push(Value::Undefined),
+                    None => results.push(item.clone()),
                 }
             }
-            let mut obj = IndexMap::new();
-            obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
-            obj.insert(Arc::from("value"), Value::array(results));
-            Ok(Some(promise(obj)))
+            Ok(Some(promise("resolved", Some(("value", Value::array(results))), false)))
         }
         _ => Ok(None),
     }
 }
 
 /// (subnet patch) A promise the VM made: marked as one outside its
-/// properties (so no data can pass for one), which are not enumerable.
-fn promise(props: IndexMap<Arc<str>, Value>) -> Value {
-    let mut data = ObjectData::with_kind(props, ObjectKind::Promise);
-    for k in ["status", "value", "reason", "vmerror"] {
-        data.hide(Arc::from(k));
+/// properties (so no data can pass for one). (0036) Its state is the
+/// host's (`promise_slot`): none of its properties, which a script's own
+/// (`p.status = …`) can't change and no listing shows.
+fn promise(status: &str, slot: Option<(&str, Value)>, vm_error: bool) -> Value {
+    let mut data = ObjectData::with_kind(IndexMap::new(), ObjectKind::Promise);
+    data.set_symbol(promise_slot("status"), Value::String(Arc::from(status)));
+    if let Some((k, v)) = slot {
+        data.set_symbol(promise_slot(k), v);
+    }
+    if vm_error {
+        data.set_symbol(promise_slot("vmerror"), Value::Bool(true));
     }
     Value::Object(ObjectRef::new(data))
+}
+
+/// (0036) Where a promise keeps its `status`, `value`, `reason` and
+/// `vmerror`: a host's private name.
+fn promise_slot(k: &str) -> Arc<str> {
+    Arc::from(format!("\u{2}0\u{2}host\u{2}#promise.{k}").as_str())
 }
 
 /// (subnet patch) Where a promise the VM made is.
@@ -2291,11 +2368,10 @@ pub(crate) fn promise_state(v: &Value) -> Option<PromiseState> {
     }
     let Value::Object(o) = v else { return None };
     let o = o.borrow();
-    Some(match o.get("status") {
-        Some(Value::String(s)) if s.as_ref() == "resolved" => PromiseState::Resolved(o.get("value").cloned().unwrap_or_default()),
-        Some(Value::String(s)) if s.as_ref() == "rejected" => {
-            PromiseState::Rejected(o.get("reason").cloned().unwrap_or_default(), o.get("vmerror").is_some_and(Value::is_truthy))
-        }
+    let get = |k: &str| o.symbol(&promise_slot(k)).cloned();
+    Some(match get("status") {
+        Some(Value::String(s)) if s.as_ref() == "resolved" => PromiseState::Resolved(get("value").unwrap_or_default()),
+        Some(Value::String(s)) if s.as_ref() == "rejected" => PromiseState::Rejected(get("reason").unwrap_or_default(), get("vmerror").is_some_and(|v| v.is_truthy())),
         _ => PromiseState::Pending,
     })
 }
@@ -2303,21 +2379,13 @@ pub(crate) fn promise_state(v: &Value) -> Option<PromiseState> {
 /// (subnet patch) A new rejected promise (`vm_error`: its reason is an
 /// error the VM raised).
 pub(crate) fn rejected_promise(reason: Value, vm_error: bool) -> Value {
-    let mut obj = IndexMap::new();
-    obj.insert(Arc::from("status"), Value::String(Arc::from("rejected")));
-    obj.insert(Arc::from("reason"), reason);
-    if vm_error {
-        obj.insert(Arc::from("vmerror"), Value::Bool(true));
-    }
-    promise(obj)
+    promise("rejected", Some(("reason", reason)), vm_error)
 }
 
 /// (subnet patch) A new promise, pending (`new Promise(…)`, before its
 /// executor settles it).
 pub(crate) fn pending_promise() -> Value {
-    let mut obj = IndexMap::new();
-    obj.insert(Arc::from("status"), Value::String(Arc::from("pending")));
-    promise(obj)
+    promise("pending", None, false)
 }
 
 /// (subnet patch) Settle the pending promise `p`: resolved with `value`,
@@ -2330,12 +2398,10 @@ pub(crate) fn settle_promise(p: &Value, outcome: PromiseState) {
         PromiseState::Rejected(r, vm) => ("rejected", "reason", r, vm),
         PromiseState::Pending => return,
     };
-    o.insert(Arc::from("status"), Value::String(Arc::from(status)));
-    o.insert(Arc::from(key), v);
-    o.hide(Arc::from(key));
+    let old = (o.set_symbol(promise_slot("status"), Value::String(Arc::from(status))), o.set_symbol(promise_slot(key), v));
+    drop(old);
     if vm_error {
-        o.insert(Arc::from("vmerror"), Value::Bool(true));
-        o.hide(Arc::from("vmerror"));
+        o.set_symbol(promise_slot("vmerror"), Value::Bool(true));
     }
 }
 
@@ -2353,10 +2419,7 @@ pub fn make_resolved_promise(val: Value) -> Value {
     if is_promise(&val) {
         return val;
     }
-    let mut obj = IndexMap::new();
-    obj.insert(Arc::from("status"), Value::String(Arc::from("resolved")));
-    obj.insert(Arc::from("value"), val);
-    promise(obj)
+    promise("resolved", Some(("value", val)), false)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -3102,6 +3165,11 @@ pub(crate) fn own_data_entries(v: &Value) -> Vec<(Arc<str>, Value)> {
             })
             .collect(),
         Value::String(s) => (0..crate::utf16::len(s)).map(|i| (Arc::from(i.to_string().as_str()), Value::String(Arc::from(crate::utf16::slice(s, i, i + 1).as_str())))).collect(),
+        // (0036) A typed array's elements first.
+        Value::Object(o) if super::binary::typed_count(v).is_some() => {
+            let items = super::binary::typed_items(v).unwrap_or_default();
+            items.into_iter().enumerate().map(|(i, x)| (Arc::from(i.to_string().as_str()), x)).chain(o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone()))).collect()
+        }
         Value::Object(o) => o.borrow().enumerable().map(|(k, x)| (k.clone(), x.clone())).collect(),
         // (0028) Not its `prototype` (not enumerable).
         // (0032) Its own enumerable data ones.

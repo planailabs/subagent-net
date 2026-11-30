@@ -7212,3 +7212,81 @@ function W() {} Object.setPrototypeOf(W, Array.isArray);
  [Object.getPrototypeOf(W) === Array.isArray].join()].join("\n")"#;
     assert_eq!(text(code), "true,a,P,false\nx,Symbol(k),1,x,42,true,false\na,b|z,Symbol(k),Symbol(k2)\nobject,true,length,name,prototype\ntrue,5\ntee,7,tee\ntrue,false\ntrue");
 }
+
+// 0036
+
+#[test]
+fn the_hosts_names_are_none_of_the_programs_own() {
+    // (0036) A program's own code (after its `//# script` line, before
+    // `//# end`) sees none of the host's `__…` names of its top level or of
+    // the VM: node's `ReferenceError`, `typeof` `"undefined"`, none of the
+    // global object's; what it binds or puts there of such a name is its
+    // own. The code around it (the host's) still sees them.
+    let code = "var __secret = 1;\nfunction __helper() { return 2; }\nlet __lexical = 3;\nvar visible = 4;\n//# script\nconst t = (f) => { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } };\nglobalThis.out = [t(() => __secret), t(() => __helper()), t(() => __lexical), t(() => typeof __secret), t(() => typeof __format), t(() => '__secret' in globalThis), t(() => globalThis.__helper), t(() => __inspect(1)), t(() => visible), t(() => Object.keys(globalThis).filter((k) => k.startsWith('__')).join())];\nglobalThis.__secret = 'mine';\nlet __own = 5;\nout.push(t(() => __secret), String(__own), t(() => { __nope = 1; }), t(() => typeof __proto__), t(() => Object.keys(globalThis).filter((k) => k.startsWith('__')).join()));\n//# end\nout.join('|') + '|' + __secret + __helper() + __lexical";
+    assert_eq!(
+        text(code),
+        "ReferenceError: __secret is not defined|ReferenceError: __helper is not defined|ReferenceError: __lexical is not defined|undefined|undefined|false|undefined|ReferenceError: __inspect is not defined|4||mine|5|ReferenceError: __nope is not defined|object|__secret|123"
+    );
+}
+
+#[test]
+fn show_hidden_lists_the_builtins_members_as_node() {
+    // (0036) `showHidden` lists a built-in's own members as reflected
+    // (`Reflect.ownKeys` and the descriptors), one of node's names is the
+    // one however reached (`[Circular]`), node's prototype properties
+    // (`protoProps`: `TypedArray`'s `[Symbol.species]`, a class's getters),
+    // an error class's prototype as an error, a weak collection's entries,
+    // a negative depth past the value itself. (node 22's output.)
+    let i = |x: &str, d: i64| text(&format!("__inspect({x}, {d}, {{ showHidden: true, depth: {d}, breakLength: 120 }})"));
+    assert_eq!(i("Function.prototype", 0), "[Function (anonymous)] Object {\n  [length]: 0,\n  [name]: '',\n  [arguments]: [Getter/Setter],\n  [caller]: [Getter/Setter],\n  [constructor]: [Function],\n  [apply]: [Function],\n  [bind]: [Function],\n  [call]: [Function],\n  [toString]: [Function],\n  [Symbol(Symbol.hasInstance)]: [Function]\n}");
+    assert_eq!(i("Array.prototype", 0).split('\n').take(3).collect::<Vec<_>>().join("|"), "Object(0) [|  [length]: 0,|  [constructor]: [Function],");
+    assert_eq!(i("Reflect", 0).split('\n').count(), 16);
+    assert_eq!(i("TypeError.prototype", 0), "[Error [TypeError]] { [constructor]: [Function], [name]: 'TypeError', [message]: '' }");
+    assert_eq!(i("Uint8Array", 0), "[Function: Uint8Array] {\n  [length]: 3,\n  [name]: 'Uint8Array',\n  [prototype]: [TypedArray],\n  [BYTES_PER_ELEMENT]: 1,\n  [Symbol(Symbol.species)]: [Getter]\n}");
+    assert_eq!(i("new WeakSet([Array])", 0), "WeakSet { [Function] }");
+    assert_eq!(i("[].values()", 0), "Object [Array Iterator] { [Symbol(Symbol.toStringTag)]: 'Array Iterator' }");
+    assert_eq!(i("{ a: 1 }", -1), "[Object]");
+    assert_eq!(i("new (class extends Map { get q() { return 1; } })()", 0), "Map(0) { [q]: [Getter] }");
+}
+
+#[test]
+fn builtin_instances_reflect_as_v8s() {
+    // (0036) A built-in kind's instance has its kind's prototype; a typed
+    // array's elements are its own properties (listed, `in`, described,
+    // spread, not frozen); a subclass's own iterator is iterated; an
+    // `Intl.Segmenter`'s `segment` is a `Segments` (`containing`); the
+    // iterator helpers' `next`/`return` are their prototypes'; strict
+    // mode's `callee` is not configurable; `Proxy` has no `prototype`; a
+    // streaming `TextDecoder` keeps an incomplete sequence for the next
+    // bytes; a promise's state is none of its keys. (node 22's output, in
+    // strict mode.)
+    let code = r#"const P = Object.getPrototypeOf;
+const out = [];
+out.push([[new Map(), Map], [new WeakSet(), WeakSet], [Promise.resolve(), Promise], [/a/, RegExp], [new ArrayBuffer(1), ArrayBuffer], [new DataView(new ArrayBuffer(1)), DataView], [new Uint8Array(1), Uint8Array], [new Number(1), Number], [new Intl.Collator(), Intl.Collator]].map(([v, C]) => P(v) === C.prototype).join());
+const u = new Uint8Array([5, 6]); u.x = 1;
+out.push(JSON.stringify([Object.keys(u), "1" in u, "2" in u, Object.hasOwn(u, 0), { ...u }, Object.entries(u), Object.getOwnPropertyDescriptor(u, "1")]), JSON.stringify(u));
+try { Object.freeze(u); } catch (e) { out.push(e.message); }
+class S extends Set { *[Symbol.iterator]() { yield "own"; } }
+out.push(JSON.stringify([[...new S([1])], Array.from(new S([1])), [...new Map(new (class extends Map { *[Symbol.iterator]() { yield [1, 2]; } })())]]));
+const segs = new Intl.Segmenter("en", { granularity: "word" }).segment("hi there");
+out.push([segs.containing(4).segment, [...segs].length, Object.prototype.toString.call(segs[Symbol.iterator]()), Object.prototype.toString.call(segs)].join());
+const h = [1].values().map((x) => x), w = Iterator.from({ next() { return { done: true }; } });
+out.push(JSON.stringify([Reflect.ownKeys(h).length, Reflect.ownKeys(P(h)).map(String), Reflect.ownKeys(P(w)), P(P(h)) === Iterator.prototype, P(h) === P(w)]));
+out.push([Object.getOwnPropertyDescriptor((function () { return arguments; })(), "callee").configurable, typeof Proxy.prototype, "prototype" in Proxy].join());
+const d = new TextDecoder(); out.push(JSON.stringify([d.decode(new Uint8Array([0xE2, 0x82]), { stream: true }), d.decode(new Uint8Array([0xAC])), d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 65]))]));
+const p = Promise.resolve(1); p.status = "x"; out.push(JSON.stringify([Reflect.ownKeys(Promise.resolve(2)), Reflect.ownKeys(p)]));
+out.join("\n")"#;
+    assert_eq!(
+        text(code),
+        r#"true,true,true,true,true,true,true,true,true
+[["0","1","x"],true,false,true,{"0":5,"1":6,"x":1},[["0",5],["1",6],["x",1]],{"value":6,"writable":true,"enumerable":true,"configurable":true}]
+{"0":5,"1":6,"x":1}
+Cannot freeze array buffer views with elements
+[["own"],["own"],[[1,2]]]
+there,3,[object Segmenter String Iterator],[object Object]
+[0,["next","return","Symbol(Symbol.toStringTag)"],["next","return"],true,false]
+false,undefined,false
+["","€","A"]
+[[],["status"]]"#
+    );
+}

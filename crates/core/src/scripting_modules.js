@@ -740,7 +740,7 @@ __defineModule("internal/worker/js_transferable", (module) => {
 });
 __defineModule("internal/worker/io", (module) => { module.exports = __nodeRequire("internal/messaging"); });
 __defineModule("internal/blob", (module) => { module.exports = { Blob, isBlob: (o) => o instanceof Blob }; });
-__defineModule("internal/buffer", (module) => { module.exports = { FastBuffer }; });
+__defineModule("internal/buffer", (module) => { module.exports = { FastBuffer: __FastBuffer }; });
 // (0033) What undici's Headers and FormData load of what needs a machine.
 __defineModule("internal/deps/undici/machine/http", (module) => { module.exports = { IncomingMessage: class IncomingMessage {}, STATUS_CODES: {} }; });
 __defineModule("internal/deps/undici/machine/net", (module) => { module.exports = { isIP: (s) => (/^\d{1,3}(\.\d{1,3}){3}$/.test(s) ? 4 : /^[0-9a-f:]+$/i.test(s) && s.includes(":") ? 6 : 0) }; });

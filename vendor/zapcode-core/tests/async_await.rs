@@ -488,8 +488,11 @@ fn test_promise_resolve_creates_object() {
             let map = map.borrow();
             // (subnet patch) Marked as a promise outside its keys.
             assert_eq!(map.get("__promise__"), None);
-            assert_eq!(map.get("status"), Some(&Value::String("resolved".into())));
-            assert_eq!(map.get("value"), Some(&Value::Int(42)));
+            // (0036) Its state is the host's, none of its keys (no listing
+            // shows it, no assignment changes it).
+            assert_eq!(map.get("status"), None);
+            assert_eq!(map.symbol("\u{2}0\u{2}host\u{2}#promise.status"), Some(&Value::String("resolved".into())));
+            assert_eq!(map.symbol("\u{2}0\u{2}host\u{2}#promise.value"), Some(&Value::Int(42)));
         }
         other => panic!("expected object, got {:?}", other),
     }

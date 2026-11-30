@@ -96,7 +96,7 @@ pub(crate) fn member_getter(name: &str, key: &str) -> bool {
 
 /// What a built-in subject is: its name in the table, and whether it is
 /// one that can't be changed.
-fn builtin_subject(v: &Value) -> Option<(String, bool)> {
+pub(crate) fn builtin_subject(v: &Value) -> Option<(String, bool)> {
     match v {
         Value::Object(o) => {
             if let Some(n) = o.builtin_identity() {
@@ -138,13 +138,13 @@ fn fallback(name: &str, key: &Value) -> Value {
 }
 
 /// An own member found: its key, and either its value or its accessor.
-struct Own {
-    key: Value,
-    value: Value,
-    get: Option<Value>,
-    set: Option<Value>,
+pub(crate) struct Own {
+    pub(crate) key: Value,
+    pub(crate) value: Value,
+    pub(crate) get: Option<Value>,
+    pub(crate) set: Option<Value>,
     writable: bool,
-    enumerable: bool,
+    pub(crate) enumerable: bool,
     configurable: bool,
 }
 
@@ -233,35 +233,23 @@ impl Vm {
         Ok(out)
     }
 
-    /// (0030) `Object.getOwnPropertyNames`, `Reflect.ownKeys`,
-    /// `Object.getOwnPropertySymbols`, the descriptors, `hasOwn` and
-    /// `hasOwnProperty`, and `isFrozen`/`isSealed`/`isExtensible`, of a
-    /// built-in: node's members (`None`: not one, or the VM's own answer).
-    pub(crate) fn builtin_reflect(&mut self, object: &str, method: &str, receiver: Option<&Value>, args: &[Value]) -> Result<Option<Value>> {
-        let subject = if object == "Object.prototype" { receiver.cloned().unwrap_or_default() } else { args.first().cloned().unwrap_or_default() };
-        let wanted = matches!(
-            (object, method),
-            ("Object", "getOwnPropertyNames" | "getOwnPropertySymbols" | "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors" | "hasOwn" | "isFrozen" | "isSealed" | "isExtensible")
-                | ("Reflect", "ownKeys" | "getOwnPropertyDescriptor" | "isExtensible")
-                | ("Object.prototype", "hasOwnProperty")
-        );
-        if !wanted {
-            return Ok(None);
-        }
-        let Some((name, frozen)) = builtin_subject(&subject) else { return Ok(None) };
-        // A class of the script's (or a function) isn't one.
-        if let Value::Object(o) = &subject {
+    /// (0036) A built-in's own members, as `Reflect.ownKeys` and the
+    /// descriptors have them (`None`: not one): what `showHidden` shows.
+    pub(crate) fn builtin_members(&mut self, subject: &Value) -> Result<Option<Vec<Own>>> {
+        let Some((name, frozen)) = builtin_subject(subject) else { return Ok(None) };
+        if let Value::Object(o) = subject {
             if matches!(o.borrow().kind(), ObjectKind::Class(_)) && !name.ends_with("Error") {
                 return Ok(None);
             }
         }
-        match method {
-            "isFrozen" | "isSealed" if frozen => return Ok(Some(Value::Bool(true))),
-            "isExtensible" if frozen => return Ok(Some(Value::Bool(false))),
-            "isFrozen" | "isSealed" | "isExtensible" => return Ok(None),
-            _ => {}
-        }
-        let mut own = self.builtin_own(&subject, &name, frozen)?;
+        self.members_of(subject, &name, frozen).map(Some)
+    }
+
+    /// node's members of the built-in `name`, and (after them) what the
+    /// object has of its own besides.
+    fn members_of(&mut self, subject: &Value, name: &str, frozen: bool) -> Result<Vec<Own>> {
+        let subject = subject.clone();
+        let mut own = self.builtin_own(&subject, name, frozen)?;
         // The rest: what the object has of its own besides (a kept
         // namespace's script-set members, an error prototype's).
         if let Value::Object(o) = &subject {
@@ -297,8 +285,41 @@ impl Vm {
                 own.push(Own { key: Value::Symbol(s), value, get: None, set: None, writable: !frozen, enumerable: false, configurable: !frozen });
             }
         }
+        Ok(own)
+    }
+
+    /// (0030) `Object.getOwnPropertyNames`, `Reflect.ownKeys`,
+    /// `Object.getOwnPropertySymbols`, the descriptors, `hasOwn` and
+    /// `hasOwnProperty`, and `isFrozen`/`isSealed`/`isExtensible`, of a
+    /// built-in: node's members (`None`: not one, or the VM's own answer).
+    pub(crate) fn builtin_reflect(&mut self, object: &str, method: &str, receiver: Option<&Value>, args: &[Value]) -> Result<Option<Value>> {
+        let subject = if object == "Object.prototype" { receiver.cloned().unwrap_or_default() } else { args.first().cloned().unwrap_or_default() };
+        let wanted = matches!(
+            (object, method),
+            ("Object", "getOwnPropertyNames" | "getOwnPropertySymbols" | "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors" | "hasOwn" | "isFrozen" | "isSealed" | "isExtensible")
+                | ("Reflect", "ownKeys" | "getOwnPropertyDescriptor" | "isExtensible")
+                | ("Object.prototype", "hasOwnProperty")
+        );
+        if !wanted {
+            return Ok(None);
+        }
+        let Some((name, frozen)) = builtin_subject(&subject) else { return Ok(None) };
+        // A class of the script's (or a function) isn't one.
+        if let Value::Object(o) = &subject {
+            if matches!(o.borrow().kind(), ObjectKind::Class(_)) && !name.ends_with("Error") {
+                return Ok(None);
+            }
+        }
+        match method {
+            "isFrozen" | "isSealed" if frozen => return Ok(Some(Value::Bool(true))),
+            "isExtensible" if frozen => return Ok(Some(Value::Bool(false))),
+            "isFrozen" | "isSealed" | "isExtensible" => return Ok(None),
+            _ => {}
+        }
+        let own = self.members_of(&subject, &name, frozen)?;
         self.tracker.track_allocations(&self.limits, own.len() + 1)?;
         let descriptor = |x: &Own| -> Value {
+
             let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
             if x.get.is_some() || x.set.is_some() {
                 m.insert(Arc::from("get"), x.get.clone().unwrap_or_default());

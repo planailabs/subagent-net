@@ -3,7 +3,7 @@
   Object.defineProperties(constants, { MAX_LENGTH: { enumerable: true, writable: false, configurable: false }, MAX_STRING_LENGTH: { enumerable: true, writable: false, configurable: false } });
   module.exports = {
     // (0035) node 22's, not deprecated at run time.
-    Buffer, SlowBuffer,
+    Buffer, SlowBuffer: __SlowBuffer,
     transcode: function transcode(source, fromEnc, toEnc) { return Buffer.from(Buffer.from(source).toString(fromEnc), toEnc); },
     isUtf8: function isUtf8(input) { try { new TextDecoder("utf-8", { fatal: true }).decode(input); return true; } catch { return false; } },
     isAscii: function isAscii(input) { const b = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength); for (let i = 0; i < b.length; i++) { if (b[i] > 127) { return false; } } return true; },

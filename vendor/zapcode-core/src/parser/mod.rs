@@ -74,6 +74,7 @@ fn parse_as(source: &str, host_module: bool) -> Result<Program> {
 
     Ok(Program {
         script_from: lowerer.script_from,
+        script_span: lowerer.script_span,
         body: lowerer.body,
         functions: lowerer.functions,
         source: source.to_string(),
@@ -595,6 +596,8 @@ struct AstLowerer<'a> {
     source: &'a str,
     /// (0032) See `Program::script_from`.
     script_from: usize,
+    /// (0036) See `Program::script_span`.
+    script_span: Option<(u32, u32)>,
     /// (0032) Where the functions V8 leaves without a guessed name start.
     unnamed: HashSet<u32>,
     body: Vec<Statement>,
@@ -628,6 +631,15 @@ struct AstLowerer<'a> {
 pub const IMPORT: &str = "__import";
 /// (0032) What a module's `import.meta` is: a host's object.
 pub const IMPORT_META: &str = "__importMeta";
+/// (0036) What marks a name the parser writes for the host (`import(…)`'s
+/// `__import`): the host's binding of it, though the program's own code
+/// sees none of the host's names (no script can write it).
+pub const HOST_NAME: &str = "\u{0}";
+
+/// (0036) The host's name `n` (see `HOST_NAME`).
+fn host_ident(n: &str) -> Expr {
+    Expr::Ident(format!("{HOST_NAME}{n}"))
+}
 
 
 impl<'a> AstLowerer<'a> {
@@ -636,6 +648,7 @@ impl<'a> AstLowerer<'a> {
             source,
             unnamed: HashSet::new(),
             script_from: 0,
+            script_span: None,
             body: Vec::new(),
             functions: Vec::new(),
             private_scopes: Vec::new(),
@@ -689,6 +702,11 @@ impl<'a> AstLowerer<'a> {
         // the program's code after a `//# script` line if it has one (a
         // host's prelude comes before it).
         let start = program.comments.iter().find(|c| self.source.get(c.span.start as usize..c.span.end as usize) == Some("//# script")).map_or(0, |c| c.span.end);
+        // (0036) And where it ends (its `//# end` line).
+        if start > 0 {
+            let end = program.comments.iter().find(|c| c.span.start >= start && self.source.get(c.span.start as usize..c.span.end as usize) == Some("//# end")).map_or(u32::MAX, |c| c.span.start);
+            self.script_span = Some((start, end));
+        }
         let mut imports = Vec::new();
         let mut first = None;
         for stmt in &program.body {
@@ -925,7 +943,7 @@ impl<'a> AstLowerer<'a> {
             }
         }
         let call = Expr::Call {
-            callee: Box::new(Expr::Ident(IMPORT.to_string())),
+            callee: Box::new(host_ident(IMPORT)),
             args: vec![Expr::StringLit(s.source.value.to_string()), Expr::Array(names)],
             optional: false,
             pos: s.source.span.start,
@@ -2222,14 +2240,14 @@ impl<'a> AstLowerer<'a> {
             // (0028) `new.target` (not `import.meta`).
             ast::Expression::MetaProperty(s) if s.meta.name == "new" && s.property.name == "target" => Ok(Expr::NewTarget),
             // (0032) A module's `import.meta`: the host's (`__importMeta`).
-            ast::Expression::MetaProperty(s) if self.modules && s.meta.name == "import" && s.property.name == "meta" => Ok(Expr::Ident(IMPORT_META.to_string())),
+            ast::Expression::MetaProperty(s) if self.modules && s.meta.name == "import" && s.property.name == "meta" => Ok(host_ident(IMPORT_META)),
             ast::Expression::MetaProperty(s) => {
                 Err(self.unsupported(s.span, "meta properties are not supported"))
             }
             // (0031) `import(s)`: the host's `__import(s)`, a promise.
             ast::Expression::ImportExpression(s) if self.modules => {
                 let source = self.lower_expr(&s.source)?;
-                Ok(Expr::Call { callee: Box::new(Expr::Ident(IMPORT.to_string())), args: vec![source], optional: false, pos: s.span.start })
+                Ok(Expr::Call { callee: Box::new(host_ident(IMPORT)), args: vec![source], optional: false, pos: s.span.start })
             }
             ast::Expression::ImportExpression(s) => Err(ZapcodeError::SandboxViolation(format!(
                 "dynamic import() is forbidden in the sandbox (at {}..{})",

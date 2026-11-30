@@ -191,7 +191,7 @@ function __argType(v) {
 // A listener in its type's list, as node's.
 const __kFlagOnce = 1, __kFlagCapture = 2, __kFlagPassive = 4, __kFlagNodeStyle = 8, __kFlagWeak = 16, __kFlagRemoved = 32, __kFlagResist = 64;
 const __kWeakHandler = Symbol("kWeak"), __kResistStopPropagation = Symbol("kResistStopPropagation");
-class Listener {
+const __Listener = class Listener {
   constructor(eventTarget, eventType, previous, listener, once, capture, passive, isNodeStyleListener, weak, resistStopPropagation) {
     this.next = undefined;
     if (previous !== undefined) { previous.next = this; }
@@ -227,7 +227,7 @@ class Listener {
     if (this.next !== undefined) { this.next.previous = this.previous; }
     this.removed = true;
   }
-}
+};
 function __isEventTarget(o) { return o?.constructor?.[__kIsEventTarget] === true; }
 function __validListener(listener) {
   if (typeof listener === "function" || typeof listener?.handleEvent === "function") { return true; }
@@ -263,7 +263,7 @@ var EventTarget = class EventTarget {
     let root = this[__kEvents].get(type);
     if (root === undefined) {
       root = { size: 1, next: undefined, resistStopPropagation: Boolean(resistStopPropagation) };
-      new Listener(this, type, root, listener, once, capture, passive, false, weak, resistStopPropagation);
+      new __Listener(this, type, root, listener, once, capture, passive, false, weak, resistStopPropagation);
       this[__kNewListener](root.size, type, listener, once, capture, passive, weak);
       this[__kEvents].set(type, root);
       return;
@@ -272,7 +272,7 @@ var EventTarget = class EventTarget {
     let previous = root;
     while (handler !== undefined && !handler.same(listener, capture)) { previous = handler; handler = handler.next; }
     if (handler !== undefined) { return; }
-    new Listener(this, type, previous, listener, once, capture, passive, false, weak, resistStopPropagation);
+    new __Listener(this, type, previous, listener, once, capture, passive, false, weak, resistStopPropagation);
     root.size++;
     root.resistStopPropagation ||= Boolean(resistStopPropagation);
     this[__kNewListener](root.size, type, listener, once, capture, passive, weak);
@@ -521,7 +521,7 @@ var PerformanceMeasure = class PerformanceMeasure extends PerformanceEntry {
 __webidl(PerformanceMeasure, "PerformanceMeasure", ["detail"]);
 // (0035) As node's: its figures its own (getters named as node's), its
 // prototype `PerformanceEntry.prototype`'s heir.
-const PerformanceNodeTiming = class PerformanceNodeTiming {
+const __PerformanceNodeTiming = class PerformanceNodeTiming {
   constructor() {
     if (!__perfKey) { throw __nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); }
     __perfKey = false;
@@ -550,7 +550,7 @@ const PerformanceNodeTiming = class PerformanceNodeTiming {
   }
   toJSON() { return { name: "node", entryType: "node", startTime: 0, duration: this.duration, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: this.loopStart, loopExit: -1, idleTime: 0 }; }
 };
-Object.setPrototypeOf(PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
+Object.setPrototypeOf(__PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
 // The clock read.
 function __perfNow() {
   return __perf.now();
@@ -781,7 +781,7 @@ var Performance = class Performance extends EventTarget {
 };
 __webidl(Performance, "Performance", ["clearMarks", "clearMeasures", "clearResourceTimings", "getEntries", "getEntriesByName", "getEntriesByType", "mark", "measure", "now", "setResourceTimingBufferSize", "timeOrigin", "toJSON", "onresourcetimingbufferfull"]);
 __perfKey = true;
-Object.defineProperty(Performance.prototype, "nodeTiming", { value: new PerformanceNodeTiming(), writable: true, enumerable: false, configurable: true });
+Object.defineProperty(Performance.prototype, "nodeTiming", { value: new __PerformanceNodeTiming(), writable: true, enumerable: false, configurable: true });
 // (0035) node's `function`s (their own prototypes).
 const __perfFns = (() => {
 function eventLoopUtilization(util1, util2) {

@@ -86,8 +86,10 @@ function bytes(v, enc) {
   return new Uint8Array(0);
 }
 // A KeyObject's handle (what node's C++ unwraps).
-const kNativeHandle = Symbol("kNativeHandle");
-function handleIn(x) { return x !== null && typeof x === "object" && x[kNativeHandle] instanceof KeyObjectHandle ? x[kNativeHandle] : x; }
+// (0036) A native key object's handle, where no listing sees it (node's
+// C++ object's own field).
+const nativeHandles = new WeakMap();
+function handleIn(x) { return x !== null && typeof x === "object" && nativeHandles.get(x) instanceof KeyObjectHandle ? nativeHandles.get(x) : x; }
 function secretBytes(x) { x = handleIn(x); return x instanceof KeyObjectHandle ? x.k.bytes : bytes(x); }
 // (0034) The engine's own (`crypto` becomes node's `Crypto`, whose
 // `getRandomValues` is node's code on this binding).
@@ -228,7 +230,7 @@ let nativeKeyObject;
 function createNativeKeyObjectClass(callback) {
   // (0034) node's: of no name, no parameters.
   const NativeKeyObject = [class {
-    constructor() { Object.defineProperty(this, kNativeHandle, { value: arguments[0] }); }
+    constructor() { nativeHandles.set(this, arguments[0]); }
   }][0];
   // (0035) node's C++ function (its own `arguments` and `caller`).
   __native(NativeKeyObject, "function");

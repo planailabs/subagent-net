@@ -105,10 +105,14 @@ pub enum Kind {
         generator: bool,
     },
     /// The first `max_array_length` entries (or all), and the real size.
-    Map { entries: Vec<(Node, Node)>, size: usize },
-    Set { items: Vec<Node>, size: usize },
-    WeakMap,
-    WeakSet,
+    /// (0036) `length`: node's `value.size` (a subclass's getter), how many
+    /// it shows (`size` is the header's, the collection's own).
+    Map { entries: Vec<(Node, Node)>, size: usize, length: usize },
+    Set { items: Vec<Node>, size: usize, length: usize },
+    /// (0036) With its entries when `showHidden` previews them (node's
+    /// `previewEntries`).
+    WeakMap(Option<Vec<(Node, Node)>>),
+    WeakSet(Option<Vec<Node>>),
     Error {
         /// `err.stack` ("" when it is missing or not a string).
         stack: String,
@@ -122,6 +126,10 @@ pub enum Kind {
         /// The own `errors` property of an AggregateError, when it is an array.
         errors: Option<Node>,
     },
+    /// (0036) An object node's `formatError` gives as `Object.prototype.toString`
+    /// does (on `Error.prototype`'s chain, its `name` a getter that throws:
+    /// `DOMException.prototype`'s): that text, then its keys.
+    Based(String),
     /// `toISOString()`, `None` for an invalid date.
     Date(Option<String>),
     /// `RegExp.prototype.toString()`, e.g. `/a/g`.
@@ -167,6 +175,8 @@ pub struct UrlParts {
     pub pathname: String,
     pub search: String,
     pub search_params: Vec<(String, String)>,
+    /// (0036) `showHidden`: node's `[Symbol(context)]` (its `URLContext`).
+    pub context: Option<Node>,
     pub hash: String,
 }
 
@@ -260,6 +270,11 @@ pub struct Options {
     pub numeric_separator: bool,
     /// (0032) `sorted` a comparator: its results.
     pub comparator: Option<std::sync::Arc<Comparisons>>,
+    /// (0036) `showHidden`: an error's `name`, `message` and `stack` keys
+    /// are kept (node's `formatError`).
+    pub show_hidden: bool,
+    /// (0036) A negative `depth`: even the value itself is past it.
+    pub below: bool,
 }
 
 impl Default for Options {
@@ -276,6 +291,8 @@ impl Default for Options {
             styles: None,
             numeric_separator: false,
             comparator: None,
+            show_hidden: false,
+            below: false,
         }
     }
 }
@@ -513,7 +530,7 @@ impl<'o> Ctx<'o> {
     }
 
     fn beyond(&self, rt: usize) -> bool {
-        rt > self.o.depth
+        rt > self.o.depth || self.o.below
     }
 
     /// (0032) node's `stylizeWithColor` (without colours, `s` itself).
@@ -637,6 +654,10 @@ impl<'o> Ctx<'o> {
             Prop { key: Key::Str("searchParams".into()), value: PropValue::Value(Node::Object(Box::new(sp_obj))) },
             s("hash", &u.hash),
         ];
+        let mut props = props;
+        if let Some(c) = &u.context {
+            props.push(Prop { key: Key::Symbol(Some("context".into())), value: PropValue::Value(c.clone()) });
+        }
         let obj = Node::Object(Box::new(Obj {
             id: usize::MAX - 1,
             ctor: Some("Object".into()),
@@ -819,6 +840,12 @@ impl<'o> Ctx<'o> {
                     return base;
                 }
             }
+            Kind::Based(text) => {
+                base = text.clone();
+                if keys.is_empty() {
+                    return self.reindent(&base);
+                }
+            }
             Kind::ArrayBuffer { len, shared, .. } => {
                 let ty = if *shared { "SharedArrayBuffer" } else { "ArrayBuffer" };
                 let prefix = get_prefix(ctor, tag, ty, "");
@@ -838,11 +865,11 @@ impl<'o> Ctx<'o> {
                 braces[0] = format!("{}{{", get_prefix(ctor, tag, "Promise", ""));
                 formatter = F_PROMISE;
             }
-            Kind::WeakSet => {
+            Kind::WeakSet(_) => {
                 braces[0] = format!("{}{{", get_prefix(ctor, tag, "WeakSet", ""));
                 formatter = F_WEAK;
             }
-            Kind::WeakMap => {
+            Kind::WeakMap(_) => {
                 braces[0] = format!("{}{{", get_prefix(ctor, tag, "WeakMap", ""));
                 formatter = F_WEAK;
             }
@@ -884,7 +911,7 @@ impl<'o> Ctx<'o> {
             F_ITER => self.format_iterator(ob, rt),
             F_BUFFER => vec![self.format_array_buffer(ob)],
             F_PROMISE => self.format_promise(ob, rt),
-            F_WEAK => vec![self.stylize("<items unknown>", "special")],
+            F_WEAK => self.format_weak(ob, rt),
             _ => Vec::new(),
         };
         for k in extra_keys {
@@ -982,7 +1009,7 @@ impl<'o> Ctx<'o> {
     fn format_error<'a>(&mut self, ob: &'a Obj, ctor: Option<&str>, tag: &str, keys: &mut Vec<KeyRef<'a>>) -> String {
         let Kind::Error { name, message, cause, errors, .. } = &ob.kind else { unreachable!() };
         let mut stack = stack_string(ob);
-        if !keys.is_empty() {
+        if !keys.is_empty() && !self.o.show_hidden {
             if let Some(i) = keys.iter().position(|k| k.is_str("stack")) {
                 keys.remove(i);
             }
@@ -997,14 +1024,16 @@ impl<'o> Ctx<'o> {
                 }
             }
         }
+        // (0036) Listed already (`showHidden`: as a hidden key) is listed.
+        let listed = |keys: &Vec<KeyRef>, n: &str| keys.iter().any(|k| k.is_str(n) || matches!(k, KeyRef::Own(p) if matches!(&p.key, Key::Hidden(h) if h == n)));
         if let Some(c) = cause {
-            if keys.is_empty() || !keys.iter().any(|k| k.is_str("cause")) {
+            if keys.is_empty() || !listed(keys, "cause") {
                 keys.push(KeyRef::Hidden("cause", c));
             }
         }
         if let Some(e) = errors {
             let is_array = matches!(e, Node::Object(o) | Node::Truncated(o) if matches!(o.kind, Kind::Array { .. }));
-            if is_array && (keys.is_empty() || !keys.iter().any(|k| k.is_str("errors"))) {
+            if is_array && (keys.is_empty() || !listed(keys, "errors")) {
                 keys.push(KeyRef::Hidden("errors", e));
             }
         }
@@ -1132,8 +1161,10 @@ impl<'o> Ctx<'o> {
                 Key::Str(s) if s == "__proto__" => "['__proto__']".into(),
                 Key::Str(s) if is_identifier(s) => self.stylize(s, "name"),
                 Key::Str(s) => self.stylize(&str_escape(&crate::utf16::units(s)), "string"),
-                Key::Hidden(s) if is_identifier(s) => format!("[{}]", self.stylize(s, "name")),
-                Key::Hidden(s) => format!("[{}]", self.stylize(&str_escape(&crate::utf16::units(s)), "string")),
+                // (0036) As node's: `__proto__` quoted, the others as they
+                // are (escaped), not styled.
+                Key::Hidden(s) if s == "__proto__" => "['__proto__']".into(),
+                Key::Hidden(s) => format!("[{}]", escape_all(s)),
             },
             _ => unreachable!(),
         };
@@ -1219,9 +1250,9 @@ impl<'o> Ctx<'o> {
     }
 
     fn format_set(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
-        let Kind::Set { items, size } = &ob.kind else { unreachable!() };
-        let max = self.o.max_array_length.min(*size);
-        let remaining = size - max;
+        let Kind::Set { items, length, .. } = &ob.kind else { unreachable!() };
+        let max = self.o.max_array_length.min(*length);
+        let remaining = length - max;
         let mut output = Vec::new();
         self.indent += 2;
         for v in items.iter().take(max) {
@@ -1236,9 +1267,9 @@ impl<'o> Ctx<'o> {
     }
 
     fn format_map(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
-        let Kind::Map { entries, size } = &ob.kind else { unreachable!() };
-        let max = self.o.max_array_length.min(*size);
-        let remaining = size - max;
+        let Kind::Map { entries, length, .. } = &ob.kind else { unreachable!() };
+        let max = self.o.max_array_length.min(*length);
+        let remaining = length - max;
         let mut output = Vec::new();
         self.indent += 2;
         for (k, v) in entries.iter().take(max) {
@@ -1250,6 +1281,37 @@ impl<'o> Ctx<'o> {
             output.push(remaining_text(remaining));
         }
         self.indent -= 2;
+        output
+    }
+
+    /// (0036) A weak collection's entries (`showHidden`), sorted as node's,
+    /// or `<items unknown>`.
+    fn format_weak(&mut self, ob: &Obj, rt: usize) -> Vec<String> {
+        let entries: Vec<(Node, Option<Node>)> = match &ob.kind {
+            Kind::WeakMap(Some(e)) => e.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect(),
+            Kind::WeakSet(Some(e)) => e.iter().map(|k| (k.clone(), None)).collect(),
+            _ => return vec![self.stylize("<items unknown>", "special")],
+        };
+        let max = self.o.max_array_length.min(entries.len());
+        self.indent += 2;
+        let mut output: Vec<String> = entries
+            .iter()
+            .take(max)
+            .map(|(k, v)| {
+                let ks = self.format_value(k, rt, false);
+                match v {
+                    Some(v) => format!("{} => {}", ks, self.format_value(v, rt, false)),
+                    None => ks,
+                }
+            })
+            .collect();
+        self.indent -= 2;
+        if !self.o.sorted {
+            output.sort_by(|a, b| crate::utf16::units(a).cmp(&crate::utf16::units(b)));
+        }
+        if entries.len() > max {
+            output.push(remaining_text(entries.len() - max));
+        }
         output
     }
 
@@ -1831,9 +1893,10 @@ fn internal_class_name(ob: &Obj) -> &str {
         Kind::Function { .. } => "Function",
         Kind::Map { .. } => "Map",
         Kind::Set { .. } => "Set",
-        Kind::WeakMap => "WeakMap",
-        Kind::WeakSet => "WeakSet",
+        Kind::WeakMap(_) => "WeakMap",
+        Kind::WeakSet(_) => "WeakSet",
         Kind::Error { .. } => "Error",
+        Kind::Based(_) => "Object",
         Kind::Date(_) => "Date",
         Kind::RegExp(_) => "RegExp",
         Kind::Boxed(b) => match **b {
@@ -2237,6 +2300,7 @@ fn to_js_string(n: &Node) -> String {
                 parts.join(",")
             }
             Kind::Error { name, message, .. } => error_to_string(name, message),
+            Kind::Based(t) => t.clone(),
             Kind::RegExp(s) => s.clone(),
             Kind::Boxed(b) => to_js_string(b),
             Kind::Url(u) => u.href.clone(),

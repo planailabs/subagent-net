@@ -50,6 +50,13 @@ pub struct CompiledProgram {
     /// module's code sees them as a function written there would.
     #[serde(default)]
     pub top_slots: Vec<(String, usize)>,
+    /// (0036) `Program::script_span`: its own code, which the host's names
+    /// (`__…`) of its top level are none of (see `Vm::host_private`).
+    #[serde(default)]
+    pub script_span: Option<(u32, u32)>,
+    /// (0036) The host's names (`Vm::host_private`), found when first asked.
+    #[serde(skip)]
+    pub host_names: std::sync::OnceLock<HashSet<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -161,6 +168,11 @@ struct Compiler {
     var_names: Vec<String>,
     /// (0026) Where its calls are: (instruction, source offset).
     positions: Vec<(u32, u32)>,
+    /// (0036) The program's own code (`Program::script_span`), and whether
+    /// the code being compiled is in it: there the host's names (`__…`)
+    /// of the program's top level are none of its (see `script_hides`).
+    script_span: Option<(u32, u32)>,
+    in_script: bool,
 }
 
 /// (0023) What a pattern's `TypeError`s say of the value destructured.
@@ -188,6 +200,13 @@ fn nested_not_iterable(src: &str) -> String {
 fn brand_name(key: &str) -> Option<String> {
     let site = key.split(crate::value::PRIVATE_MARK).nth(1)?;
     Some(format!("%brand{site}"))
+}
+
+/// (0036) Where a statement is in the source.
+fn statement_span(s: &Statement) -> Option<Span> {
+    match s {
+        Statement::VariableDecl { span, .. } | Statement::Expression { span, .. } | Statement::Return { span, .. } | Statement::If { span, .. } | Statement::While { span, .. } | Statement::ForOf { span, .. } | Statement::For { span, .. } | Statement::Block { span, .. } | Statement::Throw { span, .. } | Statement::TryCatch { span, .. } | Statement::Break { span, .. } | Statement::Continue { span, .. } | Statement::Labeled { span, .. } | Statement::FunctionDecl { span, .. } | Statement::Switch { span, .. } | Statement::DoWhile { span, .. } | Statement::ClassDecl { span, .. } => Some(*span),
+    }
 }
 
 /// Global functions dispatched via `Instruction::CallBuiltin`. Kept in sync with
@@ -244,6 +263,8 @@ enum Exit {
 impl Compiler {
     fn new(external_functions: HashSet<String>) -> Self {
         Self {
+            script_span: None,
+            in_script: false,
             host_globals: false,
             instructions: Vec::new(),
             locals: Vec::new(),
@@ -511,12 +532,57 @@ impl Compiler {
         self.resolve_local(name).is_some() || self.resolve_upvalue(name).is_some()
     }
 
+    /// (0036) Whether `name`, in the program's own code, is the host's: a
+    /// `__…` name the code doesn't bind itself (here, in a function around
+    /// or in its module's scope), which the program's top level (the
+    /// host's prelude) may bind. It is then the global object's property
+    /// as the script sees it (`LoadGlobalObject`): none of the host's, so
+    /// node's `ReferenceError` (or what the script put there itself).
+    fn script_hides(&self, name: &str) -> bool {
+        if !self.in_script || self.script_span.is_none() || !name.starts_with("__") {
+            return false;
+        }
+        let mut c = self;
+        loop {
+            if c.scopes.iter().any(|s| s.contains_key(name)) {
+                return false;
+            }
+            match c.parent.as_deref() {
+                // The program's top level: the prelude's.
+                None => return true,
+                Some(p) => {
+                    if c.local_indices.contains_key(name) {
+                        return false;
+                    }
+                    c = p;
+                }
+            }
+        }
+    }
+
+    /// (0036) Whether a statement at `span` is the program's own code.
+    fn script_at(&self, start: u32) -> bool {
+        self.script_span.is_some_and(|(a, b)| start >= a && start < b)
+    }
+
     fn emit_load(&mut self, name: &str) {
+        // (0036) A name the parser wrote for the host: the host's.
+        if let Some(n) = name.strip_prefix(crate::parser::HOST_NAME) {
+            let was = std::mem::replace(&mut self.in_script, false);
+            self.emit_load(n);
+            self.in_script = was;
+            return;
+        }
+        if self.script_hides(name) {
+            self.emit(Instruction::LoadGlobalObject(name.to_string()));
+            return;
+        }
         if let Some(idx) = self.resolve_local(name) {
             self.emit(Instruction::LoadLocal(idx));
         } else if let Some(i) = self.resolve_upvalue(name) {
             self.emit(Instruction::LoadUpvalue(i));
-        } else if self.host_globals {
+        } else if self.host_globals && !name.starts_with("__") {
+            // (0036) A host module's `__…` names are the host's own globals.
             self.emit(Instruction::LoadGlobalObject(name.to_string()));
         } else {
             self.emit(Instruction::LoadGlobal(name.to_string()));
@@ -524,6 +590,11 @@ impl Compiler {
     }
 
     fn emit_store(&mut self, name: &str) {
+        // (0036) The global object's, as the script sees it.
+        if self.script_hides(name) {
+            self.emit(Instruction::StoreGlobalObject(name.to_string()));
+            return;
+        }
         // (subnet patch) A `const`: a `TypeError` when the assignment runs
         // (after a read of it, so its temporal dead zone comes first).
         if self.is_const(name) {
@@ -1064,6 +1135,8 @@ impl Compiler {
         // variables of the functions around it.
         let mut child = Compiler::new(self.external_functions.clone());
         child.host_globals = self.host_globals;
+        child.script_span = self.script_span;
+        child.in_script = self.script_at(func.span.start) || (self.in_script && func.span.start == 0 && func.span.end == 0);
         child.functions = self.functions.clone();
         child.defs = self.defs.clone();
         child.depth = self.depth;
@@ -1205,7 +1278,15 @@ impl Compiler {
 
     fn compile_statement(&mut self, stmt: &Statement) -> Result<()> {
         self.enter_level()?;
+        // (0036) Whether it is the program's own code.
+        let was = self.in_script;
+        if self.script_span.is_some() {
+            if let Some(span) = statement_span(stmt) {
+                self.in_script = self.script_at(span.start);
+            }
+        }
         let out = self.compile_statement_inner(stmt);
+        self.in_script = was;
         self.exit_level();
         out
     }
@@ -2217,7 +2298,7 @@ impl Compiler {
                 // Check if this is a direct call to an external function
                 // (subnet patch) Unless the script binds the name itself.
                 if let Expr::Ident(name) = callee.as_ref() {
-                    if self.external_functions.contains(name) && !self.binds(name) {
+                    if self.external_functions.contains(name) && !self.binds(name) && !self.script_hides(name) {
                         // Emit args then CallExternal (no callee push needed)
                         self.compile_args(args)?;
                         self.emit(Instruction::CallExternal(name.clone(), args.len()));
@@ -2364,6 +2445,13 @@ impl Compiler {
                 }
                 // Yield instruction: suspends the generator, pops value, pushes received value on resume
                 self.emit(Instruction::Yield);
+            }
+            // (0036) The host's name in the program's own code: what the
+            // global object has of it (`undefined` if nothing).
+            Expr::TypeOf(operand) if matches!(operand.as_ref(), Expr::Ident(n) if self.script_hides(n)) => {
+                let Expr::Ident(n) = operand.as_ref() else { unreachable!() };
+                self.emit(Instruction::LoadGlobalObjectIfAny(n.clone()));
+                self.emit(Instruction::TypeOf);
             }
             // (subnet patch) A name declared nowhere is `"undefined"`, not an error.
             Expr::TypeOf(operand) if matches!(operand.as_ref(), Expr::Ident(n) if n != "this" && self.resolve_local(n).is_none() && self.resolve_upvalue(n).is_none()) => {
@@ -3277,6 +3365,7 @@ fn compile_alone(program: &Program, external_functions: HashSet<String>) -> Resu
 fn compile_within(program: &Program, external_functions: HashSet<String>, top: &[(String, usize)]) -> Result<CompiledProgram> {
     let mut compiler = Compiler::new(external_functions);
     compiler.host_globals = !top.is_empty();
+    compiler.script_span = program.script_span;
     for (n, slot) in top {
         while compiler.locals.len() <= *slot {
             compiler.locals.push(String::new());
@@ -3314,6 +3403,8 @@ fn compile_within(program: &Program, external_functions: HashSet<String>, top: &
         host_modules: Vec::new(),
         files: Vec::new(),
         top_slots,
+        script_span: program.script_span,
+        host_names: std::sync::OnceLock::new(),
     })
 }
 
